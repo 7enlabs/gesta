@@ -2246,10 +2246,17 @@ def main():
         # Every path that arrives from a client must be refused when it escapes
         # the repository: this is the one defect that turns a remote write into
         # an arbitrary file write.
-        text = open(os.path.join(ZF_DIR, "src/transport/http.rs"), encoding="utf-8").read()
+        # `http` is a directory module since #379; the guard lives in the part that routes, and the
+        # wire format that was split out of it holds none. Reading the whole module keeps this check
+        # pointed at the code rather than at a filename.
+        http_dir = os.path.join(ZF_DIR, "src/transport/http")
+        parts = sorted(
+            os.path.join(http_dir, f) for f in os.listdir(http_dir) if f.endswith(".rs")
+        ) if os.path.isdir(http_dir) else [os.path.join(ZF_DIR, "src/transport/http.rs")]
+        text = "".join(open(p, encoding="utf-8").read() for p in parts)
         guards = text.count('..') and "unsafe path" in text
         record("remote writes refuse a path that escapes the repository",
-               bool(guards), "the ../ guard is missing from http.rs")
+               bool(guards), "the ../ guard is missing from src/transport/http/")
 
     if want("sql"):
         # A query built by formatting is an injection, and a parameterised one
