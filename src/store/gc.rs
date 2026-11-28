@@ -1,0 +1,149 @@
+use super::*;
+
+/// An object is reachable when it belongs to a committed or pending tree, a stash, a branch head,
+/// or a shallow snapshot, or is a transitive base of a reachable delta. External git packfiles are
+/// separate from this store; a `git gc` on an export handles them.
+pub fn gc(conn: &Connection) -> ZResult<u64> {
+    // Hold the writer lock from root discovery through deletion so references cannot be added
+    // between the live-set snapshot and removal of an object's external bytes.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let root = db_root(conn);
+    let mut reachable: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // Commits and their trees.
+    let mut stmt = conn.prepare("SELECT id FROM changesets WHERE status = 'committed'")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for row in rows {
+        let cs = row?;
+        reachable.insert(cs.clone());
+        let tree = tree_at(conn, &cs)?;
+        for (_, hash) in tree {
+            reachable.insert(hash);
+        }
+    }
+
+    // Pending changesets (not yet committed but stored).
+    let mut stmt = conn.prepare("SELECT id FROM changesets WHERE status = 'pending'")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for row in rows {
+        let cs = row?;
+        reachable.insert(cs.clone());
+        let tree = tree_at(conn, &cs)?;
+        for (_, hash) in tree {
+            reachable.insert(hash);
+        }
+    }
+
+    // Stashed changes. Read the hashes straight from the table rather than through `stash::list`:
+    // `gc` is in the storage layer and everything above it is a caller, so asking the repository layer
+    // to unpack stashes would make this module depend on the layer that depends on it. The table is
+    // the one `stash` writes, and all `gc` needs is what it points at.
+    //
+    // The table only exists once something has been stashed. The previous call through `stash::list`
+    // created the schema first, which is why preparing this unconditionally turned a clean run into
+    // "no such table: stash_files".
+    if table_exists(conn, "stash_files")? {
+        let mut stash_stmt = conn.prepare("SELECT hash FROM stash_files")?;
+        let stash_rows = stash_stmt.query_map([], |r| r.get::<_, Option<String>>(0))?;
+        for row in stash_rows {
+            if let Some(h) = row? {
+                reachable.insert(h);
+            }
+        }
+    }
+
+    // Branch heads.
+    let mut stmt = conn.prepare("SELECT head FROM branches WHERE head IS NOT NULL")?;
+    let rows = stmt.query_map([], |r| r.get::<_, Option<String>>(0))?;
+    for row in rows {
+        if let Some(h) = row? {
+            reachable.insert(h);
+        }
+    }
+
+    // Tags point at changesets, which are already reachable through the branch walk, so there
+    // is nothing extra to collect here. The table has no hash column; reading one is a mistake
+    // that only shows up when a repository has a tag.
+    let _ = "tags point at changesets, which are collected above";
+
+    // A shallow clone may keep file bodies only in its snapshot, with no local history row.
+    let mut snapshot_stmt = conn.prepare("SELECT hash FROM snapshot_objects")?;
+    let snapshot_rows = snapshot_stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for hash in snapshot_rows {
+        reachable.insert(hash?);
+    }
+
+    // Only live deltas keep their bases. Read the edges once and walk to a fixed point;
+    // inserting before queueing also bounds a malformed cycle.
+    let bases: std::collections::HashMap<String, String> = {
+        let mut stmt = conn.prepare("SELECT hash, base FROM deltas")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut pending: Vec<String> = reachable.iter().cloned().collect();
+    while let Some(hash) = pending.pop() {
+        if let Some(base) = bases.get(&hash) {
+            if reachable.insert(base.clone()) {
+                pending.push(base.clone());
+            }
+        }
+    }
+
+    // Delete every object not in the reachable set.
+    let all: Vec<(String, bool)> = {
+        let mut stmt = conn.prepare("SELECT hash, sidecar FROM objects")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut deleted = 0u64;
+    for (hash, external) in all {
+        if !reachable.contains(&hash) {
+            if external {
+                let root = root.as_deref().ok_or_else(|| {
+                    bad("cannot collect a sidecar object without a repository root")
+                })?;
+                // Remove only unreachable bytes. Keep the row if removal fails so a later GC
+                // retries; a missing file is already reclaimed, including after an interrupted GC.
+                match std::fs::remove_file(sidecar::path_for(root, &hash)?) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            conn.execute(
+                "DELETE FROM objects WHERE hash = ?1",
+                rusqlite::params![&hash],
+            )?;
+            // The `deltas` row goes with it (#276).
+            //
+            // `get_object_at_depth` treats the presence of a row in `deltas` as decisive: if one
+            // exists it applies the payload and hash-checks each link. An orphaned row left behind
+            // by gc therefore outlives the object it described, and if the same content is stored
+            // again later - whole, because its base was collected too - every read of that hash finds
+            // the stale delta first and fails the hash check. The bytes are fine; the row makes them
+            // unreadable.
+            //
+            // Deleting it here is the same transaction as the object, so a crash between the two
+            // cannot leave the pair split.
+            conn.execute(
+                "DELETE FROM deltas WHERE hash = ?1",
+                rusqlite::params![&hash],
+            )?;
+            deleted += 1;
+        }
+    }
+
+    // Partial groups retain their compressed stream and offsets; only a group with no remaining
+    // members can be reclaimed without rewriting live objects.
+    conn.execute(
+        "DELETE FROM object_groups WHERE NOT EXISTS
+         (SELECT 1 FROM objects WHERE objects.group_id = object_groups.id)",
+        [],
+    )?;
+    tx.commit()?;
+
+    // Vacuum to reclaim space and rebuild indexes.
+    conn.execute("VACUUM", [])?;
+
+    Ok(deleted)
+}
