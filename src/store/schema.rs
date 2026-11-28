@@ -1,0 +1,625 @@
+//! Schema creation and migration: the table definitions, the column cache, and the ALTERs.
+//!
+//! Split out of `store/mod.rs` (#379). This is the part that runs once, at open time, and decides
+//! what shape the database has; everything else in the store tier assumes that answer.
+//!
+//! The column cache is here rather than beside its callers because the two things that must agree
+//! about it - `ensure_column` and `invalidate_columns` - are both in this module, and #308 was
+//! exactly the two of them holding different maps.
+
+use super::*;
+
+/// Add a column to a table that predates it.
+///
+/// SQLite has no `ADD COLUMN IF NOT EXISTS`, so the column list decides. An
+/// existing repository keeps working without a manual migration step.
+/// Add a column if the table does not have it. Returns true when this call added it, which is the
+/// only moment a caller can know the column is empty and needs filling.
+/// Columns of a table, read once per process.
+///
+/// `PRAGMA table_info` is not free on a table with rows in it: SQLite opens the schema and walks the
+/// column list, and `migrate` used to ask for the same table's columns once per column it checked -
+/// five times for `changesets` alone. On a repository with a thousand changesets that was thirty
+/// milliseconds of every command, which is the whole reason `bench/long_history.py` read a slope: it
+/// was timing the schema check, not the commit.
+///
+/// Cached by (database path, table). Keying on the table alone is only safe while one process opens
+/// one database, and that is not a rule anything enforces: the server opens a connection per
+/// request, and a caller that ever opens two repositories would find a column present in the first
+/// suppressing the ALTER in the second, then fail with "no such column" on a query that should work.
+///
+/// The cache lives at module scope so `invalidate_columns` can reach the same map. It used to be a
+/// `thread_local` declared inside this function, and `invalidate_columns` declared its OWN
+/// `thread_local` of a DIFFERENT type (`HashMap<String, Vec<String>>` against
+/// `HashMap<(String, String), Vec<String>>`) - so its `remove` deleted from a map nobody ever wrote
+/// or read, and the real cache was never cleared (#308). `ensure_column` then looked at a stale list,
+/// tried the `ALTER` again, and got "duplicate column", which it swallowed as success.
+mod columns_cache {
+    use std::cell::RefCell;
+    thread_local! {
+        /// Column lists, keyed by (database path, table).
+        ///
+        /// Kept here rather than inside `columns_cached` so `invalidate_columns` can reach it. It
+        /// used to be a `thread_local` inside that function, and `invalidate_columns` declared its own
+        /// of a DIFFERENT type (`HashMap<String, Vec<String>>` against
+        /// `HashMap<(String, String), Vec<String>>`), so its `remove` deleted from a map nobody wrote
+        /// and the real cache was never cleared (#308). `ensure_column` then re-read a stale list,
+        /// tried the `ALTER` again, and swallowed the resulting "duplicate column" as success.
+        pub static CACHE: RefCell<std::collections::HashMap<(String, String), Vec<String>>> =
+            RefCell::new(std::collections::HashMap::new());
+    }
+}
+
+pub(super) fn columns_cached(conn: &Connection, table: &str) -> ZResult<Vec<String>> {
+    // The database path is read per call and not cached against the connection.
+    //
+    // It used to be cached by the connection's address, only inserted and never removed. A closed
+    // connection's address is handed to the next one, so a new connection on a different file read
+    // the previous path and was then served another database's column list (#308). There is no
+    // teardown hook to hang a cleanup on - `Connection` is rusqlite's, with no `Drop` of ours to
+    // extend - so the safe answer is not to keep the mapping at all.
+    //
+    // Measured on a warm in-memory handle: `PRAGMA database_list` costs 1.29 microseconds, and this
+    // runs once per (connection, table) rather than once per column, because the result is keyed into
+    // CACHE below. That is cheaper than the bug it prevents.
+    let db: String = conn
+        .query_row("PRAGMA database_list", [], |r| {
+            r.get::<_, Option<String>>(2)
+        })
+        .unwrap_or(None)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ":memory:".to_string());
+    let key = (db, table.to_string());
+    if let Some(hit) = columns_cache::CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return Ok(hit);
+    }
+    let cols = table_columns(conn, table)?;
+    columns_cache::CACHE.with(|c| c.borrow_mut().insert(key, cols.clone()));
+    Ok(cols)
+}
+
+pub(super) fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    decl: &str,
+) -> ZResult<bool> {
+    let existing = columns_cached(conn, table)?;
+    if !existing.iter().any(|c| c == column) {
+        // The check above and the ALTER below are not one atomic step. Twenty processes starting on a
+        // fresh repository all find the column missing and all try to add it; one wins and the rest
+        // get "duplicate column name". That is the migration having already happened elsewhere, which
+        // is the outcome the caller wanted, so it is success rather than an error.
+        //
+        // Found by `bench/concurrency.py`, which failed about one run in eight with exactly this
+        // message while every other check passed.
+        match conn.execute(
+            &format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, decl),
+            [],
+        ) {
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(_, Some(ref m)))
+                if m.contains("duplicate column") => {}
+            Err(e) => return Err(e.into()),
+        }
+        // The cache said this column was missing and it has just been added, so the cached answer
+        // would be wrong for every later check in this process.
+        invalidate_columns(table);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Drop the cached column list for a table, in every database this thread has cached.
+///
+/// The table is the whole identity here: the caller has just changed that table's shape, and a
+/// shape change applies to the table wherever it lives. Keeping the database in the filter would
+/// mean a second repository opened in the same process never saw its own column being added.
+pub(super) fn invalidate_columns(table: &str) {
+    columns_cache::CACHE.with(|c| {
+        c.borrow_mut().retain(|(_, t), _| t != table);
+    });
+}
+
+/// Give every committed changeset a generation number, oldest first.
+///
+/// A row's number is one more than its highest parent's, so a parent has to be filled before its
+/// child. Walking the table in creation order is not enough: an import can land a child before its
+/// parent, and a merge can reference a row that arrived later. This resolves each row after its
+/// parents by working over the dependency order instead of the row order, and a row whose parents
+/// are all resolved is settled in the same pass, so one pass settles a whole chain that arrived out
+/// of order.
+///
+/// A parent that is not in this table at all (a shallow import whose base was never brought in)
+/// counts as 0, which makes the child a root of what this repository actually holds. That is what a
+/// shallow clone means.
+pub(super) fn backfill_generation(conn: &Connection) -> ZResult<()> {
+    let mut stmt = conn.prepare("SELECT id, parent, parent2 FROM changesets")?;
+    let rows: Vec<(String, Option<String>, Option<String>)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let present: HashSet<String> = rows.iter().map(|(id, _, _)| id.clone()).collect();
+    let mut parents: std::collections::HashMap<String, (Option<String>, Option<String>)> = rows
+        .into_iter()
+        .map(|(id, p1, p2)| (id, (p1, p2)))
+        .collect();
+    let mut done: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+
+    // Resolve in rounds. Every round settles at least one row, or the loop stops with what is
+    // left, which is a cycle - something a correct repository cannot have and a corrupt one can.
+    loop {
+        let ready: Vec<String> = parents
+            .iter()
+            .filter(|(id, _)| !done.contains_key(*id))
+            .filter(|(_, (p1, p2))| {
+                let ok = |p: &Option<String>| match p {
+                    None => true,
+                    Some(h) => !present.contains(h) || done.contains_key(h),
+                };
+                ok(p1) && ok(p2)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ready.is_empty() {
+            break;
+        }
+        for id in ready {
+            let (p1, p2) = parents.remove(&id).unwrap_or((None, None));
+            let gen = |p: &Option<String>| -> i64 {
+                p.as_ref().and_then(|h| done.get(h).copied()).unwrap_or(0)
+            };
+            let g = 1 + gen(&p1).max(gen(&p2));
+            conn.execute(
+                "UPDATE changesets SET generation = ?2 WHERE id = ?1",
+                params![id, g],
+            )?;
+            done.insert(id, g);
+        }
+    }
+    Ok(())
+}
+
+pub fn init_schema(conn: &Connection) -> ZResult<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS objects (
+            hash       TEXT PRIMARY KEY,
+            content    BLOB NOT NULL,
+            size       INTEGER NOT NULL,
+            compressed INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            -- Where the body actually lives when it shares a stream with other objects. NULL means
+            -- it is in `content`, which is every object in a repository that never ran `gc --pack`.
+            group_id   INTEGER,
+            offset     INTEGER,
+            length     INTEGER,
+            -- 1 when the body lives beside the database instead of in `content`. A large object in a
+            -- row is copied by every operation that touches the page, so past the threshold it is a
+            -- file with a row that names it.
+            sidecar    INTEGER NOT NULL DEFAULT 0,
+            -- The base of a delta chain: the object this one is a delta against. NULL means stored whole.
+            -- A chain is built when a new file shares a large prefix with an existing object; the newest
+            -- object stores the delta and points to the base. A chain has no cycles because every base is
+            -- older than the object that points to it, and the depth is capped by MAX_DELTA_DEPTH.
+            base_hash  TEXT
+        );
+        -- One compressed stream holding several objects, so the compressor can see across them.
+        -- A zlib stream cannot, and the shared vocabulary in source files is most of what it costs.
+        CREATE TABLE IF NOT EXISTS object_groups (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            packed       BLOB NOT NULL,
+            raw_size     INTEGER NOT NULL,
+            object_count INTEGER NOT NULL,
+            created_at   INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS changesets (
+            id         TEXT PRIMARY KEY,
+            message    TEXT NOT NULL,
+            author     TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            status     TEXT NOT NULL CHECK (status IN ('pending','committed')),
+            parent     TEXT,
+            parent2    TEXT,
+            branch     TEXT NOT NULL DEFAULT 'main',
+            -- Signature over this changeset's identity, and the public key it verifies with.
+            signature  TEXT,
+            signer     TEXT,
+            -- The author timezone a git commit was written in. git hashes the author line including
+            -- the offset, so an export that writes a different one produces a different commit name
+            -- for identical content. NULL means the changeset was made here, not imported.
+            tz         TEXT,
+            -- Provenance: which session produced this change and why. When an agent
+            -- writes most of the code, the reason behind a change is part of the
+            -- change; a message alone loses it.
+            session    TEXT,
+            intent     TEXT,
+            -- The git commit this changeset was imported from, so a second import of the same
+            -- repository recognises what is already here instead of duplicating it.
+            git_commit TEXT,
+            -- Longest distance to a root, so a changeset with no parent is 1 and every child is
+            -- one more than its highest parent. Two changesets at the same generation cannot be
+            -- ancestors of each other, which is what lets a reachability walk drop a whole level
+            -- at once instead of walking it. git, Jujutsu, Sapling and Wren all keep this number
+            -- for the same reason. NULL means the row predates the column and has not been
+            -- backfilled; readers treat NULL as "unknown" and fall back to the plain walk.
+            generation INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS changeset_files (
+            changeset_id TEXT NOT NULL,
+            path         TEXT NOT NULL,
+            old_hash     TEXT,
+            new_hash     TEXT,
+            -- The git mode this path carried: 100644, 100755 for a file with the executable bit, or
+            -- 120000 for a symlink. Null means 100644, which is what every row written before the
+            -- column existed is. Without it a round trip through git turns every executable into a
+            -- plain file while all the bytes still match.
+            mode         TEXT,
+            PRIMARY KEY (changeset_id, path)
+        );
+        -- A git-lfs lock: one path held by one owner until it is released. git-lfs uses these so two
+        -- people do not edit the same binary at once, and the format is a table rather than a file so
+        -- that a lock survives a backup and a restore, which is what the drill in bench/backup_remote.py
+        -- checks.
+        CREATE TABLE IF NOT EXISTS lfs_locks (
+            id         TEXT PRIMARY KEY,
+            path       TEXT NOT NULL UNIQUE,
+            owner      TEXT NOT NULL,
+            refname    TEXT,
+            locked_at  INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS file_versions (
+            path         TEXT NOT NULL,
+            version      INTEGER NOT NULL,
+            hash         TEXT NOT NULL,
+            changeset_id TEXT NOT NULL,
+            created_at   INTEGER NOT NULL,
+            PRIMARY KEY (path, version)
+        );
+        -- Blame is stored as ranges, not as one row per line.
+        --
+        -- A row per line repeats the changeset, the author and the timestamp for every line of
+        -- every file. On this project that was 62,824 rows carrying one distinct changeset: 90% of
+        -- the database held the same three values over and over, and the two indexes over them
+        -- doubled it. A range says the same thing once: these lines, from this changeset.
+        --
+        -- `author` and `committed_at` are not stored here at all. They live on `changesets`, keyed
+        -- by id, and a reader joins for them. Duplicating a value that has one home is how a
+        -- database ends up mostly repetition.
+        CREATE TABLE IF NOT EXISTS blame_ranges (
+            path         TEXT NOT NULL,
+            start_line   INTEGER NOT NULL,
+            end_line     INTEGER NOT NULL,
+            changeset_id TEXT NOT NULL,
+            PRIMARY KEY (path, start_line)
+        );
+        CREATE INDEX IF NOT EXISTS idx_blame_ranges_cs ON blame_ranges(changeset_id);
+        -- No working_copy table: committed content already lives in `objects`
+        -- and duplicating it doubled disk usage for nothing.
+        CREATE TABLE IF NOT EXISTS branches (
+            name        TEXT PRIMARY KEY,
+            head        TEXT,
+            created_at  INTEGER NOT NULL,
+            from_branch TEXT
+        );
+        -- A protected branch refuses a write that no approve token has signed off. The refusal lives
+        -- beside the push rather than in a hook, because a hook is a program an operator has to
+        -- install, and a gate nobody installs is not a gate.
+        CREATE TABLE IF NOT EXISTS approvals (
+            changeset_id TEXT NOT NULL,
+            branch       TEXT NOT NULL,
+            signer       TEXT NOT NULL,
+            created_at   INTEGER NOT NULL,
+            PRIMARY KEY (changeset_id, signer)
+        );
+        CREATE TABLE IF NOT EXISTS tags (
+            name         TEXT PRIMARY KEY,
+            changeset_id TEXT NOT NULL,
+            message      TEXT,
+            created_at   INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS ignore_rules (
+            pattern TEXT PRIMARY KEY
+        );
+        CREATE TABLE IF NOT EXISTS operations (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            parent_op  INTEGER,
+            kind       TEXT NOT NULL,
+            target     TEXT,
+            detail     TEXT,
+            snapshot   TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            -- Set when the operation has been undone. Keeping the row instead of deleting
+            -- it is what makes undo reversible: a second undo walks further back, and a
+            -- redo can step forward again.
+            undone     INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS remotes (
+            name  TEXT PRIMARY KEY,
+            url   TEXT NOT NULL,
+            token TEXT,
+            pin   TEXT
+        );
+        CREATE TABLE IF NOT EXISTS remote_refs (
+            remote       TEXT NOT NULL,
+            branch       TEXT NOT NULL,
+            changeset_id TEXT NOT NULL,
+            updated_at   INTEGER NOT NULL,
+            PRIMARY KEY (remote, branch)
+        );
+        CREATE TABLE IF NOT EXISTS deltas (
+            hash       TEXT PRIMARY KEY,
+            base       TEXT NOT NULL,
+            payload    BLOB NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS worktree_cache (
+            path  TEXT PRIMARY KEY,
+            mtime INTEGER NOT NULL,
+            size  INTEGER NOT NULL,
+            hash  TEXT NOT NULL
+        );
+        -- Changesets whose parent was deliberately left out of a shallow clone. A
+        -- row here turns "missing parent" into "boundary", which is the difference
+        -- between a partial history and a damaged one.
+        CREATE TABLE IF NOT EXISTS shallow_roots (
+            changeset_id TEXT PRIMARY KEY,
+            branch       TEXT NOT NULL,
+            created_at   INTEGER NOT NULL
+        );
+        -- The head tree a shallow clone was given, so an object the working tree needs
+        -- is not mistaken for an orphan. Without this, `fsck --prune` would delete
+        -- files that are on disk and correct.
+        CREATE TABLE IF NOT EXISTS snapshot_objects (
+            path TEXT PRIMARY KEY,
+            hash TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS repo_state (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_cf_changeset ON changeset_files(changeset_id);
+        -- Which changesets touched a path. `rename_history` asks this to find the changeset that
+        -- moved a file, and the table has one row per file per changeset, so without an index the
+        -- question scans every file of every commit ever made. `EXPLAIN QUERY PLAN` said exactly
+        -- that: `SCAN changeset_files`. The table's primary key is (changeset_id, path), so a
+        -- lookup by path alone cannot use it.
+        CREATE INDEX IF NOT EXISTS idx_cf_path ON changeset_files(path);
+        -- The committed tree of each branch, kept up to date as changesets land.
+        -- Rebuilding it from the whole history costs about 2 ms on a 2000 file
+        -- repository and `status` needs it on every run. `fsck` compares this
+        -- table against a rebuild, so a drift is detectable rather than silent.
+        CREATE TABLE IF NOT EXISTS branch_tree (
+            branch TEXT NOT NULL,
+            path   TEXT NOT NULL,
+            hash   TEXT NOT NULL,
+            PRIMARY KEY (branch, path)
+        );
+        CREATE INDEX IF NOT EXISTS idx_fv_path ON file_versions(path);
+        -- The latest version of a path, and the one before it, are asked for on every commit that
+        -- touches the file. An index on `path` alone cannot answer `ORDER BY version DESC LIMIT 1`
+        -- without reading every version of that path and sorting them, so the cost of a commit grew
+        -- with the history of the file. Measured on a 10000 commit history: 11.6 ms per lookup,
+        -- 10015 rows read, for the one row the caller asked for.
+        CREATE INDEX IF NOT EXISTS idx_fv_path_version ON file_versions(path, version DESC);
+        CREATE INDEX IF NOT EXISTS idx_cs_status ON changesets(status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_cs_parent ON changesets(parent);
+        -- Choosing a delta base asks for the objects closest in size to a new one, so the
+        -- range has to be an index lookup. Without this the query scans every object in the
+        -- repository, which made the cost of a commit grow with the size of the store:
+        -- measured at 1000 changesets, a commit went from 12.9 ms to 40.7 ms, 3.14x, and the
+        -- gate's `long_history` step is what caught it.
+        -- `(size, created_at)` serves both halves of the base search: the range on size and the
+        -- recent-first order within it. `objects` is a WITHOUT ROWID table keyed by hash, so there
+        -- is no rowid to order by; `created_at` is the column that says when the body was written.
+        CREATE INDEX IF NOT EXISTS idx_objects_size_recent ON objects(size, created_at DESC);
+        "#,
+    )?;
+
+    // Columns added after the first release. A repository created by an older
+    // build has the table but not the column, so the schema step upgrades it in
+    // place instead of asking the operator to run a migration.
+    let _ = ensure_column(conn, "remotes", "pin", "TEXT")?;
+    Ok(())
+}
+
+/// Upgrade a database created before v0.3 (uncompressed TEXT objects, no
+/// operation log, no tags, no remotes). Returns true when it migrated.
+pub fn migrate(conn: &Connection) -> ZResult<bool> {
+    let obj_cols = table_columns(conn, "objects")?;
+    if obj_cols.is_empty() {
+        return Ok(false); // fresh database; init_schema creates the full shape
+    }
+    // The whole body below is idempotent DDL: 28 CREATE IF NOT EXISTS statements plus a dozen column
+    // probes. Running it on every open is a fixed pile of write transactions, and a write transaction
+    // is far more expensive on a large database with a dirty WAL than on a small one - so a store that
+    // grew to 1000 commits paid 31 ms per open for work that changed nothing, against 6.7 ms at 100.
+    // That read as "the cost of a commit grows with the history".
+    //
+    // user_version records the shape this code already produced. A database at SCHEMA_VERSION skips
+    // the body; anything older runs it and is stamped.
+    if conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? >= SCHEMA_VERSION {
+        return Ok(false);
+    }
+    let _t_idx = std::time::Instant::now();
+
+    // Tables added after a database was created. Each is created once and then
+    // filled from history, so an existing repository upgrades on first open
+    // instead of failing with "no such table".
+    let mut changed = false;
+    for (table, ddl) in [
+        (
+            "branch_tree",
+            "CREATE TABLE IF NOT EXISTS branch_tree (
+                branch TEXT NOT NULL,
+                path   TEXT NOT NULL,
+                hash   TEXT NOT NULL,
+                PRIMARY KEY (branch, path)
+            )",
+        ),
+        (
+            "stashes",
+            "CREATE TABLE IF NOT EXISTS stashes (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                message    TEXT NOT NULL,
+                author     TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )",
+        ),
+        (
+            "subrepos",
+            "CREATE TABLE IF NOT EXISTS subrepos (
+                path       TEXT PRIMARY KEY,
+                remote     TEXT NOT NULL,
+                pinned     TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            )",
+        ),
+        (
+            "bisect",
+            "CREATE TABLE IF NOT EXISTS bisect (
+                id         INTEGER PRIMARY KEY CHECK (id = 1),
+                good       TEXT NOT NULL,
+                bad        TEXT NOT NULL,
+                candidates TEXT NOT NULL,
+                current    TEXT,
+                steps      INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            )",
+        ),
+        (
+            "rebase",
+            "CREATE TABLE IF NOT EXISTS rebase (
+                id            INTEGER PRIMARY KEY CHECK (id = 1),
+                branch        TEXT NOT NULL,
+                onto          TEXT NOT NULL,
+                pending       TEXT NOT NULL,
+                current       TEXT,
+                done          TEXT NOT NULL,
+                original_head TEXT,
+                created_at    INTEGER NOT NULL
+            )",
+        ),
+    ] {
+        if table_columns(conn, table)?.is_empty() {
+            conn.execute_batch(ddl)?;
+            changed = true;
+        }
+    }
+
+    // The operations table gained a flag for undone rows, so undo can be walked in both
+    // directions. A repository created before it needs the column added.
+    if !table_columns(conn, "operations")?.is_empty()
+        && !table_columns(conn, "operations")?
+            .iter()
+            .any(|c| c == "undone")
+    {
+        conn.execute_batch("ALTER TABLE operations ADD COLUMN undone INTEGER NOT NULL DEFAULT 0")?;
+        changed = true;
+    }
+
+    // Provenance columns, for a repository created before they existed.
+    for col in ["session", "intent"] {
+        if !table_columns(conn, "changesets")?.iter().any(|c| c == col) {
+            conn.execute_batch(&format!("ALTER TABLE changesets ADD COLUMN {} TEXT", col))?;
+            changed = true;
+        }
+    }
+
+    if !obj_cols.iter().any(|c| c == "compressed") {
+        conn.execute_batch("ALTER TABLE objects ADD COLUMN compressed INTEGER NOT NULL DEFAULT 0")?;
+        changed = true;
+    }
+
+    // The base of a delta chain: the object this one is a delta against. NULL means stored whole.
+    // A chain is built when a new file shares a large prefix with an existing object; the newest
+    // object stores the delta and points to the base. A chain has no cycles because every base is
+    // older than the object that points to it, and the depth is capped by MAX_DELTA_DEPTH.
+    let _ = ensure_column(conn, "objects", "base_hash", "TEXT")?;
+    // Added after `changesets` shipped, so a repository that predates it needs the column and
+    // every existing row backfilled. NULL is the marker for "not yet computed": a reader that
+    // sees it falls back to the plain walk rather than trusting a number that is not there.
+    // The column is new, or a previous run added it and stopped before filling it. Either way the
+    // marker is the same: a committed row with no number. Checking the rows rather than only the
+    // column is what makes this idempotent, and it is what repairs a repository whose first
+    // migration was interrupted. A parent that is not in the table (a shallow import) counts
+    // as generation 0, which is what a shallow root is.
+    let _ = ensure_column(conn, "changesets", "generation", "INTEGER")?;
+    // Asking whether anything is unfilled, not how many. `COUNT(*) ... WHERE generation IS NULL`
+    // has no index to help it and no early exit: SQLite reads every row of `changesets` to produce a
+    // number, and `migrate` runs on every command, so the cost of opening the repository grew with
+    // the length of its history. `EXPLAIN QUERY PLAN` said `SCAN changesets` at both 100 and 1000
+    // commits; measured, `migrate` went from 6 ms to 31 ms over that range on an unchanged
+    // repository, and that was the whole slope `bench/long_history.py` was reporting.
+    //
+    // `SELECT 1 ... LIMIT 1` stops at the first row it finds, so the common answer - nothing to do -
+    // is O(1) once the table has a row at all, and the slow answer only happens when there really is
+    // history to fill.
+    let any_unfilled: bool = conn
+        .query_row(
+            "SELECT 1 FROM changesets WHERE generation IS NULL LIMIT 1",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if any_unfilled {
+        backfill_generation(conn)?;
+        changed = true;
+    }
+    for col in [
+        "ALTER TABLE objects ADD COLUMN group_id INTEGER",
+        "ALTER TABLE objects ADD COLUMN offset INTEGER",
+        "ALTER TABLE objects ADD COLUMN length INTEGER",
+    ] {
+        let name = col.split_whitespace().nth(5).unwrap_or("");
+        if !obj_cols.iter().any(|c| c == name) {
+            let _ = conn.execute(col, []);
+            changed = true;
+        }
+    }
+    let _ = ensure_column(conn, "changesets", "git_commit", "TEXT")?;
+    // The timezone a git commit was written in. Without it an export cannot reproduce the commit id,
+    // because git hashes the offset as part of the author line: a commit written at +0700 and the
+    // same commit written at +0000 have different names. NULL means the offset is unknown, which is
+    // every changeset created here rather than imported, and those are written as +0000.
+    let _ = ensure_column(conn, "changesets", "tz", "TEXT")?;
+    // A signature over the changeset's identity, and the public key it verifies against.
+    let _ = ensure_column(conn, "changesets", "signature", "TEXT")?;
+    let _ = ensure_column(conn, "changesets", "signer", "TEXT")?;
+    if !columns_cached(conn, "changesets")?
+        .iter()
+        .any(|c| c == "parent2")
+    {
+        conn.execute_batch("ALTER TABLE changesets ADD COLUMN parent2 TEXT")?;
+        invalidate_columns("changesets");
+    }
+    // A branch is unprotected by default, which is what every repository created before this is.
+    let _ = ensure_column(conn, "branches", "protected", "INTEGER NOT NULL DEFAULT 0")?;
+    // The mode a file carried when it was written: 100644, 100755 for an executable, 120000 for a
+    // symlink. Without this column every file is a `100644` blob, so importing a repository that marks
+    // a script executable and exporting it back gives git a script it will not run. The column is null
+    // for every row written before it existed, and null means `100644`, which is what those rows are.
+    let _ = ensure_column(conn, "changeset_files", "mode", "TEXT")?;
+    init_schema(conn)?;
+    // Stamped last: a database reaching this line has the full shape, so the next open can skip the
+    // body. Writing it before init_schema would leave a database that claims the current shape while
+    // missing the tables init_schema creates.
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    // Migration ran, so the caller has to re-read the schema it cached. The value was always true
+    // here; `changed` tracked columns added along the way and nothing read it.
+    let _ = changed;
+    Ok(true)
+}
+
+pub fn table_columns(conn: &Connection, table: &str) -> ZResult<Vec<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table))?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
