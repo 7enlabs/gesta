@@ -1,0 +1,392 @@
+use super::*;
+
+/// Why a changeset request was refused.
+pub(super) enum ChangeErr {
+    Bad(String),
+    Denied(String),
+    Internal(String),
+}
+
+/// Build a changeset straight from a JSON body, with no working copy.
+///
+/// This is the server side of "commit in memory": an agent running in a sandbox
+/// sends `{branch, message, author, files: [{path, content}], delete: [path]}` and
+/// the server writes blobs and a changeset without touching a checkout. Paths are
+/// checked against the token's scope, so a token limited to `src/**` cannot write
+/// outside it.
+pub(super) fn create_changeset_from_json(
+    root: &Path,
+    payload: &crate::support::json::Json,
+    who: &str,
+    grant: Option<&crate::transport::auth::Grant>,
+) -> Result<crate::support::json::Json, ChangeErr> {
+    use crate::support::json::{self, field, Json};
+
+    let conn = crate::store::open_db(root).map_err(|e| ChangeErr::Internal(e.to_string()))?;
+    crate::store::init_schema(&conn).map_err(|e| ChangeErr::Internal(e.to_string()))?;
+
+    let message = field(payload, "message")
+        .and_then(json::as_str)
+        .ok_or_else(|| ChangeErr::Bad("message is required".into()))?;
+    let author = field(payload, "author")
+        .and_then(json::as_str)
+        .unwrap_or(who);
+    let branch = field(payload, "branch")
+        .and_then(json::as_str)
+        .unwrap_or("main");
+    // A branch name is a single line and nothing else (#282).
+    //
+    // This is the highest-value place to check it: the value comes straight from the request body,
+    // goes into `changesets.branch`, and is later written into an outgoing bundle. A newline here
+    // used to reach `Bundle::encode` and inject extra records into what a pulling client applied,
+    // including changeset rows with every field chosen by the caller. Refused at the edge so a
+    // poisoned name never reaches the store, which is the only place it can do harm.
+    if branch.is_empty() || branch.chars().any(|c| c.is_control()) {
+        return Err(ChangeErr::Bad(format!(
+            "branch {:?} is not a usable branch name: it must be non-empty and hold no control \
+             characters",
+            branch
+        )));
+    }
+    // The branch scope, before anything is written (#155).
+    //
+    // This handler checked `permits` for every path and never checked the branch, so a token scoped
+    // to `main` could create - and with `commit: true`, commit - a changeset on `release`. The push
+    // route had the mirror-image gap (it checked the branch and not the paths), and the comment
+    // there claimed this route "has always checked" the branch, which was the one thing it did not
+    // do. The branch comes straight from the request body, so it is caller-controlled input.
+    if let Some(g) = grant {
+        if !g.permits_branch(branch) {
+            audit_scope_refusal(
+                root,
+                &g.name,
+                true,
+                "POST",
+                branch,
+                "branch outside the scope",
+            );
+            return Err(ChangeErr::Denied(format!(
+                "this token may not write branch {:?}; its scope is {}",
+                branch,
+                if g.branches.is_empty() {
+                    "unrestricted".to_string()
+                } else {
+                    g.branches.join(", ")
+                }
+            )));
+        }
+    }
+    let commit = field(payload, "commit")
+        .map(|v| matches!(v, Json::Bool(true)))
+        .unwrap_or(false);
+
+    let mut files: Vec<(String, String)> = Vec::new();
+    if let Some(Json::Arr(items)) = field(payload, "files") {
+        for item in items {
+            let path = field(item, "path")
+                .and_then(json::as_str)
+                .ok_or_else(|| ChangeErr::Bad("every file needs a path".into()))?;
+            let content = field(item, "content")
+                .and_then(json::as_str)
+                .ok_or_else(|| ChangeErr::Bad(format!("{} needs content", path)))?;
+            let path = crate::normalise(path);
+            if path.is_empty() || path.starts_with('/') || path.split('/').any(|s| s == "..") {
+                return Err(ChangeErr::Bad(format!("unsafe path {:?}", path)));
+            }
+            if let Some(g) = grant {
+                if !g.permits(&path) {
+                    audit_scope_refusal(
+                        root,
+                        &g.name,
+                        false,
+                        "POST",
+                        &path,
+                        "path outside the scope",
+                    );
+                    return Err(ChangeErr::Denied(format!(
+                        "token {} may not write {}",
+                        g.name, path
+                    )));
+                }
+            }
+            files.push((path, content.to_string()));
+        }
+    }
+
+    let mut delete: Vec<String> = Vec::new();
+    if let Some(Json::Arr(items)) = field(payload, "delete") {
+        for item in items {
+            let path = json::as_str(item)
+                .ok_or_else(|| ChangeErr::Bad("delete entries must be strings".into()))?;
+            let path = crate::normalise(path);
+            if let Some(g) = grant {
+                if !g.permits(&path) {
+                    audit_scope_refusal(
+                        root,
+                        &g.name,
+                        false,
+                        "POST",
+                        &path,
+                        "path outside the scope",
+                    );
+                    return Err(ChangeErr::Denied(format!(
+                        "token {} may not delete {}",
+                        g.name, path
+                    )));
+                }
+            }
+            delete.push(path);
+        }
+    }
+
+    if files.is_empty() && delete.is_empty() {
+        return Err(ChangeErr::Bad("nothing to do: send files or delete".into()));
+    }
+
+    let result = crate::store::with_retry(|| {
+        crate::store::content::changeset_from_content(
+            crate::store::content::Repo { conn: &conn, root },
+            message,
+            author,
+            branch,
+            &files,
+            &delete,
+            None,
+        )
+    })
+    .map_err(|e| ChangeErr::Internal(e.to_string()))?;
+
+    let mut out = vec![
+        ("id", Json::str(result.id.clone())),
+        ("branch", Json::str(branch.to_string())),
+        ("files", Json::int(result.paths.len() as i64)),
+        (
+            "paths",
+            Json::arr(result.paths.iter().cloned().map(Json::str).collect()),
+        ),
+        (
+            "skipped",
+            Json::arr(result.skipped.iter().cloned().map(Json::str).collect()),
+        ),
+    ];
+
+    if commit {
+        let id = result.id.clone();
+        let n = crate::store::with_retry(|| crate::repo::commit_one(&conn, &id))
+            .map_err(|e| ChangeErr::Internal(e.to_string()))?;
+        out.push(("committed", Json::Bool(n > 0)));
+    } else {
+        out.push(("committed", Json::Bool(false)));
+    }
+
+    Ok(Json::obj(out))
+}
+
+pub(super) fn list_branches(root: &Path) -> ZResult<String> {
+    let conn = open_db(root)?;
+    init_schema(&conn)?;
+    let mut stmt = conn.prepare("SELECT name, head FROM branches ORDER BY name")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+    })?;
+    let mut out = String::new();
+    for r in rows {
+        let (name, head) = r?;
+        out.push_str(&format!(
+            "{}\t{}\n",
+            name,
+            head.unwrap_or_else(|| "-".into())
+        ));
+    }
+    Ok(out)
+}
+
+/// The same bundle, cut to a depth the caller asked for.
+///
+/// `--depth` was accepted by `clone` and then dropped on this path: the client sent a plain bundle URL
+/// and the server always built the whole history, so a shallow clone was as large as a full one and
+/// the flag did nothing. It is honoured here.
+pub(super) fn fetch_bundle_with_depth(
+    root: &Path,
+    branch: &str,
+    have: &HashSet<String>,
+    depth: Option<usize>,
+) -> ZResult<Option<Vec<u8>>> {
+    let conn = open_db(root)?;
+    init_schema(&conn)?;
+    if branch_head(&conn, branch).is_err() {
+        return Ok(None);
+    }
+    let bundle = remote::build_bundle_with_depth(&conn, branch, have, depth)?;
+    Ok(Some(bundle.encode()?))
+}
+
+pub enum ApplyError {
+    /// The push would lose changes: the remote head is not an ancestor.
+    Rejected(String),
+    Other(Box<dyn std::error::Error>),
+}
+
+/// Without this the message a `Rejected` carries cannot be read at all, so the refusal a caller sees
+/// is whatever the outer layer prints about the type. That is how a scope refusal reached the client
+/// as an unhelpful generic error while the sentence explaining it sat in the variant.
+impl std::fmt::Display for ApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ApplyError::Rejected(m) => write!(f, "{m}"),
+            ApplyError::Other(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<Box<dyn std::error::Error>> for ApplyError {
+    fn from(e: Box<dyn std::error::Error>) -> Self {
+        ApplyError::Other(e)
+    }
+}
+
+impl From<rusqlite::Error> for ApplyError {
+    fn from(e: rusqlite::Error) -> Self {
+        ApplyError::Other(Box::new(e))
+    }
+}
+
+pub(super) fn receive_bundle(
+    root: &Path,
+    branch: &str,
+    body: &[u8],
+    who: &str,
+    grant: Option<&crate::transport::auth::Grant>,
+) -> Result<String, ApplyError> {
+    // The grant's branch scope, asked before the bundle is decoded or applied. The JSON changeset
+    // route has always checked it; this route checked only the role, so a token scoped to one branch
+    // could push to any other, and the branch is the part a mistake costs the most to undo. Checked
+    // first so a refused push writes nothing, rather than being undone afterwards.
+    if let Some(g) = grant {
+        if !g.permits_branch(branch) {
+            audit_scope_refusal(root, who, true, "POST", branch, "branch outside the scope");
+            return Err(ApplyError::Rejected(format!(
+                "this token may not write branch {:?}; its scope is {}",
+                branch,
+                if g.branches.is_empty() {
+                    "unrestricted".to_string()
+                } else {
+                    g.branches.join(", ")
+                }
+            )));
+        }
+    }
+    let bundle = Bundle::decode(body)?;
+
+    // The branch the caller asked for and the branch the bundle claims to be must be the same.
+    //
+    // Everything above this line is checked against `branch`, the URL parameter: the grant's branch
+    // scope, and later the fast-forward check and its rollback. `apply_bundle` writes to
+    // `bundle.branch`, the branch named inside the body. With `?branch=main` and a bundle claiming
+    // `branch=release`, the scope check examined main while the write landed on release, so a token
+    // scoped to one branch could push to another; and because the fast-forward check compared
+    // against main's head, a non-fast-forward move of release was never caught and the 409's
+    // rollback reset main - a no-op - leaving release moved anyway.
+    //
+    // Rerouting the check to `bundle.branch` would fix the head comparison and leave the scope hole
+    // open, since the grant was already consulted for the URL branch. Rerouting the scope check as
+    // well would mean trusting a field the caller chose to decide which scope applies to them. The
+    // two names have no legitimate reason to differ: `bundle_url` and every client set the query
+    // parameter from the same branch they put in the bundle, so a mismatch is a broken or hostile
+    // request, and refusing it here is the only answer that leaves no branch moved and no scope
+    // escaped.
+    if bundle.branch != branch {
+        return Err(ApplyError::Rejected(format!(
+            "this bundle is for branch {:?} but was pushed to {:?}; push it to the branch it names",
+            bundle.branch, branch
+        )));
+    }
+
+    let conn = open_db(root)?;
+    init_schema(&conn)?;
+
+    // The path scope, before anything is written (#149).
+    //
+    // This route checked the role and the branch scope and never asked about paths, so a token
+    // issued for `docs/**` pushed any file it liked through the most capable push endpoint there is,
+    // while the JSON changeset route and git-receive-pack both refused it. The scope a token was
+    // issued with was silently void here, and the caller had no way to know.
+    //
+    // Every path in the bundle, not just the ones that differ from what the server holds: the cost
+    // is a glob per version row and the alternative is deciding which rows "count", which is the
+    // question this is here to answer. Checked before `apply_bundle` so a refused push writes
+    // nothing rather than being rolled back - the branch roll-back below exists for a fast-forward
+    // violation, which cannot be known any earlier.
+    if let Some(g) = grant {
+        let mut offending: Option<String> = None;
+        for (path, ..) in &bundle.versions {
+            if !g.permits(path) {
+                offending = Some(path.clone());
+                break;
+            }
+        }
+        if offending.is_none() {
+            for (path, ..) in &bundle.files {
+                if !g.permits(path) {
+                    offending = Some(path.clone());
+                    break;
+                }
+            }
+        }
+        if let Some(path) = offending {
+            audit_scope_refusal(root, who, false, "POST", &path, "path outside the scope");
+            return Err(ApplyError::Rejected(format!(
+                "this token may not write {:?}; its scope is {}",
+                path,
+                if g.scope.is_empty() {
+                    "unrestricted".to_string()
+                } else {
+                    g.scope.join(", ")
+                }
+            )));
+        }
+    }
+
+    let previous = branch_head(&conn, branch)?;
+
+    // Apply first, check afterwards. A bundle normally carries only the
+    // changesets the server lacks, so the incoming head's ancestry cannot be
+    // resolved until those rows exist.
+    let applied = remote::apply_bundle(&conn, &bundle)?;
+
+    // A push must never move a branch to a head that does not contain where the
+    // branch already was: that silently deletes other people's work.
+    if let (Some(incoming), Some(prev)) = (&bundle.head, &previous) {
+        let reachable = ancestors(&conn, incoming)?;
+        if incoming != prev && !reachable.iter().any(|a| a == prev) {
+            // Roll the ref back; the objects stay but the branch is untouched.
+            crate::store::set_branch_head(&conn, branch, prev)?;
+            return Err(ApplyError::Rejected(format!(
+                "remote branch {} is at {} which the push does not contain; pull first",
+                branch, prev
+            )));
+        }
+    }
+
+    // The served repository must show the pushed files on disk, otherwise
+    // `status` inside the origin directory reports them as deleted.
+    crate::repo::materialise(&conn, root, branch)?;
+
+    // A push carries changesets and objects, never this store's derived rows. The server is a
+    // repository like any other, so it has to derive its own: without this, blame on the receiving
+    // side answered "never committed" for every file the push just delivered. Isolated per push so
+    // one bad blob cannot fail the request after the branch already moved.
+    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
+        eprintln!("blame rebuild after push failed: {}", e);
+    }
+
+    let head = branch_head(&conn, branch)?.unwrap_or_else(|| "-".into());
+    log_access(
+        root,
+        who,
+        "push",
+        branch,
+        &format!("{} changesets, head {}", applied, head),
+    );
+    Ok(format!("applied {}\nhead {}\n", applied, head))
+}

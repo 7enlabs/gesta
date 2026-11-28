@@ -1,0 +1,334 @@
+use super::*;
+
+/// The server is the only place that knows the authenticated identity, so the
+/// audit trail has to be written here rather than on the client.
+pub fn log_access(root: &Path, who: &str, action: &str, branch: &str, detail: &str) {
+    use std::io::Write;
+    let path = crate::repo_dir(root).join("access.log");
+    let line = format!(
+        "{}\t{}\t{}\t{}\t{}\n",
+        crate::support::clock::format_rfc3339(crate::support::clock::unix_now()),
+        who,
+        action,
+        branch,
+        detail
+    );
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// URL a client should hit for a given repository base and branch.
+pub fn bundle_url(base: &str, branch: &str, have: &[String]) -> String {
+    bundle_url_depth(base, branch, have, None)
+}
+
+/// The bundle URL, optionally asking the server to cut the history to `depth` changesets.
+pub fn bundle_url_depth(base: &str, branch: &str, have: &[String], depth: Option<usize>) -> String {
+    let mut url = format!(
+        "{}/v1/bundle?branch={}",
+        base.trim_end_matches('/'),
+        url_encode(branch)
+    );
+    if !have.is_empty() {
+        url.push_str("&have=");
+        url.push_str(&have.join("%2C"));
+    }
+    if let Some(d) = depth {
+        url.push_str(&format!("&depth={}", d));
+    }
+    url
+}
+
+/// Perform one request with caller supplied headers, over TLS or plain.
+///
+/// S3 needs its own Authorization and x-amz-* headers, which the bearer token form
+/// cannot express. The request line, framing and response parsing are the same, so
+/// this shares them instead of growing a second HTTP implementation.
+pub fn request_with_headers(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> ZResult<(u16, Vec<u8>)> {
+    let u = parse_http_url(url)?;
+    let timeout = Duration::from_secs(300);
+    let mut head = format!(
+        "{} {} HTTP/1.1\r\nConnection: close\r\n",
+        method,
+        if u.base_path.is_empty() {
+            "/".to_string()
+        } else {
+            u.base_path.clone()
+        }
+    );
+    // HTTP/1.1 requires Host, and a forge behind nginx answers 400 without one. The existing callers
+    // that sign a request (S3) pass their own Host, so this only adds it when the caller did not, and a
+    // signature stays correct.
+    let caller_sets_host = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
+    // A caller that signs Content-Length has to send the same value, so it is
+    // passed in and not added again here. Two of them make nginx answer 400 with
+    // no hint that framing was the problem.
+    let caller_sets_length = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+    if !caller_sets_host {
+        let host = if (u.tls && u.port == 443) || (!u.tls && u.port == 80) {
+            u.host.clone()
+        } else {
+            format!("{}:{}", u.host, u.port)
+        };
+        head.push_str(&format!("Host: {}\r\n", host));
+    }
+    for (k, v) in headers {
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    if let Some(b) = body {
+        if !caller_sets_length {
+            head.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+    }
+    head.push_str("\r\n");
+
+    let mut raw: Vec<u8> = Vec::new();
+    if u.tls {
+        #[cfg(not(feature = "tls"))]
+        return Err(bad(
+            "this build has no TLS support: rebuild with --features tls".to_string(),
+        ));
+        #[cfg(feature = "tls")]
+        {
+            let mut stream = crate::transport::tls::connect(&u.host, u.port, None, timeout)?;
+            stream.write_all(head.as_bytes())?;
+            if let Some(b) = body {
+                stream.write_all(b)?;
+            }
+            stream.flush()?;
+            if let Err(e) = read_capped(&mut stream, &mut raw, MAX_RESPONSE) {
+                let complete = find_subslice(&raw, b"\r\n\r\n").is_some();
+                if !(complete && is_eof_error(&e)) {
+                    return Err(bad(format!("reading the response failed: {}", e)));
+                }
+            }
+        }
+    } else {
+        let mut stream = TcpStream::connect((u.host.as_str(), u.port))
+            .map_err(|e| bad(format!("cannot connect to {}:{}: {}", u.host, u.port, e)))?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        stream.write_all(head.as_bytes())?;
+        if let Some(b) = body {
+            stream.write_all(b)?;
+        }
+        stream.flush()?;
+        read_capped(&mut stream, &mut raw, MAX_RESPONSE)
+            .map_err(|e| bad(format!("reading the response failed: {}", e)))?;
+    }
+    let (status, body) = parse_response(&raw)?;
+    Ok((status, body))
+}
+
+/// A request with HTTP Basic credentials and an explicit content type, which is the shape a forge
+/// expects: git's smart HTTP protocols answer with their own media types and reject a request that
+/// asks for `*/*` with a plain-text error that looks like a repository problem.
+///
+/// `user:password` is base64 encoded here rather than by the caller, because every forge documents the
+/// header differently and every one of them means the same wire format.
+pub fn request_with_auth(
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    basic: Option<&str>,
+    accept: Option<&str>,
+) -> ZResult<(u16, Vec<u8>)> {
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if let Some(a) = accept {
+        headers.push(("Accept".to_string(), a.to_string()));
+        if body.is_some() {
+            headers.push((
+                "Content-Type".to_string(),
+                a.replace("advertisement", "request"),
+            ));
+        }
+    }
+    if let Some(userpass) = basic {
+        headers.push((
+            "Authorization".to_string(),
+            format!("Basic {}", base64_encode(userpass.as_bytes())),
+        ));
+    }
+    request_with_headers(method, url, &headers, body)
+}
+
+/// Standard base64, which is what a Basic header carries.
+fn base64_encode(input: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Remove side-band framing from a response body if one arrived.
+///
+/// v0 git wraps part of an answer in `\x01`-prefixed pkt-lines. This client does not request side-band,
+/// so a body without any is returned untouched; a body that has it is unwrapped rather than parsed as
+/// if the frames were the content.
+/// Undo HTTP/1.1 chunked transfer encoding.
+///
+/// GitHub answers `git-receive-pack` with `Transfer-Encoding: chunked`, and the report-status lines
+/// are the payload of that encoding. A reader that takes the body as-is sees the hex length prefixes
+/// as if they were pkt-line lengths: `51\r\n002b\u{1}...` parses as a 0x51 byte pkt instead of the
+/// `002b` pkt inside it, so every report is unreadable and a successful push reports as unconfirmed.
+///
+/// A body that does not begin with a valid chunk length is returned unchanged, because not every
+/// server chunks and the caller should not have to know which one it is talking to.
+pub fn dechunk(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut chunks = 0usize;
+    while i < raw.len() {
+        let Some(nl) = raw[i..].windows(2).position(|w| w == b"\r\n") else {
+            return if chunks > 0 { out } else { raw.to_vec() };
+        };
+        let header = match std::str::from_utf8(&raw[i..i + nl]) {
+            Ok(h) => h,
+            Err(_) => return if chunks > 0 { out } else { raw.to_vec() },
+        };
+        // The size may carry `;ext=...`; only the hex prefix matters.
+        let size_hex = header.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+            return if chunks > 0 { out } else { raw.to_vec() };
+        };
+        i += nl + 2;
+        if size == 0 {
+            return out;
+        }
+        if i + size > raw.len() {
+            return if chunks > 0 { out } else { raw.to_vec() };
+        }
+        out.extend_from_slice(&raw[i..i + size]);
+        chunks += 1;
+        i += size;
+        // Each chunk ends with CRLF, which is not part of the payload.
+        if raw[i..].starts_with(b"\r\n") {
+            i += 2;
+        }
+    }
+    if chunks > 0 {
+        out
+    } else {
+        raw.to_vec()
+    }
+}
+
+pub fn strip_side_band(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut saw_frame = false;
+    while i + 5 <= raw.len() {
+        let Ok(hex) = std::str::from_utf8(&raw[i..i + 4]) else {
+            return raw.to_vec();
+        };
+        let Ok(len) = usize::from_str_radix(hex, 16) else {
+            return raw.to_vec();
+        };
+        if len < 5 || i + len > raw.len() {
+            return raw.to_vec();
+        }
+        let band = raw[i + 4];
+        // Band 1 is data, 2 is progress, 3 is an error. Anything else means this was not framing.
+        if !(1..=3).contains(&band) {
+            return raw.to_vec();
+        }
+        saw_frame = true;
+        if band == 1 {
+            out.extend_from_slice(&raw[i + 5..i + len]);
+        }
+        i += len;
+    }
+    if saw_frame {
+        out
+    } else {
+        raw.to_vec()
+    }
+}
+
+/// Split an HTTP response into its status code and body.
+pub(super) fn parse_response(raw: &[u8]) -> ZResult<(u16, Vec<u8>)> {
+    let split = find_subslice(raw, b"\r\n\r\n")
+        .ok_or_else(|| bad("response has no header terminator".to_string()))?;
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or_else(|| bad(format!("cannot read status from {}", head)))?;
+    // The same completeness gate as `request_with_pin`. Two client paths with two different notions
+    // of a complete response is how one of them ends up trusting a truncated body (#154).
+    let body = complete_body(&head, raw[split + 4..].to_vec())?;
+    Ok((status, body))
+}
+
+/// The `Content-Length` a response head declares, if it declares one.
+pub(super) fn declared_length(head_text: &str) -> Option<usize> {
+    head_text.split("\r\n").find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        if k.eq_ignore_ascii_case("content-length") {
+            v.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    })
+}
+
+/// Take a response body that respects both the cap and the length the server claimed.
+///
+/// The cap is checked against the declared length *before* the bytes are read, so a server that
+/// claims a terabyte is refused without the client having to absorb it. A body that arrives shorter
+/// than its declared length is an error too: a truncated pack handed to a decoder as if whole is the
+/// failure this exists to prevent, and the bytes alone cannot show the difference between a short
+/// body and a complete small one (#154).
+pub(crate) fn complete_body(head_text: &str, payload: Vec<u8>) -> ZResult<Vec<u8>> {
+    let Some(want) = declared_length(head_text) else {
+        // No claim, nothing to verify against. A `Connection: close` response without a length is
+        // the end of the stream by definition.
+        return Ok(payload);
+    };
+    if want > MAX_BODY {
+        return Err(bad(format!(
+            "body of {} bytes exceeds the limit of {}",
+            want, MAX_BODY
+        )));
+    }
+    if payload.len() < want {
+        return Err(bad(format!(
+            "the response declared {} bytes but only {} arrived",
+            want,
+            payload.len()
+        )));
+    }
+    Ok(payload[..want].to_vec())
+}
