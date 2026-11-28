@@ -607,26 +607,59 @@ fn tool_log(conn: &Connection, args: &Json) -> Result<Json, String> {
         .and_then(json::as_i64)
         .unwrap_or(20)
         .clamp(1, 1000);
+    // The branch parameter is honoured here (#318). The schema advertised it and this function
+    // never read it: the query had no WHERE at all, so a client that asked for one branch's log got
+    // every branch's changesets interleaved, newest first across the repository. Filtering the
+    // output by branch afterwards would be wrong too, because `LIMIT` would already have been spent
+    // on rows the caller did not ask for.
+    //
+    // Reachability, not the head chain alone: a merge keeps both parents, so a changeset that only
+    // a sideline mentions still belongs to this branch's history. `reachable_from` walks both
+    // parents, which is the same set `gesta log` shows for a branch.
+    let branch = match arg_str(args, "branch") {
+        Some(b) => b,
+        None => current_branch(conn).map_err(|e| e.to_string())?,
+    };
+    let reachable: std::collections::HashSet<String> = crate::store::reachable_from(conn, &branch)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .collect();
     let mut stmt = conn
         .prepare(
             "SELECT id, message, author, created_at, status FROM changesets
-             ORDER BY created_at DESC, rowid DESC LIMIT ?1",
+             ORDER BY created_at DESC, rowid DESC",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([limit], |r| {
-            Ok(Json::obj(vec![
-                ("id", Json::str(r.get::<_, String>(0)?)),
-                ("message", Json::str(r.get::<_, String>(1)?)),
-                ("author", Json::str(r.get::<_, String>(2)?)),
-                ("created_at", Json::int(r.get::<_, i64>(3)?)),
-                ("status", Json::str(r.get::<_, String>(4)?)),
-            ]))
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
         })
         .map_err(|e| e.to_string())?;
-    let out = rows
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, message, author, created_at, status) = row.map_err(|e| e.to_string())?;
+        if !reachable.contains(&id) {
+            continue;
+        }
+        out.push(Json::obj(vec![
+            ("id", Json::str(id)),
+            ("message", Json::str(message)),
+            ("author", Json::str(author)),
+            ("created_at", Json::int(created_at)),
+            ("status", Json::str(status)),
+        ]));
+        // The limit is applied after the filter, so a branch with a short history returns its
+        // whole history rather than the intersection of `limit` arbitrary rows with it.
+        if out.len() as i64 >= limit {
+            break;
+        }
+    }
     Ok(Json::arr(out))
 }
 
@@ -1127,5 +1160,92 @@ mod tests {
             rest.is_empty(),
             "the drained tail must not be readable as a message; left: {rest:?}"
         );
+    }
+    #[test]
+    fn the_log_lists_only_the_branch_that_was_asked_for() {
+        // #318: the tool schema advertised `branch`, tool_log never read it, and the query had no
+        // WHERE at all. A client asking for one branch's log got every branch's changesets, newest
+        // first across the repository.
+        //
+        // Two branches with interleaved timestamps, so an unfiltered query returns rows from both
+        // and a filter that runs after LIMIT would return the wrong set rather than the wrong order.
+        let d = tmp_repo("log-branch");
+        let conn = store::open_db(&d).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name,head,created_at,from_branch) VALUES('side',NULL,0,'main')",
+            [],
+        )
+        .unwrap();
+        // main: m1 at t=10, m2 at t=40.  side: s1 at t=20, s2 at t=30.  side is cut from m1.
+        for (id, parent, branch, at) in [
+            ("m1", None, "main", 10i64),
+            ("s1", Some("m1"), "side", 20),
+            ("s2", Some("s1"), "side", 30),
+            ("m2", Some("m1"), "main", 40),
+        ] {
+            conn.execute(
+                "INSERT INTO changesets(id,message,author,created_at,status,parent,branch)
+                 VALUES(?1,?1,'a',?2,'committed',?3,?4)",
+                rusqlite::params![id, at, parent, branch],
+            )
+            .unwrap();
+        }
+        store::set_branch_head(&conn, "side", "s2").unwrap();
+        store::set_branch_head(&conn, "main", "m2").unwrap();
+
+        let ids_for = |b: &str| -> Vec<String> {
+            let args = Json::obj(vec![("branch", Json::str(b))]);
+            let out = tool_log(&conn, &args).expect("the log must answer");
+            match out {
+                Json::Arr(items) => items
+                    .into_iter()
+                    .filter_map(|i| match field(&i, "id") {
+                        Some(Json::Str(s)) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                other => panic!("expected an array, got {:?}", other),
+            }
+        };
+
+        assert_eq!(
+            ids_for("main"),
+            vec!["m2".to_string(), "m1".to_string()],
+            "main's log must hold main's changesets, newest first"
+        );
+        // `side` was cut from `m1`, so `m1` IS in side's history - the same set `git log side`
+        // shows. What must not appear is `m2`, which side never saw. An unfiltered query returns
+        // all four, so this still fails without the filter.
+        assert_eq!(
+            ids_for("side"),
+            vec!["s2".to_string(), "s1".to_string(), "m1".to_string()],
+            "side's log must hold side's history, which is its own changesets plus the shared root"
+        );
+        assert_ne!(
+            ids_for("main"),
+            ids_for("side"),
+            "the two branches must not report the same history"
+        );
+
+        // The limit is spent after the filter, not before it: asking main for one row must return
+        // main's newest, not whichever row happened to be newest across both branches.
+        let args = Json::obj(vec![("branch", Json::str("main")), ("limit", Json::int(1))]);
+        let out = tool_log(&conn, &args).expect("the log must answer");
+        let first = match out {
+            Json::Arr(items) => items
+                .into_iter()
+                .find_map(|i| match field(&i, "id") {
+                    Some(Json::Str(s)) => Some(s.clone()),
+                    _ => None,
+                })
+                .expect("one row"),
+            other => panic!("expected an array, got {:?}", other),
+        };
+        assert_eq!(
+            first, "m2",
+            "a limit of one must return main's newest, not the newest across the repository"
+        );
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
