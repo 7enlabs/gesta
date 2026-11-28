@@ -749,7 +749,7 @@ fn run() -> ZResult<()> {
                 TokenCmd::List => cli_remote::cmd_token_list(),
                 TokenCmd::Clear { name } => cli_remote::cmd_remote_token_clear(&name),
                 TokenCmd::Remove { selector } => cli_remote::cmd_token_remove(&selector),
-                TokenCmd::Audit { refused, limit } => cli_remote::cmd_audit(refused, limit, json),
+                TokenCmd::Audit { refused, limit } => cli::cmd_audit(refused, limit, json),
             },
             RemoteCmd::Ls { remote } => cli_remote::cmd_remote_ls(&remote),
             RemoteCmd::Deepen {
@@ -765,12 +765,12 @@ fn run() -> ZResult<()> {
                 json_inspect,
                 check_identity,
             } => cli_remote::cmd_inspect(&remote, &branch, json_inspect || json, check_identity),
-            RemoteCmd::Push { remote, branch } => cli_remote::cmd_push(&remote, &branch),
+            RemoteCmd::Push { remote, branch } => cli::cmd_push(&remote, &branch),
             RemoteCmd::Pull {
                 remote,
                 branch,
                 author,
-            } => cli_remote::cmd_pull(&remote, &branch, &author),
+            } => cli::cmd_pull(&remote, &branch, &author),
             RemoteCmd::Clone {
                 url,
                 dir,
@@ -786,7 +786,7 @@ fn run() -> ZResult<()> {
                     ),
                     None => None,
                 };
-                cli_remote::cmd_clone(
+                cli::cmd_clone(
                     &url,
                     &dir,
                     token.as_deref(),
@@ -800,7 +800,7 @@ fn run() -> ZResult<()> {
             // A subcommand that answers JSON on request has to answer the global flag too, or
             // `gesta --json secret scan` prints text while `gesta secret scan --json` prints JSON.
             crate::SecretCmd::Scan { history, json_scan } => {
-                cli::cli_remote::cmd_secret_scan(history, json_scan || json)
+                cli::cmd_secret_scan(history, json_scan || json)
             }
             other => cli::cmd_secret(other),
         },
@@ -851,12 +851,10 @@ fn run() -> ZResult<()> {
         Cmd::Verify { id, key } => cli::cmd_verify(id.as_deref(), key.as_deref()),
         Cmd::Stats => cli_remote::cmd_stats(),
         Cmd::Ignore { sub } => match sub {
-            IgnoreCmd::Add { pattern } => cli_remote::cmd_ignore_add(&pattern),
-            IgnoreCmd::List => cli_remote::cmd_ignore_list(),
-            IgnoreCmd::Remove { pattern } => cli_remote::cmd_ignore_remove(&pattern),
-            IgnoreCmd::Why { path, json_why } => {
-                cli_remote::cmd_ignore_why(&path, json_why || json)
-            }
+            IgnoreCmd::Add { pattern } => cli::cmd_ignore_add(&pattern),
+            IgnoreCmd::List => cli::cmd_ignore_list(),
+            IgnoreCmd::Remove { pattern } => cli::cmd_ignore_remove(&pattern),
+            IgnoreCmd::Why { path, json_why } => cli::cmd_ignore_why(&path, json_why || json),
             IgnoreCmd::Attr { path, json_attr } => {
                 cli_remote::cmd_attributes_why(&path, json_attr || json)
             }

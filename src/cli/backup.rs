@@ -290,9 +290,7 @@ pub fn cmd_secret(sub: crate::SecretCmd) -> ZResult<()> {
             }
             Ok(())
         }
-        SecretCmd::Scan { history, json_scan } => {
-            crate::cli::cli_remote::cmd_secret_scan(history, json_scan)
-        }
+        SecretCmd::Scan { history, json_scan } => crate::cli::cmd_secret_scan(history, json_scan),
     }
 }
 

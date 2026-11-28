@@ -21,11 +21,14 @@ pub mod cmd_ops;
 pub mod cmd_repo;
 pub mod git_bridge;
 pub mod gitcmds;
+pub mod ignore;
 pub mod jsonutil;
 pub mod keys;
 pub mod review;
+pub mod security_cmds;
 pub mod subcmd;
 pub mod tokens;
+pub mod transfer;
 pub mod tree;
 
 // The handlers, re-exported so `cli::cmd_status` keeps working wherever it is named. A reader who
@@ -33,15 +36,16 @@ pub mod tree;
 pub use backup::*;
 pub use branch::*;
 pub use changeset::*;
-pub use cli_remote::cmd_forge_push;
-pub use cli_remote::cmd_forge_push_all;
 pub use cmd_history::*;
 pub use cmd_ops::*;
 pub use cmd_repo::*;
 pub use gitcmds::*;
+pub use ignore::*;
 pub use keys::*;
 pub use review::*;
+pub use security_cmds::*;
 pub use subcmd::*;
+pub use transfer::*;
 pub use tree::*;
 
 // Helpers that one module defines and another calls. Declared here rather than repeated in each

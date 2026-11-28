@@ -1,0 +1,516 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension};
+
+use crate::repo;
+use crate::store::{ancestors, branch_head, current_branch, init_schema, open_db, set_state};
+use crate::support::ops;
+use crate::transport::http;
+use crate::transport::remote;
+use crate::{bad, now, open_repo, repo_dir, ZResult};
+
+use crate::cli::cli_remote::{
+    clone_http, merge_fetched, pull_http, push_http, remote_url, restore_from_snapshot,
+};
+pub fn cmd_push(remote_name: &str, branch: &str) -> ZResult<()> {
+    // Before anything leaves the machine. A pre-push hook is the last place a repository can refuse
+    // to publish, and unlike a server-side check it can look at the whole local history.
+    let push_root = crate::repo_root()?;
+    crate::repo::hooks::run(&push_root, "pre-push", &[remote_name, branch])?;
+    let (root, conn) = open_repo()?;
+    let url = remote_url(&conn, remote_name)?;
+
+    if url.starts_with("s3://") {
+        return push_s3(&conn, &url, branch);
+    }
+
+    if http::is_http_url(&url) {
+        return push_http(&conn, root.as_path(), remote_name, &url, branch);
+    }
+    let path = remote::resolve_remote(&url);
+
+    // The remote must already exist as a bare repository.
+    if !crate::repo_dir(&path).is_dir() {
+        remote::init_bare(&path, branch)?;
+        println!("created remote repository at {}", path.display());
+    }
+
+    let remote_conn = open_db(&path)?;
+    init_schema(&remote_conn)?;
+
+    // What does the remote already have?
+    let have: HashSet<String> = match branch_head(&remote_conn, branch) {
+        Ok(Some(h)) => ancestors(&remote_conn, &h)?.into_iter().collect(),
+        _ => HashSet::new(),
+    };
+
+    let bundle = remote::build_bundle(&conn, branch, &have)?;
+    let n = bundle.changesets.len();
+
+    // Serialise and parse back before applying. This is the real transport
+    // path: skipping it would let a broken wire format pass locally and only
+    // fail once two machines are involved.
+    let wire = bundle.encode()?;
+    let received = remote::Bundle::decode(&wire)?;
+    let applied = remote::apply_bundle(&remote_conn, &received)?;
+
+    conn.execute(
+        "INSERT INTO remote_refs(remote, branch, changeset_id, updated_at) VALUES(?1, ?2, ?3, ?4)
+         ON CONFLICT(remote, branch) DO UPDATE SET changeset_id = excluded.changeset_id,
+                                                   updated_at = excluded.updated_at",
+        rusqlite::params![
+            remote_name,
+            branch,
+            bundle.head.clone().unwrap_or_default(),
+            now()
+        ],
+    )?;
+
+    println!(
+        "pushed {} changeset(s) of {} to {} ({}, {} object(s))",
+        applied,
+        branch,
+        remote_name,
+        if n == 0 { "already up to date" } else { "new" },
+        bundle.objects.len()
+    );
+    Ok(())
+}
+
+/// Push a branch to an S3 compatible bucket.
+///
+/// The object is the same bundle the filesystem and HTTP remotes use, so the wire
+/// format keeps one definition. What changes is the transport: one PUT of the whole
+/// bundle, signed with SigV4.
+fn push_s3(conn: &Connection, url: &str, branch: &str) -> ZResult<()> {
+    let (cfg, prefix) = crate::transport::s3::S3Config::from_url(url)?;
+    let key = crate::transport::s3::key_for(&prefix, branch);
+
+    // The object is the whole branch, not a delta onto something else.
+    //
+    // A filesystem or HTTP remote keeps its own database, so a bundle carrying only
+    // the missing changesets lands on top of what is already there. A bucket does
+    // not: the object is the only state, and writing a delta over it deletes the
+    // history underneath. That was a real defect, found by pushing twice and
+    // cloning: the clone had one changeset and was missing a file.
+    //
+    // So what the bucket holds decides only whether there is anything to do, never
+    // what goes into the upload.
+    // A bundle without a snapshot cannot serve a shallow clone, so its presence is
+    // part of what makes the remote complete.
+    let (remote_head, remote_count, remote_has_snapshot) = match cfg.get(&key)? {
+        Some(bytes) => {
+            let b = remote::Bundle::decode(&bytes)?;
+            // Complete means the object can serve a shallow clone: it needs a
+            // snapshot and every object that snapshot names. A snapshot whose
+            // objects were never carried is as broken as no snapshot at all.
+            let snap_ok = !b.snapshot.is_empty() && {
+                let carried: HashSet<&str> = b
+                    .objects
+                    .iter()
+                    .map(|(h, _)| h.as_str())
+                    .chain(b.deltas.iter().map(|(h, _, _)| h.as_str()))
+                    .collect();
+                b.snapshot.iter().all(|(_, h)| carried.contains(h.as_str()))
+            };
+            (b.head, b.changesets.len() as i64, snap_ok)
+        }
+        None => (None, 0, false),
+    };
+    let local_head = branch_head(conn, branch)?;
+
+    // A matching head is not proof the object is complete: an earlier push could
+    // have written a bundle that names this head while carrying only part of the
+    // history. The size check is cheap and turns a silent damaged remote into a
+    // normal upload.
+    let complete = match remote_head.as_deref() {
+        Some(h) => crate::store::ancestors_bfs(conn, h)?.len() as i64 == remote_count,
+        None => false,
+    };
+    if local_head.is_some() && local_head == remote_head && complete && remote_has_snapshot {
+        println!("nothing to push, the bucket already has this branch");
+        return Ok(());
+    }
+
+    let mut bundle = remote::build_bundle(conn, branch, &HashSet::new())?;
+    // A bucket serves shallow clones, so the object always carries the head tree.
+    // Without it a shallow clone cannot rebuild the working tree, because the
+    // changesets that created the older files are exactly what a shallow cut removes.
+    if let Some(head) = bundle.head.clone() {
+        bundle.snapshot = crate::store::tree_at(conn, &head)?;
+        // Every object the head tree names has to travel, even when no changeset in
+        // the bundle mentions it. Those are exactly the objects a shallow cut would
+        // otherwise leave behind.
+        let mut carried: HashSet<String> = bundle
+            .objects
+            .iter()
+            .map(|(h, _)| h.clone())
+            .chain(bundle.deltas.iter().map(|(h, _, _)| h.clone()))
+            .collect();
+        for (path, hash) in &bundle.snapshot {
+            if !carried.contains(hash) {
+                // A shallow bundle carries the head tree explicitly, and that tree can hold a
+                // binary file. Text first, then bytes.
+                match crate::store::get_object(conn, hash) {
+                    Ok(content) => bundle.objects.push((hash.clone(), content)),
+                    Err(_) => {
+                        let bytes = crate::store::get_object_bytes(conn, hash)
+                            .map_err(|_| bad(format!("cannot bundle {} for {}", hash, path)))?;
+                        bundle.binaries.push((hash.clone(), bytes));
+                    }
+                }
+                bundle.hashes.push(hash.clone());
+                carried.insert(hash.clone());
+            }
+        }
+    }
+    let n = bundle.changesets.len();
+    let wire = bundle.encode()?;
+    cfg.put(&key, &wire)?;
+    println!(
+        "pushed {} changesets to s3://{}/{} ({} bytes)",
+        n,
+        cfg.bucket,
+        key,
+        wire.len()
+    );
+    Ok(())
+}
+
+/// Pull a branch from an S3 compatible bucket.
+fn pull_s3(
+    conn: &mut Connection,
+    root: &Path,
+    remote_name: &str,
+    url: &str,
+    branch: &str,
+    author: &str,
+) -> ZResult<()> {
+    let (cfg, prefix) = crate::transport::s3::S3Config::from_url(url)?;
+    let key = crate::transport::s3::key_for(&prefix, branch);
+    let bytes = cfg
+        .get(&key)?
+        .ok_or_else(|| crate::bad(format!("the bucket has no object at {}", key)))?;
+    let bundle = remote::Bundle::decode(&bytes)?;
+    let n = bundle.changesets.len();
+    // `false`: the branch head is NOT moved to the remote's here. It used to be, and that is the
+    // defect #284 reports. `apply_bundle` with `move_branch = true` points the local branch at the
+    // remote head directly, which:
+    //
+    //   - orphans any local commit the branch had, because it is no longer an ancestor of head.
+    //     The changesets stay in the table, so nothing looks lost, but a later push does not send
+    //     them and `log` no longer shows them.
+    //   - leaves the worktree holding the old content while the head says otherwise, so `status`
+    //     reports every file as different.
+    //   - records no audit line, so `undo` cannot see the pull happened.
+    //
+    // The local and HTTP pull paths were fixed for this and the S3 path kept the old shape. With
+    // `false` the incoming history lands, and the branch moves only through `merge_fetched`, which
+    // is a real merge and drops nothing.
+    let applied = remote::apply_bundle_opts(conn, &bundle, false)?;
+
+    let remote_head = branch_head(conn, &format!("{}/{}", remote_name, branch))?.or_else(|| {
+        // A bucket bundle names its own branch; before any tracking ref exists, that is the head
+        // the merge should treat as the other side.
+        Some(bundle.branch.clone()).filter(|b| !b.is_empty())
+    });
+
+    let current = current_branch(conn)?;
+    let moved = match &remote_head {
+        Some(head)
+            if current == branch
+                && branch_head(conn, &current)?.as_deref() != Some(head.as_str()) =>
+        {
+            merge_fetched(conn, root, remote_name, branch, head, author)?
+        }
+        _ => false,
+    };
+    repo::materialise(conn, root, &current)?;
+
+    // The same two derived tables a local pull rebuilds, which this path skipped. A bundle carries
+    // history, not this store's index over it: blame ranges are derived from the changesets, and the
+    // branch tree is what `status` and `fsck` read. Without them a file pulled from S3 answered
+    // "never committed" and `fsck` reported the branch tree as stale.
+    // Reported, not returned: the history is already in place and the head has already moved, so
+    // failing here would describe a successful transfer as a failed one. That is the shape #330
+    // fixed and this is the same defect one layer down.
+    if let Err(e) = crate::repo::rebuild_all_blame(conn) {
+        eprintln!("blame rebuild after this transfer failed: {}", e);
+    }
+    crate::store::refresh_branch_tree(conn, branch)?;
+
+    let head = branch_head(conn, branch)?.unwrap_or_else(|| "(none)".to_string());
+    // The audit line the other two pull paths write. Without it `undo` and the operation log had no
+    // record that this pull happened at all.
+    ops::record(conn, "pull", Some(&head), Some(remote_name))?;
+    println!(
+        "pulled {} changesets from s3://{}/{} ({} applied, merged: {}, branch now {})",
+        n, cfg.bucket, key, applied, moved, head
+    );
+    Ok(())
+}
+
+pub fn cmd_pull(remote_name: &str, branch: &str, author: &str) -> ZResult<()> {
+    let (root, conn) = open_repo()?;
+    let url = remote_url(&conn, remote_name)?;
+
+    if url.starts_with("s3://") {
+        let mut conn = conn;
+        return pull_s3(&mut conn, &root, remote_name, &url, branch, author);
+    }
+
+    if http::is_http_url(&url) {
+        return pull_http(&conn, &root, remote_name, &url, branch, author);
+    }
+    let path = remote::resolve_remote(&url);
+
+    let remote_conn = open_db(&path)?;
+    let remote_head = branch_head(&remote_conn, branch)?
+        .ok_or_else(|| bad(format!("remote {} has no branch {}", remote_name, branch)))?;
+
+    let bundle = remote::build_bundle(&remote_conn, branch, &HashSet::new())?;
+    let received = remote::Bundle::decode(&bundle.encode()?)?;
+    let applied = remote::apply_bundle_opts(&conn, &received, false)?;
+
+    let current = current_branch(&conn)?;
+    if current == branch && branch_head(&conn, &current)?.as_deref() != Some(remote_head.as_str()) {
+        merge_fetched(&conn, &root, remote_name, branch, &remote_head, author)?;
+    }
+    repo::materialise(&conn, &root, &current)?;
+
+    // Blame ranges arrive with the changesets, never with the bundle: they are this store's index
+    // over the history, derived from it, so a pull has to derive them the same way a clone does.
+    // Without this a pulled file answered "never committed" on the side that received it.
+    // Reported, not returned: see the note on the S3 pull path above.
+    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
+        eprintln!("blame rebuild after this transfer failed: {}", e);
+    }
+
+    // The branch tree is the other derived table a bundle does not carry. A pull moves the head but
+    // left this describing the changesets that arrived before it, and `fsck` reported the gap as
+    // `STALE tree for branch origin/main: 0 row(s) stored, 2 in history`. Rebuilding costs one pass
+    // over the history and is what a clone already does through `restore_worktree`.
+    crate::store::refresh_branch_tree(&conn, branch)?;
+
+    ops::record(&conn, "pull", Some(&remote_head), Some(remote_name))?;
+    println!(
+        "pulled {} changeset(s) from {} into {}",
+        applied, remote_name, branch
+    );
+    Ok(())
+}
+
+pub fn cmd_clone(
+    url: &str,
+    dir: &str,
+    token: Option<&str>,
+    pin: Option<&str>,
+    branch: Option<&str>,
+    depth: Option<usize>,
+) -> ZResult<()> {
+    let target = Path::new(dir);
+    if crate::repo_dir(target).is_dir() {
+        return Err(bad(format!("{} already contains a repository", dir)));
+    }
+    fs::create_dir_all(target)?;
+
+    if url.starts_with("s3://") {
+        return clone_s3(url, target, branch, depth);
+    }
+
+    if http::is_http_url(url) {
+        return clone_http(url, target, token, pin, branch, depth);
+    }
+
+    let remote_path = remote::resolve_remote(url);
+    if !crate::repo_dir(&remote_path).is_dir() {
+        return Err(bad(format!("no repository at {}", remote_path.display())));
+    }
+    let remote_conn = open_db(&remote_path)?;
+    // `--branch` names what to check out. Without one, `main` when the remote has it.
+    let branch = match branch {
+        Some(b) => {
+            if branch_head(&remote_conn, b)?.is_none() {
+                return Err(bad(format!(
+                    "the remote has no branch {}; `gesta remote ls` lists what it holds",
+                    b
+                )));
+            }
+            b.to_string()
+        }
+        None => pick_main_branch(&remote_conn)?,
+    };
+    let bundle = remote::build_bundle(&remote_conn, &branch, &HashSet::new())?;
+    let mut received = remote::Bundle::decode(&bundle.encode()?)?;
+
+    // `--depth` is honoured here too (#323). The two network paths cut the bundle and this one
+    // silently took the full history, so `clone --depth 1` from a local path brought everything -
+    // the flag was accepted, advertised, and did nothing. Cutting the same way keeps one meaning
+    // for the flag across all three transports.
+    if let Some(d) = depth {
+        received = remote::truncate_bundle(&received, d)?;
+    }
+
+    let zf = repo_dir(target);
+    fs::create_dir_all(&zf)?;
+    let conn = open_db(target)?;
+    init_schema(&conn)?;
+    remote::apply_bundle(&conn, &received)?;
+    set_state(&conn, "current_branch", &branch)?;
+    conn.execute(
+        "INSERT INTO remotes(name, url, pin) VALUES('origin', ?1, ?2)
+         ON CONFLICT(name) DO UPDATE SET url = excluded.url, pin = excluded.pin",
+        rusqlite::params![url, pin],
+    )?;
+
+    // A shallow clone restores from the snapshot the bundle carried, because cutting the chain
+    // removes the changesets that created the older files. Walking what remains produced 5 files
+    // out of 200 on the s3 path, which is why the snapshot exists there; this branch had the same
+    // shape of bug waiting for the first `--depth` anyone passed it.
+    let written = if received.snapshot.is_empty() {
+        repo::restore_worktree(&conn, target, &branch)?.0
+    } else {
+        restore_from_snapshot(&conn, target, &received.snapshot)?
+    };
+
+    // Blame is derived, and a bundle carries changesets and objects but not the ranges: those are
+    // this store's own index over the history, not part of what a git-shaped transfer moves. The
+    // git import path learned this first (`git_bridge.rs` calls the same function), and the two
+    // remote paths were still answering "never committed" for every file a clone brought in.
+    // Deriving them once here costs a pass over the newest version of each path.
+    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
+        eprintln!("blame rebuild after this transfer failed: {}", e);
+    }
+
+    println!(
+        "cloned {} into {} ({} changeset(s), {} file(s) on disk)",
+        url,
+        dir,
+        received.changesets.len(),
+        written
+    );
+    Ok(())
+}
+
+/// Clone a branch from an S3 compatible bucket into an empty directory.
+///
+/// A bucket holds one bundle per branch and the name has no wildcard, so a clone
+/// needs a branch. `--branch` names it and `main` is the default, because every
+/// repository starts there. `--pin` is not involved: it is a certificate
+/// fingerprint, and using it as a branch name here made the documented flag do the
+/// opposite of what it says on this path while doing something else on the other two.
+fn clone_s3(url: &str, target: &Path, branch: Option<&str>, depth: Option<usize>) -> ZResult<()> {
+    let (cfg, prefix) = crate::transport::s3::S3Config::from_url(url)?;
+
+    let branch = branch.unwrap_or("main").to_string();
+    let key = crate::transport::s3::key_for(&prefix, &branch);
+    let bytes = cfg.get(&key)?.ok_or_else(|| {
+        crate::bad(format!(
+            "no object at s3://{}/{} (a clone needs the branch name, pass --branch <name>)",
+            cfg.bucket, key
+        ))
+    })?;
+    let mut bundle = remote::Bundle::decode(&bytes)?;
+
+    // A shallow clone keeps only the newest part of what the bucket holds. The
+    // cut is recorded in the bundle so the receiver can tell a boundary from damage.
+    if let Some(d) = depth {
+        bundle = remote::truncate_bundle(&bundle, d)?;
+    }
+
+    let zf = repo_dir(target);
+    fs::create_dir_all(&zf)?;
+    let conn = open_db(target)?;
+    init_schema(&conn)?;
+    remote::apply_bundle(&conn, &bundle)?;
+    let branch = if bundle.branch.is_empty() {
+        branch
+    } else {
+        bundle.branch.clone()
+    };
+    set_state(&conn, "current_branch", &branch)?;
+    // An s3:// URL carries no certificate pin: TLS termination is the bucket's, and a fingerprint
+    // stored here would be a value nothing reads.
+    conn.execute(
+        "INSERT INTO remotes(name, url, pin) VALUES('origin', ?1, NULL)
+         ON CONFLICT(name) DO UPDATE SET url = excluded.url",
+        rusqlite::params![url],
+    )?;
+
+    // A shallow clone restores from the snapshot the bundle carried, because cutting
+    // the chain removed the changesets that created the older files. Walking what
+    // remains produced 5 files out of 200, which is why the snapshot exists.
+    let written = if bundle.snapshot.is_empty() {
+        repo::restore_worktree(&conn, target, &branch)?.0
+    } else {
+        restore_from_snapshot(&conn, target, &bundle.snapshot)?
+    };
+
+    // Same reason as the bundle path above: blame ranges are this store's index, not part of what
+    // the transfer carries, so they have to be derived on arrival.
+    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
+        eprintln!("blame rebuild after this transfer failed: {}", e);
+    }
+
+    println!(
+        "cloned {} into {} ({} changeset(s), {} file(s) on disk{})",
+        url,
+        target.display(),
+        bundle.changesets.len(),
+        written,
+        if bundle.shallow_root.is_some() {
+            format!(
+                ", shallow at {}",
+                bundle
+                    .changesets
+                    .first()
+                    .map(|c| c.id.as_str())
+                    .unwrap_or("-")
+            )
+        } else {
+            String::new()
+        }
+    );
+    Ok(())
+}
+
+/// Prefer `main` if it exists, otherwise the oldest branch (by created_at).
+fn pick_main_branch(conn: &Connection) -> ZResult<String> {
+    // First try to find main.
+    if let Ok(Some(name)) = conn
+        .query_row("SELECT name FROM branches WHERE name = 'main'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+    {
+        return Ok(name);
+    }
+    // Fall back to oldest branch, which is what the old code did.
+    conn.query_row(
+        "SELECT name FROM branches ORDER BY created_at LIMIT 1",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()?
+    .ok_or_else(|| bad("remote has no branches"))
+}
+
+/// The server returns one `name\\thead` per line, ordered by name.
+/// Prefer `main` if present, otherwise the first line.
+pub(super) fn pick_main_from_listing(listing: &str) -> ZResult<String> {
+    let mut first: Option<String> = None;
+    for line in listing.lines() {
+        let name = line.split('\t').next().filter(|s| !s.is_empty());
+        if let Some(n) = name {
+            if n == "main" {
+                return Ok(n.to_string());
+            }
+            if first.is_none() {
+                first = Some(n.to_string());
+            }
+        }
+    }
+    first.ok_or_else(|| bad("remote has no branches"))
+}

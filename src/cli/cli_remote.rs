@@ -7,17 +7,17 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::repo;
-use crate::store::walk::IgnoreRules;
 use crate::store::{
     ancestors, branch_head, current_branch, delta_stats, init_schema, object_store_bytes, open_db,
     set_state,
 };
-use crate::support::json::Json;
 use crate::support::ops;
 use crate::transport::auth;
 use crate::transport::http;
 use crate::transport::remote;
 use crate::{bad, now, open_repo, repo_dir, ZResult};
+
+use crate::cli::transfer::pick_main_from_listing;
 
 // remotes.
 
@@ -80,7 +80,7 @@ pub fn cmd_remote_add(
 }
 
 /// Pin saved for this remote, if any.
-fn remote_pin(conn: &rusqlite::Connection, name: &str) -> ZResult<Option<String>> {
+pub(super) fn remote_pin(conn: &rusqlite::Connection, name: &str) -> ZResult<Option<String>> {
     Ok(conn
         .query_row(
             "SELECT pin FROM remotes WHERE name = ?1",
@@ -179,7 +179,7 @@ pub fn cmd_remote_token_clear(name: &str) -> ZResult<()> {
     Ok(())
 }
 
-fn remote_url(conn: &rusqlite::Connection, name: &str) -> ZResult<String> {
+pub(super) fn remote_url(conn: &rusqlite::Connection, name: &str) -> ZResult<String> {
     conn.query_row(
         "SELECT url FROM remotes WHERE name = ?1",
         rusqlite::params![name],
@@ -201,7 +201,7 @@ fn remote_url(conn: &rusqlite::Connection, name: &str) -> ZResult<String> {
 /// The encrypted store needs a passphrase and a CI job does not have one, so the environment is
 /// checked too: `GESTA_REMOTE_TOKEN_<NAME>`, upper-cased with anything that is not a letter or digit
 /// turned into `_`. That is how a build pushes without a passphrase and without a key on disk.
-fn remote_token(conn: &rusqlite::Connection, name: &str) -> ZResult<Option<String>> {
+pub(super) fn remote_token(conn: &rusqlite::Connection, name: &str) -> ZResult<Option<String>> {
     if let Some(v) = crate::support::secrets::env_for_remote(name) {
         return Ok(Some(v));
     }
@@ -398,506 +398,7 @@ pub fn cmd_inspect(
     Ok(())
 }
 
-pub fn cmd_push(remote_name: &str, branch: &str) -> ZResult<()> {
-    // Before anything leaves the machine. A pre-push hook is the last place a repository can refuse
-    // to publish, and unlike a server-side check it can look at the whole local history.
-    let push_root = crate::repo_root()?;
-    crate::repo::hooks::run(&push_root, "pre-push", &[remote_name, branch])?;
-    let (root, conn) = open_repo()?;
-    let url = remote_url(&conn, remote_name)?;
-
-    if url.starts_with("s3://") {
-        return push_s3(&conn, &url, branch);
-    }
-
-    if http::is_http_url(&url) {
-        return push_http(&conn, root.as_path(), remote_name, &url, branch);
-    }
-    let path = remote::resolve_remote(&url);
-
-    // The remote must already exist as a bare repository.
-    if !crate::repo_dir(&path).is_dir() {
-        remote::init_bare(&path, branch)?;
-        println!("created remote repository at {}", path.display());
-    }
-
-    let remote_conn = open_db(&path)?;
-    init_schema(&remote_conn)?;
-
-    // What does the remote already have?
-    let have: HashSet<String> = match branch_head(&remote_conn, branch) {
-        Ok(Some(h)) => ancestors(&remote_conn, &h)?.into_iter().collect(),
-        _ => HashSet::new(),
-    };
-
-    let bundle = remote::build_bundle(&conn, branch, &have)?;
-    let n = bundle.changesets.len();
-
-    // Serialise and parse back before applying. This is the real transport
-    // path: skipping it would let a broken wire format pass locally and only
-    // fail once two machines are involved.
-    let wire = bundle.encode()?;
-    let received = remote::Bundle::decode(&wire)?;
-    let applied = remote::apply_bundle(&remote_conn, &received)?;
-
-    conn.execute(
-        "INSERT INTO remote_refs(remote, branch, changeset_id, updated_at) VALUES(?1, ?2, ?3, ?4)
-         ON CONFLICT(remote, branch) DO UPDATE SET changeset_id = excluded.changeset_id,
-                                                   updated_at = excluded.updated_at",
-        rusqlite::params![
-            remote_name,
-            branch,
-            bundle.head.clone().unwrap_or_default(),
-            now()
-        ],
-    )?;
-
-    println!(
-        "pushed {} changeset(s) of {} to {} ({}, {} object(s))",
-        applied,
-        branch,
-        remote_name,
-        if n == 0 { "already up to date" } else { "new" },
-        bundle.objects.len()
-    );
-    Ok(())
-}
-
-/// Push a branch to an S3 compatible bucket.
-///
-/// The object is the same bundle the filesystem and HTTP remotes use, so the wire
-/// format keeps one definition. What changes is the transport: one PUT of the whole
-/// bundle, signed with SigV4.
-fn push_s3(conn: &Connection, url: &str, branch: &str) -> ZResult<()> {
-    let (cfg, prefix) = crate::transport::s3::S3Config::from_url(url)?;
-    let key = crate::transport::s3::key_for(&prefix, branch);
-
-    // The object is the whole branch, not a delta onto something else.
-    //
-    // A filesystem or HTTP remote keeps its own database, so a bundle carrying only
-    // the missing changesets lands on top of what is already there. A bucket does
-    // not: the object is the only state, and writing a delta over it deletes the
-    // history underneath. That was a real defect, found by pushing twice and
-    // cloning: the clone had one changeset and was missing a file.
-    //
-    // So what the bucket holds decides only whether there is anything to do, never
-    // what goes into the upload.
-    // A bundle without a snapshot cannot serve a shallow clone, so its presence is
-    // part of what makes the remote complete.
-    let (remote_head, remote_count, remote_has_snapshot) = match cfg.get(&key)? {
-        Some(bytes) => {
-            let b = remote::Bundle::decode(&bytes)?;
-            // Complete means the object can serve a shallow clone: it needs a
-            // snapshot and every object that snapshot names. A snapshot whose
-            // objects were never carried is as broken as no snapshot at all.
-            let snap_ok = !b.snapshot.is_empty() && {
-                let carried: HashSet<&str> = b
-                    .objects
-                    .iter()
-                    .map(|(h, _)| h.as_str())
-                    .chain(b.deltas.iter().map(|(h, _, _)| h.as_str()))
-                    .collect();
-                b.snapshot.iter().all(|(_, h)| carried.contains(h.as_str()))
-            };
-            (b.head, b.changesets.len() as i64, snap_ok)
-        }
-        None => (None, 0, false),
-    };
-    let local_head = branch_head(conn, branch)?;
-
-    // A matching head is not proof the object is complete: an earlier push could
-    // have written a bundle that names this head while carrying only part of the
-    // history. The size check is cheap and turns a silent damaged remote into a
-    // normal upload.
-    let complete = match remote_head.as_deref() {
-        Some(h) => crate::store::ancestors_bfs(conn, h)?.len() as i64 == remote_count,
-        None => false,
-    };
-    if local_head.is_some() && local_head == remote_head && complete && remote_has_snapshot {
-        println!("nothing to push, the bucket already has this branch");
-        return Ok(());
-    }
-
-    let mut bundle = remote::build_bundle(conn, branch, &HashSet::new())?;
-    // A bucket serves shallow clones, so the object always carries the head tree.
-    // Without it a shallow clone cannot rebuild the working tree, because the
-    // changesets that created the older files are exactly what a shallow cut removes.
-    if let Some(head) = bundle.head.clone() {
-        bundle.snapshot = crate::store::tree_at(conn, &head)?;
-        // Every object the head tree names has to travel, even when no changeset in
-        // the bundle mentions it. Those are exactly the objects a shallow cut would
-        // otherwise leave behind.
-        let mut carried: HashSet<String> = bundle
-            .objects
-            .iter()
-            .map(|(h, _)| h.clone())
-            .chain(bundle.deltas.iter().map(|(h, _, _)| h.clone()))
-            .collect();
-        for (path, hash) in &bundle.snapshot {
-            if !carried.contains(hash) {
-                // A shallow bundle carries the head tree explicitly, and that tree can hold a
-                // binary file. Text first, then bytes.
-                match crate::store::get_object(conn, hash) {
-                    Ok(content) => bundle.objects.push((hash.clone(), content)),
-                    Err(_) => {
-                        let bytes = crate::store::get_object_bytes(conn, hash)
-                            .map_err(|_| bad(format!("cannot bundle {} for {}", hash, path)))?;
-                        bundle.binaries.push((hash.clone(), bytes));
-                    }
-                }
-                bundle.hashes.push(hash.clone());
-                carried.insert(hash.clone());
-            }
-        }
-    }
-    let n = bundle.changesets.len();
-    let wire = bundle.encode()?;
-    cfg.put(&key, &wire)?;
-    println!(
-        "pushed {} changesets to s3://{}/{} ({} bytes)",
-        n,
-        cfg.bucket,
-        key,
-        wire.len()
-    );
-    Ok(())
-}
-
-/// Pull a branch from an S3 compatible bucket.
-fn pull_s3(
-    conn: &mut Connection,
-    root: &Path,
-    remote_name: &str,
-    url: &str,
-    branch: &str,
-    author: &str,
-) -> ZResult<()> {
-    let (cfg, prefix) = crate::transport::s3::S3Config::from_url(url)?;
-    let key = crate::transport::s3::key_for(&prefix, branch);
-    let bytes = cfg
-        .get(&key)?
-        .ok_or_else(|| crate::bad(format!("the bucket has no object at {}", key)))?;
-    let bundle = remote::Bundle::decode(&bytes)?;
-    let n = bundle.changesets.len();
-    // `false`: the branch head is NOT moved to the remote's here. It used to be, and that is the
-    // defect #284 reports. `apply_bundle` with `move_branch = true` points the local branch at the
-    // remote head directly, which:
-    //
-    //   - orphans any local commit the branch had, because it is no longer an ancestor of head.
-    //     The changesets stay in the table, so nothing looks lost, but a later push does not send
-    //     them and `log` no longer shows them.
-    //   - leaves the worktree holding the old content while the head says otherwise, so `status`
-    //     reports every file as different.
-    //   - records no audit line, so `undo` cannot see the pull happened.
-    //
-    // The local and HTTP pull paths were fixed for this and the S3 path kept the old shape. With
-    // `false` the incoming history lands, and the branch moves only through `merge_fetched`, which
-    // is a real merge and drops nothing.
-    let applied = remote::apply_bundle_opts(conn, &bundle, false)?;
-
-    let remote_head = branch_head(conn, &format!("{}/{}", remote_name, branch))?.or_else(|| {
-        // A bucket bundle names its own branch; before any tracking ref exists, that is the head
-        // the merge should treat as the other side.
-        Some(bundle.branch.clone()).filter(|b| !b.is_empty())
-    });
-
-    let current = current_branch(conn)?;
-    let moved = match &remote_head {
-        Some(head)
-            if current == branch
-                && branch_head(conn, &current)?.as_deref() != Some(head.as_str()) =>
-        {
-            merge_fetched(conn, root, remote_name, branch, head, author)?
-        }
-        _ => false,
-    };
-    repo::materialise(conn, root, &current)?;
-
-    // The same two derived tables a local pull rebuilds, which this path skipped. A bundle carries
-    // history, not this store's index over it: blame ranges are derived from the changesets, and the
-    // branch tree is what `status` and `fsck` read. Without them a file pulled from S3 answered
-    // "never committed" and `fsck` reported the branch tree as stale.
-    // Reported, not returned: the history is already in place and the head has already moved, so
-    // failing here would describe a successful transfer as a failed one. That is the shape #330
-    // fixed and this is the same defect one layer down.
-    if let Err(e) = crate::repo::rebuild_all_blame(conn) {
-        eprintln!("blame rebuild after this transfer failed: {}", e);
-    }
-    crate::store::refresh_branch_tree(conn, branch)?;
-
-    let head = branch_head(conn, branch)?.unwrap_or_else(|| "(none)".to_string());
-    // The audit line the other two pull paths write. Without it `undo` and the operation log had no
-    // record that this pull happened at all.
-    ops::record(conn, "pull", Some(&head), Some(remote_name))?;
-    println!(
-        "pulled {} changesets from s3://{}/{} ({} applied, merged: {}, branch now {})",
-        n, cfg.bucket, key, applied, moved, head
-    );
-    Ok(())
-}
-
-pub fn cmd_pull(remote_name: &str, branch: &str, author: &str) -> ZResult<()> {
-    let (root, conn) = open_repo()?;
-    let url = remote_url(&conn, remote_name)?;
-
-    if url.starts_with("s3://") {
-        let mut conn = conn;
-        return pull_s3(&mut conn, &root, remote_name, &url, branch, author);
-    }
-
-    if http::is_http_url(&url) {
-        return pull_http(&conn, &root, remote_name, &url, branch, author);
-    }
-    let path = remote::resolve_remote(&url);
-
-    let remote_conn = open_db(&path)?;
-    let remote_head = branch_head(&remote_conn, branch)?
-        .ok_or_else(|| bad(format!("remote {} has no branch {}", remote_name, branch)))?;
-
-    let bundle = remote::build_bundle(&remote_conn, branch, &HashSet::new())?;
-    let received = remote::Bundle::decode(&bundle.encode()?)?;
-    let applied = remote::apply_bundle_opts(&conn, &received, false)?;
-
-    let current = current_branch(&conn)?;
-    if current == branch && branch_head(&conn, &current)?.as_deref() != Some(remote_head.as_str()) {
-        merge_fetched(&conn, &root, remote_name, branch, &remote_head, author)?;
-    }
-    repo::materialise(&conn, &root, &current)?;
-
-    // Blame ranges arrive with the changesets, never with the bundle: they are this store's index
-    // over the history, derived from it, so a pull has to derive them the same way a clone does.
-    // Without this a pulled file answered "never committed" on the side that received it.
-    // Reported, not returned: see the note on the S3 pull path above.
-    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
-        eprintln!("blame rebuild after this transfer failed: {}", e);
-    }
-
-    // The branch tree is the other derived table a bundle does not carry. A pull moves the head but
-    // left this describing the changesets that arrived before it, and `fsck` reported the gap as
-    // `STALE tree for branch origin/main: 0 row(s) stored, 2 in history`. Rebuilding costs one pass
-    // over the history and is what a clone already does through `restore_worktree`.
-    crate::store::refresh_branch_tree(&conn, branch)?;
-
-    ops::record(&conn, "pull", Some(&remote_head), Some(remote_name))?;
-    println!(
-        "pulled {} changeset(s) from {} into {}",
-        applied, remote_name, branch
-    );
-    Ok(())
-}
-
-pub fn cmd_clone(
-    url: &str,
-    dir: &str,
-    token: Option<&str>,
-    pin: Option<&str>,
-    branch: Option<&str>,
-    depth: Option<usize>,
-) -> ZResult<()> {
-    let target = Path::new(dir);
-    if crate::repo_dir(target).is_dir() {
-        return Err(bad(format!("{} already contains a repository", dir)));
-    }
-    fs::create_dir_all(target)?;
-
-    if url.starts_with("s3://") {
-        return clone_s3(url, target, branch, depth);
-    }
-
-    if http::is_http_url(url) {
-        return clone_http(url, target, token, pin, branch, depth);
-    }
-
-    let remote_path = remote::resolve_remote(url);
-    if !crate::repo_dir(&remote_path).is_dir() {
-        return Err(bad(format!("no repository at {}", remote_path.display())));
-    }
-    let remote_conn = open_db(&remote_path)?;
-    // `--branch` names what to check out. Without one, `main` when the remote has it.
-    let branch = match branch {
-        Some(b) => {
-            if branch_head(&remote_conn, b)?.is_none() {
-                return Err(bad(format!(
-                    "the remote has no branch {}; `gesta remote ls` lists what it holds",
-                    b
-                )));
-            }
-            b.to_string()
-        }
-        None => pick_main_branch(&remote_conn)?,
-    };
-    let bundle = remote::build_bundle(&remote_conn, &branch, &HashSet::new())?;
-    let mut received = remote::Bundle::decode(&bundle.encode()?)?;
-
-    // `--depth` is honoured here too (#323). The two network paths cut the bundle and this one
-    // silently took the full history, so `clone --depth 1` from a local path brought everything -
-    // the flag was accepted, advertised, and did nothing. Cutting the same way keeps one meaning
-    // for the flag across all three transports.
-    if let Some(d) = depth {
-        received = remote::truncate_bundle(&received, d)?;
-    }
-
-    let zf = repo_dir(target);
-    fs::create_dir_all(&zf)?;
-    let conn = open_db(target)?;
-    init_schema(&conn)?;
-    remote::apply_bundle(&conn, &received)?;
-    set_state(&conn, "current_branch", &branch)?;
-    conn.execute(
-        "INSERT INTO remotes(name, url, pin) VALUES('origin', ?1, ?2)
-         ON CONFLICT(name) DO UPDATE SET url = excluded.url, pin = excluded.pin",
-        rusqlite::params![url, pin],
-    )?;
-
-    // A shallow clone restores from the snapshot the bundle carried, because cutting the chain
-    // removes the changesets that created the older files. Walking what remains produced 5 files
-    // out of 200 on the s3 path, which is why the snapshot exists there; this branch had the same
-    // shape of bug waiting for the first `--depth` anyone passed it.
-    let written = if received.snapshot.is_empty() {
-        repo::restore_worktree(&conn, target, &branch)?.0
-    } else {
-        restore_from_snapshot(&conn, target, &received.snapshot)?
-    };
-
-    // Blame is derived, and a bundle carries changesets and objects but not the ranges: those are
-    // this store's own index over the history, not part of what a git-shaped transfer moves. The
-    // git import path learned this first (`git_bridge.rs` calls the same function), and the two
-    // remote paths were still answering "never committed" for every file a clone brought in.
-    // Deriving them once here costs a pass over the newest version of each path.
-    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
-        eprintln!("blame rebuild after this transfer failed: {}", e);
-    }
-
-    println!(
-        "cloned {} into {} ({} changeset(s), {} file(s) on disk)",
-        url,
-        dir,
-        received.changesets.len(),
-        written
-    );
-    Ok(())
-}
-
-/// Clone a branch from an S3 compatible bucket into an empty directory.
-///
-/// A bucket holds one bundle per branch and the name has no wildcard, so a clone
-/// needs a branch. `--branch` names it and `main` is the default, because every
-/// repository starts there. `--pin` is not involved: it is a certificate
-/// fingerprint, and using it as a branch name here made the documented flag do the
-/// opposite of what it says on this path while doing something else on the other two.
-fn clone_s3(url: &str, target: &Path, branch: Option<&str>, depth: Option<usize>) -> ZResult<()> {
-    let (cfg, prefix) = crate::transport::s3::S3Config::from_url(url)?;
-
-    let branch = branch.unwrap_or("main").to_string();
-    let key = crate::transport::s3::key_for(&prefix, &branch);
-    let bytes = cfg.get(&key)?.ok_or_else(|| {
-        crate::bad(format!(
-            "no object at s3://{}/{} (a clone needs the branch name, pass --branch <name>)",
-            cfg.bucket, key
-        ))
-    })?;
-    let mut bundle = remote::Bundle::decode(&bytes)?;
-
-    // A shallow clone keeps only the newest part of what the bucket holds. The
-    // cut is recorded in the bundle so the receiver can tell a boundary from damage.
-    if let Some(d) = depth {
-        bundle = remote::truncate_bundle(&bundle, d)?;
-    }
-
-    let zf = repo_dir(target);
-    fs::create_dir_all(&zf)?;
-    let conn = open_db(target)?;
-    init_schema(&conn)?;
-    remote::apply_bundle(&conn, &bundle)?;
-    let branch = if bundle.branch.is_empty() {
-        branch
-    } else {
-        bundle.branch.clone()
-    };
-    set_state(&conn, "current_branch", &branch)?;
-    // An s3:// URL carries no certificate pin: TLS termination is the bucket's, and a fingerprint
-    // stored here would be a value nothing reads.
-    conn.execute(
-        "INSERT INTO remotes(name, url, pin) VALUES('origin', ?1, NULL)
-         ON CONFLICT(name) DO UPDATE SET url = excluded.url",
-        rusqlite::params![url],
-    )?;
-
-    // A shallow clone restores from the snapshot the bundle carried, because cutting
-    // the chain removed the changesets that created the older files. Walking what
-    // remains produced 5 files out of 200, which is why the snapshot exists.
-    let written = if bundle.snapshot.is_empty() {
-        repo::restore_worktree(&conn, target, &branch)?.0
-    } else {
-        restore_from_snapshot(&conn, target, &bundle.snapshot)?
-    };
-
-    // Same reason as the bundle path above: blame ranges are this store's index, not part of what
-    // the transfer carries, so they have to be derived on arrival.
-    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
-        eprintln!("blame rebuild after this transfer failed: {}", e);
-    }
-
-    println!(
-        "cloned {} into {} ({} changeset(s), {} file(s) on disk{})",
-        url,
-        target.display(),
-        bundle.changesets.len(),
-        written,
-        if bundle.shallow_root.is_some() {
-            format!(
-                ", shallow at {}",
-                bundle
-                    .changesets
-                    .first()
-                    .map(|c| c.id.as_str())
-                    .unwrap_or("-")
-            )
-        } else {
-            String::new()
-        }
-    );
-    Ok(())
-}
-
-/// Prefer `main` if it exists, otherwise the oldest branch (by created_at).
-fn pick_main_branch(conn: &Connection) -> ZResult<String> {
-    // First try to find main.
-    if let Ok(Some(name)) = conn
-        .query_row("SELECT name FROM branches WHERE name = 'main'", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .optional()
-    {
-        return Ok(name);
-    }
-    // Fall back to oldest branch, which is what the old code did.
-    conn.query_row(
-        "SELECT name FROM branches ORDER BY created_at LIMIT 1",
-        [],
-        |r| r.get::<_, String>(0),
-    )
-    .optional()?
-    .ok_or_else(|| bad("remote has no branches"))
-}
-
-/// The server returns one `name\\thead` per line, ordered by name.
-/// Prefer `main` if present, otherwise the first line.
-fn pick_main_from_listing(listing: &str) -> ZResult<String> {
-    let mut first: Option<String> = None;
-    for line in listing.lines() {
-        let name = line.split('\t').next().filter(|s| !s.is_empty());
-        if let Some(n) = name {
-            if n == "main" {
-                return Ok(n.to_string());
-            }
-            if first.is_none() {
-                first = Some(n.to_string());
-            }
-        }
-    }
-    first.ok_or_else(|| bad("remote has no branches"))
-}
+// Push, pull and clone live in `cli/transfer.rs` (#379).
 
 // fsck / stats / ignore.
 
@@ -1332,213 +833,14 @@ pub fn cmd_stats() -> ZResult<()> {
     Ok(())
 }
 
-pub fn cmd_ignore_add(pattern: &str) -> ZResult<()> {
-    let (_root, conn) = open_repo()?;
-    conn.execute(
-        "INSERT OR IGNORE INTO ignore_rules(pattern) VALUES(?1)",
-        rusqlite::params![pattern],
-    )?;
-    println!("ignoring: {}", pattern);
-    Ok(())
-}
-
-pub fn cmd_ignore_list() -> ZResult<()> {
-    let (root, conn) = open_repo()?;
-    let stored: Vec<String> = {
-        let mut stmt = conn.prepare("SELECT pattern FROM ignore_rules ORDER BY pattern")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let mut from_files: Vec<String> = Vec::new();
-    for name in [".zenignore", ".gitignore"] {
-        if let Ok(text) = fs::read_to_string(root.join(name)) {
-            for line in text.lines() {
-                let l = line.trim();
-                if !l.is_empty() && !l.starts_with('#') {
-                    from_files.push(format!("{} ({})", l, name));
-                }
-            }
-        }
-    }
-    println!("from database:");
-    if stored.is_empty() {
-        println!("  (none)");
-    }
-    for p in &stored {
-        println!("  {}", p);
-    }
-    println!("\nfrom files:");
-    if from_files.is_empty() {
-        println!("  (none)");
-    }
-    for p in &from_files {
-        println!("  {}", p);
-    }
-    let lifted: Vec<String> = stored
-        .into_iter()
-        .chain(
-            from_files
-                .iter()
-                .map(|s| s.split(" (").next().unwrap_or(s).to_string()),
-        )
-        .collect();
-    let rules = IgnoreRules::with_defaults(&lifted);
-    println!("\n{} active pattern(s)", rules.len());
-    Ok(())
-}
-
-/// Why a path is or is not ignored, and which rule decides it.
-///
-/// The list command prints the rules and leaves the reader to work out which one applies, which
-/// is where a `!` negation and a rooted pattern stop being obvious. Answering for one path is the
-/// question people actually ask, and it is the difference between having rules and being able to
-/// explain them.
-pub fn cmd_ignore_why(path: &str, json: bool) -> ZResult<()> {
-    let (root, conn) = open_repo()?;
-    // Each source keeps its label, so the answer names where the deciding rule came from.
-    let mut sources: Vec<(String, Vec<String>)> = Vec::new();
-    for name in [".zenignore", ".gitignore"] {
-        if let Ok(text) = fs::read_to_string(root.join(name)) {
-            let rules: Vec<String> = text
-                .lines()
-                .map(|l| l.trim())
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .map(|l| l.to_string())
-                .collect();
-            if !rules.is_empty() {
-                sources.push((name.to_string(), rules));
-            }
-        }
-    }
-    {
-        let mut stored: Vec<String> = Vec::new();
-        let mut stmt = conn.prepare("SELECT pattern FROM ignore_rules ORDER BY pattern")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        for r in rows {
-            stored.push(r?);
-        }
-        if !stored.is_empty() {
-            sources.push(("gesta ignore add".to_string(), stored));
-        }
-    }
-    sources.push((
-        "built-in defaults".to_string(),
-        crate::store::walk::DEFAULT_IGNORES
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
-    ));
-
-    let rel = crate::normalise(path);
-    // The same question the scanner asks, so the answer cannot disagree with the scan.
-    let all: Vec<String> = sources
-        .iter()
-        .flat_map(|(_, r)| r.iter().cloned())
-        .collect();
-    let ignored = crate::store::walk::IgnoreRules::new(all).is_ignored(&rel, false);
-
-    // The deciding rule is the last one that matches, because a later negation undoes an earlier
-    // pattern. Each rule is tried on its own, without its `!`, so the question is "does this
-    // rule's shape cover the path", and the last one that does is the one the scan ended on.
-    let mut deciding: Option<(String, String)> = None;
-    for (source, rules) in &sources {
-        for rule in rules {
-            let body = rule.trim_start_matches('!');
-            let solo = crate::store::walk::IgnoreRules::new(vec![body.to_string()]);
-            if solo.is_ignored(&rel, false) {
-                deciding = Some((source.clone(), rule.clone()));
-            }
-        }
-    }
-
-    if json {
-        let mut obj = vec![
-            ("path", crate::support::json::Json::str(rel.clone())),
-            ("ignored", crate::support::json::Json::Bool(ignored)),
-            (
-                "patterns",
-                crate::support::json::Json::int(
-                    sources.iter().map(|(_, r)| r.len()).sum::<usize>() as i64,
-                ),
-            ),
-        ];
-        match &deciding {
-            Some((source, rule)) => {
-                obj.push(("rule", crate::support::json::Json::str(rule.clone())));
-                obj.push(("source", crate::support::json::Json::str(source.clone())));
-            }
-            None => {
-                obj.push(("rule", crate::support::json::Json::Null));
-                obj.push(("source", crate::support::json::Json::Null));
-            }
-        }
-        crate::cli::emit_object(obj);
-        return Ok(());
-    }
-
-    if ignored {
-        println!("{} is ignored", rel);
-        if let Some((source, rule)) = &deciding {
-            println!("  by rule: {}  (from {})", rule, source);
-        }
-    } else {
-        println!("{} is not ignored", rel);
-        // A path that a rule would have caught and a negation rescued is the case people ask
-        // about. Saying only "not ignored" leaves them hunting for the rule that saved it.
-        if let Some((_source, _rule)) = &deciding {
-            println!("  a rule covers it, and one of these puts it back:");
-            // Only a negation whose own pattern matches this path can have saved it (#329).
-            //
-            // The test here used to be `!restored.is_ignored(&rel, false)`, where `restored` holds a
-            // single negated rule. A lone `!pattern` can never return true - on a match `ignored`
-            // becomes `!negated`, which is false, and on no match it is false too - so that condition
-            // held for EVERY negation in every file. `ignore why` listed all of them as if each one
-            // had saved the path, which is the opposite of what the command exists to answer: which
-            // rule decided.
-            //
-            // The question is whether the negation's pattern covers the path, so it is asked of the
-            // body with the `!` stripped, the same way the deciding-rule loop above asks it.
-            for (src, rules) in &sources {
-                for r in rules.iter().filter(|r| r.starts_with('!')) {
-                    let body = r.trim_start_matches('!');
-                    let covers = crate::store::walk::IgnoreRules::new(vec![body.to_string()])
-                        .is_ignored(&rel, false);
-                    if covers {
-                        println!("    {}  (from {})", r, src);
-                    }
-                }
-            }
-        }
-    }
-    println!(
-        "  {} pattern(s) across {} source(s)",
-        sources.iter().map(|(_, r)| r.len()).sum::<usize>(),
-        sources.len()
-    );
-    Ok(())
-}
-
-pub fn cmd_ignore_remove(pattern: &str) -> ZResult<()> {
-    let (_root, conn) = open_repo()?;
-    let n = conn.execute(
-        "DELETE FROM ignore_rules WHERE pattern = ?1",
-        rusqlite::params![pattern],
-    )?;
-    if n == 0 {
-        println!(
-            "{} was not in the database (it may come from .zenignore)",
-            pattern
-        );
-    } else {
-        println!("no longer ignoring: {}", pattern);
-    }
-    Ok(())
-}
-
 /// Point a remote-tracking branch at `head`. Pull merges this branch into the
 /// current one, which is how a fetched history becomes part of local work
 /// without pretending the remote head is already the local head.
-fn set_tracking_branch(conn: &rusqlite::Connection, name: &str, head: &str) -> ZResult<()> {
+pub(super) fn set_tracking_branch(
+    conn: &rusqlite::Connection,
+    name: &str,
+    head: &str,
+) -> ZResult<()> {
     // The tracking namespace `<remote>/<branch>` is not reserved. A user may have their own branch
     // called `origin/main`, and the upsert here moved its head to the remote's without a word - a
     // pull silently rewriting a branch the user owns.
@@ -1573,7 +875,7 @@ fn set_tracking_branch(conn: &rusqlite::Connection, name: &str, head: &str) -> Z
 }
 
 /// Merge a fetched head into `branch` through a tracking branch.
-fn merge_fetched(
+pub(super) fn merge_fetched(
     conn: &rusqlite::Connection,
     root: &Path,
     remote_name: &str,
@@ -1608,7 +910,10 @@ fn merge_fetched(
 ///
 /// The head itself is in the set. A bundle excludes every id it is handed, and re-sending the head
 /// is the exact waste this exists to stop.
-fn have_from_remote_head(conn: &Connection, remote_head: Option<&str>) -> ZResult<HashSet<String>> {
+pub(super) fn have_from_remote_head(
+    conn: &Connection,
+    remote_head: Option<&str>,
+) -> ZResult<HashSet<String>> {
     let mut have: HashSet<String> = HashSet::new();
     let Some(head) = remote_head else {
         return Ok(have);
@@ -1623,7 +928,7 @@ fn have_from_remote_head(conn: &Connection, remote_head: Option<&str>) -> ZResul
 }
 
 /// Push over HTTP: ask the server which changesets it has, send only the rest.
-fn push_http(
+pub(super) fn push_http(
     conn: &rusqlite::Connection,
     root: &Path,
     remote_name: &str,
@@ -1726,7 +1031,7 @@ fn push_http(
 }
 
 /// Pull over HTTP: download the server's bundle for `branch` and merge it.
-fn pull_http(
+pub(super) fn pull_http(
     conn: &rusqlite::Connection,
     root: &Path,
     remote_name: &str,
@@ -1801,7 +1106,7 @@ fn pull_http(
 }
 
 /// Clone over HTTP: ask for the branch list, fetch the first branch.
-fn clone_http(
+pub(super) fn clone_http(
     url: &str,
     target: &Path,
     token: Option<&str>,
@@ -2056,7 +1361,7 @@ pub fn cmd_remote_ls(remote_name: &str) -> ZResult<()> {
 /// Every path is written, and a path already on disk that the snapshot does not name is
 /// left alone rather than deleted: this runs into an empty directory in the normal case,
 /// so a deletion here would only ever be wrong.
-fn restore_from_snapshot(
+pub(super) fn restore_from_snapshot(
     conn: &Connection,
     root: &Path,
     snapshot: &[(String, String)],
@@ -2375,342 +1680,6 @@ pub fn cmd_attributes_why(path: &str, json: bool) -> ZResult<()> {
                 Some((pattern, token)) => println!("    {} {}", pattern, token),
                 None => println!("    {}", u),
             }
-        }
-    }
-    Ok(())
-}
-
-/// Scan the working tree, or the stored history, for anything that looks like a credential.
-///
-/// The commit path refuses one changeset at a time. This answers the other question a person asks
-/// after the fact: what is already in here, and how long has it been there. It reads the objects
-/// that are stored, so a secret that was committed and deleted still shows up with the changeset
-/// that introduced it, which is exactly the finding a commit-time check cannot produce.
-#[cfg(feature = "regex")]
-pub fn cmd_secret_scan(history: bool, json: bool) -> ZResult<()> {
-    let (root, conn) = open_repo()?;
-    let mut scanner = crate::support::leak::Scanner::default();
-    scanner.load_allowlist(&root);
-
-    // path -> the changeset a finding was first seen in. The newest is not interesting; the oldest
-    // is, because that is the one that has to be reverted.
-    let mut findings: Vec<(String, crate::support::leak::Finding)> = Vec::new();
-    let mut scanned = 0usize;
-
-    if history {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT fv.path, fv.hash, fv.changeset_id
-             FROM file_versions fv JOIN objects o ON o.hash = fv.hash
-             ORDER BY fv.path, fv.version",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (path, hash, _cs) = row?;
-            if !crate::support::leak::worth_scanning(&path) {
-                continue;
-            }
-            let body = match crate::store::get_object(&conn, &hash) {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
-            scanned += 1;
-            findings.extend(
-                scanner
-                    .scan_text(&path, &body)
-                    .into_iter()
-                    .map(|f| (path.clone(), f)),
-            );
-        }
-    } else {
-        // The files on disk, which is what the doc comment and the JSON label both promise (#328).
-        //
-        // This branch used to read the branch head's tree out of the object store and never touch the
-        // filesystem, while labelling itself "working tree". So a secret added to a file and not yet
-        // committed - the exact thing somebody runs this to catch before committing - was invisible,
-        // and a file deleted from disk was still scanned from the store.
-        //
-        // The walk uses the same skip rules and the same ignore file as `status`, so "the working
-        // tree" means one thing across the commands.
-        let rules = crate::repo::load_ignore_rules(&root, &conn)?;
-        let attrs = crate::support::attributes::Rules::load(&root);
-        let listed = crate::store::cache::scan_with_cache(&conn, &root, &rules, &attrs)?;
-        for f in &listed.files {
-            if !crate::support::leak::worth_scanning(&f.rel) {
-                continue;
-            }
-            // Bytes from disk, decoded lossily: a binary file is skipped by `worth_scanning`, and a
-            // file that is not valid UTF-8 still has text in it worth reading.
-            let body = match std::fs::read(root.join(&f.rel)) {
-                Ok(b) => String::from_utf8_lossy(&b).to_string(),
-                Err(_) => continue,
-            };
-            scanned += 1;
-            findings.extend(
-                scanner
-                    .scan_text(&f.rel, &body)
-                    .into_iter()
-                    .map(|x| (f.rel.clone(), x)),
-            );
-        }
-    }
-
-    // One row per fingerprint. A secret committed and never edited appears once per version
-    // otherwise, and a report that repeats the same key fifty times buries the tenth secret.
-    let mut seen = std::collections::HashSet::new();
-    findings.retain(|(_, f)| seen.insert(f.fingerprint.clone()));
-
-    if json {
-        let items = findings
-            .iter()
-            .map(|(_, f)| {
-                crate::support::json::Json::obj(vec![
-                    ("rule", crate::support::json::Json::str(f.rule.clone())),
-                    ("path", crate::support::json::Json::str(f.path.clone())),
-                    ("line", crate::support::json::Json::int(f.line as i64)),
-                    (
-                        "redacted",
-                        crate::support::json::Json::str(f.redacted.clone()),
-                    ),
-                    (
-                        "fingerprint",
-                        crate::support::json::Json::str(f.fingerprint.clone()),
-                    ),
-                    (
-                        "entropy",
-                        match f.entropy {
-                            Some(e) => crate::support::json::Json::str(format!("{:.2}", e)),
-                            None => crate::support::json::Json::Null,
-                        },
-                    ),
-                ])
-            })
-            .collect();
-        crate::cli::emit_object(vec![
-            (
-                "scope",
-                crate::support::json::Json::str(if history { "history" } else { "working tree" }),
-            ),
-            ("scanned", crate::support::json::Json::int(scanned as i64)),
-            (
-                "findings",
-                crate::support::json::Json::int(findings.len() as i64),
-            ),
-            ("items", crate::support::json::Json::arr(items)),
-        ]);
-        return Ok(());
-    }
-
-    if findings.is_empty() {
-        println!("no secrets found ({} object(s) scanned)", scanned);
-        return Ok(());
-    }
-    println!(
-        "{} possible secret(s) in {} object(s):",
-        findings.len(),
-        scanned
-    );
-    for (_, f) in &findings {
-        println!("  {}", f);
-        if let Some(e) = f.entropy {
-            println!("      entropy {:.2}   fingerprint {}", e, f.fingerprint);
-        } else {
-            println!("      fingerprint {}", f.fingerprint);
-        }
-    }
-    // A finding is only worth reporting if the next step is clear.
-    println!(
-        "\nto stop reporting a fixture: add `path <glob>` or `stopword <word>` to .gesta/secret-allowlist"
-    );
-    println!(
-        "a credential that is already committed has to be reverted and then rotated, in that order"
-    );
-    Ok(())
-}
-
-#[cfg(not(feature = "regex"))]
-pub fn cmd_secret_scan(_history: bool, _json: bool) -> ZResult<()> {
-    Err(crate::support::error::Error::new(
-        crate::support::error::Code::Usage,
-        "secret scanning needs the regex feature, which this build does not have",
-    )
-    .into())
-}
-
-/// Show what the server decided, newest last.
-///
-/// `--refused` answers the question a person asks after an incident: what was tried and turned away.
-/// Without it the whole record is shown, which is what answers "was this token used".
-pub fn cmd_audit(refused: bool, limit: Option<usize>, json_out: bool) -> ZResult<()> {
-    let (root, _conn) = open_repo()?;
-    let rows = crate::support::audit::read(&root, refused, limit)?;
-    if rows.is_empty() {
-        println!(
-            "no {} events recorded",
-            if refused { "refused" } else { "audit" }
-        );
-        return Ok(());
-    }
-    if json_out {
-        // One document holding an array, so a caller parses once rather than line by line.
-        let items: Vec<crate::support::json::Json> = rows
-            .iter()
-            .map(|e| {
-                crate::support::json::Json::obj(vec![
-                    ("at", crate::support::json::Json::str(e.at.clone())),
-                    ("who", crate::support::json::Json::str(e.who.clone())),
-                    (
-                        "decision",
-                        crate::support::json::Json::str(e.decision.clone()),
-                    ),
-                    ("action", crate::support::json::Json::str(e.action.clone())),
-                    ("target", crate::support::json::Json::str(e.target.clone())),
-                    ("reason", crate::support::json::Json::str(e.reason.clone())),
-                ])
-            })
-            .collect();
-        let doc = crate::support::json::Json::obj(vec![
-            ("schema", crate::support::json::Json::str("gesta@1")),
-            ("count", crate::support::json::Json::int(rows.len() as i64)),
-            ("events", crate::support::json::Json::Arr(items)),
-        ]);
-        // Routed through `emit` so `JSON_PRINTED` is set (#327). These emitters printed a document
-        // carrying its schema and returned, which looks right and leaves the invariant broken: any
-        // error path added after them would print a second object, and the caller would receive two
-        // JSON documents on one stream. `emit` also stamps the schema, so the explicit one below stays
-        // as documentation of the version rather than as the only place it comes from.
-        crate::cli::jsonutil::emit(doc);
-        return Ok(());
-    }
-    for e in &rows {
-        if e.decision == "unreadable" {
-            println!("  ?  unreadable line: {}", e.raw);
-            continue;
-        }
-        let mark = if e.decision == "allowed" { "ok" } else { "!!" };
-        println!(
-            "  {} {} {} {} -> {} {}",
-            mark, e.at, e.who, e.action, e.target, e.decision
-        );
-        if !e.reason.is_empty() {
-            println!("      {}", e.reason);
-        }
-    }
-    println!("\n{} event(s)", rows.len());
-    Ok(())
-}
-
-/// `forge push`: set a branch on GitHub, GitLab or Gitea without the git binary.
-///
-/// This is the one operation that used to need git installed. Exporting to a bare directory and running
-/// `git push` in it works and costs a process plus a full copy of the tree; this makes the three HTTP
-/// requests a push is made of and sends the pack the server half already knows how to write.
-///
-/// The token comes from `--token` or `GESTA_FORGE_TOKEN`, never from the command line history by
-/// default: a token in an argument is a token in the shell history and in `ps`.
-pub fn cmd_forge_push(
-    url: &str,
-    branch: &str,
-    remote_ref: &str,
-    token: Option<&str>,
-    user: &str,
-    json: bool,
-) -> ZResult<()> {
-    let push_root = crate::repo_root()?;
-    repo::hooks::run(&push_root, "pre-push", &[url, branch])?;
-    let (root, conn) = open_repo()?;
-
-    let tok = token
-        .map(|t| t.to_string())
-        .or_else(|| std::env::var("GESTA_FORGE_TOKEN").ok());
-    if tok.is_none() {
-        return Err(Box::new(crate::support::error::Error::new(
-            crate::support::error::Code::Usage,
-            "no token: pass --token or set GESTA_FORGE_TOKEN. A public repository still needs one to \
-             push, and reading it from the environment keeps it out of the shell history"
-                .to_string(),
-        )));
-    }
-
-    let mut ep = crate::transport::forge::Endpoint::new(url).with_user(user);
-    if let Some(t) = tok {
-        ep = ep.with_token(t);
-    }
-
-    let result = crate::transport::forge::push_branch(&conn, &root, &ep, branch, remote_ref)?;
-
-    if json {
-        crate::cli::jsonutil::emit(Json::obj(vec![
-            ("ref", Json::str(result.name.clone())),
-            ("ok", Json::Bool(result.ok)),
-            ("message", Json::str(result.message.clone())),
-        ]));
-    } else {
-        println!("pushed {} to {}", branch, url);
-        println!("  {} now at the commit the remote accepted", remote_ref);
-    }
-    Ok(())
-}
-
-/// Push every branch in one request.
-///
-/// The single-ref push exists and works; what it cannot do is move a `main` and a `release` without
-/// two invocations and two packs, and without the second push re-sending objects the first already
-/// delivered. This is the same request with several commands in it, which is what `git push --all`
-/// sends.
-pub fn cmd_forge_push_all(url: &str, token: Option<&str>, user: &str, json: bool) -> ZResult<()> {
-    let push_root = crate::repo_root()?;
-    repo::hooks::run(&push_root, "pre-push", &[url, "*"])?;
-    let (root, conn) = open_repo()?;
-
-    let tok = token
-        .map(|t| t.to_string())
-        .or_else(|| std::env::var("GESTA_FORGE_TOKEN").ok());
-    if tok.is_none() {
-        return Err(Box::new(crate::support::error::Error::new(
-            crate::support::error::Code::Usage,
-            "no token: pass --token or set GESTA_FORGE_TOKEN. A public repository still needs one to \
-             push, and reading it from the environment keeps it out of the shell history"
-                .to_string(),
-        )));
-    }
-
-    let mut ep = crate::transport::forge::Endpoint::new(url).with_user(user);
-    if let Some(t) = tok {
-        ep = ep.with_token(t);
-    }
-
-    let results = crate::transport::forge::push_all(&conn, &root, &ep)?;
-
-    if json {
-        crate::cli::jsonutil::emit(Json::arr(
-            results
-                .iter()
-                .map(|r| {
-                    Json::obj(vec![
-                        ("ref", Json::str(r.name.clone())),
-                        ("ok", Json::Bool(r.ok)),
-                    ])
-                })
-                .collect(),
-        ));
-    } else if results.is_empty() {
-        // Every branch is already at the id the remote holds. Saying nothing was pushed is honest and
-        // different from failing; a caller that cannot tell the two apart will retry a no-op forever.
-        println!("every branch is already at the commit {} holds", url);
-    } else {
-        println!(
-            "pushed {} branch(es) to {} in one request",
-            results.len(),
-            url
-        );
-        for r in &results {
-            println!("  {} now at the commit the remote accepted", r.name);
         }
     }
     Ok(())
@@ -3222,7 +2191,9 @@ mod tests {
         // rebuild failure needs a corrupt object store. `let _ =` is what the issue reports, so
         // the absence of `let _ =` at every site is the property under test: a future edit that
         // reintroduces it fails here instead of silently regressing.
-        let src = include_str!("cli_remote.rs");
+        // The transfer sites moved to `cli/transfer.rs` in #379; both files are searched so
+        // the property still covers all six. A split may not reduce what this test guards.
+        let src = concat!(include_str!("cli_remote.rs"), include_str!("transfer.rs"));
         // Built in pieces so this test's own source does not match the needle.
         let needle = format!("let {} = crate::repo::rebuild_all_blame", "_");
         let swallowed = src.matches(&needle).count();
