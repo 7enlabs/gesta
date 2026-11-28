@@ -224,7 +224,6 @@ pub fn in_placeholders(n: usize) -> String {
 mod version;
 pub use version::*;
 
-
 /// Content hash for `path` as of `changeset`, walking its ancestry.
 ///
 /// `changeset_files` is the source of truth, not `file_versions`: a deletion
@@ -271,7 +270,6 @@ pub fn latest_hash(conn: &Connection, path: &str, branch: &str) -> ZResult<Optio
 mod branch_head;
 pub use branch_head::*;
 
-
 /// How many objects the store holds. Used by `gc` to report what it did.
 #[cfg(test)]
 pub fn object_count(conn: &Connection) -> ZResult<i64> {
@@ -283,7 +281,6 @@ pub fn object_count(conn: &Connection) -> ZResult<i64> {
 // Garbage collection: moved to `store/gc.rs` (#379). Re-exported so `store::gc` keeps working.
 mod gc;
 pub use gc::*;
-
 
 /// Every path a changeset's tree holds, with its hash, sorted by path.
 ///
@@ -307,12 +304,10 @@ pub use gc::*;
 mod integrity;
 pub use integrity::*;
 
-
 // Tree queries: moved to `store/tree.rs` (#379). Re-exported so `store::tree_at`,
 // `store::tree_at_with_mode` keep working.
 mod tree;
 pub use tree::*;
-
 
 /// Whether a table exists.
 ///
