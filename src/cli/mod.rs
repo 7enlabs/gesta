@@ -25,6 +25,7 @@ pub mod jsonutil;
 pub mod keys;
 pub mod review;
 pub mod subcmd;
+pub mod tokens;
 pub mod tree;
 
 // The handlers, re-exported so `cli::cmd_status` keeps working wherever it is named. A reader who
