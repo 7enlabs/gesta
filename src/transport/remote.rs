@@ -1912,4 +1912,81 @@ cs\tp1\t1\tagent\tone\t-\t-\nend\n";
             "a bundle with no cut restores the ordinary way and should not carry a snapshot"
         );
     }
+    #[test]
+    fn applying_a_bundle_without_moving_the_head_keeps_a_local_commit_reachable() {
+        // #284: the S3 pull path used `apply_bundle` (move_branch = true), which points the local
+        // branch at the remote head. A local commit that was not on the remote then stops being an
+        // ancestor of head: it stays in `changesets`, so nothing looks lost, but `log` no longer
+        // shows it and a later push does not send it.
+        //
+        // The local and HTTP pull paths already used `apply_bundle_opts(..., false)` and a real
+        // merge. This pins the property those paths depend on, so the S3 path cannot quietly drift
+        // back to the moving form.
+        let conn = mem_db();
+        commit_files(&conn, "shared", "shared base", &[("a.txt", "one\n")]);
+        commit_files(&conn, "local", "local only", &[("b.txt", "two\n")]);
+
+        // A bundle from a peer that carries the shared base plus its own commit, and does not know
+        // about `local`.
+        let peer = mem_db();
+        commit_files(&peer, "shared", "shared base", &[("a.txt", "one\n")]);
+        commit_files(&peer, "peer", "peer only", &[("c.txt", "three\n")]);
+        let bundle = build_bundle(&peer, "main", &HashSet::new()).unwrap();
+
+        let head_before = crate::store::branch_head(&conn, "main").unwrap();
+        assert_eq!(head_before.as_deref(), Some("local"));
+
+        apply_bundle_opts(&conn, &bundle, false).unwrap();
+
+        // The incoming history landed.
+        let held: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM changesets WHERE id = 'peer'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(held, 1, "the peer's changeset must be stored");
+
+        // And the local head did not move, so `local` is still reachable.
+        assert_eq!(
+            crate::store::branch_head(&conn, "main").unwrap().as_deref(),
+            Some("local"),
+            "applying with move_branch = false must leave the head alone"
+        );
+        let reachable = crate::store::reachable_from(&conn, "main").unwrap();
+        assert!(
+            reachable.iter().any(|c| c == "local"),
+            "a local commit must stay an ancestor of head, got {reachable:?}"
+        );
+
+        // The negative, so the property is not taken on faith: the moving form DOES orphan it.
+        let conn2 = mem_db();
+        commit_files(&conn2, "shared", "shared base", &[("a.txt", "one\n")]);
+        commit_files(&conn2, "local", "local only", &[("b.txt", "two\n")]);
+        apply_bundle(&conn2, &bundle).unwrap();
+        assert_eq!(
+            crate::store::branch_head(&conn2, "main")
+                .unwrap()
+                .as_deref(),
+            Some("peer"),
+            "move_branch = true points the branch at the remote head"
+        );
+        let orphaned = crate::store::reachable_from(&conn2, "main").unwrap();
+        assert!(
+            !orphaned.iter().any(|c| c == "local"),
+            "the local commit must be unreachable after a moving apply - this is what #284 reported"
+        );
+        let still_stored: i64 = conn2
+            .query_row(
+                "SELECT COUNT(*) FROM changesets WHERE id = 'local'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            still_stored, 1,
+            "orphaned, not deleted: the row stays, which is why the bug is silent"
+        );
+    }
 }

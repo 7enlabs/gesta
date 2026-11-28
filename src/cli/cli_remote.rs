@@ -564,7 +564,14 @@ fn push_s3(conn: &Connection, url: &str, branch: &str) -> ZResult<()> {
 }
 
 /// Pull a branch from an S3 compatible bucket.
-fn pull_s3(conn: &mut Connection, url: &str, branch: &str, author: &str) -> ZResult<()> {
+fn pull_s3(
+    conn: &mut Connection,
+    root: &Path,
+    remote_name: &str,
+    url: &str,
+    branch: &str,
+    author: &str,
+) -> ZResult<()> {
     let (cfg, prefix) = crate::transport::s3::S3Config::from_url(url)?;
     let key = crate::transport::s3::key_for(&prefix, branch);
     let bytes = cfg
@@ -572,7 +579,39 @@ fn pull_s3(conn: &mut Connection, url: &str, branch: &str, author: &str) -> ZRes
         .ok_or_else(|| crate::bad(format!("the bucket has no object at {}", key)))?;
     let bundle = remote::Bundle::decode(&bytes)?;
     let n = bundle.changesets.len();
-    let applied = remote::apply_bundle(conn, &bundle)?;
+    // `false`: the branch head is NOT moved to the remote's here. It used to be, and that is the
+    // defect #284 reports. `apply_bundle` with `move_branch = true` points the local branch at the
+    // remote head directly, which:
+    //
+    //   - orphans any local commit the branch had, because it is no longer an ancestor of head.
+    //     The changesets stay in the table, so nothing looks lost, but a later push does not send
+    //     them and `log` no longer shows them.
+    //   - leaves the worktree holding the old content while the head says otherwise, so `status`
+    //     reports every file as different.
+    //   - records no audit line, so `undo` cannot see the pull happened.
+    //
+    // The local and HTTP pull paths were fixed for this and the S3 path kept the old shape. With
+    // `false` the incoming history lands, and the branch moves only through `merge_fetched`, which
+    // is a real merge and drops nothing.
+    let applied = remote::apply_bundle_opts(conn, &bundle, false)?;
+
+    let remote_head = branch_head(conn, &format!("{}/{}", remote_name, branch))?.or_else(|| {
+        // A bucket bundle names its own branch; before any tracking ref exists, that is the head
+        // the merge should treat as the other side.
+        Some(bundle.branch.clone()).filter(|b| !b.is_empty())
+    });
+
+    let current = current_branch(conn)?;
+    let moved = match &remote_head {
+        Some(head)
+            if current == branch
+                && branch_head(conn, &current)?.as_deref() != Some(head.as_str()) =>
+        {
+            merge_fetched(conn, root, remote_name, branch, head, author)?
+        }
+        _ => false,
+    };
+    repo::materialise(conn, root, &current)?;
 
     // The same two derived tables a local pull rebuilds, which this path skipped. A bundle carries
     // history, not this store's index over it: blame ranges are derived from the changesets, and the
@@ -587,11 +626,13 @@ fn pull_s3(conn: &mut Connection, url: &str, branch: &str, author: &str) -> ZRes
     crate::store::refresh_branch_tree(conn, branch)?;
 
     let head = branch_head(conn, branch)?.unwrap_or_else(|| "(none)".to_string());
+    // The audit line the other two pull paths write. Without it `undo` and the operation log had no
+    // record that this pull happened at all.
+    ops::record(conn, "pull", Some(&head), Some(remote_name))?;
     println!(
-        "pulled {} changesets from s3://{}/{} ({} applied, branch now {})",
-        n, cfg.bucket, key, applied, head
+        "pulled {} changesets from s3://{}/{} ({} applied, merged: {}, branch now {})",
+        n, cfg.bucket, key, applied, moved, head
     );
-    let _ = author;
     Ok(())
 }
 
@@ -601,7 +642,7 @@ pub fn cmd_pull(remote_name: &str, branch: &str, author: &str) -> ZResult<()> {
 
     if url.starts_with("s3://") {
         let mut conn = conn;
-        return pull_s3(&mut conn, &url, branch, author);
+        return pull_s3(&mut conn, &root, remote_name, &url, branch, author);
     }
 
     if http::is_http_url(&url) {
