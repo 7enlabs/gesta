@@ -233,22 +233,41 @@ impl Drop for LockFile {
 /// Write `bytes` to `path` so a reader sees the old content or the new one, never a half file.
 ///
 /// The temp file is a sibling, which keeps the rename on one filesystem and atomic there; a temp in
-/// the system directory would make it a copy and lose the guarantee. The pid is in the name so two
-/// writers cannot share a temp and interleave into it.
+/// the system directory would make it a copy and lose the guarantee.
+///
+/// The name carries the pid AND a nonce (#386). The pid alone was the whole of it, and the comment
+/// here claimed that was enough to keep two writers from sharing a temp. It is not: threads share a
+/// process, and `set_extension` replaces the last extension rather than appending, so every thread
+/// computed `hooks.tmp-<pid>` and they wrote into one file. On Windows the rename onto an existing
+/// destination fails, so the loser reported "install of hook-N failed" for an undamaged store.
 fn replace_atomically(path: &Path, bytes: &[u8]) -> ZResult<()> {
+    replace_atomically_named(path, bytes, &temp_name(path))
+}
+
+/// The sibling path a write to `path` goes through. Split out so a test can assert the name
+/// differs per writer instead of guessing it (#386).
+fn temp_name(path: &Path) -> PathBuf {
     let mut tmp = path.to_path_buf();
-    tmp.set_extension(format!("tmp-{}", std::process::id()));
+    tmp.set_extension(format!(
+        "tmp-{}-{:08x}",
+        std::process::id(),
+        crate::support::scratch::nonce()
+    ));
+    tmp
+}
+
+fn replace_atomically_named(path: &Path, bytes: &[u8], tmp: &Path) -> ZResult<()> {
     {
         use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = std::fs::File::create(tmp)?;
         let wrote = f.write_all(bytes).and_then(|_| f.sync_all());
         if let Err(e) = wrote {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(tmp);
             return Err(e.into());
         }
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = std::fs::rename(tmp, path) {
+        let _ = std::fs::remove_file(tmp);
         return Err(e.into());
     }
     Ok(())
@@ -627,17 +646,38 @@ mod tests {
         let path = repo_dir(&d).join("hooks.installed");
         let before = std::fs::read_to_string(&path).unwrap();
 
-        // A directory where the temp file must go makes the write fail.
-        let mut tmp_path = path.clone();
-        tmp_path.set_extension(format!("tmp-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp_path).unwrap();
+        // Force the rename to fail by making the destination a directory. The temp itself can be
+        // created, so this exercises the step after the write.
+        //
+        // The temp can no longer be blocked by name: #386 gave it a per-writer nonce, so a test that
+        // pre-created a predicted temp path would only be testing a name the code no longer uses.
+        let blocked = repo_dir(&d).join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let err = replace_atomically(&blocked, b"half a file");
+        assert!(err.is_err(), "a rename onto a directory cannot succeed");
 
-        let err = replace_atomically(&path, b"half a file");
-        assert!(err.is_err(), "the write cannot succeed into a directory");
+        // The failed write left no temp behind: a leftover would make every later write to that path
+        // race with debris, which is the shape #386 already had to fix once.
+        let leftovers: Vec<String> = std::fs::read_dir(repo_dir(&d))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains("tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a failed rename must clean up its temp, found {leftovers:?}"
+        );
+        assert!(
+            blocked.is_dir(),
+            "the destination must be left exactly as it was"
+        );
+
+        // And the record written before the failure is still whole.
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             before,
-            "a failed write must leave the previous content untouched"
+            "a failed write elsewhere must leave this record untouched"
         );
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -731,6 +771,78 @@ mod tests {
         );
         assert!(remove(&d, "post-commit").unwrap());
         assert!(!remove(&d, "post-commit").unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn two_writers_never_share_the_temp_file() {
+        // #386: the temp name was `hooks.tmp-<pid>` for every thread in the process, because
+        // `set_extension` replaces the last extension rather than appending. Eight concurrent
+        // installs therefore wrote one temp file, and on Windows `rename` onto an existing
+        // destination fails - so the loser reported "install of hook-N failed" for a store that was
+        // not damaged.
+        //
+        // The name is asserted from `temp_name`, the function the writer actually calls. Asserting
+        // the nonce alone would pass with the fix removed, which is what the first version of this
+        // test did; the defect is the composed path, so the composed path is what is checked.
+        let d = tmp("temp-names");
+        std::fs::create_dir_all(repo_dir(&d)).unwrap();
+        let path = repo_dir(&d).join("hooks.installed");
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    temp_name(&p)
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .to_string()
+                })
+            })
+            .collect();
+        let names: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let unique: std::collections::HashSet<&String> = names.iter().collect();
+        assert_eq!(
+            unique.len(),
+            names.len(),
+            "two writers computed the same temp, so they would share one file: {names:?}"
+        );
+        assert!(
+            names[0].starts_with("hooks.tmp-"),
+            "the temp must stay a sibling of the target, got {:?}",
+            names[0]
+        );
+
+        // Same directory as the target, or the rename stops being atomic.
+        assert_eq!(
+            temp_name(&path).parent(),
+            path.parent(),
+            "the temp must live beside the file it replaces"
+        );
+
+        // The behaviour the test above was protecting still holds.
+        let names: Vec<String> = (0..8).map(|i| format!("hook-{}", i)).collect();
+        let hs: Vec<_> = names
+            .iter()
+            .cloned()
+            .map(|n| {
+                let root = d.clone();
+                std::thread::spawn(move || {
+                    record_installed(&root, &n, "#!/bin/sh\nexit 0\n").is_ok()
+                })
+            })
+            .collect();
+        for (i, h) in hs.into_iter().enumerate() {
+            assert!(h.join().unwrap(), "install of {} failed", names[i]);
+        }
+        let text = std::fs::read_to_string(repo_dir(&d).join("hooks.installed")).unwrap();
+        for n in &names {
+            assert!(
+                text.lines().any(|l| l.starts_with(&format!("{}\t", n))),
+                "the record for {} was lost; file holds:\n{}",
+                n,
+                text
+            );
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }
