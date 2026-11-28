@@ -1,0 +1,153 @@
+use super::*;
+
+/// Restore every tracked file of `branch` to its committed content, and remove
+/// tracked files that should not exist. Untracked files are left alone.
+pub fn restore_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<(usize, usize)> {
+    let head = match branch_head(conn, branch)? {
+        Some(h) => h,
+        None => return Ok((0, 0)),
+    };
+
+    // The tree at `head` is the newest version of every path reachable from it,
+    // not just the paths that `head` itself touched. Reading file_versions for
+    // the head changeset alone loses every file added by an earlier changeset.
+    //
+    // With modes, because the write below has to know whether a path is a symlink (#334).
+    let files = crate::store::tree_at_with_mode(conn, &head)?;
+
+    let attrs = crate::support::attributes::Rules::load(root);
+    let mut written = 0usize;
+    for (path, hash, mode) in &files {
+        let content = crate::store::get_object_bytes(conn, hash)?;
+        let plan = crate::support::attributes::plan_for(&attrs, path);
+        let content = plan.checked_out(&content);
+        let target = target_inside(root, path)?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        // A tracked symlink is written as a symlink, never written through (#334).
+        //
+        // `fs::write` followed whatever the path pointed at, so checking out a repository could
+        // overwrite any file the user could write: a committed link to `/tmp/victim.txt` made
+        // `gesta checkout .` put the link text into that file. The store was already correct - a
+        // link is mode 120000 and its blob is the target path, same as git - and only the write path
+        // was wrong.
+        //
+        // `remove_file` first because creating a symlink where one already exists fails, and because
+        // the existing entry may be a regular file left by an older build. Removing it touches the
+        // directory entry only; the link target is never opened.
+        if mode == "120000" {
+            let link_text = String::from_utf8_lossy(&content).to_string();
+            if let Some(bad_char) = strip_control(&link_text) {
+                return Err(bad(format!(
+                    "refusing to create symlink {:?}: its target {:?} holds a control character, \
+                     which no checkout writes",
+                    path, bad_char
+                )));
+            }
+            match std::fs::symlink_metadata(&target) {
+                Ok(_) => {
+                    std::fs::remove_file(&target)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            make_symlink(&link_text, &target)?;
+            written += 1;
+            continue;
+        }
+
+        // A path that is a symlink on disk is not written through either. The committed entry here
+        // is a regular file, so the link is stale and is replaced rather than followed.
+        if let Ok(md) = std::fs::symlink_metadata(&target) {
+            if md.file_type().is_symlink() {
+                std::fs::remove_file(&target)?;
+            }
+        }
+        fs::write(&target, &content)?;
+        written += 1;
+    }
+
+    // Tracked on an older changeset but gone from this one: delete it.
+    let present: std::collections::HashSet<&String> = files.iter().map(|(p, _, _)| p).collect();
+    let mut removed = 0usize;
+    let mut all_stmt = conn.prepare("SELECT DISTINCT path FROM file_versions")?;
+    let all: Vec<String> = all_stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for path in all {
+        if !present.contains(&path) {
+            let Ok(target) = target_inside(root, &path) else {
+                continue;
+            };
+            if target.is_file() {
+                fs::remove_file(&target)?;
+                removed += 1;
+            }
+        }
+    }
+    record_checkout(conn, branch)?;
+    Ok((written, removed))
+}
+
+/// Write the working tree to match a changeset, whichever branch it belongs to.
+///
+/// `restore_worktree` takes a branch name and reads that branch's head. A submodule pin is a
+/// changeset, and asking it to resolve as a branch name gives `no such branch: cs...` - true, and
+/// about the wrong thing. This resolves the id directly.
+pub fn restore_at_changeset(conn: &Connection, root: &Path, changeset: &str) -> ZResult<usize> {
+    let exists: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM changesets WHERE id = ?1",
+        [changeset],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Err(bad(format!("changeset {} does not exist", changeset)));
+    }
+    let files = crate::store::tree_at(conn, changeset)?;
+    let attrs = crate::support::attributes::Rules::load(root);
+    let mut written = 0usize;
+    for (path, hash) in &files {
+        let content = crate::store::get_object_bytes(conn, hash)?;
+        let plan = crate::support::attributes::plan_for(&attrs, path);
+        let content = plan.checked_out(&content);
+        // `target_inside`, not `root.join` (#275). A tree entry is data, and a hostile one can name
+        // `../../etc/passwd` or an absolute path; `root.join` accepts both and hands the result to
+        // `write_safe`, which blocks symlinks and nothing else. `materialise` and `restore_worktree`
+        // already check; these two paths were the ones that did not.
+        let _target = target_inside(root, path)?;
+        safe_write::write_safe(root, path, &content)?;
+        written += 1;
+    }
+    // A path tracked at some point but absent from this tree has to go, or the checkout is a union
+    // of two versions rather than the one asked for.
+    let present: std::collections::HashSet<&String> = files.iter().map(|(p, _)| p).collect();
+    let mut all_stmt = conn.prepare("SELECT DISTINCT path FROM file_versions")?;
+    let all: Vec<String> = all_stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for path in all {
+        if present.contains(&path) {
+            continue;
+        }
+        // A delete path is a write path with worse consequences (#275): `root.join` on
+        // `../../somebody-el ses-file` removed a file outside the repository, and the raw `remove_file`
+        // had no symlink check either. A path that cannot be placed inside the repository is skipped
+        // rather than deleted, because refusing the whole restore would leave the tree half-written and
+        // the offending entry is never one the user typed.
+        let Ok(target) = target_inside(root, &path) else {
+            continue;
+        };
+        if target.is_file() {
+            fs::remove_file(&target)?;
+        }
+    }
+    // The disk now describes `changeset`, which is not a branch head, so no branch's tree describes
+    // it. Clearing the record means a missing path is called deleted, which is the honest answer:
+    // nothing here can tell the two apart (#342).
+    if let Ok(branch) = current_branch(conn) {
+        crate::store::set_state(conn, &format!("checkout_head:{branch}"), "")?;
+    }
+    Ok(written)
+}
