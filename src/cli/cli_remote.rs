@@ -686,7 +686,15 @@ pub fn cmd_clone(
         None => pick_main_branch(&remote_conn)?,
     };
     let bundle = remote::build_bundle(&remote_conn, &branch, &HashSet::new())?;
-    let received = remote::Bundle::decode(&bundle.encode()?)?;
+    let mut received = remote::Bundle::decode(&bundle.encode()?)?;
+
+    // `--depth` is honoured here too (#323). The two network paths cut the bundle and this one
+    // silently took the full history, so `clone --depth 1` from a local path brought everything -
+    // the flag was accepted, advertised, and did nothing. Cutting the same way keeps one meaning
+    // for the flag across all three transports.
+    if let Some(d) = depth {
+        received = remote::truncate_bundle(&received, d)?;
+    }
 
     let zf = repo_dir(target);
     fs::create_dir_all(&zf)?;
@@ -700,12 +708,14 @@ pub fn cmd_clone(
         rusqlite::params![url, pin],
     )?;
 
-    // A shallow clone restores from the snapshot the bundle carried, because the
-    // chain does not describe the tree any more.
-    let written = if bundle.snapshot.is_empty() {
+    // A shallow clone restores from the snapshot the bundle carried, because cutting the chain
+    // removes the changesets that created the older files. Walking what remains produced 5 files
+    // out of 200 on the s3 path, which is why the snapshot exists there; this branch had the same
+    // shape of bug waiting for the first `--depth` anyone passed it.
+    let written = if received.snapshot.is_empty() {
         repo::restore_worktree(&conn, target, &branch)?.0
     } else {
-        restore_from_snapshot(&conn, target, &bundle.snapshot)?
+        restore_from_snapshot(&conn, target, &received.snapshot)?
     };
 
     // Blame is derived, and a bundle carries changesets and objects but not the ranges: those are
