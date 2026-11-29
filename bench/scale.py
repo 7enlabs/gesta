@@ -157,7 +157,10 @@ def main():
     print(f"{'files':>7} {'gesta create':>14} {'gesta commit':>14} {'git add+commit':>16}  {'write ratio':>11}")
     # 100000 is the size a monorepo reaches and the number this project has not been measured at.
     # The sizes are read from the command line so a long run is a choice and not a surprise.
-    sizes = (500, 2000, 8000)
+    # 50,000 is the middle of the range the roadmap asks for. The three original sizes could show
+    # a flat write at both ends while a step in between went unnoticed; this one covers the gap
+    # between 8,000 and the 100,000 point that is too slow for a gate.
+    sizes = (500, 2000, 8000, 20000, 50000)
     if "--sizes" in sys.argv:
         sizes = tuple(int(x) for x in sys.argv[sys.argv.index("--sizes") + 1].split(","))
     for n in sizes:
