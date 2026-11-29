@@ -144,7 +144,7 @@ use crate::store::{
 use crate::support::json::Json;
 use crate::support::ops;
 use crate::transport::mcp;
-use crate::{bad, fmt_ts, normalise, now, open_repo, repo_dir, repo_root, ZResult};
+use crate::{bad, fmt_ts, fmt_ts_short, normalise, now, open_repo, repo_dir, repo_root, ZResult};
 
 /// How a search was asked for, so the two entry points share one shape.
 ///
