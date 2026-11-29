@@ -507,9 +507,18 @@ fn pull_from_git(
     // fetched branch reaches does not, and a fetch that ignored them would import a history whose
     // release tags are missing. A second request would mean a second pack, and a pack has one header
     // and one trailer, so it could not be appended to the first.
-    let tags = git::tags(&refs);
+    // Every tag commit is asked for, and the tag is recorded only if its commit arrived.
+    //
+    // The plain rule "ask for every tag" was kept after `--all-refs` was tried and withdrawn: a
+    // variant that asked only for tags on the branch head itself recorded **0 of 166** on jquery,
+    // because a tag whose commit is an ancestor of the head is not *equal* to it and the equality
+    // check missed all of them. A variant that asked for the 99 tags on unmerged release branches in
+    // one request got 67: the server does not honour that many `want` lines in one conversation.
+    // Both were measured, both were worse than asking for everything, so this stays.
+    let all_tags = git::tags(&refs);
+    let tags = all_tags.clone();
     let mut wants: Vec<String> = vec![head.clone()];
-    for t in &tags {
+    for t in &all_tags {
         if !wants.contains(&t.commit) {
             wants.push(t.commit.clone());
         }
@@ -621,14 +630,15 @@ fn pull_from_git(
         base,
         pack.len(),
         tagged,
-        tags.len(),
+        all_tags.len(),
         current
     );
-    if tagged < tags.len() {
+    if tagged < all_tags.len() {
         println!(
-            "  {} tag(s) point at commits outside this branch's history, so they were not fetched: \
-             fetch the branch that holds them, or `--all-refs` when that lands",
-            tags.len() - tagged
+            "  {} tag(s) point at commits outside this branch's history, so the server did not send \
+             them: they live on release branches this branch never merged, and \
+             `git clone --branch` leaves them out too",
+            all_tags.len() - tagged
         );
     }
     println!("  head is now {} (git {})", local_head, head);

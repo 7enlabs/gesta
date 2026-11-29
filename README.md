@@ -87,6 +87,7 @@ gesta blame src/main.rs
 | `git export <path>` | Write a git repository that git reads, same commit ids |
 | `git push <remote>` | Send branches to any git remote through the git binary |
 | `git pull <remote>` | Fetch branches from a git remote and import what is new |
+| `forge pull <url> [branch]` | Fetch a branch and its tags from a git host, without the git binary |
 | `gc` | Remove unreachable objects and vacuum the database |
 | `brief [--json] [--fix] [--stash]` | Where the session stands, and `--fix` does the safe part |
 | `grep <text> [--history] [--regex]` | Find text in the working tree, or in every recorded version |
@@ -650,7 +651,7 @@ that could not tell its result from its starting state. See `docs/harness.md`.
 
 - **TLS needs a certificate you supply or pin.** `serve --tls self-signed` works on a private network once a client pins the fingerprint; a public deployment needs a real certificate from a CA.
 - **Tokens expire but are not revocable per session.** An entry can carry an expiry date, and removing its line revokes it, but there is no "revoke this one now" call.
-- **No SSH transport.**
+- **`forge pull` and `serve` have no SSH transport of their own; `git pull` and `git push` do.** The commands that speak the protocol themselves talk HTTP. The two that shell out to `git` inherit whatever `git` can do, so an `ssh://` or `git@host:path` remote works there and not in `forge pull`. The distinction matters because the limitation was written as if the whole tool could not use SSH, which sent readers to HTTPS on networks that only allow keys.
 - **Small files cost more than git, and how much depends on what they share.** Between 4.0x and 8.1x for 1000 files, both stores compacted: 4.02x when nothing is shared, 8.14x when every file carries the same 200-line prologue, 4.31x for small JSON of the same shape. The shared case is the worst because git stores one delta per file against the previous one and this tool stores each body whole. Earlier versions of this line said 5.6x and then 14.91x; both were one number for one synthetic shape (1000 copies of the same seven-byte body), and 14.91x did not follow from the numbers printed beside it. `bench/storage_real.py` measures the three shapes. On a real tree the ratio is far better: a markdown vault of 10,669 files costs 1.36x, down from 10.16x, because blame held one row per line and ranges replaced it. Packing several objects into one row was built and measured and made the file larger, because a pointer into a segment is a hash, two integers and a row header.
 - **A commit costs about 4x what git costs.** The commit gap is the design paying for blame at write time instead of read time: every commit reads the previous version and runs a line diff so `blame` answers without walking history. It does not grow with the repository (30 ms at 1 file, 28 ms at 500) but it does grow with the size of the changed file (43 ms for a 2000 line file). `status`, `log` and `blame` are level with git or faster. The figures are in `docs/speed.md`.
 - **Blame is line-sequence based.** A line moved and edited in the same commit loses its original author. A line that only moved keeps its author, and a file renamed with no edit keeps its whole history, including across a merge.
