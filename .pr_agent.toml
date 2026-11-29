@@ -1,0 +1,23 @@
+# PR Agent config, copied from 7enlabs/zencore.
+#
+# Model list checked against https://openrouter.ai/api/v1/models on 2026-11-29: all four ids below
+# are present in the free set. The list is in fallback order, so a provider outage moves to the
+# next one instead of failing the review.
+#
+# Every model carries the `:free` suffix on purpose. If none of them answers the run fails without
+# spending anything, which is the behaviour wanted on a review that nobody is blocking on.
+[config]
+model = "openrouter/google/gemma-4-26b-a4b-it:free"
+fallback_models = [
+  "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+  "openrouter/google/gemma-4-31b-it:free",
+  "openrouter/liquid/lfm-3-1.7b:free",
+]
+# Equal to PR Agent's own max_model_tokens default. The three models above take 262144 to 256000
+# tokens of context, so this cap is far below what they can hold: it is here to bound a runaway
+# prompt, not to fit the model.
+custom_model_max_tokens = 32000
+# Never approve a pull request from a model's opinion.
+enable_auto_approval = false
+# Say which model actually answered, so a review that looks thin can be traced to the model behind it.
+output_run_details = true
