@@ -83,7 +83,6 @@ pub fn refuse_if_dirty(
 
 /// Compare the working tree to `branch`.
 pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<WorktreeDelta> {
-    let _q2 = std::time::Instant::now();
     let rules = load_ignore_rules(root, conn)?;
     let scope = crate::store::sparse::SparseScope::load(conn)?;
     let mut d = WorktreeDelta {
