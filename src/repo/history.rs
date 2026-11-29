@@ -362,7 +362,14 @@ pub fn revert_changeset(
             }
             Err(_) => false,
         };
-        if deleted_after && new.is_some() {
+        // Refuse only when the file is ALSO absent at the head (#428).
+        //
+        // The guard asked "is there a delete row after the target" and stopped there, so a file
+        // deleted and then recreated with different content after the target still tripped it - and
+        // the message said reverting would "resurrect the file" while the file was plainly there.
+        // The condition the message describes is "this path does not exist at the head", which is
+        // `current.is_none()`; `deleted_after` alone does not say that.
+        if deleted_after && new.is_some() && current.is_none() {
             return Err(bad(format!(
                 "cannot revert {}: {} was deleted after that change, so reverting it would resurrect \
                  the file. Restore it deliberately first if that is what you want",
@@ -1105,6 +1112,67 @@ y = 3
             revert_rows, 0,
             "a refused revert must not create a changeset"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_revert_goes_through_when_the_deleted_file_was_recreated() {
+        // #428: the guard asked only "is there a delete row after the target". A file deleted AND
+        // then recreated with different content still tripped it, so the revert refused with
+        // "reverting it would resurrect the file" while the file was plainly at the head.
+        //
+        // Fail-closed, so no data was lost - but the message was false and there was no way to
+        // proceed. The condition the message describes is "absent at the head", which is
+        // `current.is_none()`.
+        let tmp =
+            std::env::temp_dir().join(format!("gesta-revert-recreated-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let conn = crate::store::tests::mem_db();
+
+        // A, then B, then deleted, then recreated with C.
+        fs::write(tmp.join("a.txt"), "A\n").unwrap();
+        let cs1 = crate::repo::create_changeset(&conn, &tmp, "one", "a")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &cs1.id).unwrap();
+
+        fs::write(tmp.join("a.txt"), "B\n").unwrap();
+        let cs2 = crate::repo::create_changeset(&conn, &tmp, "two", "a")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &cs2.id).unwrap();
+
+        // Delete.
+        fs::remove_file(tmp.join("a.txt")).unwrap();
+        let cs3 = crate::repo::create_changeset(&conn, &tmp, "three", "a")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &cs3.id).unwrap();
+
+        // Recreate with different content.
+        fs::write(tmp.join("a.txt"), "C\n").unwrap();
+        let cs4 = crate::repo::create_changeset(&conn, &tmp, "four", "a")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &cs4.id).unwrap();
+
+        // Reverting the B edit no longer "resurrects" anything: the path exists at the head. Whether
+        // the revert then succeeds depends on the merge - here C against B conflicts, so it refuses
+        // for that reason and NOT for resurrection.
+        //
+        // That distinction is the whole assertion. Both outcomes have to get past the guard; which
+        // one happens is the merge's business, and requiring `is_ok()` would make the test depend on
+        // three-way merge behaviour that has nothing to do with #428.
+        let out = revert_changeset(&conn, &tmp, &cs2.id, "bot", None);
+        if let Err(e) = &out {
+            let msg = e.to_string();
+            assert!(
+                !msg.contains("deleted after that change"),
+                "the file is at the head, so this must not be refused as a resurrection: {msg}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }
