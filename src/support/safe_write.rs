@@ -64,6 +64,35 @@ pub fn write_safe(root: &Path, rel: &str, content: &[u8]) -> crate::ZResult<usiz
                 Err(_) => break,
             }
         }
+        // A path can be a file in one commit and a directory in another, and both are real history:
+        // jquery has `build` as a file in its early tags and as a directory at HEAD, and one measured
+        // repository had 710 paths that are both a file and a prefix of another. Writing
+        // `build/build.js` then calls `create_dir_all("build")`, which fails with `File exists`
+        // because `build` is a file - and the whole pull aborted with "File exists (os error 17)",
+        // which names neither the path nor the reason.
+        //
+        // Clearing the way is what a checkout has to do: the file at that path is not in the target
+        // tree, so its content is not being lost, and the repository still holds it at the changeset
+        // that had it. Only a plain file is removed - a directory is left alone (the recursion will
+        // handle it) and a symlink was refused above.
+        if let Some(blocker) = first_file_where_a_directory_is_needed(root, rel) {
+            match fs::symlink_metadata(&blocker) {
+                Ok(m) if m.file_type().is_file() => {
+                    fs::remove_file(&blocker).map_err(|e| {
+                        Box::new(Error::new(
+                            Code::Other,
+                            format!(
+                                "a file blocks the directory {}: could not remove {} ({})",
+                                blocker.parent().unwrap_or(&blocker).display(),
+                                blocker.display(),
+                                e
+                            ),
+                        )) as Box<dyn std::error::Error>
+                    })?;
+                }
+                _ => {}
+            }
+        }
         fs::create_dir_all(parent)?;
         #[cfg(unix)]
         {
@@ -113,11 +142,74 @@ pub fn write_safe(root: &Path, rel: &str, content: &[u8]) -> crate::ZResult<usiz
     Ok(content.len())
 }
 
+/// The first path component of `rel` that exists as a plain file where a directory is needed.
+///
+/// Walking `build/build.js` against a tree where `build` is a file answers `build`. Returning the
+/// path rather than a bool lets the caller name it in the error, which is what the bare
+/// `File exists (os error 17)` did not do.
+fn first_file_where_a_directory_is_needed(root: &Path, rel: &str) -> Option<std::path::PathBuf> {
+    let mut so_far = root.to_path_buf();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for part in parts.iter().take(parts.len().saturating_sub(1)) {
+        if part.is_empty() || *part == "." {
+            continue;
+        }
+        so_far.push(part);
+        match fs::symlink_metadata(&so_far) {
+            Ok(m) if m.file_type().is_file() => return Some(so_far),
+            _ => {}
+        }
+    }
+    None
+}
+
 // Both tests below are `#[cfg(unix)]`, and an empty module with a wildcard import is an unused import
 // on Windows - an error under `-D warnings`, which the Windows build job runs. The module is gated the
 // same way its tests are, so the file compiles on a platform where neither can run.
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn a_file_where_a_directory_is_needed_is_cleared_rather_than_failing_the_checkout() {
+        // jquery has `build` as a file in its early tags and as a directory at HEAD; one measured
+        // repository had 710 paths that are both a file and a prefix of another. Writing
+        // `build/build.js` called `create_dir_all("build")`, which fails with `File exists` while
+        // `build` is a file, and the whole pull aborted with a message naming neither the path nor
+        // the reason.
+        let root = std::env::temp_dir().join(format!("gesta-safe-fbd-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        // A file at `build`, then a write that needs `build` to be a directory.
+        std::fs::write(root.join("build"), b"a file, not a directory").unwrap();
+        write_safe(&root, "build/build.js", b"content").unwrap();
+        let got = std::fs::read(root.join("build/build.js")).unwrap();
+        assert_eq!(got, b"content", "the nested file was written");
+        assert!(
+            std::fs::metadata(root.join("build")).unwrap().is_dir(),
+            "the blocker is a directory now"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_directory_where_a_file_is_being_written_is_not_silently_destroyed() {
+        // The mirror of the case above: a path that is a directory while the tree names it a file.
+        // Removing it would delete every file under it, so the write fails and says why.
+        let root = std::env::temp_dir().join(format!("gesta-safe-dbf-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("thing/inner")).unwrap();
+        std::fs::write(root.join("thing/inner/keep.txt"), b"user data").unwrap();
+        let e = write_safe(&root, "thing", b"now a file")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            std::fs::metadata(root.join("thing")).unwrap().is_dir(),
+            "the directory is untouched: {e}"
+        );
+        assert!(
+            root.join("thing/inner/keep.txt").exists(),
+            "its contents survive"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     use super::*;
 
     #[test]

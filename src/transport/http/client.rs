@@ -30,9 +30,25 @@ pub fn bundle_url_depth(base: &str, branch: &str, have: &[String], depth: Option
         base.trim_end_matches('/'),
         url_encode(branch)
     );
+    // The `have` list is an optimisation: it lets the server leave out changesets this store already
+    // holds. It travels in the query string, so its length is capped by the server's URI limit - and
+    // a repository with a long history blows through that. Pulling jquery/jquery a second time built
+    // a **116,915 character** URL from 6,874 ancestors and GitHub answered `414 URI Too Long`,
+    // which the caller reported as "cannot fetch branch main". A second pull of a large repository
+    // could therefore never succeed at all.
+    //
+    // Above the cap the list is dropped instead of shortened. A partial list is still a valid
+    // optimisation - the server sends what was not named - but a truncated one at an arbitrary
+    // boundary is harder to reason about than none, and the cost of none is bandwidth, not
+    // correctness. 6,000 characters leaves room for the scheme, host, path and the other parameters
+    // under every limit met in practice (GitHub and nginx both accept 8 KB).
+    const MAX_HAVE_IN_URL: usize = 6000;
     if !have.is_empty() {
-        url.push_str("&have=");
-        url.push_str(&have.join("%2C"));
+        let joined = have.join("%2C");
+        if joined.len() <= MAX_HAVE_IN_URL {
+            url.push_str("&have=");
+            url.push_str(&joined);
+        }
     }
     if let Some(d) = depth {
         url.push_str(&format!("&depth={}", d));

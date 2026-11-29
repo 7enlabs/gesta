@@ -163,20 +163,6 @@ pub fn parse_refs(raw: &[u8]) -> super::super::ZResult<Refs> {
     Ok(out)
 }
 
-/// The body of a `POST /git-upload-pack`: what we want, which side of the negotiation, then `done`.
-pub fn want_body(want: &str, caps: &[&str]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let line = if caps.is_empty() {
-        format!("want {want}\n")
-    } else {
-        format!("want {want} {}\n", caps.join(" "))
-    };
-    out.extend_from_slice(&pkt(line.as_bytes()));
-    out.extend_from_slice(b"0000");
-    out.extend_from_slice(&pkt(b"done\n"));
-    out
-}
-
 /// Pull the pack out of a `git-upload-pack` response.
 ///
 /// With `side-band-64k` every pkt-line carries a channel byte: 1 is pack data, 2 is progress meant
@@ -342,6 +328,78 @@ pub fn target(refs: &Refs, asked: Option<&str>) -> super::super::ZResult<(String
     Ok((branch, head, sideband))
 }
 
+/// A tag as the server advertised it, with the commit it resolves to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tag {
+    /// The tag name without `refs/tags/`.
+    pub name: String,
+    /// The commit the tag finally names.
+    ///
+    /// An annotated tag names a *tag object*, not a commit, and the server advertises that object's
+    /// sha under `refs/tags/<name>` plus a peeled `refs/tags/<name>^{}` line carrying the commit.
+    /// Taking the first line as the commit is the mistake this field exists to prevent: the sha is
+    /// real and the fetch succeeds, and the resulting tag points at an object that is not a commit.
+    /// A lightweight tag has no peeled line and its own sha is already the commit.
+    pub commit: String,
+}
+
+/// Every tag the advertisement carried, name to commit.
+///
+/// `refs/pull/*` is deliberately not returned. It is most of what a forge advertises - 177 of 245 refs
+/// on one measured repository - and none of it is history to store: a pull ref names a commit that
+/// belongs to somebody's unmerged branch. Fetching them would import work that is not on any branch.
+pub fn tags(refs: &Refs) -> Vec<Tag> {
+    let mut peeled: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for (name, sha) in &refs.refs {
+        if let Some(rest) = name.strip_prefix("refs/tags/") {
+            if let Some(n) = rest.strip_suffix("^{}") {
+                peeled.insert(n, sha.as_str());
+            }
+        }
+    }
+    let mut out: Vec<Tag> = Vec::new();
+    for (name, sha) in &refs.refs {
+        let Some(short) = name.strip_prefix("refs/tags/") else {
+            continue;
+        };
+        if short.ends_with("^{}") {
+            continue;
+        }
+        let commit = peeled
+            .get(short)
+            .copied()
+            .unwrap_or(sha.as_str())
+            .to_string();
+        out.push(Tag {
+            name: short.to_string(),
+            commit,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// The `want` lines for a set of objects, in one request.
+///
+/// A tag that is not an ancestor of a fetched branch carries its own commit, so it has to be asked
+/// for by name even when the branch is already present.
+pub fn wants_body(shas: &[String], caps: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, sha) in shas.iter().enumerate() {
+        // The capabilities ride on the first `want` line and nowhere else; a server rejects a
+        // request that repeats them, and one that omits them answers without side-band framing.
+        let line = if i == 0 && !caps.is_empty() {
+            format!("want {sha} {}\n", caps.join(" "))
+        } else {
+            format!("want {sha}\n")
+        };
+        out.extend_from_slice(&pkt(line.as_bytes()));
+    }
+    out.extend_from_slice(b"0000");
+    out.extend_from_slice(&pkt(b"done\n"));
+    out
+}
+
 /// The `Accept` header for the refs request. A server that sees the dumb protocol headers answers
 /// with a 200 and static file listing, which parses as no refs and reads like a broken repository.
 pub const REFS_ACCEPT: &str = "application/x-git-upload-pack-advertisement";
@@ -454,5 +512,87 @@ mod tests {
         assert_eq!(branch, "master");
         assert_eq!(head, "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d");
         assert!(sideband);
+    }
+
+    #[test]
+    fn an_annotated_tag_resolves_to_its_commit_and_not_to_the_tag_object() {
+        // Real shape: the server sends both lines for every annotated tag. The first sha names a tag
+        // object, the peeled line names the commit. Using the first would make a tag that points at
+        // something no branch can be compared against.
+        let raw = [
+            pkt(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HEAD\0side-band-64k\n"),
+            pkt(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/master\n"),
+            pkt(b"1111111111111111111111111111111111111111 refs/tags/v1.0\n"),
+            pkt(b"2222222222222222222222222222222222222222 refs/tags/v1.0^{}\n"),
+            pkt(b"3333333333333333333333333333333333333333 refs/tags/light\n"),
+            b"0000".to_vec(),
+        ]
+        .concat();
+        let refs = parse_refs(&raw).unwrap();
+        let got = tags(&refs);
+        assert_eq!(
+            got,
+            vec![
+                Tag {
+                    name: "light".to_string(),
+                    commit: "3333333333333333333333333333333333333333".to_string()
+                },
+                Tag {
+                    name: "v1.0".to_string(),
+                    commit: "2222222222222222222222222222222222222222".to_string()
+                },
+            ],
+            "v1.0 is the peeled commit, light is its own sha, and no ^{{}} entry appears"
+        );
+    }
+
+    #[test]
+    fn a_lightweight_tag_is_its_own_commit() {
+        let raw = [
+            pkt(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/master\n"),
+            pkt(b"4444444444444444444444444444444444444444 refs/tags/v2\n"),
+            b"0000".to_vec(),
+        ]
+        .concat();
+        let refs = parse_refs(&raw).unwrap();
+        assert_eq!(
+            tags(&refs)[0].commit,
+            "4444444444444444444444444444444444444444"
+        );
+    }
+
+    #[test]
+    fn pull_refs_are_not_tags_and_are_not_returned() {
+        // A forge advertises `refs/pull/N/head` and `refs/pull/N/merge` for every open pull request.
+        // They are most of the advertisement and none of them is history to store.
+        let raw = [
+            pkt(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/master\n"),
+            pkt(b"5555555555555555555555555555555555555555 refs/pull/1/head\n"),
+            pkt(b"6666666666666666666666666666666666666666 refs/pull/1/merge\n"),
+            b"0000".to_vec(),
+        ]
+        .concat();
+        let refs = parse_refs(&raw).unwrap();
+        assert!(tags(&refs).is_empty(), "got {:?}", tags(&refs));
+    }
+
+    #[test]
+    fn every_want_line_carries_one_sha_and_only_the_first_carries_capabilities() {
+        let body = wants_body(&["a".repeat(40), "b".repeat(40)], &["side-band-64k"]);
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(text.matches("want ").count(), 2, "{text}");
+        // Repeating capabilities on a later line is a protocol error, and omitting them is a server
+        // that answers unframed, so the count matters.
+        assert_eq!(text.matches("side-band-64k").count(), 1, "{text}");
+        // The flush sits between the wants and `done`, not at the end: a request whose last bytes are
+        // the flush never sends `done` and a server waits for one it will not get.
+        assert!(
+            text.contains("0000"),
+            "the wants are closed by a flush: {text:?}"
+        );
+        assert!(
+            text.ends_with("done\n"),
+            "and the request ends with done: {text:?}"
+        );
     }
 }

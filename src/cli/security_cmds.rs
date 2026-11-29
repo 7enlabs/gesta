@@ -501,7 +501,20 @@ fn pull_from_git(
     if refs.supports("side-band-64k") {
         caps.push("side-band-64k");
     }
-    let want = git::want_body(&head, &caps);
+    // The branch head and every tag commit, in one request.
+    //
+    // A tag on a commit the branch already reaches arrives with the branch; a tag on a commit no
+    // fetched branch reaches does not, and a fetch that ignored them would import a history whose
+    // release tags are missing. A second request would mean a second pack, and a pack has one header
+    // and one trailer, so it could not be appended to the first.
+    let tags = git::tags(&refs);
+    let mut wants: Vec<String> = vec![head.clone()];
+    for t in &tags {
+        if !wants.contains(&t.commit) {
+            wants.push(t.commit.clone());
+        }
+    }
+    let want = git::wants_body(&wants, &caps);
     let fetch_url = format!("{}/git-upload-pack", base.trim_end_matches('/'));
     let (status, raw) = crate::transport::http::request_with_auth(
         "POST",
@@ -522,8 +535,10 @@ fn pull_from_git(
     let scratch = std::env::temp_dir().join(format!("gesta-gitfetch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     let done = (|| -> ZResult<()> {
-        git::unpack_into(&scratch, &pack, &branch, &head)?;
-        crate::cli::git_bridge::import(&conn, &scratch, None)?;
+        git::unpack_into(&scratch, &pack, &branch, &head)
+            .map_err(|e| crate::bad(format!("unpack: {e}")))?;
+        crate::cli::git_bridge::import(&conn, &scratch, None)
+            .map_err(|e| crate::bad(format!("import: {e}")))?;
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&scratch);
@@ -543,6 +558,22 @@ fn pull_from_git(
         ))
     })?;
 
+    // Record the tags against the changesets their commits became. A tag whose commit did not come
+    // back in the pack is skipped rather than invented: a tag pointing at nothing is worse than an
+    // absent tag, because `show v1.0` would resolve to a changeset that does not exist.
+    let mut tagged = 0usize;
+    for t in &tags {
+        let Some(cs) = crate::store::resolve_rev(&conn, &t.commit)? else {
+            continue;
+        };
+        conn.execute(
+            "INSERT INTO tags(name, changeset_id, message, created_at) VALUES(?1, ?2, NULL, ?3)
+             ON CONFLICT(name) DO UPDATE SET changeset_id = excluded.changeset_id",
+            rusqlite::params![t.name, cs, now()],
+        )?;
+        tagged += 1;
+    }
+
     let current = crate::store::current_branch(&conn)?;
     if current == branch
         && crate::store::branch_head(&conn, &current)?.as_deref() != Some(local_head.as_str())
@@ -554,9 +585,11 @@ fn pull_from_git(
             &branch,
             &local_head,
             author,
-        )?;
+        )
+        .map_err(|e| crate::bad(format!("merge after fetch: {e}")))?;
     }
-    crate::repo::materialise(&conn, &root, &current)?;
+    crate::repo::materialise(&conn, &root, &current)
+        .map_err(|e| crate::bad(format!("writing the working tree after the fetch: {e}")))?;
 
     // The same three steps `cmd_forge_pull` takes after a bundle, for the same reason: a fetched
     // commit with no blame rows answers "never committed" for every arrived file, and a branch tree
@@ -564,7 +597,8 @@ fn pull_from_git(
     if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
         eprintln!("blame rebuild after this fetch failed: {}", e);
     }
-    crate::store::refresh_branch_tree(&conn, &branch)?;
+    crate::store::refresh_branch_tree(&conn, &branch)
+        .map_err(|e| crate::bad(format!("refreshing the tree of {branch}: {e}")))?;
     // Only when the tracking branch exists. `merge_fetched` is what creates `<remote>/<branch>`, and
     // it does not run when the fetch already landed on the same head - the common second pull. Asking
     // for the tree of a branch that was never made aborted the whole pull with "no such branch:
@@ -572,16 +606,31 @@ fn pull_from_git(
     // still reported failure.
     let tracking = format!("{}/{}", remote_name, branch);
     if crate::store::branch_head(&conn, &tracking).is_ok() {
-        crate::store::refresh_branch_tree(&conn, &tracking)?;
+        crate::store::refresh_branch_tree(&conn, &tracking)
+            .map_err(|e| crate::bad(format!("refreshing the tree of {tracking}: {e}")))?;
     }
     crate::support::ops::record(&conn, "pull", Some(&local_head), Some(remote_name))?;
+    // Say what was and was not carried, because a tag that is silent about being absent reads as a
+    // tag that was lost. A tag whose commit is not an ancestor of the fetched branch does not travel
+    // with it - that is the same rule `git clone --branch` follows - and on jquery/jquery 104 of 166
+    // tags sit on release branches `main` never merged. Naming the count is the difference between
+    // "this tool dropped my tags" and "these tags live on branches I did not fetch".
     println!(
-        "fetched {} from {} ({} byte(s) of pack) into {}",
+        "fetched {} from {} ({} byte(s) of pack, {} of {} tag(s)) into {}",
         branch,
         base,
         pack.len(),
+        tagged,
+        tags.len(),
         current
     );
+    if tagged < tags.len() {
+        println!(
+            "  {} tag(s) point at commits outside this branch's history, so they were not fetched: \
+             fetch the branch that holds them, or `--all-refs` when that lands",
+            tags.len() - tagged
+        );
+    }
     println!("  head is now {} (git {})", local_head, head);
     Ok(())
 }
