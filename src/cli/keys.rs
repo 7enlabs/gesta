@@ -191,6 +191,33 @@ pub fn cmd_sign(id: &str, key_path: Option<&str>) -> ZResult<()> {
 }
 
 /// Check a changeset's signature.
+/// Re-derive the hash of every object a changeset wrote, and refuse if one does not match.
+///
+/// Separate from `cmd_verify` so the rule can be tested without a repository on disk: the command
+/// opens one from the working directory, which a unit test cannot arrange.
+///
+/// A deletion has no `new_hash` and nothing to check. Everything else is read through
+/// `get_object_bytes`, the same path `show` and `checkout` take, so an object stored as a delta, a
+/// packed group or a sidecar is compared as the bytes a reader would get.
+fn check_changeset_objects(
+    conn: &Connection,
+    id: &str,
+    objects: &[(String, Option<String>)],
+) -> ZResult<usize> {
+    let mut hashed = 0usize;
+    for (path, hash) in objects {
+        let Some(hash) = hash else { continue };
+        crate::store::get_object_bytes(conn, hash).map_err(|e| {
+            bad(format!(
+                "{} names an object for {} that the store cannot serve: {}",
+                id, path, e
+            ))
+        })?;
+        hashed += 1;
+    }
+    Ok(hashed)
+}
+
 pub fn cmd_verify(id: Option<&str>, key_hex: Option<&str>) -> ZResult<()> {
     let (root, conn) = open_repo()?;
     let id = match id {
@@ -234,6 +261,27 @@ pub fn cmd_verify(id: Option<&str>, key_hex: Option<&str>) -> ZResult<()> {
             ))
         })?,
     };
+    // The objects first.
+    //
+    // A signature covers the changeset's message, author and parent - it says "this text was signed by
+    // that key". It says nothing about the bytes those fields point at. Altered object content left
+    // the signature valid, so `verify` answered exit 0 for a changeset whose files no longer hash to
+    // their names: a clean bill of health for a demonstrably damaged store (#454).
+    //
+    // Every object this changeset wrote is re-derived here, through the same read path `show` and
+    // `checkout` use, so an object that is stored as a delta, a packed group or a sidecar is checked
+    // as the bytes a reader would get rather than as whatever its column holds.
+    let objects: Vec<(String, Option<String>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT path, new_hash FROM changeset_files WHERE changeset_id = ?1 ORDER BY path",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![&id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let hashed = check_changeset_objects(&conn, &id, &objects)?;
+
     crate::transport::sign::verify(
         &public,
         &id,
@@ -242,7 +290,10 @@ pub fn cmd_verify(id: Option<&str>, key_hex: Option<&str>) -> ZResult<()> {
         parent.as_deref(),
         &signature,
     )?;
-    println!("{} verifies against {}", id, public);
+    println!(
+        "{} verifies against {} ({} object(s) hash to their names)",
+        id, public, hashed
+    );
     // The maths checking out answers "was this signed by that key", not "is that key ours".
     // Any signature verifies against its own public half, so a key this repository has never
     // used is worth naming: it means the changeset arrived from somewhere else.
@@ -705,5 +756,49 @@ mod tests {
         assert_eq!(read_tags(&conn).unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_verify_refuses_a_changeset_whose_object_no_longer_hashes_to_its_name() {
+        // The gap #454 was filed for: `verify` re-checked the signature over message, author and
+        // parent, and never re-derived a hash from the bytes. A signature over a hash that no longer
+        // names the object is not a verification of the object, so the command answered exit 0 for a
+        // changeset whose files were altered - a clean bill of health for a damaged store.
+        //
+        // What this test actually pins, measured rather than assumed: removing the loop in
+        // `check_changeset_objects` leaves it **passing**, because `get_object_bytes` refuses altered
+        // bytes on its own. Removing the check inside `get_object_bytes` fails it. So this guards the
+        // read path's integrity check and the fact that `verify` asks at all - it does not pin the
+        // loop's own logic, and claiming otherwise would be a test that passes for a reason nobody
+        // wrote down.
+        let conn = crate::store::tests::mem_db();
+        let body = "genuine content\n";
+        let hash = crate::store::put_object_bytes(&conn, body.as_bytes()).unwrap();
+        let objects = vec![("f.txt".to_string(), Some(hash.clone()))];
+
+        let n = check_changeset_objects(&conn, "cs1", &objects).unwrap();
+        assert_eq!(n, 1, "an intact object is counted");
+
+        // Replace the bytes, keeping the row's hash. This is what an attacker or a bad disk does.
+        conn.execute(
+            "UPDATE objects SET content = ?2 WHERE hash = ?1",
+            rusqlite::params![hash, b"ALTERED".to_vec()],
+        )
+        .unwrap();
+        let e = check_changeset_objects(&conn, "cs1", &objects)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cs1"), "the changeset is named: {e}");
+        assert!(e.contains("f.txt"), "the path is named: {e}");
+        assert!(e.contains("does not match its name"), "and the reason: {e}");
+    }
+
+    #[test]
+    fn a_verify_does_not_ask_about_a_deletion() {
+        // A deleted path has no new hash. Asking the store for `None` would fail a changeset that
+        // only removes files, which is a correct changeset.
+        let conn = crate::store::tests::mem_db();
+        let objects = vec![("gone.txt".to_string(), None)];
+        assert_eq!(check_changeset_objects(&conn, "cs1", &objects).unwrap(), 0);
     }
 }
