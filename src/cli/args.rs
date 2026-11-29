@@ -826,6 +826,31 @@ pub enum KeyCmd {
 
 #[derive(Subcommand)]
 pub enum ForgeCmd {
+    /// Fetch one branch from a server that speaks this tool's HTTP bundle route
+    ///
+    /// This is the read half of `forge push`, and it works against the same server: the bundle
+    /// route (`GET /v1/bundle`). It does not speak git's `git-upload-pack`, so it cannot read from
+    /// GitHub or GitLab. Saying that plainly is better than a command that looks general and
+    /// fails with a protocol error on the first real forge.
+    Pull {
+        /// The repository URL, without a trailing slash: http://host:port
+        url: String,
+        /// The branch to fetch
+        #[arg(default_value = "main")]
+        branch: String,
+        /// A token the server accepts. Falls back to GESTA_FORGE_TOKEN.
+        #[arg(long)]
+        token: Option<String>,
+        /// The name to record this remote under locally
+        #[arg(long, default_value = "forge")]
+        remote: String,
+        /// The author recorded on changesets the merge arrives through
+        #[arg(long, default_value = "forge")]
+        author: String,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Push one branch to a forge over the git smart HTTP protocol
     Push {
         /// The repository URL, without a trailing slash: https://github.com/owner/repo

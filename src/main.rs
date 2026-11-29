@@ -330,6 +330,7 @@ fn example_for(argv: &[String]) -> Option<&'static str> {
             "forge push",
             "gesta forge push https://github.com/owner/repo main",
         ),
+        ("forge pull", "gesta forge pull http://127.0.0.1:8787 main"),
         ("secret set", "gesta secret set s3.access_key"),
         ("secret remove", "gesta secret remove s3.access_key"),
         ("sub add", "gesta sub add vendor/lib"),
@@ -711,6 +712,14 @@ fn run() -> ZResult<()> {
                     cli::cmd_forge_push(&url, &branch, &remote_ref, Some(&token), &user, json)
                 }
             }
+            ForgeCmd::Pull {
+                url,
+                branch,
+                token,
+                remote,
+                author,
+                json,
+            } => cli::cmd_forge_pull(&url, &branch, token.as_deref(), &remote, &author, json),
         },
         Cmd::Remote { sub } => match sub {
             RemoteCmd::Add {
