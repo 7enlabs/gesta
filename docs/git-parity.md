@@ -181,11 +181,17 @@ works.
 
 Ref deletion works and is tested (`bench/gate.py git-push`).
 
-### 5. No SSH transport
+### 5. No SSH transport in the commands that speak the protocol themselves
 
-A remote is a filesystem path, an HTTP server, or S3. An SSH remote would need the protocol and key
-handling. `git push` covers it in the meantime by shelling out, which is honest but depends on the
-git binary being present.
+A remote for `forge pull`, `forge push` and `serve` is a filesystem path, an HTTP server, or S3. An SSH
+remote there would need the protocol and key handling.
+
+`git pull` and `git push` cover it by shelling out, which is honest but depends on the git binary being
+present. So an `ssh://` or `git@host:path` remote reads and writes correctly today through those two
+commands, and does not through `forge pull`. Verified in this container only as far as the fork: it has
+no `ssh` binary, so the command fails with `cannot run ssh: No such file or directory` rather than
+anything about SSH itself - which is the correct failure and is what a machine without an SSH client
+should see.
 
 ### 6. The write is flat; the scan is not
 
