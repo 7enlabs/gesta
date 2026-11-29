@@ -197,11 +197,10 @@ fn checkout(conn: &Connection, root: &Path, changeset: &str) -> ZResult<usize> {
         // Checked, like every other tree-writing path (#275). A tree entry naming `../../x` or an
         // absolute path used to be joined onto the root and written, which put bytes outside the
         // repository from a step the user only asked to test.
-        let target = crate::repo::target_inside(root, path)?;
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&target, &content)?;
+        // `target_inside` rejects a path that leaves the repository lexically; `write_safe` also
+        // refuses a symlinked component on the way to it (#433).
+        crate::repo::target_inside(root, path)?;
+        crate::support::safe_write::write_safe(root, path, &content)?;
         written += 1;
     }
     // Paths tracked somewhere in history but absent from this changeset are gone
