@@ -1869,6 +1869,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_cherry_pick_refuses_rather_than_discard_uncommitted_work() {
+        // #426: `cherry_pick` wrote picked files and removed deleted ones with no `refuse_if_dirty`
+        // anywhere. The guard existed in this file only on the two merge paths, so a standalone
+        // `gesta cherry-pick` on a dirty tree overwrote uncommitted work and exited successfully.
+        //
+        // The dirty file has to be one the pick would write, and the merge has to be clean, or the
+        // test proves the wrong thing: a path the pick does not touch is deliberately left alone by
+        // `refuse_if_dirty`, and a conflicting path is refused by the conflict branch whether or not
+        // this guard exists. So the local edit is on a different line from the picked change - both
+        // survive a 3-way merge, which is exactly the case where the write would happen.
+        let conn = mem_db();
+        commit_files(&conn, "base", "base", &[("f.txt", "a\nb\nc\nd\ne\n")]);
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('side','base',1,'main')",
+            [],
+        )
+        .unwrap();
+        commit_files(&conn, "edit", "edit", &[("f.txt", "a\nb\nc\nd\nE\n")]);
+        crate::store::set_branch_head(&conn, "side", "edit").unwrap();
+        crate::store::set_branch_head(&conn, "main", "base").unwrap();
+
+        let d = std::env::temp_dir().join(format!("gesta-pick-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // The checked-out tree matches main, then line 1 is edited without committing. The pick
+        // changes line 5, so the merge is clean and only the dirty guard stands in the way.
+        std::fs::write(d.join("f.txt"), "A\nb\nc\nd\ne\n").unwrap();
+
+        let head_before = branch_head(&conn, "main").unwrap();
+
+        let err = cherry_pick(&conn, &d, "edit", "main", "t")
+            .expect_err("a pick over uncommitted work must refuse");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("uncommitted"),
+            "the refusal must say why: {msg}"
+        );
+        assert!(msg.contains("f.txt"), "it must name the file: {msg}");
+
+        assert_eq!(
+            std::fs::read_to_string(d.join("f.txt")).unwrap(),
+            "A\nb\nc\nd\ne\n",
+            "the uncommitted edit must still be on disk, byte for byte"
+        );
+        assert_eq!(
+            branch_head(&conn, "main").unwrap(),
+            head_before,
+            "the head must not have moved"
+        );
+    }
+
+    #[test]
     fn a_cherry_pick_refuses_instead_of_overwriting_a_conflicting_change() {
         // The target edited the same line. Writing their version over ours would
         // destroy a change the user can see, with nothing recording it.
