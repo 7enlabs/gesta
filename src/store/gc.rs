@@ -142,8 +142,14 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
     )?;
     tx.commit()?;
 
-    // Vacuum to reclaim space and rebuild indexes.
-    conn.execute("VACUUM", [])?;
-
+    // No `VACUUM` here.
+    //
+    // It used to run at this point, which is before `pack::repack` moves objects into a group. The
+    // order made the command report a shrink and produce a larger file: on a 51-revision repository
+    // `gc` grouped 50 objects into a 9,410 byte stream and the database grew from 299,008 to
+    // 307,200 bytes, because the vacuum had already happened and the new stream was written after
+    // it. `cmd_gc` vacuums once at the end, after grouping, where it reclaims both.
+    //
+    // Removing unreachable rows still needs the caller to vacuum, and `cmd_gc` does.
     Ok(deleted)
 }
