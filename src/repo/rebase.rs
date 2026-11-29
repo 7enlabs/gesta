@@ -654,7 +654,10 @@ mod tests {
         let err = start(&conn, &d, "side", "main1", "t")
             .expect_err("a rebase over uncommitted work must refuse");
         let msg = err.to_string();
-        assert!(msg.contains("uncommitted"), "the refusal must say why: {msg}");
+        assert!(
+            msg.contains("uncommitted"),
+            "the refusal must say why: {msg}"
+        );
         assert!(msg.contains("f.txt"), "it must name the file: {msg}");
 
         assert_eq!(
