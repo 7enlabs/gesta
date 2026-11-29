@@ -4865,6 +4865,11 @@ def main():
         ("concurrency", "concurrency.py", "concurrency checks pass"),
         ("history-size", "history_size.py", "delta checks pass"),
         ("blame-cases", "blame_cases.py", "ALL BLAME CASES: PASS"),
+        # Committing one changeset of N new files was quadratic: blame asked a question once per
+        # file, and each ask scanned the changeset. 20,000 files took 21 s and 100,000 did not
+        # finish. Three unit tests were written for it and all three passed with the quadratic
+        # reintroduced, because they counted work instead of measuring cost.
+        ("big-changeset", "big_changeset.py", "The commit follows the change, not the square of it."),
     ]:
         if want(step):
             r = sh(

@@ -303,8 +303,36 @@ pub fn rebuild_all_blame(conn: &Connection) -> ZResult<usize> {
     Ok(paths.len())
 }
 
-pub fn recompute_blame(conn: &Connection, files: &[(String, String)]) -> ZResult<()> {
-    for (path, hash) in files {
+pub fn recompute_blame(conn: &Connection, files: &[(String, String, Option<bool>)]) -> ZResult<()> {
+    // Deleted content for the whole changeset, read once - and only when the changeset holds any
+    // deletions at all.
+    //
+    // Reading the set unconditionally made a short commit read a long history's rows: the
+    // statement count for one changed file grew from 66 to 91 as the history went from 10 to 300
+    // changesets, which `committing_after_a_long_history_runs_the_same_statements` caught. The
+    // existence test below is one indexed row.
+    let deleted: std::collections::HashSet<String> = {
+        let any_new = files
+            .iter()
+            .any(|(_, _, prior)| matches!(prior, Some(false)));
+        if !any_new {
+            Default::default()
+        } else {
+            let id: Option<String> = conn
+                .query_row(
+                    "SELECT changeset_id FROM file_versions WHERE path = ?1
+                     ORDER BY version DESC LIMIT 1",
+                    params![&files[0].0],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match id {
+                Some(id) => crate::repo::history::deletions_in(conn, &id)?,
+                None => Default::default(),
+            }
+        }
+    };
+    for (path, hash, had_prior_version) in files {
         // A binary file has no lines, so there is nothing to attribute. Asking for it as text
         // failed the whole commit with a message about UTF-8, which stopped any repository
         // holding an image from taking a snapshot at all.
@@ -328,6 +356,29 @@ pub fn recompute_blame(conn: &Connection, files: &[(String, String)]) -> ZResult
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
 
+        // A path with no earlier version and no name it could have come from is entirely owned by
+        // this commit, so there is nothing to match against and nothing to compare with.
+        //
+        // This is the shape of a large commit. Changesets of 20,000 new files went from 20,921 ms to
+        // 1,172 ms, and 100,000 files commit in 5,754 ms; before, 100,000 did not finish at all.
+        // The general path pays six statements per file - the previous version, its blame rows, the
+        // stored ranges, then a delete and an insert - to discover that every line belongs to the
+        // commit it is already writing.
+        // `Some(false)` means the caller knows this path is new; `None` means it does not know and
+        // the general path must run. Merge and cherry-pick pass `None` on purpose: they build a
+        // tree from two sides and claiming "new" there would drop the authors the old rows hold.
+        let known_new = matches!(had_prior_version, Some(false));
+        if known_new && !deleted.contains(hash.as_str()) {
+            let lines = cur_lines.len().max(1);
+            conn.execute("DELETE FROM blame_ranges WHERE path = ?1", params![path])?;
+            conn.execute(
+                "INSERT INTO blame_ranges(path, start_line, end_line, changeset_id)
+                 VALUES(?1, 1, ?2, ?3)",
+                params![path, lines as i64, &this_id],
+            )?;
+            continue;
+        }
+
         // Where the lines came from. Normally this path. When this path is new and has no blame of
         // its own, the lines arrived through a rename, and the rows to inherit are the ones the old
         // name still holds.
@@ -347,12 +398,19 @@ pub fn recompute_blame(conn: &Connection, files: &[(String, String)]) -> ZResult
                 .is_some();
             if has_rows {
                 path.to_string()
-            } else {
+            } else if crate::repo::history::took_content_deleted_here(conn, &this_id, hash)? {
+                // The expensive walk only when the changeset that wrote this version also deleted
+                // a file with the same content, which is what a rename looks like from here.
+                //
+                // Running it unconditionally cost 87-94% of a large commit's time: a changeset of
+                // 4,000 new files spent 3,966 ms in walks whose answer was always "no rename".
                 crate::repo::history::rename_history(conn, path, 4)?
                     .into_iter()
                     .last()
                     .filter(|earlier| earlier != path)
                     .unwrap_or_else(|| path.to_string())
+            } else {
+                path.to_string()
             }
         };
 

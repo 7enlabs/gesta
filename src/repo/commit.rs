@@ -230,7 +230,7 @@ pub fn commit_one(conn: &Connection, id: &str) -> ZResult<usize> {
     }
 
     let mut written = 0usize;
-    let mut touched: Vec<(String, String)> = Vec::new();
+    let mut touched: Vec<(String, String, Option<bool>)> = Vec::new();
     for (path, old, new) in &files {
         match new {
             Some(hash) => {
@@ -260,7 +260,9 @@ pub fn commit_one(conn: &Connection, id: &str) -> ZResult<usize> {
                 // The committed content is already in `objects`; duplicating it
                 // into a working-copy table only doubled the disk for small
                 // repositories and nothing ever read it back.
-                touched.push((path.clone(), hash.clone()));
+                // `latest` is the answer to "did this path exist before", read before the insert.
+                // Asking the store again inside blame would see the row written a few lines up.
+                touched.push((path.clone(), hash.clone(), Some(latest.is_some())));
             }
             None => {
                 // Deletion: record it as a version with no hash so history can still answer "which
