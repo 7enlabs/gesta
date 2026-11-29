@@ -242,15 +242,29 @@ pub fn merge3(base: &str, ours: &str, theirs: &str) -> MergeResult {
         // been emitted. Applying it would duplicate its replacement, which is exactly how a
         // rebase produced the same line twice with no conflict reported. That case is a real
         // conflict between the two sides and is reported as one.
+        // Skip a hunk the walk has already passed only when it says the same thing as what was just
+        // emitted. Position alone is not enough: a hunk that ends before `bi` may carry an edit that
+        // disagrees with the region already written, and dropping it reported Clean while deleting
+        // the other side's change (#424).
+        //
+        // `oi + 1 < len` remains, so a last hunk still falls through to the overlaps branch, which
+        // decides conflict vs clean with the full context. This loop only suppresses a repeat.
+        //
+        // An insertion has no base lines, so its end equals its start and `old_len > 0` keeps it out
+        // of here entirely - a merge of two additions must not lose one (#280 follow-up).
         while oi + 1 < our_hunks.len()
             && our_hunks[oi].old_len > 0
             && our_hunks[oi].old_start + our_hunks[oi].old_len <= bi
+            && our_lines[our_hunks[oi].new_start..our_hunks[oi].new_start + our_hunks[oi].new_len]
+                == last_repl[..]
         {
             oi += 1;
         }
         while ti + 1 < their_hunks.len()
             && their_hunks[ti].old_len > 0
             && their_hunks[ti].old_start + their_hunks[ti].old_len <= bi
+            && their_lines[their_hunks[ti].new_start..their_hunks[ti].new_start + their_hunks[ti].new_len]
+                == last_repl[..]
         {
             ti += 1;
         }
@@ -855,6 +869,41 @@ mod tests {
             r.text()
         );
         assert_eq!(r.text(), "X\n4\nY\n5\n");
+    }
+
+    #[test]
+    fn a_swallowed_hunk_that_carries_a_different_edit_is_a_conflict() {
+        // #424: the skip loops drop any hunk of one side that ends at or before `bi` when that side
+        // has a later hunk, without comparing its replacement to what was just emitted. The later
+        // hunk is the guard's own excuse, so the loss only happens when the swallowed hunk is not
+        // the last one of its side - a last hunk goes to the overlaps branch, which handles it.
+        //
+        // Base `1,2,3,4,5`. Ours changes line 2 to `Y` and line 4 to `Z`. Theirs changes lines 1-3
+        // to `X`. Both sides edited line 2, and they disagree, so this is a conflict. The skip loop
+        // dropped ours' `2 -> Y` because it ends at 2 <= bi=3 and theirs has no later hunk but ours
+        // does, and the result came back Clean with `Y` simply gone.
+        let r = merge3(
+            "1\n2\n3\n4\n5\n",
+            "1\nY\n3\nZ\n5\n",
+            "X\n4\n5\n",
+        );
+        assert!(
+            r.is_conflict(),
+            "both sides edited line 2 differently; a silent drop is data loss, got {:?}",
+            r.text()
+        );
+
+        // The mirror direction: ours' later hunk is the guard's excuse this time.
+        let r = merge3(
+            "1\n2\n3\n4\n5\n",
+            "X\n4\n5\n",
+            "1\nY\n3\nZ\n5\n",
+        );
+        assert!(
+            r.is_conflict(),
+            "the symmetric skip loop has the same hole, got {:?}",
+            r.text()
+        );
     }
 
     #[test]
