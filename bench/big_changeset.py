@@ -42,10 +42,12 @@ GESTA = os.environ.get("GESTA_BIN", os.path.join(_PROJECT, "target", "release", 
 ROOT = "/tmp/gesta_big_changeset"
 
 # A commit of N files adds N rows of history and N blame rows, so it cannot be flat. What it must
-# not be is quadratic: four times the files may cost about four times the time, and a factor of six
-# leaves room for the machine while still failing loudly if the curve bends back to N squared
-# (which is sixteen).
-QUADRATIC_TRIP = 6.0
+# not be is quadratic. The trip is a multiple of the file ratio, not a fixed number: comparing a
+# 5x change in files against a fixed 6x threshold would leave 15% of headroom and call a linear
+# run "almost quadratic", while comparing a 2x change against 6x would let a real quadratic slip
+# through. Linear costs `files_grown`, quadratic costs `files_grown` squared, so a band of 1.5x
+# above linear separates them at every ratio above 1.5.
+SLACK_OVER_LINEAR = 1.5
 
 
 def sh(cmd, cwd=None):
@@ -138,11 +140,12 @@ def main():
     first, last = rows[0], rows[-1]
     files_grown = last[0] / first[0]
     commit_grown = last[2] / first[2]
+    trip = files_grown * SLACK_OVER_LINEAR
     print()
     print("changeset grew %.0fx (%d to %d files)" % (files_grown, first[0], last[0]))
     print("  commit: %.0f -> %.0f ms  (%.2fx)" % (first[2], last[2], commit_grown))
     print()
-    if commit_grown <= QUADRATIC_TRIP:
+    if commit_grown <= trip:
         print(
             "Committing %s files in one changeset costs %.2fx the time of %s, for %.0fx the files."
             % (format(last[0], ","), commit_grown, format(first[0], ","), files_grown)
@@ -154,8 +157,9 @@ def main():
         % (format(last[0], ","), commit_grown, format(first[0], ","), files_grown)
     )
     print(
-        "That is above %.0fx, which is the shape of a per-file query scanning the changeset: "
-        "look at blame's deletion lookup and anything else run once per path." % QUADRATIC_TRIP
+        "Linear for %.0fx the files would be about %.1fx, and %.1fx is the ceiling for that. "
+        "Above it is the shape of a per-file query scanning the changeset: look at blame's "
+        "deletion lookup and anything else run once per path." % (files_grown, files_grown, trip)
     )
     return 1
 
