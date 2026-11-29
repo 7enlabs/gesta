@@ -12,3 +12,9 @@ them answers, the run fails without spending anything.
 
 One PR, one comment: the workflow does not run on `synchronize`, so pushing more commits to a pull
 request does not add another review.
+
+## Model order
+
+The largest model in the free set answers first. It is a shared pool, so a rate limit still falls
+through to the next entry rather than failing the run; `output_run_details` names whichever model
+actually replied.
