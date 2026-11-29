@@ -227,6 +227,14 @@ pub fn merge3(base: &str, ours: &str, theirs: &str) -> MergeResult {
     let mut last_repl: Vec<String> = Vec::new();
     let mut bi = 0usize;
     let (mut oi, mut ti) = (0usize, 0usize);
+    // The replacement text of one hunk, as owned lines, so the skip loops below can compare
+    // it with `last_repl`.
+    let replacement = |h: &Hunk, lines: &[&str]| -> Vec<String> {
+        lines[h.new_start..h.new_start + h.new_len]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    };
 
     while oi < our_hunks.len() || ti < their_hunks.len() {
         // Skip any hunk the walk has already passed. A hunk from the other side can start
@@ -242,15 +250,24 @@ pub fn merge3(base: &str, ours: &str, theirs: &str) -> MergeResult {
         // been emitted. Applying it would duplicate its replacement, which is exactly how a
         // rebase produced the same line twice with no conflict reported. That case is a real
         // conflict between the two sides and is reported as one.
+        //
+        // The end position alone does not prove the hunk is already in the output: a hunk
+        // whose replacement differs from the text just emitted is a different edit to lines
+        // both sides changed (#424), and skipping it drops that edit silently while the merge
+        // still reports Clean. Only a hunk whose replacement is exactly `last_repl` is
+        // subsumed by the emitted text; anything else falls through to the overlaps branch,
+        // which decides conflict or clean from the two replacements.
         while oi + 1 < our_hunks.len()
             && our_hunks[oi].old_len > 0
             && our_hunks[oi].old_start + our_hunks[oi].old_len <= bi
+            && replacement(&our_hunks[oi], &our_lines) == last_repl
         {
             oi += 1;
         }
         while ti + 1 < their_hunks.len()
             && their_hunks[ti].old_len > 0
             && their_hunks[ti].old_start + their_hunks[ti].old_len <= bi
+            && replacement(&their_hunks[ti], &their_lines) == last_repl
         {
             ti += 1;
         }
@@ -910,6 +927,49 @@ mod tests {
         assert!(
             r.is_conflict(),
             "a suffix-only match must conflict, got {:?}",
+            r.text()
+        );
+    }
+
+    #[test]
+    fn overlapping_hunk_that_is_not_the_last_is_not_silently_dropped() {
+        // #424: base `1,2,3,4,5`; ours changes line 2 to `Y` and line 4 to
+        // `Z`; theirs changes lines 1-3 to `X`. Both sides change line 2
+        // differently, so the merge must conflict and keep `Y` on the ours
+        // side of the marker, not report Clean `X,Z,5` with `Y` silently
+        // dropped.
+        //
+        // The skip loops at the top of the walk used to drop any hunk ending
+        // at or before the walk position when the side still had a later
+        // hunk, without comparing its replacement with the text just
+        // emitted. The `Y` hunk ends at 2, the walk is at 3 after emitting
+        // `X`, and it is not the last ours hunk, so it was skipped silently.
+        let r = merge3("1\n2\n3\n4\n5\n", "1\nY\n3\nZ\n5\n", "X\n4\n5\n");
+        assert!(
+            r.is_conflict(),
+            "both sides changed line 2 differently, must conflict, got {:?}",
+            r.text()
+        );
+        assert!(
+            r.text().contains('Y'),
+            "the ours edit `Y` must survive in the conflict marker, got {:?}",
+            r.text()
+        );
+        assert!(
+            r.text().contains('Z'),
+            "the later ours edit `Z` must survive too, got {:?}",
+            r.text()
+        );
+        // Symmetric direction: theirs carries the swallowed hunk.
+        let r = merge3("1\n2\n3\n4\n5\n", "X\n4\n5\n", "1\nY\n3\nZ\n5\n");
+        assert!(
+            r.is_conflict(),
+            "both sides changed line 2 differently, must conflict, got {:?}",
+            r.text()
+        );
+        assert!(
+            r.text().contains('Y'),
+            "the theirs edit `Y` must survive in the conflict marker, got {:?}",
             r.text()
         );
     }
