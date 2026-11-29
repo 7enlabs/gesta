@@ -474,9 +474,11 @@ pub fn merge_branch(
         }
     }
 
-    let touched: Vec<(String, String)> = merged_files
+    // `None`: a merge builds a tree from two sides, so this code does not know whether a path is
+    // new. Saying "new" would take the fast path and drop the authors the existing rows hold.
+    let touched: Vec<(String, String, Option<bool>)> = merged_files
         .iter()
-        .map(|(p, t)| (p.clone(), hash_content(t)))
+        .map(|(p, t)| (p.clone(), hash_content(t), None))
         .collect();
     recompute_blame(conn, &touched)?;
 
@@ -697,9 +699,9 @@ pub fn cherry_pick(
         }
     }
 
-    let touched: Vec<(String, String)> = picked
+    let touched: Vec<(String, String, Option<bool>)> = picked
         .iter()
-        .map(|(p, _, t)| (p.clone(), hash_content(t)))
+        .map(|(p, _, t)| (p.clone(), hash_content(t), None))
         .collect();
     recompute_blame(conn, &touched)?;
 
