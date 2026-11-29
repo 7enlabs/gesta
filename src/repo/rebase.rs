@@ -293,6 +293,30 @@ pub fn start(
         return Ok(Progress::Nothing);
     }
 
+    // Refuse rather than discard uncommitted work (#425). The head move below followed by
+    // `restore_worktree` writes every tracked file of the new base over the working tree and
+    // deletes the tracked files it no longer names, so an edit that was never committed
+    // disappears with no error, no stash and no warning. The check comes before the head moves,
+    // not after (#270): the refusal costs nothing, because nothing has been written yet.
+    //
+    // The whole onto tree, plus the branch's own tree: a dirty file the new base no longer
+    // names is deleted by the move, not overwritten, and checking only the target tree would
+    // still let that edit vanish silently.
+    let mut at_risk: Vec<String> = crate::store::tree_at(conn, &onto_id)?
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    if let Some(head) = &original {
+        at_risk.extend(
+            crate::store::tree_at(conn, head)?
+                .into_iter()
+                .map(|(p, _)| p),
+        );
+    }
+    at_risk.sort();
+    at_risk.dedup();
+    repo::refuse_if_dirty(conn, root, branch, &at_risk)?;
+
     // Move the branch to the new base first. Each step then picks onto it, so a
     // stop leaves a valid branch pointing at the last successful pick rather
     // than at a base the caller did not ask for combined with nothing.
@@ -513,6 +537,30 @@ mod tests {
         );
     }
 
+    /// Record one more file under an existing changeset, mirroring the `put`
+    /// closure inside `setup`. Used to give the side branch a file the new
+    /// base does not name.
+    fn add_file_to_changeset(conn: &Connection, id: &str, path: &str, body: &str) {
+        let h = crate::store::put_object(conn, body).unwrap();
+        conn.execute(
+            "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash) VALUES(?1,?2,NULL,?3)",
+            params![id, path, h],
+        )
+        .unwrap();
+        let next: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version),0)+1 FROM file_versions WHERE path=?1",
+                params![path],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO file_versions(path,version,hash,changeset_id,created_at) VALUES(?1,?2,?3,?4,1)",
+            params![path, next, h, id],
+        )
+        .unwrap();
+    }
+
     fn tmp(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("gesta-rebase-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -683,7 +731,11 @@ mod tests {
             .unwrap();
 
         let d = tmp("doneonce");
-        std::fs::write(d.join("f.txt"), "a\nb\nc\n").unwrap();
+        // The tree `start` sees must be clean: the onto content, like the
+        // sibling tests write. The base content this fixture used to write
+        // is dirty against the checked-out branch, so the #425 dirty check
+        // refuses before the replay it is here to exercise.
+        std::fs::write(d.join("f.txt"), "a\nMAIN\nc\n").unwrap();
 
         let p = start(&conn, &d, "side", "main1", "t").unwrap();
         assert!(
@@ -874,6 +926,89 @@ mod tests {
             )
             .unwrap();
         assert!(rebased >= 1, "nothing was recorded as replayed");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rebase_start_refuses_rather_than_discard_uncommitted_work() {
+        // #425: `start` moved the head and called `restore_worktree` with no
+        // dirty check, so an uncommitted edit to a file the new base rewrites
+        // vanished with no error and the rebase reported success. Same family
+        // as the fast-forward case of #270.
+        let conn = crate::store::tests::mem_db();
+        setup(&conn, "a\nMAIN\nc\n", "a\nb\nSIDE\n");
+        crate::store::set_state(&conn, "current_branch", "side").unwrap();
+        let d = tmp("425dirty");
+        std::fs::write(d.join("f.txt"), "a\nb\nSIDE\n").unwrap();
+
+        // The edit that must survive: line 2 is rewritten by the new base.
+        std::fs::write(d.join("f.txt"), "a\nLOCAL\nSIDE\n").unwrap();
+
+        let err = start(&conn, &d, "side", "main1", "t")
+            .expect_err("a rebase over uncommitted work must refuse");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("uncommitted"),
+            "the refusal must say why: {msg}"
+        );
+        assert!(msg.contains("f.txt"), "it must name the file: {msg}");
+
+        // Both halves of "refused": nothing was written and the head did not move.
+        assert_eq!(
+            std::fs::read_to_string(d.join("f.txt")).unwrap(),
+            "a\nLOCAL\nSIDE\n",
+            "the uncommitted edit must still be on disk, byte for byte"
+        );
+        assert_eq!(
+            crate::store::branch_head(&conn, "side").unwrap().as_deref(),
+            Some("side1"),
+            "the head must not have moved"
+        );
+        assert!(
+            load(&conn).unwrap().is_none(),
+            "no rebase session must be saved"
+        );
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rebase_start_refuses_when_the_dirty_file_is_deleted_by_the_new_base() {
+        // #425, deletion half: the dirty file is not in the onto tree at all,
+        // so checking only the target tree would still let `restore_worktree`
+        // delete it silently. The check covers the union of the onto tree and
+        // the branch's own tree.
+        let conn = crate::store::tests::mem_db();
+        setup(&conn, "a\nMAIN\nc\n", "a\nb\nSIDE\n");
+        // A file only the side branch has: the new base does not name it.
+        add_file_to_changeset(&conn, "side1", "g.txt", "side only\n");
+        crate::store::set_state(&conn, "current_branch", "side").unwrap();
+        let d = tmp("425dirtydel");
+        std::fs::write(d.join("f.txt"), "a\nb\nSIDE\n").unwrap();
+        std::fs::write(d.join("g.txt"), "side only\n").unwrap();
+
+        // The edit that must survive: `g.txt` is deleted by the move.
+        std::fs::write(d.join("g.txt"), "side only LOCAL\n").unwrap();
+
+        let err = start(&conn, &d, "side", "main1", "t")
+            .expect_err("a rebase over uncommitted work must refuse");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("uncommitted"),
+            "the refusal must say why: {msg}"
+        );
+        assert!(msg.contains("g.txt"), "it must name the file: {msg}");
+        assert_eq!(
+            std::fs::read_to_string(d.join("g.txt")).unwrap(),
+            "side only LOCAL\n",
+            "the uncommitted edit must still be on disk, byte for byte"
+        );
+        assert_eq!(
+            crate::store::branch_head(&conn, "side").unwrap().as_deref(),
+            Some("side1"),
+            "the head must not have moved"
+        );
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }
