@@ -18,7 +18,7 @@ pub fn cmd_sparse(sub: crate::SparseCmd) -> ZResult<()> {
             }
             Ok(())
         }
-        crate::SparseCmd::Set { patterns } => {
+        crate::SparseCmd::Set { patterns, prune } => {
             let (root, conn) = open_repo()?;
             let scope = crate::store::sparse::SparseScope {
                 patterns: patterns.clone(),
@@ -28,7 +28,7 @@ pub fn cmd_sparse(sub: crate::SparseCmd) -> ZResult<()> {
             }
             let branch = current_branch(&conn)?;
             let (written, kept) =
-                store::with_retry(|| scope.checkout_sparse(&conn, &root, &branch))?;
+                store::with_retry(|| scope.checkout_sparse(&conn, &root, &branch, prune))?;
             scope.save(&conn)?;
             println!(
                 "working set: {} pattern(s). {} file(s) written, {} left in the branch but not checked out.",
@@ -36,7 +36,16 @@ pub fn cmd_sparse(sub: crate::SparseCmd) -> ZResult<()> {
                 written,
                 kept
             );
-            println!("Files outside the scope are not treated as deleted.");
+            if prune {
+                println!(
+                    "Files outside the scope were deleted from disk; they are still on the branch."
+                );
+            } else {
+                println!(
+                    "Files outside the scope are not treated as deleted and were left on disk.\n\
+                     Pass --prune to delete them and make the working tree actually small."
+                );
+            }
             Ok(())
         }
         crate::SparseCmd::Clear => {

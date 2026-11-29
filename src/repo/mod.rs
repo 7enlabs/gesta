@@ -778,6 +778,64 @@ pub(crate) mod tests {
     use crate::store::tests::mem_db;
 
     #[test]
+    fn a_pruned_sparse_checkout_removes_tracked_files_and_leaves_untracked_ones() {
+        // `sparse set` used to narrow what the tool considered without narrowing anything on disk: a
+        // 2 module scope of a 100,000 file tree still held 100,000 files and 393 MB afterwards. The
+        // default still leaves them (a file outside the scope may hold uncommitted work), so this
+        // checks both halves: nothing is deleted without the flag, and with it only tracked paths go.
+        let dir = std::env::temp_dir().join(format!("gesta-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = mem_db();
+        for d in ["keep", "drop"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+            std::fs::write(dir.join(d).join("f.txt"), format!("{d}\n")).unwrap();
+        }
+        create_changeset(&conn, &dir, "seed", "alice").unwrap();
+        let id: String = conn
+            .query_row(
+                "SELECT id FROM changesets ORDER BY created_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        commit_one(&conn, &id).unwrap();
+
+        let scope = crate::store::sparse::SparseScope {
+            patterns: vec!["keep".to_string()],
+        };
+        // Written after the commit, so it is untracked: the user's own work, not history.
+        std::fs::write(dir.join("drop").join("mine.txt"), "my own work\n").unwrap();
+
+        // Without the flag, the out-of-scope file stays.
+        scope.checkout_sparse(&conn, &dir, "main", false).unwrap();
+        assert!(
+            dir.join("drop").join("f.txt").exists(),
+            "without --prune nothing outside the scope may be deleted"
+        );
+
+        let (written, kept) = scope.checkout_sparse(&conn, &dir, "main", true).unwrap();
+        assert_eq!(written, 1, "the in-scope file is materialised");
+        assert_eq!(
+            kept, 1,
+            "the out-of-scope tracked path is still on the branch"
+        );
+        assert!(
+            !dir.join("drop").join("f.txt").exists(),
+            "the tracked out-of-scope file is gone"
+        );
+        assert!(
+            dir.join("drop").join("mine.txt").exists(),
+            "an untracked file is the user's own work and must survive pruning"
+        );
+        assert!(
+            dir.join("keep").join("f.txt").exists(),
+            "the in-scope file stays"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_parent_cycle_in_the_store_is_reported_rather_than_walked_forever() {
         // `review_stack` walked the first-parent chain with no bound, so a store holding a cycle
         // made `review` hang and grow `chain` without limit. `rebase::to_replay` and
