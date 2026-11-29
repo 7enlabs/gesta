@@ -4972,6 +4972,21 @@ def main():
             (r[1] or "")[-600:],
         )
 
+    if want("forge-pull"):
+        # The read half of `forge push`. The pieces existed and were tested; what this checks is
+        # that they join: a second store takes a branch it has never seen, pulling twice applies
+        # nothing, and blame names the author rather than the merge that carried the change.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'forge_pull.py')}",
+            cwd=ZF_DIR,
+            timeout=300,
+        )
+        record(
+            "forge pull reads a branch from another store",
+            r[0] == 0 and "12/12 forge pull checks pass" in r[1],
+            (r[1] or "")[-700:],
+        )
+
     if want("forge-push"):
         # The forge client is the one thing here that replaced a call to the git binary. The step runs
         # the whole cycle - store, serve, push with the forge client, clone with real git - because a

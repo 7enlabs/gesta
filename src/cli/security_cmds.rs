@@ -277,6 +277,111 @@ pub fn cmd_forge_push(
     Ok(())
 }
 
+/// Fetch a branch from a server that speaks this tool's bundle route.
+///
+/// The read half of `forge push`, against the same server. It deliberately does not pretend to be
+/// general: git's `git-upload-pack` is a different protocol with a pack file on the wire, and a
+/// command that accepted a GitHub URL and then failed inside a pack parser would be worse than one
+/// that says which servers it can read.
+pub fn cmd_forge_pull(
+    url: &str,
+    branch: &str,
+    token: Option<&str>,
+    remote_name: &str,
+    author: &str,
+    json: bool,
+) -> ZResult<()> {
+    let (root, conn) = open_repo()?;
+    let base = url.trim_end_matches('/');
+    let tok = token
+        .map(|t| t.to_string())
+        .or_else(|| std::env::var("GESTA_FORGE_TOKEN").ok());
+
+    // What this store already has, so the server sends only what is new. Empty for a first pull,
+    // which is also how a clone of a bare forge would start.
+    let have: Vec<String> = {
+        let head = crate::store::branch_head(&conn, branch).unwrap_or(None);
+        match head {
+            Some(h) => crate::store::ancestors(&conn, &h).unwrap_or_default(),
+            None => Vec::new(),
+        }
+    };
+    let have: Vec<String> = have.into_iter().filter(|h| h != "none").collect();
+
+    let target = crate::transport::http::bundle_url(base, branch, &have);
+    let auth = tok.as_ref().map(|t| format!("x-access-token:{}", t));
+    let (status, body) = crate::transport::http::request_with_auth(
+        "GET",
+        &target,
+        None,
+        auth.as_deref(),
+        Some("application/octet-stream"),
+    )?;
+    if status == 401 || status == 403 {
+        return Err(crate::bad(format!(
+            "the server refused the token (HTTP {}): it has to allow reading this branch",
+            status
+        )));
+    }
+    if status != 200 {
+        return Err(crate::bad(format!(
+            "cannot fetch branch {} from {} ({}): {}",
+            branch,
+            base,
+            status,
+            String::from_utf8_lossy(&body).trim()
+        )));
+    }
+
+    let bundle = crate::transport::remote::Bundle::decode(&body)?;
+    let remote_head = bundle
+        .head
+        .clone()
+        .ok_or_else(|| crate::bad(format!("the server returned no head for {}", branch)))?;
+    // Objects first, branch second. Moving the local head here would discard local changesets the
+    // merge below is meant to keep.
+    let applied = crate::transport::remote::apply_bundle_opts(&conn, &bundle, false)?;
+    let current = crate::store::current_branch(&conn)?;
+    if current == branch
+        && crate::store::branch_head(&conn, &current)?.as_deref() != Some(remote_head.as_str())
+    {
+        crate::cli::cli_remote::merge_fetched(
+            &conn,
+            &root,
+            remote_name,
+            branch,
+            &remote_head,
+            author,
+        )?;
+    }
+    crate::repo::materialise(&conn, &root, &current)?;
+
+    // The two derived tables a bundle does not carry. Skipping them left a pull answering "never
+    // committed" for every arrived file and reporting the branch tree as stale.
+    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
+        eprintln!("blame rebuild after this transfer failed: {}", e);
+    }
+    crate::store::refresh_branch_tree(&conn, branch)?;
+    crate::store::refresh_branch_tree(&conn, &format!("{}/{}", remote_name, branch))?;
+    crate::support::ops::record(&conn, "pull", Some(&remote_head), Some(remote_name))?;
+
+    if json {
+        crate::cli::jsonutil::emit(Json::obj(vec![
+            ("remote", Json::str(remote_name.to_string())),
+            ("branch", Json::str(branch.to_string())),
+            ("head", Json::str(remote_head.clone())),
+            ("applied", Json::Int(applied as i64)),
+        ]));
+    } else {
+        println!(
+            "pulled {} changeset(s) from {} ({}) into {}",
+            applied, remote_name, base, branch
+        );
+        println!("  head is now {}", remote_head);
+    }
+    Ok(())
+}
+
 /// Push every branch in one request.
 ///
 /// The single-ref push exists and works; what it cannot do is move a `main` and a `release` without
