@@ -927,7 +927,19 @@ pub fn decode_base64_str(s: &str) -> Option<Vec<u8>> {
 /// Every delta base, because a delta whose base is gone cannot be resolved. The set of
 /// wanted objects is grown until it stops growing, since a base can itself be a delta.
 pub fn truncate_bundle(b: &Bundle, depth: usize) -> ZResult<Bundle> {
-    if depth == 0 || b.changesets.len() <= depth {
+    // Depth 0 is "just the head", and it used to mean "everything" here.
+    //
+    // The two cutters sit on different transports: a server cuts before sending
+    // (`build_bundle_with_depth`), and a receiver cuts what it already has (`truncate_bundle`, for a
+    // local or S3 remote where there is no server to ask). So `clone --depth 0` over HTTP fetched one
+    // changeset and over a local path fetched the whole history, with nothing to say which had
+    // happened (#443).
+    //
+    // `max(1)`, not `depth + 1`: `--depth N` means N changesets on every other value, and changing
+    // that to keep the head plus N would have made `--depth 1` fetch two. Only the zero case was
+    // inconsistent, so only the zero case moves.
+    let depth = depth.max(1);
+    if b.changesets.len() <= depth {
         return Ok(b.clone());
     }
     let mut out = b.clone();
@@ -1670,6 +1682,32 @@ end\n";
                 with_snapshot.objects.push((hash.to_string(), content));
                 let _ = path;
             }
+        }
+
+        // Depth 0 means the head, on this transport as well as the server's.
+        //
+        // It used to return the whole bundle here while `build_bundle_with_depth` returned one
+        // changeset for the same request, so `clone --depth 0` fetched a head over HTTP and the full
+        // history over a local path - with nothing in the output to say which had happened (#443).
+        let head_only = truncate_bundle(&with_snapshot, 0).unwrap();
+        assert_eq!(
+            head_only.changesets.len(),
+            1,
+            "depth 0 is one changeset, as `build_bundle_with_depth` documents and does"
+        );
+        assert!(
+            head_only.shallow_root.is_some(),
+            "and it is a cut, so the boundary is recorded: {:?}",
+            head_only.shallow_root
+        );
+        // Depth 1 is still one, not two: only the zero case was wrong, and the fix must not move the
+        // others. Measured against N = 1, 2, 3 on the same bundle.
+        for n in 1..=3usize {
+            assert_eq!(
+                truncate_bundle(&with_snapshot, n).unwrap().changesets.len(),
+                n,
+                "depth {n} is {n} changesets"
+            );
         }
 
         let cut = truncate_bundle(&with_snapshot, 3).unwrap();
