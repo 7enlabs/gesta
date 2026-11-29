@@ -154,6 +154,9 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
     // their files belong to another repository.
     let mut subs = crate::repo::subrepo::excluded_paths(conn);
     subs.extend(crate::repo::submodule::excluded_paths(root));
+    let checked_out_set: Option<std::collections::HashSet<&str>> = checked_out_tree
+        .as_ref()
+        .map(|tree| tree.iter().map(|(p, _)| p.as_str()).collect());
     for path in committed.keys() {
         if !scope.contains(path) {
             continue;
@@ -167,8 +170,11 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
             // A file the user deleted was on disk, so the tree this working copy was materialised
             // from named it. A file that arrived by a push was never on disk: that tree did not name
             // it. With no recorded tree there is nothing to compare against, so the old answer stands.
-            match &checked_out_tree {
-                Some(tree) if !tree.iter().any(|(p, _)| p == path) => d.absent.push(path.clone()),
+            // A set, not a scan. `tree.iter().any(...)` inside this loop is O(n^2): every absent
+            // path re-walked the whole checked-out tree. One set built outside the loop answers the
+            // same question in constant time.
+            match &checked_out_set {
+                Some(set) if !set.contains(path.as_str()) => d.absent.push(path.clone()),
                 _ => d.deleted.push(path.clone()),
             }
         }
