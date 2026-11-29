@@ -323,6 +323,13 @@ pub fn cmd_forge_pull(
             status
         )));
     }
+    if status == 404 {
+        // Not one of ours. A gesta server answers `/v1/bundle`; github, gitlab and every other Git
+        // host answer 404 there and speak `git-upload-pack` at the root. Fetching from those was the
+        // difference between "replaces Git" and "replaces Git but only for repositories that already
+        // run gesta", so the Git protocol is spoken instead of reporting the 404.
+        return pull_from_git(base, branch, tok.as_deref(), remote_name, author);
+    }
     if status != 200 {
         return Err(crate::bad(format!(
             "cannot fetch branch {} from {} ({}): {}",
@@ -438,5 +445,114 @@ pub fn cmd_forge_push_all(url: &str, token: Option<&str>, user: &str, json: bool
             println!("  {} now at the commit the remote accepted", r.name);
         }
     }
+    Ok(())
+}
+
+/// Fetch one branch from a server that speaks Git rather than gesta.
+///
+/// The conversation is two requests: the advertisement for the refs and capabilities, then the pack
+/// for the objects. From there it is the path a push already takes, in reverse: unpack into a scratch
+/// repository and import it. Nothing here re-implements pack reading; `git unpack-objects` does that,
+/// for the reason recorded beside the same call in `gitserver`.
+fn pull_from_git(
+    base: &str,
+    branch: &str,
+    token: Option<&str>,
+    remote_name: &str,
+    author: &str,
+) -> ZResult<()> {
+    use crate::transport::gitclient as git;
+
+    let (root, conn) = open_repo()?;
+    let auth = token.map(|t| format!("x-access-token:{}", t));
+    let refs_url = format!(
+        "{}/info/refs?service=git-upload-pack",
+        base.trim_end_matches('/')
+    );
+    let (status, body) = crate::transport::http::request_with_auth(
+        "GET",
+        &refs_url,
+        None,
+        auth.as_deref(),
+        Some(git::REFS_ACCEPT),
+    )?;
+    if status == 401 || status == 403 {
+        return Err(crate::bad(format!(
+            "the server refused the token (HTTP {status}): it has to allow reading this repository"
+        )));
+    }
+    if status != 200 {
+        return Err(crate::bad(format!(
+            "cannot read the refs of {} ({}): {}",
+            base,
+            status,
+            String::from_utf8_lossy(&body).trim()
+        )));
+    }
+    let refs = git::parse_refs(&body)?;
+    let (branch, head, sideband) = git::target(&refs, Some(branch))?;
+
+    // Ask for the objects that make up `head` and nothing else. A `have` list would let the server
+    // send only the difference, and this client has no way to say what it already holds in git's
+    // terms: the objects it stores are named after gesta changesets, and a sha it could name is not
+    // one of them. Sending the whole branch costs bandwidth on a second fetch and is correct; a
+    // `have` list that named the wrong shas would produce a pack that cannot be unpacked.
+    let mut caps = vec!["ofs-delta", "agent=gesta/0"];
+    if refs.supports("side-band-64k") {
+        caps.push("side-band-64k");
+    }
+    let want = git::want_body(&head, &caps);
+    let fetch_url = format!("{}/git-upload-pack", base.trim_end_matches('/'));
+    let (status, raw) = crate::transport::http::request_with_auth(
+        "POST",
+        &fetch_url,
+        Some(&want),
+        auth.as_deref(),
+        Some(git::FETCH_CONTENT_TYPE),
+    )?;
+    if status != 200 {
+        return Err(crate::bad(format!(
+            "the server refused the fetch of {branch} ({}): {}",
+            status,
+            String::from_utf8_lossy(&raw).trim()
+        )));
+    }
+    let pack = git::parse_pack_response(&raw, sideband)?;
+
+    let scratch = std::env::temp_dir().join(format!("gesta-gitfetch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let done = (|| -> ZResult<()> {
+        git::unpack_into(&scratch, &pack, &branch, &head)?;
+        crate::cli::git_bridge::import(&conn, &scratch, None)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    done?;
+
+    let current = crate::store::current_branch(&conn)?;
+    if current == branch
+        && crate::store::branch_head(&conn, &current)?.as_deref() != Some(head.as_str())
+    {
+        crate::cli::cli_remote::merge_fetched(&conn, &root, remote_name, &branch, &head, author)?;
+    }
+    crate::repo::materialise(&conn, &root, &current)?;
+
+    // The same three steps `cmd_forge_pull` takes after a bundle, for the same reason: a fetched
+    // commit with no blame rows answers "never committed" for every arrived file, and a branch tree
+    // that was not refreshed reports the fetched files as stale.
+    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
+        eprintln!("blame rebuild after this fetch failed: {}", e);
+    }
+    crate::store::refresh_branch_tree(&conn, &branch)?;
+    crate::store::refresh_branch_tree(&conn, &format!("{}/{}", remote_name, branch))?;
+    crate::support::ops::record(&conn, "pull", Some(&head), Some(remote_name))?;
+    println!(
+        "fetched {} from {} ({} byte(s) of pack) into {}",
+        branch,
+        base,
+        pack.len(),
+        current
+    );
+    println!("  head is now {}", head);
     Ok(())
 }
