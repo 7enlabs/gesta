@@ -293,6 +293,30 @@ pub fn start(
         return Ok(Progress::Nothing);
     }
 
+    // Refuse before the head moves and the tree is rewritten (#425).
+    //
+    // `start` moved the branch and called `restore_worktree`, which writes every tracked file of the
+    // new base and deletes those it no longer names. There was no dirty check anywhere in this file
+    // and none at the CLI layer either, so `gesta rebase` on a dirty tree discarded uncommitted work
+    // before the first replay step - the same loss as the fast-forward case of #270.
+    //
+    // The whole incoming tree, not just the files the replay will touch: `restore_worktree` rewrites
+    // the tree wholesale, so every path it names is about to be written and every path the old tree
+    // named and the new one does not is about to be deleted. Checking a narrower set would leave the
+    // deletion half of #429 open here.
+    let mut checked: Vec<String> = crate::store::tree_at(conn, &onto_id)?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    if let Some(old) = &original {
+        for (path, _) in crate::store::tree_at(conn, old)? {
+            if !checked.contains(&path) {
+                checked.push(path);
+            }
+        }
+    }
+    crate::repo::wt_delta::refuse_if_dirty(conn, root, branch, &checked)?;
+
     // Move the branch to the new base first. Each step then picks onto it, so a
     // stop leaves a valid branch pointing at the last successful pick rather
     // than at a base the caller did not ask for combined with nothing.
@@ -613,6 +637,48 @@ mod tests {
     }
 
     #[test]
+    fn a_rebase_refuses_rather_than_discard_uncommitted_work() {
+        // #425: `start` moved the branch to the new base and called `restore_worktree`, which writes
+        // every tracked file of the new tree and deletes those it no longer names. There was no
+        // dirty check in this file and none at the CLI layer, so `gesta rebase` on a dirty tree
+        // discarded uncommitted work before the first replay step.
+        //
+        // Same loss as the fast-forward case of #270, one code path over.
+        let conn = crate::store::tests::mem_db();
+        setup(&conn, "a\nMAIN\nc\n", "a\nb\nc\nSIDE\n");
+        let d = tmp("dirty");
+        std::fs::write(d.join("f.txt"), "a\nMAIN\nc\n").unwrap();
+        // The edit that must survive, on the file the repro would rewrite.
+        std::fs::write(d.join("f.txt"), "a\nMAIN\nc\nLOCAL\n").unwrap();
+
+        let err = start(&conn, &d, "side", "main1", "t")
+            .expect_err("a rebase over uncommitted work must refuse");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("uncommitted"),
+            "the refusal must say why: {msg}"
+        );
+        assert!(msg.contains("f.txt"), "it must name the file: {msg}");
+
+        assert_eq!(
+            std::fs::read_to_string(d.join("f.txt")).unwrap(),
+            "a\nMAIN\nc\nLOCAL\n",
+            "the uncommitted edit must still be on disk, byte for byte"
+        );
+        assert_eq!(
+            crate::store::branch_head(&conn, "side").unwrap().as_deref(),
+            Some("side1"),
+            "the branch must not have moved to the new base"
+        );
+        assert!(
+            load(&conn).unwrap().is_none(),
+            "and no rebase session may be left behind"
+        );
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_conflict_stops_the_rebase_and_keeps_the_session() {
         let conn = crate::store::tests::mem_db();
         setup(&conn, "a\nMAIN\nc\n", "a\nSIDE\nc\n");
@@ -683,7 +749,14 @@ mod tests {
             .unwrap();
 
         let d = tmp("doneonce");
-        std::fs::write(d.join("f.txt"), "a\nb\nc\n").unwrap();
+        // `start` now refuses to move the branch over a tree that disagrees with the *checked out*
+        // branch (#425), and a rebase is run from the tree that has `side` in it. This test used to
+        // leave `main` checked out with `side`'s content on disk, which is exactly the dirty-tree
+        // state the guard exists to stop: the fixture was building an artifact the product never
+        // makes, so the fixture changed, not the guard.
+        crate::store::set_state(&conn, "current_branch", "side").unwrap();
+        std::fs::write(d.join("f.txt"), "a\nAGAIN\nc\n").unwrap();
+        std::fs::write(d.join("g.txt"), "clean\n").unwrap();
 
         let p = start(&conn, &d, "side", "main1", "t").unwrap();
         assert!(
