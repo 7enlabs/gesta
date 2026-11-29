@@ -153,7 +153,10 @@ pub fn parse_minute(s: &str) -> Option<i64> {
     let (date, time) = s.split_once(sep)?;
     let base = parse_date(date)?;
     let tb: Vec<&str> = time.trim_end_matches('Z').split(':').collect();
-    if tb.len() < 2 {
+    // At most three: HH, MM, SS. The bound was only a lower one, so a fourth segment was collected
+    // and never read - `10:00:00:junk` parsed as 10:00:00, and a caller was handed a different time
+    // than the one it asked for (#448). Accepting a prefix of its input is not a format.
+    if tb.len() < 2 || tb.len() > 3 {
         return None;
     }
     let h: i64 = tb[0].parse().ok()?;
@@ -321,5 +324,34 @@ mod tests {
             parse_minute("2026-11-17 23:59:60").is_some(),
             "23:59:60 is a leap second and stays valid"
         );
+    }
+
+    #[test]
+    fn a_time_with_nothing_after_the_seconds_is_refused_rather_than_cut_short() {
+        // #448: `parse_minute` splits on ':' with no upper bound and reads `tb[2]` as seconds, so
+        // everything past the third segment was dropped without a word. `2026-11-17 10:00:00:junk`
+        // and `2026-11-17 10:00:00:00:00` both parsed as 10:00:00 - a caller asking for a time was
+        // given a different time, which is the failure mode that costs most when it lands in a
+        // window boundary.
+        //
+        // A format that accepts a prefix of its input is not a format. These must be `None`, the
+        // same way a non-numeric field already is.
+        for bad in [
+            "2026-11-17 10:00:00:junk",
+            "2026-11-17 10:00:00:00",
+            "2026-11-17T10:00:00:00",
+        ] {
+            assert!(
+                parse_minute(bad).is_none(),
+                "{bad} must be refused, not silently truncated to its first three segments"
+            );
+        }
+        // And the forms that are real must still parse.
+        assert_eq!(
+            parse_minute("2026-11-17 10:00:05Z"),
+            parse_minute("2026-11-17T10:00:05"),
+            "the trailing Z is still allowed"
+        );
+        assert!(parse_minute("2026-11-17 10:00:05").is_some());
     }
 }
