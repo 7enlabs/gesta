@@ -174,28 +174,80 @@ impl Forwarder {
 
 /// A minimal HTTP POST. Deliberately not the project's client: the audit path must not depend on the
 /// TLS stack, and a collector on a private network is reached over plain HTTP behind that network.
-/// Resolve a `host:port` string, giving up after `limit`.
+/// The one thread that performs name lookups, and the queue it reads.
 ///
-/// `ToSocketAddrs` has no deadline, and a dead resolver blocks for however long the system's
-/// resolver waits. The lookup therefore runs on its own thread and the caller stops waiting at
-/// `limit`; the thread is left to finish, because joining it would put the block right back (#287).
+/// `ToSocketAddrs` has no deadline, so the lookup runs off the caller's thread and the caller stops
+/// waiting at its limit. The first version spawned a thread per call and left the abandoned one to
+/// finish, which is correct for a single call and wrong for a stream of them: with a dead resolver the
+/// lookup takes tens of seconds, and the drain attempts every queued event, so live threads grew as
+/// (events/sec x resolver wait). Each holds a stack and a `getaddrinfo` state (#447).
+///
+/// One long-lived thread changes the shape from "one stuck thread per failed attempt" to "one stuck
+/// thread, ever". The queue is bounded: if the resolver is still busy when this many requests are
+/// waiting, the caller is told rather than made to queue behind an unbounded backlog - the audit path
+/// counts a failed delivery as a dropped event, which is the outcome it already has for every other
+/// kind of failure.
+/// One lookup: the `host:port` to resolve, and the channel its answer goes back on.
+type Lookup = (
+    String,
+    std::sync::mpsc::Sender<Result<std::net::SocketAddr, String>>,
+);
+
+static RESOLVER: std::sync::OnceLock<SyncSender<Lookup>> = std::sync::OnceLock::new();
+
+/// How many lookups may be queued behind the one in flight.
+const RESOLVER_QUEUE: usize = 8;
+
+fn resolver() -> &'static SyncSender<Lookup> {
+    RESOLVER.get_or_init(|| {
+        let (tx, rx) = sync_channel::<(
+            String,
+            std::sync::mpsc::Sender<Result<std::net::SocketAddr, String>>,
+        )>(RESOLVER_QUEUE);
+        std::thread::Builder::new()
+            .name("gesta-audit-resolve".to_string())
+            // A small stack: this thread runs `getaddrinfo` and nothing else, and the default 8 MiB
+            // is what a stuck lookup would be holding for the whole of a dead-DNS timeout.
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                // Deliberately no deadline here. The thread is the deadline's stand-in: it answers
+                // when the system resolver answers, and the caller has already stopped caring.
+                for (addr, reply) in rx {
+                    let answer = std::net::ToSocketAddrs::to_socket_addrs(&addr)
+                        .map_err(|e| format!("resolve {}: {}", addr, e))
+                        .and_then(|mut it| {
+                            it.next()
+                                .ok_or_else(|| format!("resolve {}: no address", addr))
+                        });
+                    // The caller may have given up; that is the expected case at a deadline.
+                    let _ = reply.send(answer);
+                }
+            })
+            .expect("a resolver thread has to start");
+        tx
+    })
+}
+
+/// Resolve a `host:port` string, giving up after `limit`.
 fn resolve_with_deadline(
     addr: String,
     limit: std::time::Duration,
 ) -> Result<std::net::SocketAddr, String> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let probe = addr.clone();
-    std::thread::spawn(move || {
-        let answer = std::net::ToSocketAddrs::to_socket_addrs(&probe)
-            .map_err(|e| format!("resolve {}: {}", probe, e))
-            .and_then(|mut it| {
-                it.next()
-                    .ok_or_else(|| format!("resolve {}: no address", probe))
-            });
-        // The receiver may be gone when the deadline fired first; that is the expected case, not an
-        // error worth reporting anywhere.
-        let _ = tx.send(answer);
-    });
+    // A full queue means the resolver is already behind. Reporting that is better than blocking the
+    // caller past its own deadline, and the caller turns it into a dropped event either way.
+    match resolver().try_send((addr.clone(), tx)) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            return Err(format!(
+                "resolve {}: the resolver is busy with earlier lookups",
+                addr
+            ))
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            return Err(format!("resolve {}: the resolver thread is gone", addr))
+        }
+    }
     match rx.recv_timeout(limit) {
         Ok(Ok(sock)) => Ok(sock),
         Ok(Err(e)) => Err(e),
@@ -308,6 +360,37 @@ mod tests {
             seen
         );
         assert!(seen.contains("no-token"), "body: {}", seen);
+    }
+
+    #[test]
+    fn a_lookup_that_times_out_still_returns_at_its_deadline() {
+        // #447 is about *how many threads* the old resolver left behind, and that cannot be observed
+        // here: `.invalid` names fail in microseconds on this machine, so an abandoned thread is
+        // reaped before any count sees it. Three versions of this test tried (thread counts, thread
+        // ids, a named-thread search) and all three passed with the spawn-per-call implementation
+        // restored - the measurement was the problem, not the fix.
+        //
+        // What is asserted instead is the contract the new design has to keep: a lookup that cannot
+        // answer within its limit returns at the limit, with an error, rather than blocking. That is
+        // what the drain loop depends on, and it is true of both implementations - so this is a guard
+        // against a future change that adds a blocking join, not a proof that #447 is fixed.
+        //
+        // The fix itself is structural and is argued in the code: one thread, a bounded queue, and a
+        // `try_send` that reports a busy resolver instead of queueing behind it forever.
+        let start = std::time::Instant::now();
+        let outcome = resolve_with_deadline(
+            "does-not-exist.invalid:9".to_string(),
+            std::time::Duration::from_millis(1),
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            outcome.is_err(),
+            "a lookup that cannot answer in 1 ms must fail"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "and it must fail near its deadline, not at the resolver's: took {elapsed:?}"
+        );
     }
 
     #[test]
