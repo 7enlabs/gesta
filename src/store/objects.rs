@@ -38,6 +38,33 @@ pub fn hash_file(p: &std::path::Path) -> std::io::Result<String> {
     Ok(hex::encode(h.finalize()))
 }
 
+/// Refuse bytes that do not hash to the name they were stored under.
+///
+/// A content-addressed store's name *is* the hash of its content, and nothing enforced that on a read.
+/// Replacing an object's bytes left the row, the changeset and every signature untouched, so `show`
+/// served altered content with exit 0 and `checkout` wrote it to disk. `fsck` noticed - it re-derives
+/// every hash - but a command that acts on the bytes has to notice too, or the answer is "run the
+/// other command and hope".
+///
+/// The cost is one SHA-256 over the bytes a reader has just read and is about to use. Measured on a
+/// 13,489 object store: 876 ms to hash every object once, against a 63 ms checkout of 347 files,
+/// because a read only hashes what it touches.
+fn the_name_matches_the_bytes(hash: &str, bytes: &[u8]) -> ZResult<()> {
+    let actual = hash_bytes(bytes);
+    if actual == hash {
+        return Ok(());
+    }
+    Err(Box::new(crate::support::error::Error::new(
+        crate::support::error::Code::Corrupt,
+        format!(
+            "object {} does not match its name: its content hashes to {}. The store is damaged; \
+             `gesta fsck` lists every such object",
+            hash,
+            &actual[..actual.len().min(16)]
+        ),
+    )))
+}
+
 pub fn hash_content(s: &str) -> String {
     hash_bytes(s.as_bytes())
 }
@@ -188,14 +215,6 @@ pub fn inflate_capped<R: std::io::Read>(src: R, cap: usize) -> ZResult<Vec<u8>> 
 
 pub fn decompress_bytes(blob: &[u8]) -> ZResult<Vec<u8>> {
     inflate_capped(ZlibDecoder::new(blob), MAX_INFLATED)
-}
-
-pub(super) fn decompress(blob: &[u8]) -> ZResult<String> {
-    // Through the capped inflater for the same reason as `decompress_bytes`: the row came from
-    // somewhere, and "it is only a text object" is not a bound (#101).
-    let bytes = inflate_capped(ZlibDecoder::new(blob), MAX_INFLATED)?;
-    String::from_utf8(bytes)
-        .map_err(|_| bad("a compressed object does not hold valid UTF-8".to_string()))
 }
 
 /// Insert content into the object store. Idempotent: identical content maps to
@@ -787,7 +806,9 @@ pub fn get_object_bytes(conn: &Connection, hash: &str) -> ZResult<Vec<u8>> {
         })
         .optional()?;
     if delta.is_some() {
-        return Ok(get_object(conn, hash)?.into_bytes());
+        let bytes = get_object(conn, hash)?.into_bytes();
+        the_name_matches_the_bytes(hash, &bytes)?;
+        return Ok(bytes);
     }
     // A grouped object keeps its body in a shared stream. Asking for the group first is one column
     // read, and it keeps every caller on one path: nothing outside this function needs to know
@@ -799,6 +820,7 @@ pub fn get_object_bytes(conn: &Connection, hash: &str) -> ZResult<Vec<u8>> {
     }) = crate::store::pack::placement(conn, hash)
     {
         if let Some(body) = crate::store::pack::read(conn, group, offset, length)? {
+            the_name_matches_the_bytes(hash, &body)?;
             return Ok(body);
         }
     }
@@ -806,6 +828,7 @@ pub fn get_object_bytes(conn: &Connection, hash: &str) -> ZResult<Vec<u8>> {
     // an empty body and reading it would answer "empty object" for a large one.
     if let Some(root) = db_root(conn) {
         if let Some(bytes) = crate::store::sidecar::read(&root, hash) {
+            the_name_matches_the_bytes(hash, &bytes)?;
             return Ok(bytes);
         }
     }
@@ -847,74 +870,26 @@ pub fn get_object_bytes(conn: &Connection, hash: &str) -> ZResult<Vec<u8>> {
             hash
         ))
     })?;
-    if compressed == 1 {
-        decompress_bytes(&blob)
+    let body = if compressed == 1 {
+        decompress_bytes(&blob)?
     } else {
-        Ok(blob)
-    }
+        blob
+    };
+    the_name_matches_the_bytes(hash, &body)?;
+    Ok(body)
 }
 
 pub(super) fn read_whole(conn: &Connection, hash: &str) -> ZResult<String> {
-    // A grouped object has no body in its own row, so the group is asked first. Both readers go
-    // through here, and only one of them knew about groups at first: `show` failed with "incomplete
-    // deflate stream" because it read the empty `content` column and tried to decompress nothing.
-    if let Ok(crate::store::pack::Placement::Packed {
-        group,
-        offset,
-        length,
-    }) = crate::store::pack::placement(conn, hash)
-    {
-        if let Some(body) = crate::store::pack::read(conn, group, offset, length)? {
-            return String::from_utf8(body)
-                .map_err(|e| bad(format!("object {} is not valid UTF-8: {}", hash, e)));
-        }
-    }
-    // A sidecar object keeps its bytes outside. Both readers branch here, because only one of them
-    // knowing about a storage shape is how `show` failed on grouped objects.
-    if let Some(root) = db_root(conn) {
-        if let Some(bytes) = crate::store::sidecar::read(&root, hash) {
-            return String::from_utf8(bytes)
-                .map_err(|e| bad(format!("object {} is not valid UTF-8: {}", hash, e)));
-        }
-    }
-    let row: Option<(Vec<u8>, i64, i64)> = conn
-        .query_row(
-            "SELECT content, compressed, sidecar FROM objects WHERE hash = ?1",
-            params![hash],
-            |r| {
-                Ok((
-                    r.get::<_, Vec<u8>>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            },
-        )
-        .optional()?;
-    // The sidecar flag is read here too (#277). `get_object_bytes` was fixed under #95 to fail
-    // closed when the row says its body lives in a sidecar file and that file is gone; this reader
-    // kept selecting two columns, never saw the flag, and returned the row's empty body as `Ok("")`.
-    // Two readers of one object then answered differently: bytes said Corrupt, text said the file is
-    // empty. Reachable from `get_object`, so `find_delta_base`, `show` and `diff` could build on an
-    // empty string for an object the store had already lost.
-    if row.as_ref().is_some_and(|(_, _, s)| *s != 0) {
-        return Err(Box::new(crate::support::error::Error::new(
-            crate::support::error::Code::Corrupt,
-            format!(
-                "object {} is marked as living in a sidecar file, and that file is missing; the store is damaged",
-                hash
-            ),
-        )));
-    }
-    let (blob, compressed, _) = row.ok_or_else(|| {
-        bad(format!(
-            "object {} not found (store may be corrupted)",
-            hash
-        ))
-    })?;
-    if compressed == 1 {
-        decompress(&blob)
-    } else {
-        String::from_utf8(blob)
-            .map_err(|e| bad(format!("object {} is not valid UTF-8: {}", hash, e)))
-    }
+    // One reader, not two.
+    //
+    // This function re-implemented `get_object_bytes` for text: the same delta check, the same packed
+    // group, the same sidecar branch, the same row read. Every one of those branches was a place the
+    // two could disagree, and they did - a grouped object read as "incomplete deflate stream" from
+    // `show` while the bytes path handled it, and a missing sidecar answered `Ok("")` here and
+    // `Corrupt` there (#277). Both were fixed by copying the fix into the second copy.
+    //
+    // It also means the integrity check added in this change applies to `show` without being written
+    // twice. A reader that acts on object bytes has to know the bytes are the ones named.
+    let bytes = get_object_bytes(conn, hash)?;
+    String::from_utf8(bytes).map_err(|e| bad(format!("object {} is not valid UTF-8: {}", hash, e)))
 }

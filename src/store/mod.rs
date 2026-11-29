@@ -448,12 +448,23 @@ pub(crate) mod tests {
             problems[0]
         );
 
-        // And the reader still serves the altered bytes, which is why detection has to be explicit:
-        // nothing about the read path can tell.
-        assert_eq!(
-            String::from_utf8(get_object_bytes(&conn, &hash).unwrap()).unwrap(),
-            "noi-dung-DA-SUA\n",
-            "the point of the bug: the altered content is served without complaint"
+        // And the reader refuses them. This assertion used to be the opposite - it pinned the
+        // defect in place by asserting that the altered bytes were served without complaint, with a
+        // comment explaining that detection therefore had to be explicit. That was true while nothing
+        // re-derived a hash on a read, and keeping it after the read path was fixed would have made
+        // the test demand the bug back.
+        //
+        // A command that serves content has to know the content is the thing it was asked for.
+        // Otherwise `verify` exit 0 and `checkout` writing the file both report a store that is
+        // demonstrably damaged as healthy, which is the shape #454 was filed for.
+        let e = get_object_bytes(&conn, &hash).unwrap_err().to_string();
+        assert!(
+            e.contains("does not match its name"),
+            "the read must refuse altered bytes and say why: {e}"
+        );
+        assert!(
+            e.contains(&hash[..16.min(hash.len())]),
+            "and name the object: {e}"
         );
     }
 
