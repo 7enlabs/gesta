@@ -8,7 +8,8 @@ failed, which is why it survived. The only way to see it is to clone twice and c
 What is checked:
 
   a shallow clone holds fewer changesets than a full one     the flag does something
-  it holds exactly depth + 1                                 the cut is where it says
+  it holds exactly depth changesets                          the cut is where it says, and where
+                                                             git's `--depth N` says: N commits
   the head is still the head                                 a shallow clone is at the same commit
   the files are on disk                                      the tree at the head is materialised
   the oldest changeset is recorded as a shallow root         so a later fetch knows what it is missing
@@ -133,10 +134,15 @@ def main() -> int:
             shallow_count < deep_count,
             f"shallow={shallow_count} deep={deep_count}; the flag is being dropped if these match",
         )
+        # `git clone --depth 2` on a file:// remote puts **two** commits in the clone, measured:
+        # `git rev-list --count HEAD` answers 2. The check here used to demand three - depth plus the
+        # head - which encoded this project's own off-by-one rather than git's meaning. A tool that
+        # replaces git has to answer the flag the way git does, or every migration starts with a
+        # surprise.
         record(
-            "the shallow clone holds depth + 1 changesets",
-            shallow_count == 3,
-            f"got {shallow_count}, expected 3 (depth 2 plus the head itself)",
+            "the shallow clone holds depth changesets, as git does",
+            shallow_count == 2,
+            f"got {shallow_count}, expected 2 for --depth 2 (git clone --depth 2 also gives 2)",
         )
 
         # A shallow clone that cannot show the head is worse than a full one.

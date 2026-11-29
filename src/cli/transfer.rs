@@ -342,16 +342,18 @@ pub fn cmd_clone(
         }
         None => pick_main_branch(&remote_conn)?,
     };
-    let bundle = remote::build_bundle(&remote_conn, &branch, &HashSet::new())?;
-    let mut received = remote::Bundle::decode(&bundle.encode()?)?;
-
-    // `--depth` is honoured here too (#323). The two network paths cut the bundle and this one
-    // silently took the full history, so `clone --depth 1` from a local path brought everything -
-    // the flag was accepted, advertised, and did nothing. Cutting the same way keeps one meaning
-    // for the flag across all three transports.
-    if let Some(d) = depth {
-        received = remote::truncate_bundle(&received, d)?;
-    }
+    // Cut while building, not after.
+    //
+    // `build_bundle` then `truncate_bundle` looked equivalent and is not: `build_bundle` passes
+    // `None` for the depth, and the head snapshot is only filled when a depth is Some. So the
+    // snapshot was empty, `truncate_bundle` had nothing to preserve, and the clone fell through to
+    // `restore_worktree` - which can only write files the surviving changesets mention. A local
+    // `clone --depth 1` therefore produced a repository missing every file created by an older
+    // changeset, which is a broken checkout rather than a short history (#444).
+    //
+    // `git clone --depth 1` keeps the whole tree and truncates only the history; the snapshot is
+    // what makes that possible here, so the depth has to reach the builder.
+    let received = remote::build_bundle_with_depth(&remote_conn, &branch, &HashSet::new(), depth)?;
 
     let zf = repo_dir(target);
     fs::create_dir_all(&zf)?;
