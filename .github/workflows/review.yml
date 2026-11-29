@@ -41,7 +41,23 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # The review needs a provider key and this repository does not carry one yet. Without this
+      # guard the job goes red on every pull request for a reason no contributor can fix, and a
+      # check that is always red teaches people to ignore red. The step reports which key is
+      # missing instead, and the job stays green until the secret lands.
+      - name: Look for the provider key
+        id: key
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          if [ -n "$OPENROUTER_API_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=review skipped::No OPENROUTER_API_KEY in this repository, so the review step did not run. Add it under Settings > Secrets and variables > Actions to turn this on."
+          fi
       - name: PR Agent action step
+        if: steps.key.outputs.present == 'true'
         uses: docker://pragent/pr-agent@sha256:8978ae8f025883159ccc6f5bec51e6553347c77d14dbc5ca4bf3bb4a8726eb43
         with:
           # Run the official GitHub Action runner, not cli.py directly: cli.py does not map
