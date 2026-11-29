@@ -4870,6 +4870,16 @@ def main():
         # finish. Three unit tests were written for it and all three passed with the quadratic
         # reintroduced, because they counted work instead of measuring cost.
         ("big-changeset", "big_changeset.py --sizes 2000,20000", "The commit follows the change, not the square of it."),
+        # 100,000 files is the size a monorepo reaches, and the size at which per-path work used to
+        # fall apart. 13.7 s in the gate. Bounds are loose on purpose (60 s for a commit of 100,000
+        # files against 5.8 s measured, 1.5 s for status against 187 ms) because a shared runner is
+        # allowed to be busy, and the regressions worth catching cost 4x to 100x rather than 20%.
+        # Checked by reintroducing the per-file deletion query: the commit did not finish in 300 s.
+        (
+            "large-tree",
+            "large_tree.py",
+            "A 100,000 file tree commits and reports status within its bounds.",
+        ),
     ]:
         if want(step):
             r = sh(
