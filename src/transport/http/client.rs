@@ -30,9 +30,25 @@ pub fn bundle_url_depth(base: &str, branch: &str, have: &[String], depth: Option
         base.trim_end_matches('/'),
         url_encode(branch)
     );
+    // The `have` list is an optimisation: it lets the server leave out changesets this store already
+    // holds. It travels in the query string, so its length is capped by the server's URI limit - and
+    // a repository with a long history blows through that. Pulling jquery/jquery a second time built
+    // a **116,915 character** URL from 6,874 ancestors and GitHub answered `414 URI Too Long`,
+    // which the caller reported as "cannot fetch branch main". A second pull of a large repository
+    // could therefore never succeed at all.
+    //
+    // Above the cap the list is dropped instead of shortened. A partial list is still a valid
+    // optimisation - the server sends what was not named - but a truncated one at an arbitrary
+    // boundary is harder to reason about than none, and the cost of none is bandwidth, not
+    // correctness. 6,000 characters leaves room for the scheme, host, path and the other parameters
+    // under every limit met in practice (GitHub and nginx both accept 8 KB).
+    const MAX_HAVE_IN_URL: usize = 6000;
     if !have.is_empty() {
-        url.push_str("&have=");
-        url.push_str(&have.join("%2C"));
+        let joined = have.join("%2C");
+        if joined.len() <= MAX_HAVE_IN_URL {
+            url.push_str("&have=");
+            url.push_str(&joined);
+        }
     }
     if let Some(d) = depth {
         url.push_str(&format!("&depth={}", d));
@@ -128,6 +144,108 @@ pub fn request_with_headers(
             .map_err(|e| bad(format!("reading the response failed: {}", e)))?;
     }
     let (status, body) = parse_response(&raw)?;
+    // Follow a redirect by hand, once per hop, up to three.
+    //
+    // There is no library under this client: it writes the request to a `TcpStream` and parses the
+    // bytes itself, so nothing follows a `Location` for it. A Git host redirects the bare repository
+    // URL to the `.git` one - `< host >/owner/repo/info/refs?service=git-upload-pack` answers 301 with
+    // an empty body - and taking that empty body as the answer reported "the server has no branch
+    // master. It has: nothing" for a repository that has one.
+    //
+    // Three is enough for the redirects a forge issues and short enough that a loop cannot hang the
+    // client. Only `GET` is followed: resending a `POST` that carried a body to a new host would be a
+    // different request, and a forge does not redirect one.
+    fn redirect_target(head_text: &str) -> Option<String> {
+        header_value(head_text, "location")
+    }
+    if matches!(status, 301 | 302 | 303 | 307 | 308) && method.eq_ignore_ascii_case("GET") {
+        let mut current = url.to_string();
+        for _ in 0..3 {
+            let u = parse_http_url(&current)?;
+            let mut hop = format!(
+                "GET {} HTTP/1.1\r\nConnection: close\r\n",
+                if u.base_path.is_empty() {
+                    "/".to_string()
+                } else {
+                    u.base_path.clone()
+                }
+            );
+            let hop_host = if (u.tls && u.port == 443) || (!u.tls && u.port == 80) {
+                u.host.clone()
+            } else {
+                format!("{}:{}", u.host, u.port)
+            };
+            hop.push_str(&format!("Host: {}\r\n", hop_host));
+            for (k, v) in headers {
+                if k.eq_ignore_ascii_case("host") {
+                    continue;
+                }
+                hop.push_str(&format!("{}: {}\r\n", k, v));
+            }
+            hop.push_str("\r\n");
+            let mut hraw: Vec<u8> = Vec::new();
+            if u.tls {
+                #[cfg(not(feature = "tls"))]
+                {
+                    return Err(bad(
+                        "this build has no TLS support: rebuild with --features tls".to_string(),
+                    ));
+                }
+                #[cfg(feature = "tls")]
+                {
+                    let mut stream =
+                        crate::transport::tls::connect(&u.host, u.port, None, timeout)?;
+                    stream.write_all(hop.as_bytes())?;
+                    stream.flush()?;
+                    if let Err(e) = read_capped(&mut stream, &mut hraw, MAX_RESPONSE) {
+                        let complete = find_subslice(&hraw, b"\r\n\r\n").is_some();
+                        if !(complete && is_eof_error(&e)) {
+                            return Err(bad(format!("reading the response failed: {}", e)));
+                        }
+                    }
+                }
+            } else {
+                let mut stream = TcpStream::connect((u.host.as_str(), u.port))
+                    .map_err(|e| bad(format!("cannot connect to {}:{}: {}", u.host, u.port, e)))?;
+                stream.set_read_timeout(Some(timeout))?;
+                stream.set_write_timeout(Some(timeout))?;
+                stream.write_all(hop.as_bytes())?;
+                stream.flush()?;
+                read_capped(&mut stream, &mut hraw, MAX_RESPONSE)
+                    .map_err(|e| bad(format!("reading the response failed: {}", e)))?;
+            }
+            let (hstatus, hbody) = parse_response(&hraw)?;
+            if matches!(hstatus, 301 | 302 | 303 | 307 | 308) {
+                let split = find_subslice(&hraw, b"\r\n\r\n")
+                    .ok_or_else(|| bad("a redirect had no header terminator".to_string()))?;
+                let head_text = String::from_utf8_lossy(&hraw[..split]).to_string();
+                let next = redirect_target(&head_text).ok_or_else(|| {
+                    bad(format!(
+                        "a redirect carried no Location: {}",
+                        head_text.trim()
+                    ))
+                })?;
+                current = if next.starts_with("http://") || next.starts_with("https://") {
+                    next
+                } else {
+                    // Relative to the host we just talked to.
+                    let scheme = if u.tls { "https" } else { "http" };
+                    let hop_host = if (u.tls && u.port == 443) || (!u.tls && u.port == 80) {
+                        u.host.clone()
+                    } else {
+                        format!("{}:{}", u.host, u.port)
+                    };
+                    format!("{}://{}{}", scheme, hop_host, next)
+                };
+                continue;
+            }
+            return Ok((hstatus, hbody));
+        }
+        return Err(bad(format!(
+            "{} redirected more than three times without answering",
+            url
+        )));
+    }
     Ok((status, body))
 }
 
@@ -292,6 +410,24 @@ pub(super) fn parse_response(raw: &[u8]) -> ZResult<(u16, Vec<u8>)> {
     Ok((status, body))
 }
 
+/// One header value from a response head, matched case-insensitively.
+///
+/// A redirect has to be followed by hand here: the client speaks HTTP over a `TcpStream` with
+/// `Connection: close` and reads the response itself, so there is no library to follow one for it.
+/// GitHub answers `GET https://github.com/owner/repo/info/refs?service=git-upload-pack` with a 301
+/// to the `.git` path, and taking that body as the advertisement produced "the server has no branch
+/// master. It has: nothing" for a repository that plainly has one.
+pub(super) fn header_value(head_text: &str, name: &str) -> Option<String> {
+    head_text.split("\r\n").find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case(name) {
+            Some(v.trim().to_string())
+        } else {
+            None
+        }
+    })
+}
+
 /// The `Content-Length` a response head declares, if it declares one.
 pub(super) fn declared_length(head_text: &str) -> Option<usize> {
     head_text.split("\r\n").find_map(|l| {
@@ -312,6 +448,32 @@ pub(super) fn declared_length(head_text: &str) -> Option<usize> {
 /// failure this exists to prevent, and the bytes alone cannot show the difference between a short
 /// body and a complete small one (#154).
 pub(crate) fn complete_body(head_text: &str, payload: Vec<u8>) -> ZResult<Vec<u8>> {
+    // Chunked first, because a chunked response usually declares no length and the branch below
+    // would hand the framed bytes on as if they were the body.
+    //
+    // This is the bug `forge pull https://github.com/owner/repo` hit: GitHub answers the ref
+    // advertisement with `Transfer-Encoding: chunked` and no `Content-Length`, so 271,028 bytes of
+    // pkt-lines arrived wrapped as `9022\r\n<data>\r\n...`. The reader took `9022` for a pkt-line
+    // length, which is not hex, and stopped at the first byte - the pull then reported "the server
+    // has no branch master. It has: nothing" for a repository with three branches. `dechunk` already
+    // existed for `git-receive-pack`, where GitHub does the same; it was simply never called on this
+    // path.
+    if header_value(head_text, "transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        let body = dechunk(&payload);
+        if let Some(want) = declared_length(head_text) {
+            if body.len() < want {
+                return Err(bad(format!(
+                    "the response declared {} bytes but only {} survived dechunking",
+                    want,
+                    body.len()
+                )));
+            }
+            return Ok(body);
+        }
+        return Ok(body);
+    }
     let Some(want) = declared_length(head_text) else {
         // No claim, nothing to verify against. A `Connection: close` response without a length is
         // the end of the stream by definition.

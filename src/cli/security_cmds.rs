@@ -323,6 +323,13 @@ pub fn cmd_forge_pull(
             status
         )));
     }
+    if status == 404 {
+        // Not one of ours. A gesta server answers `/v1/bundle`; github, gitlab and every other Git
+        // host answer 404 there and speak `git-upload-pack` at the root. Fetching from those was the
+        // difference between "replaces Git" and "replaces Git but only for repositories that already
+        // run gesta", so the Git protocol is spoken instead of reporting the 404.
+        return pull_from_git(base, branch, tok.as_deref(), remote_name, author);
+    }
     if status != 200 {
         return Err(crate::bad(format!(
             "cannot fetch branch {} from {} ({}): {}",
@@ -438,5 +445,192 @@ pub fn cmd_forge_push_all(url: &str, token: Option<&str>, user: &str, json: bool
             println!("  {} now at the commit the remote accepted", r.name);
         }
     }
+    Ok(())
+}
+
+/// Fetch one branch from a server that speaks Git rather than gesta.
+///
+/// The conversation is two requests: the advertisement for the refs and capabilities, then the pack
+/// for the objects. From there it is the path a push already takes, in reverse: unpack into a scratch
+/// repository and import it. Nothing here re-implements pack reading; `git unpack-objects` does that,
+/// for the reason recorded beside the same call in `gitserver`.
+fn pull_from_git(
+    base: &str,
+    branch: &str,
+    token: Option<&str>,
+    remote_name: &str,
+    author: &str,
+) -> ZResult<()> {
+    use crate::transport::gitclient as git;
+
+    let (root, conn) = open_repo()?;
+    let auth = token.map(|t| format!("x-access-token:{}", t));
+    let refs_url = format!(
+        "{}/info/refs?service=git-upload-pack",
+        base.trim_end_matches('/')
+    );
+    let (status, body) = crate::transport::http::request_with_auth(
+        "GET",
+        &refs_url,
+        None,
+        auth.as_deref(),
+        Some(git::REFS_ACCEPT),
+    )?;
+    if status == 401 || status == 403 {
+        return Err(crate::bad(format!(
+            "the server refused the token (HTTP {status}): it has to allow reading this repository"
+        )));
+    }
+    if status != 200 {
+        return Err(crate::bad(format!(
+            "cannot read the refs of {} ({}): {}",
+            base,
+            status,
+            String::from_utf8_lossy(&body).trim()
+        )));
+    }
+    let refs = git::parse_refs(&body)?;
+    let (branch, head, sideband) = git::target(&refs, Some(branch))?;
+
+    // Ask for the objects that make up `head` and nothing else. A `have` list would let the server
+    // send only the difference, and this client has no way to say what it already holds in git's
+    // terms: the objects it stores are named after gesta changesets, and a sha it could name is not
+    // one of them. Sending the whole branch costs bandwidth on a second fetch and is correct; a
+    // `have` list that named the wrong shas would produce a pack that cannot be unpacked.
+    let mut caps = vec!["ofs-delta", "agent=gesta/0"];
+    if refs.supports("side-band-64k") {
+        caps.push("side-band-64k");
+    }
+    // The branch head and every tag commit, in one request.
+    //
+    // A tag on a commit the branch already reaches arrives with the branch; a tag on a commit no
+    // fetched branch reaches does not, and a fetch that ignored them would import a history whose
+    // release tags are missing. A second request would mean a second pack, and a pack has one header
+    // and one trailer, so it could not be appended to the first.
+    let tags = git::tags(&refs);
+    let mut wants: Vec<String> = vec![head.clone()];
+    for t in &tags {
+        if !wants.contains(&t.commit) {
+            wants.push(t.commit.clone());
+        }
+    }
+    let want = git::wants_body(&wants, &caps);
+    let fetch_url = format!("{}/git-upload-pack", base.trim_end_matches('/'));
+    let (status, raw) = crate::transport::http::request_with_auth(
+        "POST",
+        &fetch_url,
+        Some(&want),
+        auth.as_deref(),
+        Some(git::FETCH_CONTENT_TYPE),
+    )?;
+    if status != 200 {
+        return Err(crate::bad(format!(
+            "the server refused the fetch of {branch} ({}): {}",
+            status,
+            String::from_utf8_lossy(&raw).trim()
+        )));
+    }
+    let pack = git::parse_pack_response(&raw, sideband)?;
+
+    let scratch = std::env::temp_dir().join(format!("gesta-gitfetch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let done = (|| -> ZResult<()> {
+        git::unpack_into(&scratch, &pack, &branch, &head)
+            .map_err(|e| crate::bad(format!("unpack: {e}")))?;
+        crate::cli::git_bridge::import(&conn, &scratch, None)
+            .map_err(|e| crate::bad(format!("import: {e}")))?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    done?;
+
+    // Translate the git sha into the changeset it became before merging.
+    //
+    // `import` records `git_commit` on every changeset it writes, so this is one indexed lookup. It
+    // is not cosmetic: `merge_fetched` writes the head it is handed as the tracking branch's head and
+    // then merges from that branch. Handed a git sha it wrote `7fd1a60b...` into `forge/master`, and a
+    // merge from a head the store cannot resolve in its own names finds no ancestry to share with
+    // `master` - so every pull fabricated an empty merge changeset. Three pulls of a repository that
+    // had not moved produced three of them: 4 changesets became 6.
+    let local_head: String = crate::store::resolve_rev(&conn, &head)?.ok_or_else(|| {
+        crate::bad(format!(
+            "the pack was imported but no changeset claims git commit {head}, so the fetch cannot be merged"
+        ))
+    })?;
+
+    // Record the tags against the changesets their commits became. A tag whose commit did not come
+    // back in the pack is skipped rather than invented: a tag pointing at nothing is worse than an
+    // absent tag, because `show v1.0` would resolve to a changeset that does not exist.
+    let mut tagged = 0usize;
+    for t in &tags {
+        let Some(cs) = crate::store::resolve_rev(&conn, &t.commit)? else {
+            continue;
+        };
+        conn.execute(
+            "INSERT INTO tags(name, changeset_id, message, created_at) VALUES(?1, ?2, NULL, ?3)
+             ON CONFLICT(name) DO UPDATE SET changeset_id = excluded.changeset_id",
+            rusqlite::params![t.name, cs, now()],
+        )?;
+        tagged += 1;
+    }
+
+    let current = crate::store::current_branch(&conn)?;
+    if current == branch
+        && crate::store::branch_head(&conn, &current)?.as_deref() != Some(local_head.as_str())
+    {
+        crate::cli::cli_remote::merge_fetched(
+            &conn,
+            &root,
+            remote_name,
+            &branch,
+            &local_head,
+            author,
+        )
+        .map_err(|e| crate::bad(format!("merge after fetch: {e}")))?;
+    }
+    crate::repo::materialise(&conn, &root, &current)
+        .map_err(|e| crate::bad(format!("writing the working tree after the fetch: {e}")))?;
+
+    // The same three steps `cmd_forge_pull` takes after a bundle, for the same reason: a fetched
+    // commit with no blame rows answers "never committed" for every arrived file, and a branch tree
+    // that was not refreshed reports the fetched files as stale.
+    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
+        eprintln!("blame rebuild after this fetch failed: {}", e);
+    }
+    crate::store::refresh_branch_tree(&conn, &branch)
+        .map_err(|e| crate::bad(format!("refreshing the tree of {branch}: {e}")))?;
+    // Only when the tracking branch exists. `merge_fetched` is what creates `<remote>/<branch>`, and
+    // it does not run when the fetch already landed on the same head - the common second pull. Asking
+    // for the tree of a branch that was never made aborted the whole pull with "no such branch:
+    // forge/master" after the import had already succeeded, so the changesets arrived and the command
+    // still reported failure.
+    let tracking = format!("{}/{}", remote_name, branch);
+    if crate::store::branch_head(&conn, &tracking).is_ok() {
+        crate::store::refresh_branch_tree(&conn, &tracking)
+            .map_err(|e| crate::bad(format!("refreshing the tree of {tracking}: {e}")))?;
+    }
+    crate::support::ops::record(&conn, "pull", Some(&local_head), Some(remote_name))?;
+    // Say what was and was not carried, because a tag that is silent about being absent reads as a
+    // tag that was lost. A tag whose commit is not an ancestor of the fetched branch does not travel
+    // with it - that is the same rule `git clone --branch` follows - and on jquery/jquery 104 of 166
+    // tags sit on release branches `main` never merged. Naming the count is the difference between
+    // "this tool dropped my tags" and "these tags live on branches I did not fetch".
+    println!(
+        "fetched {} from {} ({} byte(s) of pack, {} of {} tag(s)) into {}",
+        branch,
+        base,
+        pack.len(),
+        tagged,
+        tags.len(),
+        current
+    );
+    if tagged < tags.len() {
+        println!(
+            "  {} tag(s) point at commits outside this branch's history, so they were not fetched: \
+             fetch the branch that holds them, or `--all-refs` when that lands",
+            tags.len() - tagged
+        );
+    }
+    println!("  head is now {} (git {})", local_head, head);
     Ok(())
 }

@@ -1319,6 +1319,54 @@ mod tests {
     }
 
     #[test]
+    fn a_long_have_list_is_dropped_instead_of_building_a_url_the_server_refuses() {
+        // Pulling jquery/jquery a second time built a 116,915 character URL from 6,874 ancestors and
+        // GitHub answered `414 URI Too Long`, reported to the user as "cannot fetch branch main". A
+        // second pull of a large repository could never succeed while the list was always appended.
+        let short: Vec<String> = (0..3).map(|i| format!("cs{i:012}")).collect();
+        let url = bundle_url("https://host", "main", &short);
+        assert!(url.contains("&have="), "a few ids still travel: {url}");
+
+        let long: Vec<String> = (0..7000).map(|i| format!("cs{i:012}")).collect();
+        let url = bundle_url("https://host", "main", &long);
+        assert!(
+            !url.contains("&have="),
+            "the list is dropped: {} chars",
+            url.len()
+        );
+        assert!(
+            url.len() < 200,
+            "what remains is the branch and the host: {} chars",
+            url.len()
+        );
+        // Dropping it is a bandwidth decision, not a correctness one: the server simply sends the
+        // changesets it would otherwise have skipped.
+        assert!(url.contains("branch=main"), "{url}");
+    }
+
+    #[test]
+    fn a_chunked_response_is_dechunked_before_anyone_reads_it_as_payload() {
+        // The bug: `complete_body` only looked at `Content-Length`, and a chunked response usually
+        // has none. GitHub's ref advertisement is 271,028 bytes of pkt-lines sent chunked, so the
+        // reader saw `9022\r\n` in front and took `9022` for a pkt-line length. It is not hex, the
+        // parse stopped at once, and `forge pull https://github.com/octocat/Hello-World` reported
+        // "the server has no branch master. It has: nothing" for a repository with three branches.
+        let body = b"001e# service=git-upload-pack\n0000".to_vec();
+        let chunked = [
+            format!("{:x}\r\n", body.len()).into_bytes(),
+            body.clone(),
+            b"\r\n0\r\n".to_vec(),
+        ]
+        .concat();
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let got = complete_body(head, chunked).unwrap();
+        assert_eq!(
+            got, body,
+            "a chunked body must arrive without its framing, because the framing is not the message"
+        );
+    }
+
+    #[test]
     fn dechunk_leaves_an_unchunked_body_alone() {
         // Not every server chunks. A body that does not begin with a valid chunk length has to come
         // back untouched, or every other caller of this path is corrupted by the fix for one server.
