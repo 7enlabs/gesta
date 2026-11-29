@@ -1921,6 +1921,84 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_three_way_merge_keeps_a_newly_added_empty_file() {
+        // #430: the regression test for #315 only ever ran through the fast-forward path, where
+        // `restore_worktree` writes the whole tree and an empty file comes along for free. The 3-way
+        // path compares text, so a source-only empty file never entered `merged_files`.
+        //
+        // The fixture has to be genuinely diverged, and it builds the changesets the way the product
+        // does - `commit_files` writes rows directly and skips the decision under test.
+        let d = std::env::temp_dir().join(format!("gesta-merge-empty3w-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".gesta")).unwrap();
+        let conn = crate::store::open_db(&d).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, ?1, NULL)",
+            params![0i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO branches(name, head, created_at, from_branch) VALUES('side', NULL, ?1, 'main')",
+            params![0i64],
+        )
+        .unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+
+        std::fs::write(d.join("base.txt"), b"base\n").unwrap();
+        let cs = crate::repo::create_changeset(&conn, &d, "base", "alice")
+            .unwrap()
+            .expect("a written file is something to snapshot");
+        crate::repo::commit_one(&conn, &cs.id).unwrap();
+        let base_head = crate::store::branch_head(&conn, "main").unwrap().unwrap();
+
+        // Side adds the empty file.
+        crate::store::set_state(&conn, "current_branch", "side").unwrap();
+        conn.execute(
+            "UPDATE branches SET head = ?1 WHERE name='side'",
+            params![base_head],
+        )
+        .unwrap();
+        std::fs::write(d.join("empty.txt"), b"").unwrap();
+        let side_cs = crate::repo::create_changeset(&conn, &d, "add empty", "alice")
+            .unwrap()
+            .expect("an empty file is still a file to snapshot");
+        crate::repo::commit_one(&conn, &side_cs.id).unwrap();
+        let side_head = crate::store::branch_head(&conn, "side").unwrap().unwrap();
+
+        // Main moves too, on another path, so the merge cannot take the fast-forward branch.
+        std::fs::remove_file(d.join("empty.txt")).unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+        std::fs::write(d.join("other.txt"), b"main moves\n").unwrap();
+        let main_cs = crate::repo::create_changeset(&conn, &d, "main moves", "alice")
+            .unwrap()
+            .expect("a written file is something to snapshot");
+        crate::repo::commit_one(&conn, &main_cs.id).unwrap();
+        let main_head = crate::store::branch_head(&conn, "main").unwrap().unwrap();
+        assert_ne!(main_head, base_head, "main has to have moved");
+        assert_ne!(side_head, base_head, "and so has side");
+
+        let out = crate::repo::merge_branch(&conn, &d, "side", "main", "alice")
+            .expect("the merge itself must succeed");
+        assert!(
+            out.conflicts.is_empty(),
+            "adding an empty file must not conflict: {:?}",
+            out.conflicts
+        );
+
+        let merged_head = crate::store::branch_head(&conn, "main").unwrap().unwrap();
+        let tree = crate::store::tree_at(&conn, &merged_head).unwrap();
+        assert!(
+            tree.iter().any(|(p, _)| p == "empty.txt"),
+            "a 3-way merge must record the added empty file, got: {:?}",
+            tree.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>()
+        );
+        assert!(d.join("empty.txt").is_file(), "and it must be on disk");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_cherry_pick_refuses_instead_of_overwriting_a_conflicting_change() {
         // The target edited the same line. Writing their version over ours would
         // destroy a change the user can see, with nothing recording it.

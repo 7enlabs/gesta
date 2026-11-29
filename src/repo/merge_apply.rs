@@ -362,7 +362,7 @@ pub fn merge_branch(
             }
             merged_files.push((path.clone(), result.text().to_string()));
             conflicts.push(path.clone());
-        } else if result.text() != our_text {
+        } else if result.text() != our_text || (base_side.is_none() && their_side.is_some()) {
             merged_files.push((path.clone(), result.text().to_string()));
         }
     }
@@ -555,11 +555,14 @@ pub fn cherry_pick(
 
     for (path, _old, new_hash) in &files {
         // What the file held before this changeset.
-        let base_text = match &parent {
-            Some(p) => match hash_at_point(conn, path, p)? {
-                Some(h) => get_object(conn, &h)?,
-                None => String::new(),
-            },
+        // Kept as an Option, not collapsed to text: "the base did not have this path" is what tells
+        // an addition from an unchanged empty file (#430).
+        let base_hash = match &parent {
+            Some(p) => hash_at_point(conn, path, p)?,
+            None => None,
+        };
+        let base_text = match &base_hash {
+            Some(h) => get_object(conn, h)?,
             None => String::new(),
         };
         // What the target branch holds now.
@@ -603,7 +606,7 @@ pub fn cherry_pick(
                 continue;
             }
             deleted.push(path.clone());
-        } else if text != our_text {
+        } else if text != our_text || (base_hash.is_none() && new_hash.is_some()) {
             picked.push((path.clone(), new_hash.clone(), text));
         }
     }
