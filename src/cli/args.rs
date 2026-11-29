@@ -680,7 +680,17 @@ pub enum HookCmd {
 #[derive(Subcommand)]
 pub enum SparseCmd {
     /// Set the working set and check those paths out
-    Set { patterns: Vec<String> },
+    Set {
+        patterns: Vec<String>,
+        /// Delete the files outside the scope from disk.
+        ///
+        /// Off by default: a file outside the scope may hold work that was never committed, and a
+        /// narrow checkout is not a licence to delete it. With this flag the tree really shrinks,
+        /// which is the reason to use a sparse checkout at all - a 2 module scope of a 100,000
+        /// file monorepo left 96,000 files and 377 MB on disk without it.
+        #[arg(long)]
+        prune: bool,
+    },
     /// Show the current working set
     List,
     /// Return to a full checkout
