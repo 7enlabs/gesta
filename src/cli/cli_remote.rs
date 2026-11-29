@@ -409,6 +409,9 @@ pub fn cmd_gc() -> ZResult<()> {
     // Grouping runs after the removal, so a group never holds an object that gc just deleted.
     let (groups, moved) = crate::store::pack::repack(&conn)?;
     let (g_all, packed_bytes, raw_bytes) = crate::store::pack::group_stats(&conn)?;
+    // Vacuum once, after everything that writes has finished. `gc` used to vacuum inside itself,
+    // before the group existed, so the file grew while the command reported a reclaim.
+    conn.execute("VACUUM", [])?;
     println!(
         "gc: removed {} unreachable object(s), database vacuumed",
         deleted
