@@ -4869,7 +4869,7 @@ def main():
         # file, and each ask scanned the changeset. 20,000 files took 21 s and 100,000 did not
         # finish. Three unit tests were written for it and all three passed with the quadratic
         # reintroduced, because they counted work instead of measuring cost.
-        ("big-changeset", "big_changeset.py", "The commit follows the change, not the square of it."),
+        ("big-changeset", "big_changeset.py --sizes 2000,20000", "The commit follows the change, not the square of it."),
     ]:
         if want(step):
             r = sh(
