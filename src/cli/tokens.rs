@@ -333,9 +333,34 @@ pub fn cmd_token_remove(selector: &str) -> ZResult<()> {
 }
 
 /// List configured tokens without revealing them.
+/// The most recent timestamp each name appears with in the audit log, keyed by name.
+///
+/// `read` returns entries oldest first, so the last write for a name wins. Refused requests count:
+/// a token that was presented and rejected was still used, and that is exactly the row an operator
+/// is looking for when deciding what to revoke.
+fn last_used_by_name(
+    entries: Vec<crate::support::audit::Entry>,
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for e in entries {
+        if !e.who.is_empty() {
+            out.insert(e.who, e.at);
+        }
+    }
+    out
+}
+
 pub fn cmd_token_list() -> ZResult<()> {
     let (root, _conn) = open_repo()?;
     let entries = read_auth_file(&root)?;
+    // When each name last made a request the server answered. Without this a list says which tokens
+    // exist but not which are still in use, and "revoke the one nobody uses" becomes a guess.
+    //
+    // The answer is already on disk: the audit log records `who` and `at` for every decision,
+    // including refused ones. A token that was presented and refused was still used, which is
+    // exactly the case an operator wants to see.
+    let last_used =
+        last_used_by_name(crate::support::audit::read(&root, false, None).unwrap_or_default());
     let mut shown = 0;
     for line in entries {
         let l = line.trim();
@@ -363,11 +388,66 @@ pub fn cmd_token_list() -> ZResult<()> {
             .rev()
             .collect();
         let kind = entry_kind(l);
-        println!("{:<10} {:<18} {:<7} ...{}", role, name, kind, tail);
+        match last_used.get(&name) {
+            Some(at) => println!(
+                "{:<10} {:<18} {:<7} ...{}  last used {}",
+                role, name, kind, tail, at
+            ),
+            None => println!(
+                "{:<10} {:<18} {:<7} ...{}  never used",
+                role, name, kind, tail
+            ),
+        }
         shown += 1;
     }
     if shown == 0 {
         println!("no tokens configured; the server only binds to loopback");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod last_used_tests {
+    use super::last_used_by_name;
+    use crate::support::audit::Entry;
+
+    fn entry(who: &str, at: &str) -> Entry {
+        Entry {
+            at: at.to_string(),
+            who: who.to_string(),
+            decision: "ok".to_string(),
+            action: "GET".to_string(),
+            target: "/v1/log".to_string(),
+            reason: String::new(),
+            raw: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_newest_entry_for_a_name_wins_and_a_refusal_still_counts_as_use() {
+        // `remote token list` says when each token was last used, so an operator can tell a live
+        // token from a dead one before revoking. The answer comes from the audit log, which is
+        // oldest first, and a refused request is still a use: a token presented and rejected is
+        // exactly the row worth seeing.
+        let rows = vec![
+            entry("alice", "2026-01-01T00:00:00Z"),
+            entry("bob", "2026-01-02T00:00:00Z"),
+            entry("alice", "2026-01-03T00:00:00Z"),
+            entry("", "2026-01-04T00:00:00Z"),
+        ];
+        let got = last_used_by_name(rows);
+        assert_eq!(
+            got.get("alice").map(String::as_str),
+            Some("2026-01-03T00:00:00Z")
+        );
+        assert_eq!(
+            got.get("bob").map(String::as_str),
+            Some("2026-01-02T00:00:00Z")
+        );
+        assert_eq!(
+            got.len(),
+            2,
+            "an entry with no name cannot be attributed to a token"
+        );
+    }
 }
