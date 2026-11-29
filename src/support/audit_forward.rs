@@ -187,20 +187,18 @@ impl Forwarder {
 /// waiting, the caller is told rather than made to queue behind an unbounded backlog - the audit path
 /// counts a failed delivery as a dropped event, which is the outcome it already has for every other
 /// kind of failure.
-static RESOLVER: std::sync::OnceLock<
-    SyncSender<(
-        String,
-        std::sync::mpsc::Sender<Result<std::net::SocketAddr, String>>,
-    )>,
-> = std::sync::OnceLock::new();
+/// One lookup: the `host:port` to resolve, and the channel its answer goes back on.
+type Lookup = (
+    String,
+    std::sync::mpsc::Sender<Result<std::net::SocketAddr, String>>,
+);
+
+static RESOLVER: std::sync::OnceLock<SyncSender<Lookup>> = std::sync::OnceLock::new();
 
 /// How many lookups may be queued behind the one in flight.
 const RESOLVER_QUEUE: usize = 8;
 
-fn resolver() -> &'static SyncSender<(
-    String,
-    std::sync::mpsc::Sender<Result<std::net::SocketAddr, String>>,
-)> {
+fn resolver() -> &'static SyncSender<Lookup> {
     RESOLVER.get_or_init(|| {
         let (tx, rx) = sync_channel::<(
             String,
@@ -395,6 +393,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn a_collector_that_is_down_does_not_block_the_caller() {
         // A port nobody is listening on. The send must return immediately and the queue must accept
         // the event; the failure is counted, not raised.
