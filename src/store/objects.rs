@@ -93,10 +93,31 @@ pub fn put_object_bytes_for(
         }
         // No root to place a file beside: fall through to the inline row, which is correct and slower.
     }
+    // Compress when it saves bytes, the same rule `put_object_against` uses, and on the same bytes.
+    //
+    // This path stored every body raw and wrote `compressed = 0`. That was invisible while commits
+    // went through `put_object_against`, which does compress - but `git import` and `forge pull` both
+    // come through here, so every object a user imported was uncompressed. Measured on a real
+    // repository: importing jquery/jquery produced a 337 MB store from a 37 MB pack, and
+    // `select compressed, count(*) from objects` answered `(0, 13489)` - not one object compressed,
+    // `deltas` empty. `src/core.js` alone has 709 revisions stored whole, 318 MB across the store.
+    //
+    // Compression is on bytes rather than through `&str` because that is what this function has:
+    // an imported blob may be any bytes at all, and going through a string would need the lossy
+    // conversion this path was fixed to stop doing (#179).
+    //
+    // A zlib stream carries a header and a trailer, so for a small body compressing makes the row
+    // bigger. The comparison is the whole decision, not a size threshold.
+    let packed = compress_bytes(bytes)?;
+    let (blob, compressed) = if packed.len() < bytes.len() {
+        (packed, 1i64)
+    } else {
+        (bytes.to_vec(), 0i64)
+    };
     conn.execute(
         "INSERT OR IGNORE INTO objects(hash, content, size, compressed, created_at)
-         VALUES(?1, ?2, ?3, 0, ?4)",
-        params![h, bytes, bytes.len() as i64, now()],
+         VALUES(?1, ?2, ?3, ?4, ?5)",
+        params![h, blob, bytes.len() as i64, compressed, now()],
     )?;
     Ok(h)
 }

@@ -458,6 +458,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_body_written_as_bytes_is_compressed_when_that_saves_space() {
+        // The defect: `put_object_bytes_for` wrote `compressed = 0` and stored the body raw, while
+        // `put_object_against` compressed. Commits go through the latter, so nothing looked wrong -
+        // but `git import` and `forge pull` go through the former, and importing jquery/jquery
+        // produced a 337 MB store from a 37 MB pack with `(0, 13489)` from
+        // `select compressed, count(*) from objects`. Not one object compressed.
+        //
+        // Repetitive text, because that is what a source file is: a zlib stream over it is a small
+        // fraction of the input, so the assertion is unambiguous.
+        let conn = mem_db();
+        let body = "fn a_long_function_name_that_repeats() {\n    return 0;\n}\n".repeat(200);
+        let h = put_object_bytes(&conn, body.as_bytes()).unwrap();
+
+        let (stored, compressed, size): (Vec<u8>, i64, i64) = conn
+            .query_row(
+                "SELECT content, compressed, size FROM objects WHERE hash = ?1",
+                rusqlite::params![h],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(compressed, 1, "a 200-line body must compress");
+        assert!(
+            (stored.len() as i64) < size / 4,
+            "the row holds {} bytes for a {size} byte body: it is not compressed",
+            stored.len()
+        );
+        // And it still reads back exactly, which is the only thing that makes the saving worth having.
+        let back = get_object_bytes(&conn, &h).unwrap();
+        assert_eq!(back, body.as_bytes(), "the round trip is unchanged");
+    }
+
+    #[test]
+    fn a_body_that_compresses_bigger_is_stored_raw() {
+        // The other side of the same decision. A zlib stream carries a header and a trailer, so a
+        // three byte body grows. Writing the larger stream would make every small file cost more for
+        // nothing, which is why the comparison is done rather than a size threshold guessed at.
+        let conn = mem_db();
+        let h = put_object_bytes(&conn, &[1u8, 2, 3]).unwrap();
+        let (compressed, size): (i64, i64) = conn
+            .query_row(
+                "SELECT compressed, size FROM objects WHERE hash = ?1",
+                rusqlite::params![h],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(compressed, 0, "three bytes do not compress");
+        assert_eq!(size, 3, "the recorded size is the body's, not the row's");
+        assert_eq!(get_object_bytes(&conn, &h).unwrap(), vec![1u8, 2, 3]);
+    }
+
+    #[test]
     fn integrity_problems_is_silent_about_a_store_it_cannot_fault() {
         // The other half of a useful check: it must not cry wolf. Several objects, a binary blob, an
         // empty file and a long text all hash to their names, and the check has to agree.
