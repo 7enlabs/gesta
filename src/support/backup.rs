@@ -268,6 +268,55 @@ pub fn stale_asides(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     out.sort();
     out
 }
+/// A path beside the store that no other restore is holding, created and left for the caller.
+///
+/// The file it creates is empty and stands for the name only: `restore` renames the live store onto
+/// it, which replaces the empty file. What matters is that the name was taken with `create_new`, so a
+/// second caller asking for the same name gets `AlreadyExists` and tries again instead of renaming
+/// over a leftover aside that may be the only copy of somebody's repository.
+///
+/// Bounded retries: ten attempts against a 64-bit random suffix is a collision probability far below
+/// the disk failing, and an unbounded loop on a broken filesystem would hang a restore rather than
+/// fail it.
+fn reserve_aside(db: &std::path::Path) -> ZResult<std::path::PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..10 {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let candidate = db.with_extension(format!(
+            "before-restore-{}-{}-{:08x}",
+            std::process::id(),
+            seq,
+            crate::support::scratch::nonce()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(Box::new(crate::support::error::Error::new(
+                    crate::support::error::Code::Other,
+                    format!(
+                        "cannot reserve a name for the copy beside {}: {}",
+                        db.display(),
+                        e
+                    ),
+                )))
+            }
+        }
+    }
+    Err(Box::new(crate::support::error::Error::new(
+        crate::support::error::Code::Other,
+        format!(
+            "could not find a free name for the copy beside {} after ten attempts; a restore is \
+             already running, or the directory is full",
+            db.display()
+        ),
+    )))
+}
 
 /// Replace the store at `root` with the one in `file`.
 ///
@@ -287,11 +336,19 @@ pub fn restore(root: &std::path::Path, file: &std::path::Path) -> ZResult<Conten
     // new one, the aside file was the ONLY copy of the store - and the next restore deleted it before
     // looking, so the repository was gone for good. A unique name means a leftover copy is never
     // touched by a later run, and `stale_asides` below can report it instead of destroying it.
-    let since = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let aside = db.with_extension(format!("before-restore-{}-{}", std::process::id(), since));
+    //
+    // The name is pid plus a random nonce plus a counter, not a nanosecond stamp. A stamp is unique
+    // only if the clock never repeats, and this codebase measured the clock repeating: `scratch.rs`
+    // records that 49.2% of adjacent readings on Windows return the same nanosecond. Pid reuse is
+    // routine too - containers, laptops, any long-lived machine - so a reused pid and a repeated
+    // nanosecond would draw the same name twice. On Unix `rename` over an existing file succeeds, so
+    // the second restore would replace the leftover aside, which is the only copy of the old store,
+    // and that is the data loss #294 was fixed to prevent.
+    //
+    // `create_new` rather than a random name alone: a name that is very unlikely to collide is not
+    // the same as one that cannot. The file is created first and the rename only happens once the
+    // name is proven free, so a collision retries instead of overwriting.
+    let aside = reserve_aside(&db)?;
 
     if db.exists() {
         std::fs::rename(&db, &aside)?;
@@ -828,5 +885,93 @@ mod tests {
                  restore; got: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn a_reserved_aside_is_held_by_a_file_so_nothing_can_rename_over_it() {
+        // The defect #446 filed: the aside was `before-restore-<pid>-<nanos>`, and the clock was
+        // measured repeating (`scratch.rs`: 49.2% of adjacent readings on Windows return the same
+        // nanosecond), so two restores could draw one name. On Unix `rename` over an existing file
+        // succeeds, so the second would replace the first aside - the only copy of the store after an
+        // interrupted restore.
+        //
+        // What this test pins, and what it does not:
+        //
+        // It pins that a reservation takes the name by creating a file, and that the placeholder it
+        // leaves is empty so a later `rename` over it loses nothing.
+        //
+        // It does NOT pin `create_new` specifically, and that was measured rather than assumed:
+        // swapping `create_new(true)` for `create(true).truncate(true)` leaves this test **passing**,
+        // because both make the file. Only a caller that drew an already-occupied name would tell them
+        // apart, and `reserve_aside` cannot be made to draw one from outside - it picks a 64-bit
+        // random nonce. Proving the difference needs the RNG stubbed, which is a test harness this
+        // repository does not have.
+        //
+        // Nor does it pin the collision itself. What changed is the naming: pid + nanosecond could
+        // repeat (measured at 49.2% on Windows) and a random nonce does not. That is a property of the
+        // generator, not of this function's behaviour, and no assertion here can show it.
+        //
+        // Saying so is the point. A test that reads as if it proved the whole fix, when it proves the
+        // placeholder is empty, is worse than a smaller test that says what it covers.
+        let dir = std::env::temp_dir().join(format!("gesta-aside-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("gesta.db");
+
+        let first = reserve_aside(&db).unwrap();
+        assert!(
+            first.exists(),
+            "the name is held by a file: {}",
+            first.display()
+        );
+        assert_eq!(
+            std::fs::metadata(&first).unwrap().len(),
+            0,
+            "and the placeholder is empty, so a rename over it loses nothing"
+        );
+
+        // Somebody's only copy of their repository at that name. Written directly, because the
+        // placeholder has to be replaced for the test to mean anything.
+        std::fs::write(&first, b"the only copy of somebody's repository").unwrap();
+        let taken = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&first);
+        assert!(
+            taken.is_err(),
+            "a held name refuses a second holder; without `create_new` the second call truncates \
+             the copy that is there"
+        );
+        assert_eq!(
+            std::fs::read(&first).unwrap(),
+            b"the only copy of somebody's repository",
+            "and what was there is untouched"
+        );
+
+        let second = reserve_aside(&db).unwrap();
+        assert_ne!(first, second, "a fresh reservation is a different name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reserved_aside_is_beside_the_store_and_not_inside_anything_else() {
+        // `db.with_extension` replaces the store's extension, so the aside lands in the same
+        // directory. A backup looking for leftovers has to find it there; a name that wandered into
+        // a parent directory would be invisible to `stale_asides`.
+        let dir = std::env::temp_dir().join(format!("gesta-aside-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("gesta.db");
+        let p = reserve_aside(&db).unwrap();
+        assert_eq!(p.parent(), Some(dir.as_path()), "{}", p.display());
+        assert!(
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains("before-restore"),
+            "{}",
+            p.display()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
