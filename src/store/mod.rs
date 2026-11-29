@@ -322,6 +322,23 @@ fn table_exists(conn: &Connection, name: &str) -> ZResult<bool> {
     Ok(n > 0)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Statements counted on this thread since the last `statements_during_for_test` began.
+    ///
+    /// Per thread, not per process. It used to be a `static AtomicUsize` with a comment claiming
+    /// "these tests run one at a time under the harness's default serialisation of a single test
+    /// thread". That is not true: `cargo test` runs test functions in parallel, and two tests that
+    /// count statements then share one counter. Each sees the other's statements, and the two count
+    /// tests in `repo` (`committing_one_edit_reads_the_parent_table_once_whatever_the_tree_size` and
+    /// `committing_after_a_long_history_runs_the_same_statements`) failed together in one CI run
+    /// while passing eleven runs in a row locally - the shape of a race, not of a regression.
+    ///
+    /// SQLite calls the trace callback on the thread that runs the statement, and a test runs its
+    /// closure on its own thread, so a thread local is exactly the scope the claim needs.
+    pub(crate) static STATEMENT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Count the SQLite statements `f` runs against `conn`.
 ///
 /// `write-flat`'s property is about `commit_one`, which lives in `repo`, so that count test has to be
@@ -335,14 +352,13 @@ pub(crate) fn statements_during_for_test(
     conn: &mut Connection,
     f: impl FnOnce(&Connection),
 ) -> usize {
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    use std::cell::Cell;
     // A `fn` item, not a capturing closure: `trace_v2` wants `FnMut` over a borrowed event and a
     // capturing closure fails the "general enough" bound.
     fn count_one(_event: rusqlite::trace::TraceEvent<'_>) {
-        COUNT.fetch_add(1, AtomicOrdering::Relaxed);
+        STATEMENT_COUNT.with(|c| c.set(c.get() + 1));
     }
-    COUNT.store(0, AtomicOrdering::Relaxed);
+    STATEMENT_COUNT.with(|c| c.set(0));
     conn.trace_v2(
         rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
         Some(count_one as fn(rusqlite::trace::TraceEvent<'_>)),
@@ -354,7 +370,8 @@ pub(crate) fn statements_during_for_test(
         None::<fn(rusqlite::trace::TraceEvent<'_>)>,
     )
     .unwrap();
-    COUNT.load(AtomicOrdering::Relaxed)
+    let _ = Cell::new(0);
+    STATEMENT_COUNT.with(|c| c.get())
 }
 
 #[cfg(test)]
@@ -1030,28 +1047,51 @@ pub(crate) mod tests {
     /// statement and reads all rows from it, so a walk over a map costs one, no matter how many rows
     /// the map has.
     fn statements_during(conn: &mut Connection, f: impl FnOnce(&Connection)) -> usize {
-        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-        static COUNT: AtomicUsize = AtomicUsize::new(0);
-        // A function pointer rather than a closure that captures: `trace_v2` requires `FnMut` over a
-        // borrowed event, and a capturing closure cannot satisfy the "general enough" bound. A
-        // process-wide counter sidesteps the lifetime without changing what is counted, and these
-        // tests run one at a time under the harness's default serialisation of a single test thread.
-        fn count_one(_event: rusqlite::trace::TraceEvent<'_>) {
-            COUNT.fetch_add(1, AtomicOrdering::Relaxed);
-        }
-        COUNT.store(0, AtomicOrdering::Relaxed);
-        conn.trace_v2(
-            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(count_one as fn(rusqlite::trace::TraceEvent<'_>)),
-        )
-        .unwrap();
-        f(conn);
-        conn.trace_v2(
-            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
-            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
-        )
-        .unwrap();
-        COUNT.load(AtomicOrdering::Relaxed)
+        // One implementation, on `super`. This module used to keep its own copy with its own
+        // process-wide counter and the same wrong comment about tests running one at a time; two
+        // copies meant two places to fix a race and they did in fact drift.
+        super::statements_during_for_test(conn, f)
+    }
+
+    #[test]
+    fn two_threads_counting_statements_do_not_see_each_others_work() {
+        // The defect this guards, and why it is a test rather than a note: the counter used to be a
+        // process-wide `static AtomicUsize`, so two tests counting at the same time shared it. On a
+        // release run one suite reported both count tests failing together while eleven local runs
+        // in a row passed, which is what a race looks like from the outside.
+        //
+        // Two threads, each running a known number of statements. With a shared counter each thread
+        // reads the other's statements and the two numbers are wrong; with a per-thread counter each
+        // reads its own. No timing is involved, so the test is not a flake waiting to be rerun.
+        let one = std::thread::spawn(|| {
+            let mut conn = Connection::open_in_memory().unwrap();
+            super::statements_during_for_test(&mut conn, |c| {
+                c.execute("CREATE TABLE a(x)", []).unwrap();
+            })
+        });
+        let many = std::thread::spawn(|| {
+            let mut conn = Connection::open_in_memory().unwrap();
+            super::statements_during_for_test(&mut conn, |c| {
+                c.execute("CREATE TABLE b(x)", []).unwrap();
+                for i in 0..20 {
+                    c.execute("INSERT INTO b(x) VALUES(?1)", [i]).unwrap();
+                }
+            })
+        });
+        let one = one.join().unwrap();
+        let many = many.join().unwrap();
+        // Each closure runs exactly one statement more than the number it issues itself, because
+        // `CREATE TABLE` is one and every `INSERT` is one. What matters is that neither number is
+        // inflated by the other thread: `one` must stay at 1, and `many` at 21, whatever order the
+        // two threads ran in.
+        assert_eq!(
+            one, 1,
+            "the one-statement thread counted {one}: it is reading another thread's statements"
+        );
+        assert_eq!(
+            many, 21,
+            "the twenty-one-statement thread counted {many}: the counter is not per thread"
+        );
     }
 
     #[test]

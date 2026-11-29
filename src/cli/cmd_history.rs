@@ -48,13 +48,16 @@ pub fn cmd_log(limit: usize, oneline: bool) -> ZResult<()> {
             //
             // Eight characters still names the changeset uniquely for any repository this holds a
             // few thousand of, and a caller that needs the whole id has the full form.
-            let short: String = id.chars().take(8).collect();
+            // Two characters of prefix and eight of id, which is `git log --oneline`'s seven plus
+            // the tag every gesta id carries. Taking eight characters of the whole id would leave
+            // six of hash and read as a shorter name than it is.
+            let short: String = id.chars().take(10).collect();
             let when = fmt_ts_short(ts);
             // The intent rides along on one line, because a reason that needs a second
             // command to see is a reason nobody reads.
             match &intent {
-                Some(i) => println!("{:<8} {} {}  ({})", short, when, msg, i),
-                None => println!("{:<8} {} {}", short, when, msg),
+                Some(i) => println!("{:<10} {} {}  ({})", short, when, msg, i),
+                None => println!("{:<10} {} {}", short, when, msg),
             }
         } else {
             println!("changeset {:<14}", id);
