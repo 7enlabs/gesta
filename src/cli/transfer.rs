@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::repo;
 use crate::store::{ancestors, branch_head, current_branch, init_schema, open_db, set_state};
+use crate::support::error::{code_of, Code};
 use crate::support::ops;
 use crate::transport::http;
 use crate::transport::remote;
@@ -179,6 +180,33 @@ fn push_s3(conn: &Connection, url: &str, branch: &str) -> ZResult<()> {
     Ok(())
 }
 
+/// The head a pull merges: the tracking branch when it exists, else the head
+/// the bundle itself names (#441). Only a missing row falls back: `branch_head`
+/// errors when the row does not exist, so reading it with `?` never reached the
+/// fallback and the first pull after a clone always failed. But a database
+/// failure is not "no such branch" - the `.ok().flatten()` shape this replaced
+/// swallowed every error, including a damaged store, and silently merged the
+/// bundle head as if the tracking row simply did not exist yet. A failure that
+/// is not `NotFound` surfaces here instead (correction 26944).
+fn s3_remote_head(
+    conn: &Connection,
+    remote_name: &str,
+    branch: &str,
+    bundle_head: Option<String>,
+) -> ZResult<String> {
+    let tracking = match branch_head(conn, &format!("{remote_name}/{branch}")) {
+        Ok(head) => head,
+        Err(e) if matches!(code_of(e.as_ref()), Code::NotFound) => None,
+        Err(e) => return Err(e),
+    };
+    tracking.or(bundle_head).ok_or_else(|| {
+        bad(format!(
+            "remote {} returned no head for {}",
+            remote_name, branch
+        ))
+    })
+}
+
 /// Pull a branch from an S3 compatible bucket.
 fn pull_s3(
     conn: &mut Connection,
@@ -211,21 +239,24 @@ fn pull_s3(
     // is a real merge and drops nothing.
     let applied = remote::apply_bundle_opts(conn, &bundle, false)?;
 
-    let remote_head = branch_head(conn, &format!("{}/{}", remote_name, branch))?.or_else(|| {
-        // A bucket bundle names its own branch; before any tracking ref exists, that is the head
-        // the merge should treat as the other side.
-        Some(bundle.branch.clone()).filter(|b| !b.is_empty())
-    });
+    // The head the pull merges: the tracking branch when it exists, else the head the bundle
+    // itself names (#441). `branch_head` errors when the row does not exist, so reading it with
+    // `?` never reached the fallback and the first pull after a clone always failed - and nothing
+    // in the pull flow ever created that row, so it could never recover on its own.
+    //
+    // The fallback is the bundle's head (a changeset id), not its branch (a name): the old
+    // fallback stored the branch name as the tracking head, and `merge_branch` then received a
+    // head that is not a changeset. With no head anywhere, say so clearly instead of merging
+    // nothing, like the HTTP pull does.
+    let remote_head = s3_remote_head(conn, remote_name, branch, bundle.head.clone())?;
 
     let current = current_branch(conn)?;
-    let moved = match &remote_head {
-        Some(head)
-            if current == branch
-                && branch_head(conn, &current)?.as_deref() != Some(head.as_str()) =>
-        {
-            merge_fetched(conn, root, remote_name, branch, head, author)?
-        }
-        _ => false,
+    let moved = if current == branch
+        && branch_head(conn, &current)?.as_deref() != Some(remote_head.as_str())
+    {
+        merge_fetched(conn, root, remote_name, branch, &remote_head, author)?
+    } else {
+        false
     };
     repo::materialise(conn, root, &current)?;
 
@@ -515,4 +546,214 @@ pub(super) fn pick_main_from_listing(listing: &str) -> ZResult<String> {
         }
     }
     first.ok_or_else(|| bad("remote has no branches"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// A fake S3 endpoint: any GET returns the bytes currently in `body`,
+    /// ignoring the SigV4 headers. The client only needs a 200 with a
+    /// Content-Length it can verify (#154).
+    fn serve_bundles(listener: TcpListener, body: Arc<Mutex<Vec<u8>>>, stop: Arc<AtomicBool>) {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                req.extend_from_slice(&buf[..n]);
+                                if req.windows(4).any(|w| w == b"\r\n\r\n") || req.len() > 65536 {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let bytes = body.lock().unwrap().clone();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&bytes);
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Stops the fake server on drop, so a failing test does not leave a
+    /// thread polling behind.
+    struct ServerGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ServerGuard {
+        fn start(body: Arc<Mutex<Vec<u8>>>) -> (Self, u16) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let handle = {
+                let body = body.clone();
+                let stop = stop.clone();
+                std::thread::spawn(move || serve_bundles(listener, body, stop))
+            };
+            (
+                Self {
+                    stop,
+                    handle: Some(handle),
+                },
+                port,
+            )
+        }
+    }
+
+    impl Drop for ServerGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Sets process env vars for one test and restores them on drop. The
+    /// values are test-only (a loopback endpoint, dummy keys), never real
+    /// credentials. No other test in this binary reads these vars, which is
+    /// what made the earlier env-writing S3 tests flaky; this one is the
+    /// only writer.
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, &str)]) -> Self {
+            let saved = vars
+                .iter()
+                .map(|(k, v)| {
+                    let old = std::env::var(k).ok();
+                    // Same shape as the env setup in `cli/mod.rs` tests.
+                    unsafe { std::env::set_var(k, v) };
+                    (*k, old)
+                })
+                .collect();
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, old) in &self.saved {
+                unsafe {
+                    match old {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn first_s3_pull_after_s3_clone_creates_the_tracking_branch() {
+        // #441: the first S3 pull after an S3 clone always failed with
+        // `no such branch: origin/main`, because `pull_s3` read the tracking
+        // branch with `?` before the fallback could run, and nothing in the
+        // pull flow ever created that row. The clone below is the real
+        // `clone_s3` against a fake bucket; the pull is the real `pull_s3`.
+        let src = crate::store::tests::mem_db();
+        crate::repo::tests::commit_files(&src, "c1", "one", &[("f.txt", "a\nb\nc\n")]);
+        let bundle = remote::build_bundle(&src, "main", &HashSet::new()).unwrap();
+        let body = Arc::new(Mutex::new(bundle.encode().unwrap()));
+        let (server, port) = ServerGuard::start(body.clone());
+        let _env = EnvGuard::set(&[
+            ("GESTA_S3_ENDPOINT", &format!("http://127.0.0.1:{port}")),
+            ("GESTA_S3_REGION", "us-east-1"),
+            ("GESTA_S3_ACCESS_KEY", "testkey"),
+            ("GESTA_S3_SECRET_KEY", "testsecret"),
+        ]);
+
+        let base = std::env::temp_dir().join(format!("gesta-s3-pull-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dst = base.join("cloned");
+        clone_s3("s3://bucket/", &dst, None, None).unwrap();
+
+        let mut conn = open_db(&dst).unwrap();
+        // The clone leaves no tracking branch behind: that is the state the
+        // first pull has to survive.
+        assert!(
+            branch_head(&conn, "origin/main").is_err(),
+            "the clone must not create origin/main; the pull has to"
+        );
+
+        // The remote advances: one more commit, then the bucket holds the new head.
+        crate::repo::tests::commit_files(&src, "c2", "two", &[("f.txt", "a\nMAIN\nc\n")]);
+        let bundle = remote::build_bundle(&src, "main", &HashSet::new()).unwrap();
+        *body.lock().unwrap() = bundle.encode().unwrap();
+        let head = branch_head(&src, "main").unwrap().unwrap();
+
+        pull_s3(&mut conn, &dst, "origin", "s3://bucket/", "main", "t")
+            .expect("the first S3 pull after an S3 clone must succeed");
+
+        assert_eq!(
+            branch_head(&conn, "origin/main").unwrap().as_deref(),
+            Some(head.as_str()),
+            "the pull must create the tracking branch at the remote head"
+        );
+        assert_eq!(
+            branch_head(&conn, "main").unwrap().as_deref(),
+            Some(head.as_str()),
+            "the local branch must move to the remote head"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.join("f.txt")).unwrap(),
+            "a\nMAIN\nc\n",
+            "the worktree must hold the pulled content"
+        );
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn s3_remote_head_falls_back_to_the_bundle_head_when_the_tracking_row_is_missing() {
+        // #441: the tracking row does not exist after an S3 clone, so the
+        // bundle head is the head the pull merges.
+        let conn = crate::store::tests::mem_db();
+        let head = s3_remote_head(&conn, "origin", "main", Some("cs123".to_string())).unwrap();
+        assert_eq!(head, "cs123");
+    }
+
+    #[test]
+    fn s3_remote_head_propagates_a_store_failure_instead_of_falling_back() {
+        // #441 (correction 26944): only a missing row falls back. A damaged
+        // store must surface as an error, not silently merge the bundle head
+        // as if the tracking row simply did not exist yet.
+        let conn = crate::store::tests::mem_db();
+        conn.execute_batch("DROP TABLE branches").unwrap();
+        let err = s3_remote_head(&conn, "origin", "main", Some("cs123".to_string())).unwrap_err();
+        assert_ne!(
+            crate::support::error::code_of(err.as_ref()),
+            crate::support::error::Code::NotFound,
+            "a store failure must not be mistaken for a missing row: {err}"
+        );
+    }
 }
