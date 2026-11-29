@@ -68,11 +68,14 @@ def main():
         ls_head_ok = rc_ls_head == 0 and "a.txt" in ls_head
 
         full = ""
-        m = re.search(r"\b(cs[0-9a-f]{10,})\b", sh(f"{ZF} log --oneline", dst)[1])
+        # `--oneline` prints eight characters, which is the form a reader copies. It used to print
+        # all fourteen, so this line asked for ten or more; asking that now finds nothing and takes
+        # every downstream check with it. Ask for what the command prints.
+        m = re.search(r"\b(cs[0-9a-f]{8})\b", sh(f"{ZF} log --oneline", dst)[1])
         if m:
             full = m.group(1)
         # Eight characters of the id, which is what a person copies.
-        prefix = full[:8] if len(full) >= 8 else ""
+        prefix = full if len(full) >= 10 else ""
         rc_prefix, prefix_out = sh(f"{ZF} show {prefix}:a.txt", dst)
         prefix_ok = bool(prefix) and rc_prefix == 0 and "line" in prefix_out
 

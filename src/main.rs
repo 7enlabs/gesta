@@ -92,6 +92,10 @@ fn fmt_ts(ts: i64) -> String {
     clock::format_minute(ts)
 }
 
+pub fn fmt_ts_short(ts: i64) -> String {
+    clock::format_short(ts)
+}
+
 pub fn normalise(file: &str) -> String {
     // The separator is a platform fact. On Windows a user types `src\\main.rs` and means the
     // directory separator. On Unix a backslash is an ordinary character in a file name, so

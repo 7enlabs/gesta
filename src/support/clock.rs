@@ -90,6 +90,23 @@ pub fn format_minute(timestamp: i64) -> String {
     )
 }
 
+/// `MM-DD HH:MM`, for a one-line listing where the year is the same for every row.
+///
+/// `git log --oneline` prints no timestamp at all. A listing that an agent reads keeps the minute,
+/// because "which of these came first" is a question the order alone answers only when the rows are
+/// in order and nothing is being compared across two runs.
+pub fn format_short(timestamp: i64) -> String {
+    let (days, secs) = split(timestamp);
+    let (_, m, d) = civil_from_days(days);
+    format!(
+        "{:02}-{:02} {:02}:{:02}",
+        m,
+        d,
+        secs / 3600,
+        (secs % 3600) / 60
+    )
+}
+
 /// `YYYY-MM-DDTHH:MM:SSZ`, the RFC 3339 form used in log lines.
 pub fn format_rfc3339(timestamp: i64) -> String {
     let (days, secs) = split(timestamp);
