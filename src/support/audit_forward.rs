@@ -187,15 +187,25 @@ impl Forwarder {
 /// waiting, the caller is told rather than made to queue behind an unbounded backlog - the audit path
 /// counts a failed delivery as a dropped event, which is the outcome it already has for every other
 /// kind of failure.
-static RESOLVER: std::sync::OnceLock<SyncSender<(String, std::sync::mpsc::Sender<Result<std::net::SocketAddr, String>>)>> =
-    std::sync::OnceLock::new();
+static RESOLVER: std::sync::OnceLock<
+    SyncSender<(
+        String,
+        std::sync::mpsc::Sender<Result<std::net::SocketAddr, String>>,
+    )>,
+> = std::sync::OnceLock::new();
 
 /// How many lookups may be queued behind the one in flight.
 const RESOLVER_QUEUE: usize = 8;
 
-fn resolver() -> &'static SyncSender<(String, std::sync::mpsc::Sender<Result<std::net::SocketAddr, String>>)> {
+fn resolver() -> &'static SyncSender<(
+    String,
+    std::sync::mpsc::Sender<Result<std::net::SocketAddr, String>>,
+)> {
     RESOLVER.get_or_init(|| {
-        let (tx, rx) = sync_channel::<(String, std::sync::mpsc::Sender<Result<std::net::SocketAddr, String>>)>(RESOLVER_QUEUE);
+        let (tx, rx) = sync_channel::<(
+            String,
+            std::sync::mpsc::Sender<Result<std::net::SocketAddr, String>>,
+        )>(RESOLVER_QUEUE);
         std::thread::Builder::new()
             .name("gesta-audit-resolve".to_string())
             // A small stack: this thread runs `getaddrinfo` and nothing else, and the default 8 MiB
@@ -231,7 +241,10 @@ fn resolve_with_deadline(
     match resolver().try_send((addr.clone(), tx)) {
         Ok(()) => {}
         Err(std::sync::mpsc::TrySendError::Full(_)) => {
-            return Err(format!("resolve {}: the resolver is busy with earlier lookups", addr))
+            return Err(format!(
+                "resolve {}: the resolver is busy with earlier lookups",
+                addr
+            ))
         }
         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
             return Err(format!("resolve {}: the resolver thread is gone", addr))
@@ -372,7 +385,10 @@ mod tests {
             std::time::Duration::from_millis(1),
         );
         let elapsed = start.elapsed();
-        assert!(outcome.is_err(), "a lookup that cannot answer in 1 ms must fail");
+        assert!(
+            outcome.is_err(),
+            "a lookup that cannot answer in 1 ms must fail"
+        );
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "and it must fail near its deadline, not at the resolver's: took {elapsed:?}"
