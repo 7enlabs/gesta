@@ -45,6 +45,29 @@ fn is_eof_error(e: &std::io::Error) -> bool {
     text.contains("close_notify") || text.contains("UnexpectedEof")
 }
 
+/// The `Host` header value for a parsed URL, with an IPv6 literal bracketed.
+///
+/// RFC 9112 requires `[::1]` or `[::1]:8080`; writing the host raw gives `::1:8080`, which a strict
+/// server reads as a malformed authority and refuses with 400. The connection half of this was fixed
+/// in #320 and the header half was not (#438).
+///
+/// S3 already had the right shape in `s3::authority_of`; this is the same rule next to the two plain
+/// HTTP paths that were missing it.
+pub(crate) fn host_header(u: &HttpUrl) -> String {
+    let bracketed = if u.host.contains(':') {
+        format!("[{}]", u.host)
+    } else {
+        u.host.clone()
+    };
+    // The default port is omitted, which is what both callers already did; the bug was the missing
+    // brackets, not the port.
+    if (u.tls && u.port == 443) || (!u.tls && u.port == 80) {
+        bracketed
+    } else {
+        format!("{}:{}", bracketed, u.port)
+    }
+}
+
 fn build_request_head(
     method: &str,
     u: &HttpUrl,
@@ -59,7 +82,7 @@ fn build_request_head(
         } else {
             u.base_path.clone()
         },
-        u.host
+        host_header(u)
     );
     if let Some(tok) = token {
         head.push_str("Authorization: Bearer ");
@@ -672,6 +695,49 @@ mod tests {
         assert!(
             parse_http_url("http://[::1/base").is_err(),
             "an unclosed bracket is a malformed host, not a hostname"
+        );
+    }
+
+    #[test]
+    fn the_host_header_brackets_an_ipv6_literal() {
+        // #438: the connection half was fixed and the header half was not. `Host: ::1:8080` is not a
+        // valid authority - RFC 9112 wants `[::1]:8080` - and a strict server (nginx, hyper) answers
+        // 400 without saying why, so a request to an IPv6 literal connected and was then refused.
+        //
+        // This is checked on the value rather than through a server, because the defect is the string
+        // and a loopback IPv6 listener is not available on every CI runner.
+        let with_port = parse_http_url("http://[::1]:8080/base").unwrap();
+        assert_eq!(host_header(&with_port), "[::1]:8080");
+
+        // The default port is omitted, as both callers already did; the bug was the brackets.
+        let default_port = parse_http_url("http://[::1]").unwrap();
+        assert_eq!(host_header(&default_port), "[::1]");
+
+        let https_default = parse_http_url("https://[2001:db8::1]/").unwrap();
+        assert_eq!(host_header(&https_default), "[2001:db8::1]");
+
+        let https_port = parse_http_url("https://[2001:db8::1]:8443/").unwrap();
+        assert_eq!(host_header(&https_port), "[2001:db8::1]:8443");
+
+        // A hostname is untouched: no brackets anywhere a person would not expect them.
+        let name = parse_http_url("http://example.com:8080/").unwrap();
+        assert_eq!(host_header(&name), "example.com:8080");
+        let name_default = parse_http_url("http://example.com/").unwrap();
+        assert_eq!(host_header(&name_default), "example.com");
+    }
+
+    #[test]
+    fn a_request_head_carries_the_bracketed_host() {
+        // The header the client actually sends, not only the value it is built from.
+        let u = parse_http_url("http://[::1]:8080/base").unwrap();
+        let head = build_request_head("GET", &u, None, None);
+        assert!(
+            head.contains("Host: [::1]:8080\r\n"),
+            "the request line has to carry a valid authority, got: {head}"
+        );
+        assert!(
+            !head.contains("Host: ::1"),
+            "an unbracketed IPv6 host is the defect this guards: {head}"
         );
     }
 
