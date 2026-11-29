@@ -569,9 +569,17 @@ pub fn build_bundle_with_depth(
     // entries are the N newest along the ancestry. Anything past that is history the caller asked not
     // to receive; dropping it is the whole point of a shallow clone, and the oldest one kept becomes
     // the marker that says so.
+    // `--depth N` is N changesets, which is what `truncate_bundle` counts and what the flag means
+    // to a caller. This took `N + 1`: `chain` starts at the head, so `depth 0` kept one and `depth 1`
+    // kept two, and `clone --depth 1` over HTTP fetched two changesets while the same flag over a
+    // local path fetched one. That mismatch is what #443 was filed for, and the receiver's half was
+    // made consistent first; this is the sender's half.
+    //
+    // `max(1)`, not zero: a bundle with no changesets has no root to check out. The head snapshot
+    // still travels, so the tree is complete even when the history is one row.
     let (chain, shallow_root) = match depth {
         Some(d) => {
-            let kept: Vec<String> = chain.into_iter().take(d.saturating_add(1)).collect();
+            let kept: Vec<String> = chain.into_iter().take(d.max(1)).collect();
             let root = kept.last().cloned();
             (kept, root)
         }
@@ -1683,6 +1691,43 @@ end\n";
                 let _ = path;
             }
         }
+
+        // A shallow bundle has to carry the whole head snapshot, not only what the surviving
+        // changesets mention (#444).
+        //
+        // The local clone path used `build_bundle` - which passes `None` for the depth, so the
+        // snapshot was never filled - and then `truncate_bundle`, which can only preserve a snapshot
+        // that is already there. With none, the clone fell through to `restore_worktree`, which
+        // writes the files the surviving changesets name. A local `clone --depth 1` therefore
+        // produced a repository missing every file an older changeset had created: a broken checkout,
+        // not a short history.
+        //
+        // What this pins, and what it does not: it calls `build_bundle_with_depth` directly, so it
+        // proves that function fills the snapshot at a shallow depth. It does **not** catch a caller
+        // that stops asking for a depth - reverting `transfer.rs` to `build_bundle` leaves this test
+        // green, and the bug comes back. The end-to-end proof is the manual one recorded in the PR:
+        // a two-changeset repository whose older change adds `old.txt`, cloned with `--depth 1`,
+        // lists both files. Adding a test for the caller would mean running `cmd_clone` against a
+        // real directory, which the gate does for the network paths and not for this one.
+        let shallow_bundle =
+            build_bundle_with_depth(&conn, "main", &HashSet::new(), Some(1)).unwrap();
+        assert_eq!(
+            shallow_bundle.changesets.len(),
+            1,
+            "depth 1 is one changeset"
+        );
+        assert!(
+            !shallow_bundle.snapshot.is_empty(),
+            "and the head snapshot travels, which is what lets the clone write files the cut \
+             changesets created"
+        );
+        assert_eq!(
+            shallow_bundle.snapshot.len(),
+            head_tree.len(),
+            "the snapshot is the whole head tree: {} against {}",
+            shallow_bundle.snapshot.len(),
+            head_tree.len()
+        );
 
         // Depth 0 means the head, on this transport as well as the server's.
         //

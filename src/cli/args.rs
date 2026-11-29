@@ -26,6 +26,21 @@ pub struct Cli {
     pub cmd: Cmd,
 }
 
+/// A depth of at least one, and git's own wording when it is not.
+///
+/// `git clone --depth 0` answers `fatal: depth 0 is not a positive number` and does nothing. A
+/// separate function rather than clap's `range`, because the message is the part worth matching: a
+/// caller migrating a script gets the sentence git gave them.
+fn depth_at_least_one(s: &str) -> Result<usize, String> {
+    let n: usize = s
+        .parse()
+        .map_err(|_| format!("depth {s} is not a positive number"))?;
+    if n == 0 {
+        return Err("depth 0 is not a positive number".to_string());
+    }
+    Ok(n)
+}
+
 #[derive(Subcommand)]
 pub enum GitCmd {
     /// Read a git repository into this one
@@ -962,7 +977,11 @@ pub enum RemoteCmd {
         #[arg(long)]
         branch: Option<String>,
         /// Take only the newest N changesets, for a history too long to download whole
-        #[arg(long)]
+        ///
+        /// Zero is refused, as git refuses `--depth 0` with "depth 0 is not a positive number". A
+        /// clone with no changesets has no head to check out, and treating zero as one would be a
+        /// third meaning for a flag that already had two.
+        #[arg(long, value_parser = depth_at_least_one)]
         depth: Option<usize>,
     },
 }
