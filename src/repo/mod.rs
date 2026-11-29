@@ -1902,7 +1902,10 @@ pub(crate) mod tests {
         let err = cherry_pick(&conn, &d, "edit", "main", "t")
             .expect_err("a pick over uncommitted work must refuse");
         let msg = err.to_string();
-        assert!(msg.contains("uncommitted"), "the refusal must say why: {msg}");
+        assert!(
+            msg.contains("uncommitted"),
+            "the refusal must say why: {msg}"
+        );
         assert!(msg.contains("f.txt"), "it must name the file: {msg}");
 
         assert_eq!(
