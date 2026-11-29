@@ -1204,6 +1204,287 @@ pub(crate) mod tests {
         );
     }
 
+    /// Record a changeset with explicit parents on any branch, mirroring the
+    /// `put` closure in the rebase tests. `commit_files` only commits on
+    /// `main`; the #429 fixtures need side-branch changesets.
+    fn record_edits(
+        conn: &Connection,
+        id: &str,
+        parent: &str,
+        branch: &str,
+        files: &[(&str, &str)],
+    ) {
+        conn.execute(
+            "INSERT INTO changesets(id,message,author,created_at,status,parent,branch) VALUES(?1,?2,'bob',1,'committed',?3,?4)",
+            params![id, "edit", parent, branch],
+        )
+        .unwrap();
+        for (path, content) in files {
+            let h = put_object(conn, content).unwrap();
+            conn.execute(
+                "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash) VALUES(?1,?2,NULL,?3)",
+                params![id, path, h],
+            )
+            .unwrap();
+        }
+    }
+
+    /// Record a changeset that deletes one file: a `changeset_files` row with
+    /// a NULL `new_hash`, which is how every other delete in this codebase
+    /// records one.
+    fn record_deletion(
+        conn: &Connection,
+        id: &str,
+        parent: &str,
+        branch: &str,
+        path: &str,
+        old_content: &str,
+    ) {
+        let old_hash = put_object(conn, old_content).unwrap();
+        conn.execute(
+            "INSERT INTO changesets(id,message,author,created_at,status,parent,branch) VALUES(?1,?2,'bob',1,'committed',?3,?4)",
+            params![id, "delete", parent, branch],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash) VALUES(?1,?2,?3,NULL)",
+            params![id, path, old_hash],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_fast_forward_refuses_when_the_deleted_file_is_dirty() {
+        // #429 (a): the fast-forward check covered the incoming tree only, so
+        // a dirty file the move deletes - present in the old tree, absent from
+        // the new one - was never checked and `restore_worktree` removed it
+        // silently.
+        let conn = mem_db();
+        let root = std::env::temp_dir().join(format!("gesta-ff-del-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        commit_files(
+            &conn,
+            "c1",
+            "one",
+            &[("gone.txt", "gone\n"), ("f.txt", "A")],
+        );
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('side','c1',1,'main')",
+            [],
+        )
+        .unwrap();
+        record_deletion(
+            &conn, "c2", "c1", "side", "gone.txt", "gone
+",
+        );
+        crate::store::set_branch_head(&conn, "side", "c2").unwrap();
+        crate::repo::restore_worktree(&conn, &root, "main").unwrap();
+
+        // The edit that must survive: the file the move would delete.
+        std::fs::write(root.join("gone.txt"), "gone LOCAL\n").unwrap();
+
+        let err = merge_branch(&conn, &root, "side", "main", "t")
+            .expect_err("a fast-forward over a dirty deleted file must refuse");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("uncommitted"),
+            "the refusal must say why: {msg}"
+        );
+        assert!(msg.contains("gone.txt"), "it must name the file: {msg}");
+
+        assert_eq!(
+            std::fs::read_to_string(root.join("gone.txt")).unwrap(),
+            "gone LOCAL\n",
+            "the uncommitted edit must still be on disk, byte for byte"
+        );
+        assert_eq!(
+            branch_head(&conn, "main").unwrap().as_deref(),
+            Some("c1"),
+            "the head must not have moved"
+        );
+    }
+
+    #[test]
+    fn a_merge_refuses_when_the_removed_file_is_dirty() {
+        // #429 (b): the regular-merge check covered `merged_files` only, so a
+        // dirty file in `removed` - one side deleted it, the other left it -
+        // was removed from disk after the merge commit with no check.
+        let conn = mem_db();
+        let root =
+            std::env::temp_dir().join(format!("gesta-merge-del-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        commit_files(
+            &conn,
+            "c0",
+            "base",
+            &[("gone.txt", "gone\n"), ("f.txt", "base\n")],
+        );
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('side','c0',1,'main')",
+            [],
+        )
+        .unwrap();
+        commit_files(&conn, "c1", "main edit", &[("f.txt", "MAIN\n")]);
+        record_deletion(
+            &conn, "c2", "c0", "side", "gone.txt", "gone
+",
+        );
+        crate::store::set_branch_head(&conn, "side", "c2").unwrap();
+        crate::repo::restore_worktree(&conn, &root, "main").unwrap();
+
+        // The edit that must survive: the file the merge would remove.
+        std::fs::write(root.join("gone.txt"), "gone LOCAL\n").unwrap();
+
+        let err = merge_branch(&conn, &root, "side", "main", "t")
+            .expect_err("a merge removing a dirty file must refuse");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("uncommitted"),
+            "the refusal must say why: {msg}"
+        );
+        assert!(msg.contains("gone.txt"), "it must name the file: {msg}");
+
+        assert_eq!(
+            std::fs::read_to_string(root.join("gone.txt")).unwrap(),
+            "gone LOCAL\n",
+            "the uncommitted edit must still be on disk, byte for byte"
+        );
+        assert_eq!(
+            branch_head(&conn, "main").unwrap().as_deref(),
+            Some("c1"),
+            "the head must not have moved"
+        );
+    }
+
+    #[test]
+    fn a_conflicted_merge_refuses_before_overwriting_a_dirty_clean_file() {
+        // #429 (c): a conflicted merge wrote every clean-merged file to disk
+        // before any dirty check, so a dirty file the merge would have merged
+        // cleanly was overwritten while the merge reported a conflict.
+        let conn = mem_db();
+        let root = std::env::temp_dir().join(format!("gesta-conf-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        commit_files(
+            &conn,
+            "c0",
+            "base",
+            &[("a.txt", "base\n"), ("b.txt", "base\n")],
+        );
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('side','c0',1,'main')",
+            [],
+        )
+        .unwrap();
+        commit_files(&conn, "c1", "main edit", &[("a.txt", "MAIN\n")]);
+        record_edits(
+            &conn,
+            "c2",
+            "c0",
+            "side",
+            &[("a.txt", "SIDE\n"), ("b.txt", "SIDE-B\n")],
+        );
+        crate::store::set_branch_head(&conn, "side", "c2").unwrap();
+        crate::repo::restore_worktree(&conn, &root, "main").unwrap();
+
+        // The edit that must survive: `b.txt` merges cleanly, `a.txt` conflicts.
+        std::fs::write(root.join("b.txt"), "LOCAL\n").unwrap();
+
+        let err = merge_branch(&conn, &root, "side", "main", "t")
+            .expect_err("a conflicted merge over a dirty clean file must refuse");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("uncommitted"),
+            "the refusal must say why: {msg}"
+        );
+        assert!(msg.contains("b.txt"), "it must name the file: {msg}");
+
+        // Nothing was written: no merged content, no markers either.
+        assert_eq!(
+            std::fs::read_to_string(root.join("b.txt")).unwrap(),
+            "LOCAL\n",
+            "the uncommitted edit must still be on disk, byte for byte"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "MAIN\n",
+            "the conflicted file must not carry markers from a refused merge"
+        );
+        assert_eq!(
+            branch_head(&conn, "main").unwrap().as_deref(),
+            Some("c1"),
+            "the head must not have moved"
+        );
+    }
+
+    #[test]
+    fn a_second_merge_over_a_conflicted_tree_still_conflicts() {
+        // #429 (c) lock: the dirty check on the conflict branch must not break
+        // the second merge `bench/conflicts.py` runs over an already-conflicted
+        // tree. The clean-merged file already holds the merged text there, so
+        // writing it again destroys nothing and the merge must still report
+        // the conflict.
+        let conn = mem_db();
+        let root = std::env::temp_dir().join(format!("gesta-conf-twice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        commit_files(
+            &conn,
+            "c0",
+            "base",
+            &[("a.txt", "base\n"), ("b.txt", "base\n")],
+        );
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('side','c0',1,'main')",
+            [],
+        )
+        .unwrap();
+        commit_files(&conn, "c1", "main edit", &[("a.txt", "MAIN\n")]);
+        record_edits(
+            &conn,
+            "c2",
+            "c0",
+            "side",
+            &[("a.txt", "SIDE\n"), ("b.txt", "SIDE-B\n")],
+        );
+        crate::store::set_branch_head(&conn, "side", "c2").unwrap();
+        crate::repo::restore_worktree(&conn, &root, "main").unwrap();
+
+        let first =
+            merge_branch(&conn, &root, "side", "main", "t").expect("the first merge must run");
+        assert_eq!(first.conflicts, vec!["a.txt".to_string()]);
+        assert!(
+            std::fs::read_to_string(root.join("a.txt"))
+                .unwrap()
+                .contains("<<<<<<<"),
+            "the first merge must leave markers"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("b.txt")).unwrap(),
+            "SIDE-B\n"
+        );
+
+        let second = merge_branch(&conn, &root, "side", "main", "t")
+            .expect("a second merge over a conflicted tree must still run");
+        assert_eq!(second.conflicts, vec!["a.txt".to_string()]);
+        assert!(
+            std::fs::read_to_string(root.join("a.txt"))
+                .unwrap()
+                .contains("<<<<<<<"),
+            "the second merge must still leave markers"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("b.txt")).unwrap(),
+            "SIDE-B\n"
+        );
+    }
+
     #[test]
     fn a_fast_forward_still_goes_through_when_the_tree_is_clean() {
         // The guard must not make the ordinary case fail: a clean tree fast-forwards.

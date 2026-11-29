@@ -206,10 +206,19 @@ pub fn merge_branch(
             // `restore_worktree` rewrote the file with the committed bytes anyway, turning
             // "edited-locally" into "keep". It writes every tracked file it finds, not only the ones
             // that differ, so every dirty tracked file is at risk.
-            let incoming: Vec<String> = crate::store::tree_at(conn, &src_head)?
+            // The whole incoming tree, plus the tree the move leaves behind (#429):
+            // `restore_worktree` also deletes the tracked files the new tree no longer names, so
+            // a dirty file only the old tree holds was never checked and the move deleted it
+            // silently. Same union `rebase::start` checks for the same reason (#425).
+            let mut incoming: Vec<String> = crate::store::tree_at(conn, &src_head)?
                 .into_iter()
                 .map(|(p, _)| p)
                 .collect();
+            if let Some(t) = &tgt_head {
+                incoming.extend(crate::store::tree_at(conn, t)?.into_iter().map(|(p, _)| p));
+            }
+            incoming.sort();
+            incoming.dedup();
             refuse_if_dirty(conn, root, target, &incoming)?;
             let tx = conn.unchecked_transaction()?;
             crate::store::set_branch_head(&tx, target, &src_head)?;
@@ -368,6 +377,25 @@ pub fn merge_branch(
     }
 
     if !conflicts.is_empty() {
+        // A clean-merged file the caller has since edited is destroyed by the write below just
+        // as surely as on the landing path, so it is checked first (#429). Only files the write
+        // would actually change are checked: a file already holding the merged text - the second
+        // merge over an already-conflicted tree, which `bench/conflicts.py` runs - is written
+        // with the same bytes, so refusing there would break that merge for nothing. Conflicted
+        // paths keep the old behaviour: their markers are what the caller resolves, and a second
+        // merge must rewrite them.
+        let mut at_risk: Vec<String> = Vec::new();
+        for (path, text) in &merged_files {
+            if conflicts.iter().any(|c| c == path) {
+                continue;
+            }
+            let on_disk = std::fs::read(root.join(path)).unwrap_or_default();
+            if on_disk != text.as_bytes() {
+                at_risk.push(path.clone());
+            }
+        }
+        refuse_if_dirty(conn, root, target, &at_risk)?;
+
         // Write what we produced so the user can inspect it, but leave the head
         // alone: a conflicted merge is not a merge.
         for (path, text) in &merged_files {
@@ -392,7 +420,13 @@ pub fn merge_branch(
     // nothing, which is why `bench/conflicts.py` runs a second merge over an already-conflicted tree
     // and must succeed: the first merge left markers on disk by design, and those markers are not
     // uncommitted work that a second merge would throw away.
-    let merge_paths: Vec<String> = merged_files.iter().map(|(p, _)| p.clone()).collect();
+    // `merged_files` and `removed`: a file one side deleted is taken off the disk after the
+    // commit just like a merged file is written, so a dirty file in `removed` is destroyed the
+    // same way (#429). Checking only the merged paths let that edit vanish with the file.
+    let mut merge_paths: Vec<String> = merged_files.iter().map(|(p, _)| p.clone()).collect();
+    merge_paths.extend(removed.iter().cloned());
+    merge_paths.sort();
+    merge_paths.dedup();
     refuse_if_dirty(conn, root, target, &merge_paths)?;
 
     let id = new_changeset_id(conn, &format!("merge {} into {}", source, target), author)?;
