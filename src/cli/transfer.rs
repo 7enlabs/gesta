@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::repo;
 use crate::store::{ancestors, branch_head, current_branch, init_schema, open_db, set_state};
+use crate::support::error::{code_of, Code};
 use crate::support::ops;
 use crate::transport::http;
 use crate::transport::remote;
@@ -179,6 +180,33 @@ fn push_s3(conn: &Connection, url: &str, branch: &str) -> ZResult<()> {
     Ok(())
 }
 
+/// The head a pull merges: the tracking branch when it exists, else the head
+/// the bundle itself names (#441). Only a missing row falls back: `branch_head`
+/// errors when the row does not exist, so reading it with `?` never reached the
+/// fallback and the first pull after a clone always failed. But a database
+/// failure is not "no such branch" - the `.ok().flatten()` shape this replaced
+/// swallowed every error, including a damaged store, and silently merged the
+/// bundle head as if the tracking row simply did not exist yet. A failure that
+/// is not `NotFound` surfaces here instead (correction 26944).
+fn s3_remote_head(
+    conn: &Connection,
+    remote_name: &str,
+    branch: &str,
+    bundle_head: Option<String>,
+) -> ZResult<String> {
+    let tracking = match branch_head(conn, &format!("{remote_name}/{branch}")) {
+        Ok(head) => head,
+        Err(e) if matches!(code_of(e.as_ref()), Code::NotFound) => None,
+        Err(e) => return Err(e),
+    };
+    tracking.or(bundle_head).ok_or_else(|| {
+        bad(format!(
+            "remote {} returned no head for {}",
+            remote_name, branch
+        ))
+    })
+}
+
 /// Pull a branch from an S3 compatible bucket.
 fn pull_s3(
     conn: &mut Connection,
@@ -220,16 +248,7 @@ fn pull_s3(
     // fallback stored the branch name as the tracking head, and `merge_branch` then received a
     // head that is not a changeset. With no head anywhere, say so clearly instead of merging
     // nothing, like the HTTP pull does.
-    let remote_head = branch_head(conn, &format!("{}/{}", remote_name, branch))
-        .ok()
-        .flatten()
-        .or(bundle.head.clone())
-        .ok_or_else(|| {
-            bad(format!(
-                "remote {} returned no head for {}",
-                remote_name, branch
-            ))
-        })?;
+    let remote_head = s3_remote_head(conn, remote_name, branch, bundle.head.clone())?;
 
     let current = current_branch(conn)?;
     let moved = if current == branch
@@ -710,5 +729,29 @@ mod tests {
 
         drop(server);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn s3_remote_head_falls_back_to_the_bundle_head_when_the_tracking_row_is_missing() {
+        // #441: the tracking row does not exist after an S3 clone, so the
+        // bundle head is the head the pull merges.
+        let conn = crate::store::tests::mem_db();
+        let head = s3_remote_head(&conn, "origin", "main", Some("cs123".to_string())).unwrap();
+        assert_eq!(head, "cs123");
+    }
+
+    #[test]
+    fn s3_remote_head_propagates_a_store_failure_instead_of_falling_back() {
+        // #441 (correction 26944): only a missing row falls back. A damaged
+        // store must surface as an error, not silently merge the bundle head
+        // as if the tracking row simply did not exist yet.
+        let conn = crate::store::tests::mem_db();
+        conn.execute_batch("DROP TABLE branches").unwrap();
+        let err = s3_remote_head(&conn, "origin", "main", Some("cs123".to_string())).unwrap_err();
+        assert_ne!(
+            crate::support::error::code_of(err.as_ref()),
+            crate::support::error::Code::NotFound,
+            "a store failure must not be mistaken for a missing row: {err}"
+        );
     }
 }
