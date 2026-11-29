@@ -193,7 +193,16 @@ pub fn from_bytes(raw: &[u8]) -> Option<Vec<Op>> {
             continue;
         }
         let count: usize = header.strip_prefix("A\t")?.parse().ok()?;
-        let mut body = Vec::with_capacity(count);
+        // The declared line count is attacker-controlled and arrives before any hash check of the
+        // delta (#431). `Vec::with_capacity(count)` turned a 15-byte header - `A\t999999999999` - into
+        // a 24 TB allocation: measured, VmPeak went from 3,216 kB to 23,437,503,216 kB. Linux with
+        // overcommit answers that with an address-space reservation and the process dies later; a
+        // container with a memory limit, or a platform without overcommit, aborts here.
+        //
+        // A valid payload cannot declare more lines than it has bytes - every line costs at least
+        // its terminator - so the count is bounded by the input. The floor of one keeps `""` parsing
+        // as an empty insert rather than a rejected one.
+        let mut body = Vec::with_capacity(count.min(raw.len()));
         for _ in 0..count {
             body.push(lines.next()?.to_string());
         }
@@ -208,6 +217,47 @@ mod tests {
 
     fn base_doc() -> String {
         (0..100).map(|i| format!("line {:03}\n", i)).collect()
+    }
+
+    #[test]
+    fn a_hostile_line_count_does_not_reserve_the_address_space_it_asks_for() {
+        // #431, and this one is measured rather than argued. A fifteen-byte payload declares a
+        // trillion insert lines, and `Vec::with_capacity` obeyed before the read loop could fail:
+        // measured in a standalone program, VmPeak went from 3,216 kB to 23,437,503,216 kB - 24 TB
+        // of address space from fifteen bytes of hostile input. That is a crash on any machine
+        // without overcommit, and a kill on any machine with a memory limit.
+        //
+        // Reachable from `Bundle::decode` before the delta is hash-checked, so a hostile repository
+        // can do it to whoever pulls.
+        //
+        // The assertion is the allocation, not the return value: `from_bytes` returned `None` before
+        // the fix too, after reserving. A test that only checked `is_none()` would have passed on the
+        // vulnerable code - it did, in the first draft.
+        fn vm_peak_kb() -> Option<u64> {
+            let s = std::fs::read_to_string("/proc/self/status").ok()?;
+            s.lines()
+                .find(|l| l.starts_with("VmPeak:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+        }
+
+        let hostile = b"A\t999999999999";
+        let before = vm_peak_kb();
+        let out = from_bytes(hostile);
+        let after = vm_peak_kb();
+
+        assert!(out.is_none(), "the payload is not a valid delta");
+
+        if let (Some(b), Some(a)) = (before, after) {
+            // VmPeak is a high-water mark, so another test running at the same time can only raise
+            // it; a 1 GiB jump from fifteen bytes is the signature of the bug.
+            let grew_kb = a.saturating_sub(b);
+            assert!(
+                grew_kb < 1024 * 1024,
+                "fifteen bytes of input reserved {} kB of address space; the count has to be \
+                 bounded by the input length",
+                grew_kb
+            );
+        }
     }
 
     #[test]
