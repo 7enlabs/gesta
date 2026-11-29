@@ -460,6 +460,17 @@ fn apply_delta(base: &[u8], delta: &[u8]) -> ZResult<Vec<u8>> {
         } else {
             return Err(bad("delta holds a zero opcode"));
         }
+        // Stop at the first op that crosses what the header promised (#432). `result_size` was
+        // checked against a ceiling and then the loop was free to pass it: a full-copy op emits
+        // 0x10000 bytes for two bytes of encoding, so a 1 MiB delta reaches 64 GiB of transient
+        // output before the equal-size check at the end runs. Measured with the guard removed:
+        // "delta produced 4194304000 bytes and declares 4".
+        if out.len() > result_size {
+            return Err(bad(format!(
+                "delta produced more than the {} bytes it declares",
+                result_size
+            )));
+        }
     }
 
     if out.len() != result_size {
@@ -512,6 +523,65 @@ fn be64(bytes: &[u8], at: usize) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A git delta: varint base size, varint result size, then the ops.
+    fn delta_bytes(base_size: usize, result_size: usize, ops: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for n in [base_size, result_size] {
+            let mut n = n;
+            loop {
+                let mut b = (n & 0x7f) as u8;
+                n >>= 7;
+                if n != 0 {
+                    b |= 0x80;
+                }
+                v.push(b);
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        v.extend_from_slice(ops);
+        v
+    }
+
+    #[test]
+    fn a_delta_that_passes_its_declared_size_stops_at_the_first_op_that_crosses_it() {
+        // #432, the packfile half. `result_size` was checked against a ceiling at the header and then
+        // the loop was free to blow past it: a full-copy op emits 0x10000 bytes for two bytes of
+        // encoding, so a 1 MiB delta reaches 64 GiB of transient output before the equal-size check
+        // at the end. The header check was working; nothing was working on the work.
+        //
+        // Two earlier drafts of this test were worthless: one asserted only `is_err()`, which is true
+        // of an uncapped run too (after building 4 GB), and the other kept every copy inside the base
+        // so the existing end-of-base guard refused first and the new cap was never reached. This one
+        // asserts the MESSAGE, which is the only thing that separates "stopped at the crossing" from
+        // "built everything and then complained".
+        //
+        // `0x80` with no offset or length bits is a full 64 KiB copy from offset 0, and the base is
+        // exactly that size, so every op is legal on its own.
+        let base = vec![b'x'; 0x10000];
+        let copies = 64_000;
+        let ops = vec![0x80u8; copies];
+        let delta = delta_bytes(base.len(), 4, &ops);
+
+        let msg = apply_delta(&base, &delta)
+            .expect_err("a delta that emits far more than it declares must be refused")
+            .to_string();
+        assert!(
+            msg.contains("more than the 4 bytes it declares"),
+            "it has to stop at the crossing, not after building everything: {msg}"
+        );
+    }
+
+    #[test]
+    fn a_delta_that_hits_its_declared_size_exactly_still_applies() {
+        // The cap must not refuse a delta that is right on its promise.
+        let base = b"abcdef".to_vec();
+        // 0x90 = copy with only length byte 0 present, so the payload is the length and nothing else.
+        let delta = delta_bytes(6, 6, &[0x90, 0x06]);
+        assert_eq!(apply_delta(&base, &delta).unwrap(), b"abcdef".to_vec());
+    }
 
     /// Encode a size as the varint delta headers use.
     fn varint(mut v: usize) -> Vec<u8> {

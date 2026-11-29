@@ -82,6 +82,22 @@ pub fn encode(base: &str, new: &str) -> Option<Vec<Op>> {
 pub fn apply(base: &str, ops: &[Op]) -> Option<String> {
     let a = split_lines(base);
     let mut out: Vec<String> = Vec::new();
+    // The output cannot legitimately be larger than its inputs, and without this cap `Copy` re-reads
+    // the base as often as the payload asks: measured, 1 MB of six-byte copy ops over a 100,000 line
+    // base is 16.7 billion output lines, and nothing noticed until the caller hash-checked, which
+    // happens after the memory is gone (#432).
+    //
+    // The ceiling is every base line plus every inserted line plus one - what the two paths can
+    // produce without repeating themselves. A delta that repeats past that is asking for memory it
+    // can only be using to be large.
+    let insert_lines: usize = ops
+        .iter()
+        .map(|op| match op {
+            Op::Insert(lines) => lines.len(),
+            Op::Copy { .. } => 0,
+        })
+        .sum();
+    let ceiling = a.len().saturating_add(insert_lines).saturating_add(1);
     for op in ops {
         match op {
             Op::Copy { start, count } => {
@@ -92,6 +108,9 @@ pub fn apply(base: &str, ops: &[Op]) -> Option<String> {
                 out.extend_from_slice(&a[*start..end]);
             }
             Op::Insert(lines) => out.extend(lines.iter().cloned()),
+        }
+        if out.len() > ceiling {
+            return None;
         }
     }
     if out.is_empty() {
@@ -258,6 +277,62 @@ mod tests {
                 grew_kb
             );
         }
+    }
+
+    #[test]
+    fn a_delta_that_repeats_a_region_is_stopped_before_it_eats_the_machine() {
+        // #432: `apply` had no output cap while running. Each `Copy` re-reads as much of the base as
+        // it names and the op count is bounded only by the payload, so a small payload expands
+        // without limit until the caller hash-checks - which is after the memory is gone.
+        //
+        // Measured shape: a 100,000 line base and 1 MB of six-byte copy ops is 16.7 billion output
+        // lines. This payload is cheaper but the same shape. RSS, not VmPeak: VmPeak is a high-water
+        // mark for the whole test process, so a parallel test lifts it first and the assertion reads
+        // zero - the first draft did exactly that and passed on the vulnerable code.
+        fn rss_kb() -> Option<u64> {
+            let s = std::fs::read_to_string("/proc/self/status").ok()?;
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+        }
+
+        let base: String = (0..1_000).map(|i| format!("line {}\n", i)).collect();
+        let ops: Vec<Op> = (0..20_000)
+            .map(|_| Op::Copy {
+                start: 0,
+                count: 1_000,
+            })
+            .collect();
+
+        let before = rss_kb();
+        let out = apply(&base, &ops);
+        let after = rss_kb();
+
+        assert!(
+            out.is_none(),
+            "20 million lines from a delta whose own insert lists are empty must be refused, got {} lines",
+            out.as_deref().map(|s| s.lines().count()).unwrap_or(0)
+        );
+        if let (Some(b), Some(a)) = (before, after) {
+            assert!(
+                a.saturating_sub(b) < 200 * 1024,
+                "the refusal cost {} kB of resident memory; it has to stop while the output is \
+                 still small",
+                a.saturating_sub(b)
+            );
+        }
+    }
+
+    #[test]
+    fn a_delta_that_repeats_nothing_within_its_budget_still_applies() {
+        // The cap must not refuse a legitimate delta.
+        let base = "a\nb\nc\n";
+        let ops = vec![
+            Op::Copy { start: 0, count: 2 },
+            Op::Insert(vec!["new".to_string()]),
+            Op::Copy { start: 2, count: 1 },
+        ];
+        assert_eq!(apply(base, &ops).unwrap(), "a\nb\nnew\nc\n");
     }
 
     #[test]
