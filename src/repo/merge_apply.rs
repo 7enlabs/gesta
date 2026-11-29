@@ -627,6 +627,23 @@ pub fn cherry_pick(
         });
     }
 
+    // Refuse before anything is written (#426).
+    //
+    // `cherry_pick` wrote picked files and removed deleted ones with no check at all: the guard
+    // existed in this file only on the two merge paths, so a standalone `gesta cherry-pick` on a
+    // dirty tree overwrote and deleted uncommitted work and exited successfully. Same shape as the
+    // fast-forward case of #270, one function over.
+    //
+    // `picked` and `deleted` are both known here and nothing has been written yet, so the guard goes
+    // in front of the transaction rather than between it and the write loop. Checking later would
+    // leave the history advanced with the disk refused, which is worse than either.
+    let touched: Vec<String> = picked
+        .iter()
+        .map(|(p, _, _)| p.clone())
+        .chain(deleted.iter().cloned())
+        .collect();
+    refuse_if_dirty(conn, root, target, &touched)?;
+
     let msg: String = conn
         .query_row(
             "SELECT message FROM changesets WHERE id = ?1",
