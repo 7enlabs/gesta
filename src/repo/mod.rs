@@ -1042,6 +1042,10 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&outside);
     }
 
+    // `std::os::unix::fs::symlink` does not exist on Windows, and the property is Unix's: the
+    // Windows equivalent needs a privilege the CI runner may not hold, so this is not portable
+    // rather than skipped.
+    #[cfg(unix)]
     #[test]
     fn a_checkout_refuses_to_write_through_a_symlinked_directory() {
         // #433: the final path component was handled (#334) but a symlinked PARENT was passed
