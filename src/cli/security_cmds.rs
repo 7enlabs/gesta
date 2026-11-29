@@ -529,11 +529,32 @@ fn pull_from_git(
     let _ = std::fs::remove_dir_all(&scratch);
     done?;
 
+    // Translate the git sha into the changeset it became before merging.
+    //
+    // `import` records `git_commit` on every changeset it writes, so this is one indexed lookup. It
+    // is not cosmetic: `merge_fetched` writes the head it is handed as the tracking branch's head and
+    // then merges from that branch. Handed a git sha it wrote `7fd1a60b...` into `forge/master`, and a
+    // merge from a head the store cannot resolve in its own names finds no ancestry to share with
+    // `master` - so every pull fabricated an empty merge changeset. Three pulls of a repository that
+    // had not moved produced three of them: 4 changesets became 6.
+    let local_head: String = crate::store::resolve_rev(&conn, &head)?.ok_or_else(|| {
+        crate::bad(format!(
+            "the pack was imported but no changeset claims git commit {head}, so the fetch cannot be merged"
+        ))
+    })?;
+
     let current = crate::store::current_branch(&conn)?;
     if current == branch
-        && crate::store::branch_head(&conn, &current)?.as_deref() != Some(head.as_str())
+        && crate::store::branch_head(&conn, &current)?.as_deref() != Some(local_head.as_str())
     {
-        crate::cli::cli_remote::merge_fetched(&conn, &root, remote_name, &branch, &head, author)?;
+        crate::cli::cli_remote::merge_fetched(
+            &conn,
+            &root,
+            remote_name,
+            &branch,
+            &local_head,
+            author,
+        )?;
     }
     crate::repo::materialise(&conn, &root, &current)?;
 
@@ -544,8 +565,16 @@ fn pull_from_git(
         eprintln!("blame rebuild after this fetch failed: {}", e);
     }
     crate::store::refresh_branch_tree(&conn, &branch)?;
-    crate::store::refresh_branch_tree(&conn, &format!("{}/{}", remote_name, branch))?;
-    crate::support::ops::record(&conn, "pull", Some(&head), Some(remote_name))?;
+    // Only when the tracking branch exists. `merge_fetched` is what creates `<remote>/<branch>`, and
+    // it does not run when the fetch already landed on the same head - the common second pull. Asking
+    // for the tree of a branch that was never made aborted the whole pull with "no such branch:
+    // forge/master" after the import had already succeeded, so the changesets arrived and the command
+    // still reported failure.
+    let tracking = format!("{}/{}", remote_name, branch);
+    if crate::store::branch_head(&conn, &tracking).is_ok() {
+        crate::store::refresh_branch_tree(&conn, &tracking)?;
+    }
+    crate::support::ops::record(&conn, "pull", Some(&local_head), Some(remote_name))?;
     println!(
         "fetched {} from {} ({} byte(s) of pack) into {}",
         branch,
@@ -553,6 +582,6 @@ fn pull_from_git(
         pack.len(),
         current
     );
-    println!("  head is now {}", head);
+    println!("  head is now {} (git {})", local_head, head);
     Ok(())
 }
