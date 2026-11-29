@@ -263,7 +263,8 @@ pub fn merge3(base: &str, ours: &str, theirs: &str) -> MergeResult {
         while ti + 1 < their_hunks.len()
             && their_hunks[ti].old_len > 0
             && their_hunks[ti].old_start + their_hunks[ti].old_len <= bi
-            && their_lines[their_hunks[ti].new_start..their_hunks[ti].new_start + their_hunks[ti].new_len]
+            && their_lines
+                [their_hunks[ti].new_start..their_hunks[ti].new_start + their_hunks[ti].new_len]
                 == last_repl[..]
         {
             ti += 1;
@@ -882,11 +883,7 @@ mod tests {
         // to `X`. Both sides edited line 2, and they disagree, so this is a conflict. The skip loop
         // dropped ours' `2 -> Y` because it ends at 2 <= bi=3 and theirs has no later hunk but ours
         // does, and the result came back Clean with `Y` simply gone.
-        let r = merge3(
-            "1\n2\n3\n4\n5\n",
-            "1\nY\n3\nZ\n5\n",
-            "X\n4\n5\n",
-        );
+        let r = merge3("1\n2\n3\n4\n5\n", "1\nY\n3\nZ\n5\n", "X\n4\n5\n");
         assert!(
             r.is_conflict(),
             "both sides edited line 2 differently; a silent drop is data loss, got {:?}",
@@ -894,11 +891,7 @@ mod tests {
         );
 
         // The mirror direction: ours' later hunk is the guard's excuse this time.
-        let r = merge3(
-            "1\n2\n3\n4\n5\n",
-            "X\n4\n5\n",
-            "1\nY\n3\nZ\n5\n",
-        );
+        let r = merge3("1\n2\n3\n4\n5\n", "X\n4\n5\n", "1\nY\n3\nZ\n5\n");
         assert!(
             r.is_conflict(),
             "the symmetric skip loop has the same hole, got {:?}",
