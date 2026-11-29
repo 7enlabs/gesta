@@ -87,6 +87,7 @@ gesta blame src/main.rs
 | `git export <path>` | Write a git repository that git reads, same commit ids |
 | `git push <remote>` | Send branches to any git remote through the git binary |
 | `git pull <remote>` | Fetch branches from a git remote and import what is new |
+| `forge pull <url> [branch]` | Fetch a branch and its tags from a git host, without the git binary |
 | `gc` | Remove unreachable objects and vacuum the database |
 | `brief [--json] [--fix] [--stash]` | Where the session stands, and `--fix` does the safe part |
 | `grep <text> [--history] [--regex]` | Find text in the working tree, or in every recorded version |

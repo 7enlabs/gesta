@@ -826,12 +826,15 @@ pub enum KeyCmd {
 
 #[derive(Subcommand)]
 pub enum ForgeCmd {
-    /// Fetch one branch from a server that speaks this tool's HTTP bundle route
+    /// Fetch a branch from a remote, whether it speaks this tool's bundle route or Git's protocol
     ///
-    /// This is the read half of `forge push`, and it works against the same server: the bundle
-    /// route (`GET /v1/bundle`). It does not speak git's `git-upload-pack`, so it cannot read from
-    /// GitHub or GitLab. Saying that plainly is better than a command that looks general and
-    /// fails with a protocol error on the first real forge.
+    /// It asks for `/v1/bundle` first, and speaks `git-upload-pack` when that route is not there. So
+    /// it reads from another gesta server and from any Git host - GitHub, GitLab, Gitea, a bare
+    /// repository behind nginx - and the caller does not have to know which is on the other end.
+    ///
+    /// Tags come with the branch. A tag whose commit is not an ancestor of the fetched branch does
+    /// not travel, which is the same rule `git clone --branch` follows: those tags live on release
+    /// branches this branch never merged.
     Pull {
         /// The repository URL, without a trailing slash: http://host:port
         url: String,
