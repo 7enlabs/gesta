@@ -363,7 +363,17 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             path  TEXT PRIMARY KEY,
             mtime INTEGER NOT NULL,
             size  INTEGER NOT NULL,
-            hash  TEXT NOT NULL
+            hash  TEXT NOT NULL,
+            -- Which rule produced this row. A cached hash is a claim that a byte sequence hashes to
+            -- it; change how the hash is computed (line endings, normalisation) and every existing row
+            -- is a claim about a rule that no longer applies.
+            --
+            -- Measured: with the hash in this table overwritten and the file untouched on disk,
+            -- `status` reports "modified" and says `1 from the stat cache, 0 re-hashed`. Nothing in the
+            -- row said which rule produced the value, so nothing could tell a warm cache from a stale
+            -- one. Default 0 marks rows written before this column existed; those are discarded rather
+            -- than trusted.
+            cache_version INTEGER NOT NULL DEFAULT 0
         );
         -- Changesets whose parent was deliberately left out of a shallow clone. A
         -- row here turns "missing parent" into "boundary", which is the difference
@@ -622,6 +632,18 @@ pub fn migrate(conn: &Connection) -> ZResult<bool> {
     // gitlink out of the exported tree - the tree held `.gitmodules` and the ordinary files, so the
     // export reported success and the submodule was simply gone. It read as a random failure because
     // the two clocks usually agree.
+    // A cached hash carries no record of the rule that produced it, so a change to hashing silently
+    // repoints every row. Measured: overwriting one row's hash while the file on disk stayed the same
+    // made `status` report "modified" and trust the cache (`1 from the stat cache, 0 re-hashed`).
+    //
+    // Rows written before this column existed get 0, which load_cache refuses, so an old store
+    // re-scans once instead of believing a claim it cannot attribute.
+    let _ = ensure_column(
+        conn,
+        "worktree_cache",
+        "cache_version",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     let _ = ensure_column(conn, "subrepos", "changeset_id", "TEXT")?;
     let _ = ensure_column(conn, "changeset_files", "mode", "TEXT")?;
     init_schema(conn)?;
