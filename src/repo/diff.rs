@@ -163,6 +163,61 @@ pub(super) fn target_inside(root: &Path, path: &str) -> ZResult<std::path::PathB
     Ok(root.join(path))
 }
 
+/// Put one file into the working tree, refusing to climb out of the repository and refusing to write
+/// through a symlink.
+///
+/// The merge, cherry-pick and rebase loops wrote their results with a bare `fs::write(root.join(path))`
+/// and neither check (#427). `restore_worktree` had both after #334 and #275, and the two faces are
+/// the same defect it fixed:
+///
+///   (a) writing through a link. If the entry on disk is a symlink - a tracked one, mode 120000, whose
+///       content a merge changes - `fs::write` follows it and puts the merged text into the LINK
+///       TARGET, outside the repository, instead of replacing the link. A committed link to
+///       `/tmp/victim.txt` made a merge write into that file.
+///   (b) no path check. `Path::join` does not sanitise: an absolute path discards the root, and `..`
+///       climbs. A `changeset_files` row of `../../x` would have written outside the repository.
+///
+/// One helper rather than the same six lines in four places, because four copies of a guard are how
+/// they came to disagree in the first place.
+pub(super) fn write_worktree_file(
+    root: &Path,
+    path: &str,
+    mode: Option<&str>,
+    content: &[u8],
+) -> ZResult<()> {
+    let target = target_inside(root, path)?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // A tracked symlink is replaced, never written through. `symlink_metadata` so the check sees the
+    // link itself rather than its target.
+    let is_link_on_disk = std::fs::symlink_metadata(&target)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if mode == Some("120000") {
+        let link_text = String::from_utf8_lossy(content).to_string();
+        if let Some(bad_char) = crate::repo::strip_control(&link_text) {
+            return Err(bad(format!(
+                "refusing to create symlink {:?}: its target {:?} holds a control character, \
+                 which no checkout writes",
+                path, bad_char
+            )));
+        }
+        if is_link_on_disk || target.exists() {
+            std::fs::remove_file(&target)?;
+        }
+        crate::repo::make_symlink(&link_text, &target)?;
+        return Ok(());
+    }
+    // A path that is a link on disk but a regular file in the merge: remove the entry first, or the
+    // write follows the link out of the repository. This is the (a) case when the mode says regular.
+    if is_link_on_disk {
+        std::fs::remove_file(&target)?;
+    }
+    fs::write(&target, content)?;
+    Ok(())
+}
+
 /// Record which head the working tree now describes.
 ///
 /// `status` needs this to tell a file the user removed from one that was never on this disk: both are
@@ -236,4 +291,86 @@ pub fn materialise(conn: &Connection, root: &Path, branch: &str) -> ZResult<usiz
         safe_write::write_safe(root, path, &content)?;
     }
     Ok(files.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outside_victim(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = crate::support::scratch::scratch(&format!("gesta-427-root-{tag}")).unwrap();
+        let outside = crate::support::scratch::scratch(&format!("gesta-427-out-{tag}")).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        (root, outside)
+    }
+
+    #[test]
+    fn a_merge_result_is_not_written_through_a_symlink() {
+        // #427, face (a). The merge loops wrote with a bare `fs::write(root.join(path))`, and
+        // `fs::write` follows a link. A tracked symlink to a file outside the repository - the #334
+        // shape - made the merged text land in the LINK TARGET instead of replacing the link, which
+        // is a write outside the repository chosen by committed content.
+        let (root, outside) = outside_victim("link");
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, "original\n").unwrap();
+        let link = root.join("link.txt");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&victim, &link).unwrap();
+
+        write_worktree_file(&root, "link.txt", None, b"merged\n").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "original\n",
+            "the merge wrote through the link into a file outside the repository"
+        );
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "merged\n");
+        assert!(
+            !std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the entry must be a regular file now, not the old link"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn a_path_that_climbs_out_of_the_repository_is_refused() {
+        // #427, face (b). `Path::join` does not sanitise, so a `changeset_files` row of `../../x`
+        // resolved outside the root and the merge loop wrote it. Validation at changeset creation
+        // (#304, #310) is the first line; this is the second.
+        let (root, _outside) = outside_victim("climb");
+        for path in ["../escape.txt", "../../escape.txt", "/etc/escape.txt"] {
+            let err = write_worktree_file(&root, path, None, b"x")
+                .expect_err("a path outside the repository must be refused");
+            assert!(
+                format!("{err}").contains("not inside the repository"),
+                "{path} was refused for the wrong reason: {err}"
+            );
+        }
+        assert!(
+            !root.join("..").join("escape.txt").exists(),
+            "the refused write must not have happened"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_tracked_symlink_is_recreated_as_a_link() {
+        // Mode 120000 is how a tracked link travels, and the write has to make a link rather than a
+        // file holding the target text.
+        let (root, _outside) = outside_victim("mode");
+        write_worktree_file(&root, "link.txt", Some("120000"), b"somewhere/else").unwrap();
+        let meta = std::fs::symlink_metadata(root.join("link.txt")).unwrap();
+        assert!(
+            meta.file_type().is_symlink(),
+            "mode 120000 must produce a link"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

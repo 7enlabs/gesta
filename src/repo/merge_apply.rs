@@ -12,11 +12,9 @@ use super::*;
 
 /// Append a conflict copy of a file so a failed merge never loses the other side.
 pub fn write_conflict_copy(root: &Path, path: &str, theirs: &str) -> ZResult<String> {
-    let target = root.join(format!("{}.theirs", path));
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&target, theirs)?;
+    // Through the shared writer: a conflict copy is still a path from the tree, and
+    // `<path>.theirs` could climb out with `..` or point at a symlink (#427).
+    super::diff::write_worktree_file(root, &format!("{}.theirs", path), None, theirs.as_bytes())?;
     Ok(format!("{}.theirs", path))
 }
 
@@ -398,11 +396,9 @@ pub fn merge_branch(
         // Write what we produced so the user can inspect it, but leave the head
         // alone: a conflicted merge is not a merge.
         for (path, text) in &merged_files {
-            let target_path = root.join(path);
-            if let Some(parent) = target_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&target_path, text)?;
+            // Not a bare `fs::write`: a merge result written through a symlink lands in the link's
+            // target, and a path from the tree can climb out (#427).
+            super::diff::write_worktree_file(root, path, None, text.as_bytes())?;
         }
         return Ok(MergeOutcome {
             applied: Vec::new(),
@@ -496,11 +492,7 @@ pub fn merge_branch(
 
     // Materialise the merged tree on disk.
     for (path, text) in &merged_files {
-        let target_path = root.join(path);
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&target_path, text)?;
+        super::diff::write_worktree_file(root, path, None, text.as_bytes())?;
     }
     // And take the removed ones off it, or the worktree contradicts the tree the branch now points
     // at. A missing file is not an error here: the base may have held the path while this worktree
@@ -744,11 +736,7 @@ pub fn cherry_pick(
     tx.commit()?;
 
     for (path, _hash, text) in &picked {
-        let target_path = root.join(path);
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&target_path, text)?;
+        super::diff::write_worktree_file(root, path, None, text.as_bytes())?;
     }
     for path in &deleted {
         let target_path = root.join(path);
