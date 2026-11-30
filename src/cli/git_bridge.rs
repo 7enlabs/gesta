@@ -256,6 +256,15 @@ pub fn import(conn: &Connection, git_root: &Path, prefix: Option<&str>) -> ZResu
         out.commits += 1;
     }
 
+    // What was checked out BEFORE this import writes any branch (#484).
+    //
+    // "Had one" means it held a commit. `gesta init` creates an empty `main`, and treating that as a
+    // branch worth keeping HEAD on left a freshly initialised repository pointing at nothing after its
+    // first import: `ls HEAD` said "no such revision". Asking after the loop instead counts the
+    // branches the loop just created, which is how the first draft answered "yes" every time.
+    let checked_out_before: Option<String> = store::get_state(conn, "current_branch")?
+        .filter(|b| crate::store::branch_head(conn, b).ok().flatten().is_some());
+
     // Branch heads, as they are in git.
     for (branch, head) in &branches {
         let Some(id) = mapped.get(head) else { continue };
@@ -267,12 +276,22 @@ pub fn import(conn: &Connection, git_root: &Path, prefix: Option<&str>) -> ZResu
         store::refresh_branch_tree(conn, branch)?;
         out.branches.push(branch.clone());
     }
-    if !out.branches.iter().any(|b| b == "main") {
+    // The checked-out branch only moves when nothing was checked out before (#484).
+    //
+    // This used to prefer a branch called `main` and otherwise take the first imported one, without
+    // asking whether the repository already had a branch. Importing a second repository therefore
+    // moved HEAD off the user's branch and onto `master`: `ls HEAD` listed the imported files, the
+    // user's own files read as new, and `checkout .` deleted them from disk. Nothing was lost - the
+    // old branch was still there - but the tool looked like it had thrown the work away, which is the
+    // one impression a version control tool cannot afford.
+    //
+    // git's own `fetch` does not move HEAD either: it brings refs, and checking one out is a separate
+    // act. This now does the same, and only a store with no checked-out branch - the first import into
+    // a fresh repository - gets one, because otherwise there is nothing to work on.
+    if checked_out_before.is_none() {
         if let Some(first) = out.branches.first().cloned() {
             store::set_state(conn, "current_branch", &first)?;
         }
-    } else {
-        store::set_state(conn, "current_branch", "main")?;
     }
 
     // `history` reads `file_versions` and worked on imported repositories; `blame` reads
@@ -2075,5 +2094,130 @@ mod tests {
             "a git name is forty hex characters"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build a git repository with one commit, outside a `?` chain so a failure names the step.
+    fn a_git_repository_with_one_commit(tag: &str) -> std::path::PathBuf {
+        let dir = crate::support::scratch::scratch(&format!("gesta-484-git-{tag}")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "a@b.c"]);
+        git(&["config", "user.name", "a"]);
+        std::fs::write(dir.join(format!("{tag}.txt")), format!("{tag}\n")).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "one"]);
+        dir
+    }
+
+    #[test]
+    fn importing_a_second_repository_does_not_move_the_checked_out_branch() {
+        // #484. The branch was chosen after the import unconditionally - preferring `main`, otherwise
+        // the first imported branch - so importing a second repository moved HEAD onto `master`. From
+        // the user's side that read as data loss: `ls HEAD` listed the imported files, their own files
+        // came back as new, and `checkout .` deleted them from disk. Nothing had been lost; the tool
+        // just looked like it had thrown the work away.
+        //
+        // git's `fetch` does not move HEAD either. What this checks is the pair of behaviours that
+        // make that distinction real, because fixing one alone breaks the other: a store that already
+        // had a commit keeps its branch, and a store that had nothing still gets one checked out.
+        let store = crate::support::scratch::scratch("gesta-484-store").unwrap();
+        std::fs::create_dir_all(store.join(".gesta")).unwrap();
+        let conn = crate::store::open_db(&store).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        std::fs::write(store.join("keep.txt"), "giu lai\n").unwrap();
+        let mine = crate::repo::create_changeset(&conn, &store, "mine", "agent")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &mine.id).unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+        let mine_head: String = conn
+            .query_row("SELECT head FROM branches WHERE name = 'main'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+
+        let other = a_git_repository_with_one_commit("other");
+        import(&conn, &other, None).unwrap();
+
+        let after: String = crate::store::get_state(&conn, "current_branch")
+            .unwrap()
+            .expect("something has to be checked out");
+        assert_eq!(
+            after, "main",
+            "importing a second repository moved HEAD to {after:?}"
+        );
+        let head_now: String = conn
+            .query_row("SELECT head FROM branches WHERE name = 'main'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(head_now, mine_head, "the user's branch must not move");
+        let imported: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM branches WHERE name <> 'main' AND head IS NOT NULL",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(imported, 1, "the imported branch has to exist as a ref");
+
+        let _ = std::fs::remove_dir_all(&store);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn the_first_import_into_an_empty_store_still_checks_a_branch_out() {
+        // The other half of #484, and the one the first draft of the fix broke: `gesta init` creates
+        // an empty `main`, and treating that as a branch worth keeping HEAD on left a fresh repository
+        // pointing at nothing after its first import - `ls HEAD` said "no such revision".
+        let store = crate::support::scratch::scratch("gesta-484-fresh").unwrap();
+        std::fs::create_dir_all(store.join(".gesta")).unwrap();
+        let conn = crate::store::open_db(&store).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+
+        let other = a_git_repository_with_one_commit("fresh");
+        import(&conn, &other, None).unwrap();
+
+        let checked: String = crate::store::get_state(&conn, "current_branch")
+            .unwrap()
+            .expect("a first import has to leave a branch checked out");
+        let head: Option<String> = conn
+            .query_row(
+                "SELECT head FROM branches WHERE name = ?1",
+                rusqlite::params![checked],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            head.is_some(),
+            "the checked-out branch {checked:?} holds no commit, so the store is unusable"
+        );
+
+        let _ = std::fs::remove_dir_all(&store);
+        let _ = std::fs::remove_dir_all(&other);
     }
 }
