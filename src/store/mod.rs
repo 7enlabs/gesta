@@ -5,11 +5,15 @@ pub mod cache;
 pub mod content;
 pub mod delta;
 pub mod delta_pack;
+/// The same view on Linux, with the driver that platform has.
+#[cfg(target_os = "linux")]
+pub mod fuse_mount;
 pub mod gitobj;
 pub mod pack;
 pub mod packfile;
 pub mod sidecar;
 pub mod sparse;
+pub mod treeindex;
 #[cfg(windows)]
 pub mod vfs;
 pub mod walk;

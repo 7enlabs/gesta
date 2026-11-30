@@ -9,12 +9,14 @@
 //! branch is not checked out, which is a merge policy, and a filesystem that silently discards a write
 //! is worse than one that refuses it.
 //!
-//! The tree comes from `branch_tree`, which the store maintains per branch, and each file's bytes come
-//! from `objects` by hash. Neither needs a working tree.
+//! This file is the driver only. Which paths exist, what counts as a directory and what a read past
+//! the end returns are decided in [`crate::store::treeindex`], which the Linux driver shares, so a
+//! reader sees the same repository through either mount. The tree comes from `branch_tree` and each
+//! file's bytes from `objects` by hash; neither needs a working tree.
 
-use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::RwLock;
+
+use super::treeindex::{Node, TreeIndex, MAX_NAME};
 
 use winfsp::filesystem::{
     DirBuffer, DirInfo, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo, WideNameInfo,
@@ -49,12 +51,11 @@ pub struct OpenFile {
 }
 
 pub struct TreeView {
-    /// Repository path to blob hash.
-    files: RwLock<HashMap<String, String>>,
-    /// Every directory implied by those paths, with its children.
-    dirs: RwLock<HashMap<String, Vec<String>>>,
-    /// Where the store lives.
-    root: String,
+    /// The tree rules, shared with the Linux driver. Everything about which paths exist and what a
+    /// name means is decided there, so a reader sees the same repository through either mount.
+    index: TreeIndex,
+    /// Where the store lives, which reading a body needs.
+    root: std::path::PathBuf,
 }
 
 impl TreeView {
@@ -68,52 +69,24 @@ impl TreeView {
         }
     }
 
-    fn children(&self, dir: &str) -> Vec<String> {
-        self.dirs
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(dir)
-            .cloned()
-            .unwrap_or_default()
-    }
-
     fn is_dir(&self, path: &str) -> bool {
-        self.dirs
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(path)
+        self.index.is_dir(path)
     }
 
     /// The size recorded for a path, without reading its body.
+    ///
+    /// The size came in with the index, so listing a directory of a thousand files is one query and
+    /// not a thousand. Before this the view asked the store once per entry.
     fn size_of(&self, path: &str) -> u64 {
-        let hash = self
-            .files
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(path)
-            .cloned();
-        let Some(hash) = hash else { return 0 };
-        let Ok(conn) = crate::store::open_db(std::path::Path::new(&self.root)) else {
-            return 0;
-        };
-        conn.query_row(
-            "SELECT size FROM objects WHERE hash = ?1",
-            rusqlite::params![hash],
-            |r| r.get::<_, i64>(0),
-        )
-        .map(|n| n as u64)
-        .unwrap_or(0)
+        self.index.size_of(path)
     }
 
     fn body_of(&self, path: &str) -> Option<Vec<u8>> {
-        let hash = self
-            .files
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(path)
-            .cloned()?;
-        let conn = crate::store::open_db(std::path::Path::new(&self.root)).ok()?;
-        crate::store::get_object_bytes(&conn, &hash).ok()
+        self.index.body_of(&self.root, path)
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.index.lookup(path).is_some()
     }
 }
 
@@ -128,13 +101,7 @@ impl FileSystemContext for TreeView {
     ) -> winfsp::Result<FileSecurity> {
         let path = Self::normalise(file_name);
         let is_dir = path == "." || self.is_dir(&path);
-        if is_dir
-            || self
-                .files
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&path)
-        {
+        if self.exists(&path) {
             // The attributes are how the driver decides whether a path is a directory before it opens
             // it. Returning zero here made every path look like an unattributed entry, and the driver
             // stopped after this call: no open, no read_directory, and a mount that listed nothing.
@@ -158,15 +125,10 @@ impl FileSystemContext for TreeView {
         let is_dir = path == "." || self.is_dir(&path);
         // The driver reads the entry's attributes and size from `file_info` right after `open`, and a
         // caller that leaves it empty gets a handle the driver treats as neither file nor directory.
-        let size = if is_dir {
-            0u64
-        } else {
-            self.files
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&path)
-                .and_then(|_| self.body_of(&path).map(|b| b.len() as u64))
-                .ok_or(FspError::NTSTATUS(NOT_FOUND))?
+        let size = match self.index.lookup(&path) {
+            Some(Node::File { size }) => size,
+            Some(Node::Dir) | Some(Node::Root) => 0,
+            None => return Err(FspError::NTSTATUS(NOT_FOUND)),
         };
         let info: &mut FileInfo = file_info.as_mut();
         info.file_attributes = if is_dir { ATTR_DIRECTORY } else { ATTR_NORMAL };
@@ -250,17 +212,20 @@ impl FileSystemContext for TreeView {
             } else {
                 context.path.clone()
             };
-            for name in self.children(&parent) {
+            for entry in self.index.children(&parent) {
+                let name = entry.name;
                 let full = if parent.is_empty() {
                     name.clone()
                 } else {
                     format!("{}/{}", parent, name)
                 };
-                let is_dir = self.is_dir(&full);
+                // The entry already knows this. Asking the index again was a second map lookup per
+                // entry, on a listing that can hold a thousand of them.
+                let is_dir = entry.is_dir;
                 // A file name longer than the directory entry can hold would fail the whole listing,
                 // turning one unusual file into an unreadable directory. Skipping the entry keeps
                 // every other name readable; the name is not representable in this format at all.
-                if name.len() > 255 {
+                if name.len() > MAX_NAME {
                     continue;
                 }
                 let mut entry: DirInfo<255> = DirInfo::new();
@@ -314,55 +279,24 @@ impl FileSystemContext for TreeView {
 
 /// Mount a branch on a drive letter or directory. Blocks until the process ends.
 pub fn mount(root: &std::path::Path, branch: &str, mount_point: &str) -> crate::ZResult<()> {
-    let conn = crate::store::open_db(root)?;
-    let mut files: HashMap<String, String> = HashMap::new();
-    {
-        let mut stmt = conn.prepare("SELECT path, hash FROM branch_tree WHERE branch = ?1")?;
-        let rows = stmt.query_map(rusqlite::params![branch], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (path, hash) = row?;
-            files.insert(path, hash);
-        }
-    }
-    if files.is_empty() {
+    let index = TreeIndex::from_store(root, branch)?;
+    if index.is_empty() {
         return Err(Box::new(crate::support::error::Error::new(
             crate::support::error::Code::NotFound,
             format!("branch {} has no files to show", branch),
         )));
     }
 
-    let mut dirs: HashMap<String, Vec<String>> = HashMap::new();
-    dirs.entry(String::new()).or_default();
-    for path in files.keys() {
-        let parts: Vec<&str> = path.split('/').collect();
-        let mut prefix = String::new();
-        for (i, part) in parts.iter().enumerate() {
-            let full = if prefix.is_empty() {
-                part.to_string()
-            } else {
-                format!("{}/{}", prefix, part)
-            };
-            let parent = prefix.clone();
-            let entry = dirs.entry(parent).or_default();
-            if !entry.iter().any(|e| e == part) {
-                entry.push(part.to_string());
-            }
-            if i + 1 < parts.len() {
-                dirs.entry(full.clone()).or_default();
-            }
-            prefix = full;
-        }
-    }
-    for children in dirs.values_mut() {
-        children.sort();
-    }
-
+    println!(
+        "mounted branch {} at {} ({} files, {} directories)",
+        branch,
+        mount_point,
+        index.file_count(),
+        index.dir_count()
+    );
     let view = TreeView {
-        files: RwLock::new(files),
-        dirs: RwLock::new(dirs),
-        root: root.to_string_lossy().to_string(),
+        index,
+        root: root.to_path_buf(),
     };
 
     // The values WinFSP's own memfs sample uses. A sector size of 512 with one sector per allocation
@@ -372,7 +306,7 @@ pub fn mount(root: &std::path::Path, branch: &str, mount_point: &str) -> crate::
     params
         .sector_size(512)
         .sectors_per_allocation_unit(8)
-        .max_component_length(255)
+        .max_component_length(MAX_NAME as u16)
         .file_info_timeout(1000);
     params.filesystem_name("gesta");
     params.case_sensitive_search(true);
