@@ -13,6 +13,19 @@ pub struct NewChangeset {
     pub deleted: Vec<String>,
 }
 
+/// One path in a snapshot: path, old hash, new hash, the text to store, file mode.
+///
+/// The text field is `Option<String>`: `None` means the bytes were already written to the store from
+/// the file itself (the binary arm does that, because a binary body is not text), `Some(text)` means
+/// there is text to store - and `Some("")` is a REAL empty text file, whose object is the empty blob
+/// and whose `new_hash` names it.
+///
+/// Collapsing the two into `String` is what re-created #343 as #452: the binary arm answered `""`,
+/// the insert stored it as well, and every repository holding a binary file carried an unreferenced
+/// empty blob. A named type rather than a five-tuple, so the distinction survives the next refactor
+/// that moves this code between files.
+type SnapshotChange = (String, Option<String>, String, Option<String>, String);
+
 pub fn create_changeset(
     conn: &Connection,
     root: &Path,
@@ -50,7 +63,7 @@ pub fn create_changeset_scoped(
     let rules = load_ignore_rules(root, conn)?;
     let scope = crate::store::sparse::SparseScope::load(conn)?;
 
-    let mut changes: Vec<(String, Option<String>, String, String, String)> = Vec::new();
+    let mut changes: Vec<SnapshotChange> = Vec::new();
     let mut deleted: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
@@ -94,7 +107,7 @@ pub fn create_changeset_scoped(
                 // Could be a binary file or a cache hit. Read the bytes and
                 // classify.
                 match crate::store::walk::read_file(&root.join(&f.rel)) {
-                    crate::store::walk::ReadOutcome::Text(c) => c,
+                    crate::store::walk::ReadOutcome::Text(c) => Some(c),
                     crate::store::walk::ReadOutcome::Binary => {
                         // A symlink's body is its target name, which reading the path cannot
                         // produce - the open follows the link, so a dangling or non-UTF-8 target
@@ -121,12 +134,22 @@ pub fn create_changeset_scoped(
                                 std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
                             )?;
                         }
-                        String::new()
+                        // `None`, not `String::new()` (#452, the #343 fix lost in the #379 split).
+                        //
+                        // The bytes are already in the store from the file itself, so there is no text
+                        // to store. Returning `Some("")` here - which is what this arm did after the
+                        // split - made the insert call `put_object_for` on an empty string as well,
+                        // writing the empty blob `e3b0c442...` and leaving it unreferenced: every
+                        // `changeset create` over a repository with a binary file carried one orphan.
+                        //
+                        // `Some("")` stays a real empty TEXT file elsewhere; the difference is that
+                        // this arm never had text in the first place.
+                        None
                     }
                     _ => continue,
                 }
             } else {
-                f.content
+                Some(f.content)
             };
             changes.push((f.rel, old_hash, f.hash, content, f.mode));
         }
@@ -161,7 +184,10 @@ pub fn create_changeset_scoped(
         // A delta against the previous version of this path is what keeps a
         // long editing history small. `old` is that previous version's hash.
         // The path is here and the rules are here, so a text file the rules call large goes out too.
-        put_object_for(&tx, content, Some(rel), Some(&attrs), old.as_deref())?;
+        // Only when there is text. `None` means the bytes came from the file already.
+        if let Some(text) = content {
+            put_object_for(&tx, text, Some(rel), Some(&attrs), old.as_deref())?;
+        }
         tx.execute(
             "INSERT INTO changeset_files(changeset_id, path, old_hash, new_hash, mode)
              VALUES(?1, ?2, ?3, ?4, ?5)",
@@ -369,4 +395,114 @@ pub fn commit_one(conn: &Connection, id: &str) -> ZResult<usize> {
     recompute_blame(&tx, &touched)?;
     tx.commit()?;
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The SHA-256 of the empty string: the blob a binary snapshot used to store by accident.
+    const EMPTY_BLOB: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("gesta-create-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".gesta")).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_snapshot_with_a_binary_file_stores_no_unreferenced_empty_blob() {
+        // #452, which is #343 coming back. The #343 fix made the text field an `Option<String>` so the
+        // binary arm could say "the bytes are already in the store"; the #379 file split moved
+        // `create_changeset` into this file and collapsed it back to `String`, with the binary arm
+        // answering `String::new()`. The insert then called `put_object_for` on that empty string,
+        // writing the empty blob and leaving it unreferenced.
+        //
+        // Measured through the CLI before the fix: `changeset create` over one text file and one
+        // binary file gave `repository is consistent (3 object(s), 1 orphan(s))`, and the orphan was
+        // `e3b0c442...`.
+        //
+        // Both files are present on purpose. With only the binary file the empty blob is never
+        // written, which is why a test built that way would pass on the broken code - the arm that
+        // stores text has to run for the bug to appear.
+        let d = scratch("bin");
+        std::fs::write(d.join("t.txt"), b"text\n").unwrap();
+        std::fs::write(d.join("bin.dat"), [0u8, 1, 2, 255, 254, 0, 7]).unwrap();
+
+        let conn = crate::store::open_db(&d).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+
+        let cs = create_changeset(&conn, &d, "mixed", "t").unwrap().unwrap();
+        commit_one(&conn, &cs.id).unwrap();
+
+        let stored: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM objects WHERE hash = ?1",
+                rusqlite::params![EMPTY_BLOB],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stored, 0,
+            "a binary snapshot must not store the empty blob; it was never text"
+        );
+
+        let orphans: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM objects o WHERE NOT EXISTS (
+                    SELECT 1 FROM changeset_files cf
+                     WHERE cf.new_hash = o.hash OR cf.old_hash = o.hash
+                 ) AND NOT EXISTS (
+                    SELECT 1 FROM file_versions fv WHERE fv.hash = o.hash
+                 )",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphans, 0, "and nothing else is left unreferenced");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_really_empty_text_file_still_stores_its_blob() {
+        // The other half of #343, and the reason the fix is `Option<String>` rather than "skip
+        // zero-length content": `Some("")` is a real empty text file, its object is the empty blob,
+        // and `new_hash` names it. Skipping it would make the file vanish from the history.
+        let d = scratch("empty");
+        std::fs::write(d.join("empty.txt"), b"").unwrap();
+
+        let conn = crate::store::open_db(&d).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+
+        let cs = create_changeset(&conn, &d, "empty", "t").unwrap().unwrap();
+        commit_one(&conn, &cs.id).unwrap();
+
+        let (stored, referenced): (i64, i64) = conn
+            .query_row(
+                "SELECT
+                   (SELECT COUNT(*) FROM objects WHERE hash = ?1),
+                   (SELECT COUNT(*) FROM changeset_files WHERE new_hash = ?1)",
+                rusqlite::params![EMPTY_BLOB],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, 1, "the empty file's object has to exist");
+        assert_eq!(referenced, 1, "and the changeset has to name it");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
