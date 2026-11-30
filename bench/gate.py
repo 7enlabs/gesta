@@ -171,18 +171,28 @@ def _take_lock():
 
 def main():
     _lock = _take_lock()  # noqa: F841 - held for the life of the process
-    only = sys.argv[1] if len(sys.argv) > 1 else None
+    # Every argument is a step to run, not just the first.
+    #
+    # Read as `sys.argv[1]` only, `gate.py docs tagzzz` ran `docs`, ignored the typo, and printed
+    # "the tree is releasable" - a run that checked one thing while the caller asked for two, and
+    # said the tree was releasable on that basis. That is the exact failure this file refuses at
+    # every other step: a name that did not run must never read as a pass.
+    wanted = sys.argv[1:] or None
 
     # Every step this script knows, collected as the run asks for each one. A step name that never
     # appears in this list cannot be selected, which is what makes a typo detectable.
     known_steps = []
     selected_any = [False]
+    # Which of the names that were asked for actually exist. A name that matched nothing is a typo,
+    # whether or not another name in the same command did match.
+    hit_steps = set()
 
     def want(step):
         known_steps.append(step)
-        if only is None or only == step:
-            if only is not None:
+        if wanted is None or step in wanted:
+            if wanted is not None:
                 selected_any[0] = True
+                hit_steps.add(step)
             return True
         return False
 
@@ -2537,6 +2547,28 @@ def main():
             "and an incomplete run never claims the tree is releasable",
             "the tree is releasable" not in out,
             out[-240:],
+        )
+
+        # A typo in a LATER position was silently ignored: `gate.py docs tagzzz` ran `docs`, skipped
+        # the name it did not recognise, and printed "the tree is releasable". One step checked, two
+        # asked for, and a release claim made on the strength of the one.
+        rc, out = sh("GESTA_GATE_NESTED=1 python3 bench/gate.py docs tagzzz", timeout=200)
+        record(
+            "a typo after a valid step name is refused, not ignored",
+            rc == 2 and "nothing was checked for it" in out,
+            f"exit={rc} {out[-240:]}",
+        )
+
+        # And two valid names both run, which is what makes the refusal above meaningful: if the
+        # second argument were always ignored, refusing it would prove nothing.
+        # `docs git-parity`: two names that do not include `gate`, because a nested run naming `gate`
+        # would run this very block again, forever. Measured - it did.
+        rc, out = sh("GESTA_GATE_NESTED=1 python3 bench/gate.py docs git-parity", timeout=300)
+        m = re.search(r"(\d+)/(\d+) gate steps pass", out)
+        record(
+            "and two valid step names both run",
+            rc == 0 and m is not None and int(m.group(2)) > 1,
+            f"exit={rc} {m.group(0) if m else 'no result'}",
         )
 
         rc, out = sh("GESTA_GATE_NESTED=1 python3 bench/gate.py gateself", timeout=120)
@@ -5533,21 +5565,28 @@ def main():
     # print "0/0 gate steps pass" and exit zero with the same sentence a full pass prints. A check
     # that did not run is not a check that passed, and a gate whose silence is indistinguishable
     # from its approval is the failure it exists to prevent.
-    if only is not None and known_steps and not selected_any[0]:
-        # A suggestion is the difference between an error somebody fixes and an error somebody
-        # works around, so use a real similarity measure rather than a prefix guess.
-        import difflib as _dl
-        near = _dl.get_close_matches(only, sorted(set(known_steps)), n=6, cutoff=0.6)
-        # "step" means two things here: a name on the command line, and one assertion in the
-        # report below. Saying which one this is stops the number reading as a shrunken run.
-        print(f"\nno step name is {only!r}: nothing was checked, so nothing passed")
-        if near:
-            print(f"did you mean: {', '.join(near[:6])}")
-        print(
-            f"{len(set(known_steps))} step names exist, each holding several checks; "
-            f"run with no argument to run them all"
-        )
-        return 2
+    if wanted is not None and known_steps:
+        # Every name that was asked for, not only "nothing ran at all".
+        #
+        # `gate.py docs tagzzz` used to run `docs`, ignore the typo, and print "the tree is
+        # releasable": one step checked, two asked for, and a release claim made on the strength of
+        # the one. A name that matched nothing is a typo whether or not another name in the same
+        # command matched.
+        missing = [w for w in wanted if w not in hit_steps]
+        if missing:
+            import difflib as _dl
+            # "step" means two things here: a name on the command line, and one assertion in the
+            # report below. Saying which one this is stops the number reading as a shrunken run.
+            for name in missing:
+                near = _dl.get_close_matches(name, sorted(set(known_steps)), n=6, cutoff=0.6)
+                print(f"\nno step name is {name!r}: nothing was checked for it, so it did not pass")
+                if near:
+                    print(f"did you mean: {', '.join(near[:6])}")
+            print(
+                f"{len(set(known_steps))} step names exist, each holding several checks; "
+                f"run with no argument to run them all"
+            )
+            return 2
 
 
     print(f"\n{passed}/{total} gate steps pass")
