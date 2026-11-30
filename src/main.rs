@@ -888,7 +888,7 @@ fn run() -> ZResult<()> {
             }
         }
         Cmd::Mcp => cli::cmd_mcp(),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         Cmd::Mount { target, branch } => cli::cmd_mount(&target, branch.as_deref()),
         Cmd::Serve {
             bind,

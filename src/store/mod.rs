@@ -12,6 +12,10 @@ pub mod sidecar;
 pub mod sparse;
 #[cfg(windows)]
 pub mod vfs;
+/// The same view on Linux, with the driver that platform has.
+#[cfg(target_os = "linux")]
+pub mod fuse_mount;
+pub mod treeindex;
 pub mod walk;
 
 use flate2::read::ZlibDecoder;

@@ -68,7 +68,13 @@ pub fn cmd_mcp() -> ZResult<()> {
     mcp::serve_stdio(&root)
 }
 
-#[cfg(windows)]
+/// Present a branch as a filesystem without checking it out.
+///
+/// The branch is resolved once, before the mount: a caller that leaves it out gets whatever branch is
+/// current at mount time, and the mount keeps showing that branch even if the repository moves to
+/// another one, because a view that changed its contents under a reader mid-read would be worse than
+/// a stale view.
+#[cfg(any(windows, target_os = "linux"))]
 pub fn cmd_mount(target: &str, branch: Option<&str>) -> ZResult<()> {
     let (root, conn) = open_repo()?;
     let branch = match branch {
@@ -76,7 +82,10 @@ pub fn cmd_mount(target: &str, branch: Option<&str>) -> ZResult<()> {
         None => current_branch(&conn)?,
     };
     drop(conn);
-    crate::store::vfs::mount(&root, &branch, target)
+    #[cfg(windows)]
+    return crate::store::vfs::mount(&root, &branch, target);
+    #[cfg(target_os = "linux")]
+    return crate::store::fuse_mount::mount(&root, &branch, target);
 }
 
 /// Scan the content a changeset is about to store, and refuse if it looks like a credential.
