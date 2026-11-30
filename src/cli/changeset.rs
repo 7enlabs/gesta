@@ -179,27 +179,44 @@ pub fn cmd_changeset_commit(id: Option<&str>) -> ZResult<()> {
     Ok(())
 }
 
+/// The pending changesets at or before the position `(at, row)`, in the order they were created.
+///
+/// The position is a timestamp AND a rowid because a timestamp alone does not identify one changeset.
+/// Measured: four changesets created in one second all share `created_at`, and
+/// `changeset apply <the second one>` applied all four, printing "applied 4 changeset(s)" while the
+/// caller had asked for two. `rowid` is the creation order, and the rest of this file already orders
+/// by it.
+pub fn pending_up_to(conn: &Connection, at: i64, row: i64) -> ZResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM changesets
+         WHERE status = 'pending'
+           AND (created_at < ?1 OR (created_at = ?1 AND rowid <= ?2))
+         ORDER BY created_at, rowid",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![at, row], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 pub fn cmd_changeset_apply(id: &str) -> ZResult<()> {
     let (root, conn) = open_repo()?;
-    let cutoff: Option<i64> = conn
+    // The position of the named changeset, as a timestamp AND a rowid.
+    //
+    // `created_at <= cutoff` alone was wrong and it was measurable: four changesets created in one
+    // second all share a timestamp, so `changeset apply <the second one>` applied all four and printed
+    // "applied 4 changeset(s)". The order within a second is `rowid`, which is the order they were
+    // created in, and `rowid` is what the rest of this file already orders by.
+    let cutoff: Option<(i64, i64)> = conn
         .query_row(
-            "SELECT created_at FROM changesets WHERE id = ?1",
+            "SELECT created_at, rowid FROM changesets WHERE id = ?1",
             rusqlite::params![id],
-            |r| r.get::<_, i64>(0),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         )
         .optional()?;
-    let cutoff = cutoff.ok_or_else(|| {
+    let (cutoff_at, cutoff_row) = cutoff.ok_or_else(|| {
         crate::support::error::Error::not_found(format!("no such changeset: {}", id))
     })?;
 
-    let ids: Vec<String> = {
-        let mut stmt = conn.prepare(
-            "SELECT id FROM changesets WHERE status = 'pending' AND created_at <= ?1
-             ORDER BY created_at, rowid",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![cutoff], |r| r.get::<_, String>(0))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
+    let ids = pending_up_to(&conn, cutoff_at, cutoff_row)?;
     if ids.is_empty() {
         println!("no pending changesets to apply at or before {}", id);
         return Ok(());
@@ -753,5 +770,43 @@ mod find_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn applying_one_changeset_takes_only_the_ones_before_it() {
+        // Measured through the CLI: four changesets created in the same second all share
+        // `created_at`, and `changeset apply <the second one>` applied all four and printed
+        // "applied 4 changeset(s)". The caller asked for two.
+        //
+        // The fixture forces the shared timestamp rather than hoping the four creations land in one
+        // second, because a test that only fails when two clocks agree is a test that passes on a
+        // fast machine for the wrong reason.
+        let conn = crate::store::tests::mem_db();
+        crate::store::migrate(&conn).unwrap();
+        let mut ids = Vec::new();
+        for n in 0..4 {
+            conn.execute(
+                "INSERT INTO changesets (id, message, author, created_at, status, parent, branch)
+                 VALUES (?1, ?2, 't', 1000, 'pending', NULL, 'main')",
+                rusqlite::params![format!("cs{}", n), format!("c{}", n)],
+            )
+            .unwrap();
+            ids.push(format!("cs{}", n));
+        }
+
+        let picked = pending_up_to(&conn, 1000, 2).unwrap();
+        assert_eq!(
+            picked,
+            vec![ids[0].clone(), ids[1].clone()],
+            "the second changeset has to bring exactly the two at or before it, not the whole second"
+        );
+
+        // And the whole history is still reachable from a position past the last one.
+        let all = pending_up_to(&conn, 1000, 4).unwrap();
+        assert_eq!(
+            all.len(),
+            4,
+            "a position past the last row still names all four"
+        );
     }
 }
