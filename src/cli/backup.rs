@@ -369,19 +369,19 @@ pub fn cmd_backup_remote(sub: crate::BackupRemoteCmd) -> ZResult<()> {
             let _ = root;
             let pushed = crate::support::backup_remote::push(&conn, &cfg, &prefix, &pass, keep)?;
             if json_remote {
-                println!(
-                    "{}",
-                    Json::obj(vec![
-                        ("schema", Json::str(super::SCHEMA_VERSION)),
-                        ("key", Json::str(pushed.key.clone())),
-                        ("plain_bytes", Json::int(pushed.plain_bytes as i64)),
-                        ("sealed_bytes", Json::int(pushed.sealed_bytes as i64)),
-                        ("changesets", Json::int(pushed.changesets)),
-                        ("objects", Json::int(pushed.objects)),
-                        ("kept", Json::int(keep as i64)),
-                    ])
-                    .render()
-                );
+                // `emit_object`, not `println!` (#442, #445). The plain print produced a valid JSON
+                // document without setting `JSON_PRINTED`, so with the global `--json` the run ended
+                // with `json_asked_and_unanswered()` true and printed a SECOND JSON error document to
+                // the same stream, then exited 2 - on a push that had succeeded. `emit` is the one
+                // door that both stamps the schema and records that JSON went out.
+                crate::cli::emit_object(vec![
+                    ("key", Json::str(pushed.key.clone())),
+                    ("plain_bytes", Json::int(pushed.plain_bytes as i64)),
+                    ("sealed_bytes", Json::int(pushed.sealed_bytes as i64)),
+                    ("changesets", Json::int(pushed.changesets)),
+                    ("objects", Json::int(pushed.objects)),
+                    ("kept", Json::int(keep as i64)),
+                ]);
                 return Ok(());
             }
             println!(
@@ -422,18 +422,15 @@ pub fn cmd_backup_remote(sub: crate::BackupRemoteCmd) -> ZResult<()> {
             };
             let keys = cfg.list_keys(&prefix)?;
             if json_remote {
-                println!(
-                    "{}",
-                    Json::obj(vec![
-                        ("schema", Json::str(super::SCHEMA_VERSION)),
-                        (
-                            "backups",
-                            Json::arr(keys.iter().map(|k| Json::str(k.clone())).collect())
-                        ),
-                        ("count", Json::int(keys.len() as i64)),
-                    ])
-                    .render()
-                );
+                // Same door as the push above (#442, #445): one document, schema stamped, and the
+                // global `--json` knows the question was answered.
+                crate::cli::emit_object(vec![
+                    (
+                        "backups",
+                        Json::arr(keys.iter().map(|k| Json::str(k.clone())).collect()),
+                    ),
+                    ("count", Json::int(keys.len() as i64)),
+                ]);
                 return Ok(());
             }
             if keys.is_empty() {
