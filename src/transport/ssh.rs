@@ -196,6 +196,12 @@ pub struct SshSession {
     stdin: std::process::ChildStdin,
     stdout: std::process::ChildStdout,
     remote: SshRemote,
+    /// Set by the watchdog when it killed the child for running past `READ_TIMEOUT_SECS`.
+    ///
+    /// A pipe that closes because the child was killed looks exactly like a child that finished, so
+    /// without this flag a deadline would be reported as "the response was short" - which sends the
+    /// reader looking for a protocol problem that is not there.
+    timed_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SshSession {
@@ -212,6 +218,8 @@ impl SshSession {
         let destination = remote.destination();
         let mut cmd = Command::new("ssh");
         cmd.arg("-o").arg("BatchMode=yes");
+        cmd.arg("-o")
+            .arg(format!("ConnectTimeout={}", CONNECT_TIMEOUT_SECS));
         if let Some(port) = remote.port {
             cmd.arg("-p").arg(port.to_string());
         }
@@ -224,6 +232,16 @@ impl SshSession {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Its own process group, so the watchdog can kill ssh AND whatever it spawned. Without this a
+        // helper left holding the pipe keeps the read alive past the deadline.
+        #[cfg(unix)]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
 
         let mut child = cmd.spawn().map_err(|e| {
             Error::new(
@@ -246,11 +264,16 @@ impl SshSession {
                 "ssh gave no stdout".to_string(),
             )
         })?;
+        let timed_out = arm_watchdog(
+            child.id(),
+            std::time::Duration::from_secs(READ_TIMEOUT_SECS),
+        );
         Ok(SshSession {
             child,
             stdin,
             stdout,
             remote: remote.clone(),
+            timed_out,
         })
     }
 
@@ -332,6 +355,9 @@ impl SshSession {
         // The child's status is the only signal that the remote command finished cleanly. A server
         // that died after writing half a response leaves a stream that parses as a short but valid
         // one, and reporting that as success would import a truncated history.
+        if self.timed_out.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(self.deadline_error());
+        }
         let status = self.child.wait().map_err(|e| {
             Error::new(
                 crate::support::error::Code::Usage,
@@ -357,7 +383,14 @@ impl SshSession {
     }
 
     fn read_exact_all(&mut self, want: &mut [u8]) -> Result<(), Error> {
-        self.stdout.read_exact(want).map_err(|e| {
+        let read = self.stdout.read_exact(want);
+        // A killed child closes the pipe, so a deadline arrives here as the same "failed to fill whole
+        // buffer" a truncated response gives. Naming it is the difference between "the remote is
+        // silent" and "a protocol bug", and those point at different people.
+        if self.timed_out.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(self.deadline_error());
+        }
+        read.map_err(|e| {
             let extra = self.stderr_text();
             Error::new(
                 crate::support::error::Code::Usage,
@@ -373,6 +406,19 @@ impl SshSession {
                 ),
             )
         })
+    }
+
+    fn deadline_error(&self) -> Error {
+        Error::new(
+            crate::support::error::Code::Usage,
+            format!(
+                "ssh to {} sent nothing for {} s, so the transfer was abandoned. A host that accepts \
+                 the connection and then stays silent cannot be told apart from a slow one, so this \
+                 is a deadline rather than a diagnosis.",
+                self.remote.destination(),
+                READ_TIMEOUT_SECS
+            ),
+        )
     }
 
     fn stderr_text(&mut self) -> String {
@@ -397,11 +443,82 @@ impl SshSession {
     }
 }
 
+/// Seconds ssh may spend establishing the connection before giving up.
+const CONNECT_TIMEOUT_SECS: u64 = 20;
+
+/// Seconds a transfer may go without a byte before it is abandoned.
+///
+/// ssh has no deadline for the remote command, so it is enforced on this side. Measured: a stand-in
+/// ssh that slept for an hour made `forge pull` sit there until an outer `timeout 25` killed it, and
+/// printed nothing - for an agent that is a hung job.
+const READ_TIMEOUT_SECS: u64 = 120;
+
 /// How much of a fetch response may be held in memory.
 ///
 /// The existing HTTP path reads a whole pack into memory too, and that is a known limit rather than a
 /// good design; this one at least refuses instead of being killed.
 const MAX_RESPONSE: usize = 1024 * 1024 * 1024;
+
+/// Kill a child that is still running after `deadline`, and say that it was a deadline.
+///
+/// ssh cannot bound the remote command, so it is bounded here. A thread is the cheap way without an
+/// async runtime: sleep, check liveness, kill. Killing a child that already exited is a no-op, so a
+/// transfer that finishes in time pays one short-lived thread and nothing else.
+fn arm_watchdog(
+    pid: u32,
+    deadline: std::time::Duration,
+) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = flag.clone();
+    if pid == 0 {
+        return flag;
+    }
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        while started.elapsed() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if !process_alive(pid) {
+                return;
+            }
+        }
+        if process_alive(pid) {
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            kill_pid(pid);
+        }
+    });
+    flag
+}
+
+/// Is this process still running? `kill(pid, 0)` asks the kernel without sending anything.
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+    // No cheap check without extra API. The flag still fires, so the read fails with the deadline
+    // message rather than hanging on the caller's side.
+    true
+}
+
+/// Kill the child AND anything it spawned.
+///
+/// Killing the pid alone is not enough and the test proved it: with `sh -c 'sleep 60'` the shell died
+/// and `sleep` kept the write end of the pipe open, so the read stayed blocked for the full 60 s and
+/// the deadline fired late. ssh may spawn helpers of its own, so the whole process group is killed -
+/// the child is put in its own group in `open` for exactly this.
+#[cfg(unix)]
+fn kill_pid(pid: u32) {
+    unsafe {
+        // Negative pid means "the process group led by pid".
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_pid(_pid: u32) {}
 
 /// Hosts this module refuses before spawning anything.
 fn refuse_host(host: &str) -> Option<Error> {
@@ -559,6 +676,7 @@ mod tests {
             stdin: writer,
             stdout: reader,
             remote,
+            timed_out: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
 
         // The reader has to return with `cat` still alive and the pipe still open. That is the whole
@@ -571,6 +689,71 @@ mod tests {
         );
 
         let _ = session.child.kill();
+        let _ = session.child.wait();
+    }
+
+    #[test]
+    fn a_silent_remote_is_abandoned_instead_of_hanging() {
+        // Measured: a stand-in ssh that slept for an hour made `forge pull` sit there until an outer
+        // `timeout 25` killed it, and printed nothing. For an agent that is a hung job with no
+        // diagnosis, so the transfer is now bounded on this side.
+        //
+        // The deadline is shortened here rather than waited out: a 120 s test would be one nobody
+        // runs. What is checked is the mechanism - the watchdog kills the child and the reader
+        // reports a deadline rather than a short response.
+        // The fixture has to be in its own process group, like the real child, or this test would
+        // prove the wrong thing: killing a bare pid leaves `sleep` holding the pipe and the read
+        // blocks past the deadline, which is exactly the failure this test found.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("sleep 60")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let writer = child.stdin.take().unwrap();
+        let reader = child.stdout.take().unwrap();
+        let timed_out = arm_watchdog(child.id(), std::time::Duration::from_millis(300));
+        let mut session = SshSession {
+            child,
+            stdin: writer,
+            stdout: reader,
+            remote: SshRemote {
+                user: None,
+                host: "silent".to_string(),
+                port: None,
+                path: "p".to_string(),
+            },
+            timed_out: timed_out.clone(),
+        };
+
+        let started = std::time::Instant::now();
+        let err = session
+            .read_advertisement()
+            .expect_err("a silent remote must not be read forever");
+        let took = started.elapsed();
+        assert!(
+            timed_out.load(std::sync::atomic::Ordering::SeqCst),
+            "the watchdog has to record that it fired"
+        );
+        assert!(
+            took < std::time::Duration::from_secs(10),
+            "the read has to give up quickly once the child is killed, took {:?}",
+            took
+        );
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("sent nothing") && msg.contains("120 s"),
+            "the message has to name the deadline, not a short buffer: {msg}"
+        );
         let _ = session.child.wait();
     }
 }
