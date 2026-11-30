@@ -245,6 +245,11 @@ pub fn cmd_forge_push(
     repo::hooks::run(&push_root, "pre-push", &[url, branch])?;
     let (root, conn) = open_repo()?;
 
+    // The url is checked before the token, because a caller who wrote an ssh remote cannot get past
+    // this point however good their token is. Asking for a credential first sends them to fetch one
+    // for a command that will refuse it.
+    crate::transport::http::proto::parse_http_url(url)?;
+
     let tok = token
         .map(|t| t.to_string())
         .or_else(|| std::env::var("GESTA_FORGE_TOKEN").ok());

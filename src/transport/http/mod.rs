@@ -34,7 +34,7 @@ const MAX_RESPONSE: usize = MAX_BODY + 64 * 1024;
 
 // The wire format: moved to `http/proto.rs` (#379). Re-exported so every
 // `http::parse_http_url`, `http::Request` and `http::RequestHead` call site keeps working.
-mod proto;
+pub mod proto;
 pub use proto::*;
 
 /// Assemble the request header block for either transport.
@@ -1511,6 +1511,54 @@ mod tests {
     fn a_url_without_a_scheme_is_refused() {
         let err = parse_http_url("example.com").unwrap_err().to_string();
         assert!(err.contains("not an http or https url"), "got: {}", err);
+    }
+
+    /// An ssh remote gets the message about the missing transport, not the message about a typo.
+    ///
+    /// Measured before this: `forge push git@github.com:zencli/gesta.git main` answered
+    /// "not an http or https url: git@github.com:zencli/gesta.git/info/refs?service=git-receive-pack
+    /// (expected a scheme)". The url does have a scheme when it is written `ssh://`, and the scp form
+    /// has none by design, so a reader was sent looking for a typo instead of for the limitation.
+    #[test]
+    fn an_ssh_remote_is_refused_by_naming_the_limitation_not_a_typo() {
+        for url in [
+            "ssh://git@github.com/zencli/gesta.git",
+            "git@github.com:zencli/gesta.git",
+        ] {
+            let err = parse_http_url(url).unwrap_err().to_string();
+            assert!(
+                err.contains("ssh transport is not available"),
+                "{} -> got: {}",
+                url,
+                err
+            );
+            assert!(
+                err.contains("forge pull"),
+                "{} -> the message must say which command does speak ssh, got: {}",
+                url,
+                err
+            );
+            assert!(
+                !err.contains("expected a scheme"),
+                "{} -> answering 'expected a scheme' about an ssh url sends the reader to the wrong place: {}",
+                url,
+                err
+            );
+        }
+    }
+
+    /// The shapes that are not ssh must keep the message they had.
+    #[test]
+    fn a_url_that_is_neither_http_nor_ssh_still_gets_the_plain_answer() {
+        for url in ["ftp://host/x", "example.com", "host:8080/x"] {
+            let err = parse_http_url(url).unwrap_err().to_string();
+            assert!(
+                err.contains("not an http or https url"),
+                "{} -> got: {}",
+                url,
+                err
+            );
+        }
     }
 
     #[test]
