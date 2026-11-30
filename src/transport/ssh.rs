@@ -730,19 +730,27 @@ mod tests {
         let _ = session.child.wait();
     }
 
-    /// A command that sleeps well past the deadline under test.
-    fn sleeper() -> std::process::Command {
-        if cfg!(windows) {
-            // Windows' `timeout` waits on the console and refuses to run without one; `ping` with a large
-            // count is the portable no-console sleep.
-            let mut c = std::process::Command::new("ping");
-            c.args(["-n", "60", "127.0.0.1"]);
+    /// A command that stays alive well past the deadline under test, on both platforms.
+    ///
+    /// Two earlier fixtures were wrong in ways that hid the thing being tested:
+    ///   `sh -c 'sleep 60'` does not exist on Windows at all;
+    ///   `ping -n 60 127.0.0.1` on Windows answers the first reply immediately and can exit before
+    ///   the 300 ms deadline, so the watchdog found the process already gone, returned without
+    ///   setting its flag, and the test failed on "the watchdog has to record that it fired" - the
+    ///   fixture had raced the mechanism.
+    ///
+    /// The child now reads its own stdin, which blocks for as long as the parent holds the pipe open
+    /// and exists on both platforms. Nothing to time, nothing to race.
+    fn a_child_that_waits_on_its_pipe() -> std::process::Command {
+        let mut c = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/c", "more"]);
             c
         } else {
-            let mut c = std::process::Command::new("sleep");
-            c.arg("60");
-            c
-        }
+            std::process::Command::new("cat")
+        };
+        c.stdin(Stdio::piped());
+        c
     }
 
     #[test]
@@ -762,7 +770,7 @@ mod tests {
         //
         // `sleep` is the one process both platforms have: a fixture that only exists behind `sh -c`
         // would skip the interesting half of the matrix, which is what let the Windows failure ship.
-        let mut cmd = sleeper();
+        let mut cmd = a_child_that_waits_on_its_pipe();
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
