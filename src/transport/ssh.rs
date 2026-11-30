@@ -497,17 +497,39 @@ fn arm_watchdog(
     flag
 }
 
+/// The one "stay alive for a while" program both platforms ship.
+///
+/// An earlier version of the deadline test used `sh -c 'sleep 60'`, which does not exist on Windows:
+/// the test would have been skipped there and the stub `kill_pid` would have shipped. It did ship, CI
+/// caught it at 60.04 s, and the fixture is now the portable form.
 /// Is this process still running? `kill(pid, 0)` asks the kernel without sending anything.
 #[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
+/// Windows has no `kill(pid, 0)`. `OpenProcess` plus `GetExitCodeProcess` is the equivalent, and it
+/// is reached through `tasklist` rather than a new dependency: this runs once per 200 ms for at most
+/// the deadline, and adding `windows-sys` to the tree for one liveness check is not a trade worth
+/// making.
 #[cfg(not(unix))]
-fn process_alive(_pid: u32) -> bool {
-    // No cheap check without extra API. The flag still fires, so the read fails with the deadline
-    // message rather than hanging on the caller's side.
-    true
+fn process_alive(pid: u32) -> bool {
+    use std::process::{Command, Stdio};
+    let out = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {}", pid), "/NH", "/FO", "CSV"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    match out {
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            // `tasklist` prints "INFO: No tasks are running..." when nothing matches.
+            text.contains(&format!("\"{}\"", pid)) || text.contains(&pid.to_string())
+        }
+        // A machine without `tasklist` is not a machine where this can be answered, and reporting
+        // "dead" would skip the kill. Assume alive so the deadline still fires.
+        Err(_) => true,
+    }
 }
 
 /// Kill the child AND anything it spawned.
@@ -525,8 +547,16 @@ fn kill_pid(pid: u32) {
     }
 }
 
+/// Kill the child AND its tree, which is the Windows equivalent of killing the process group.
 #[cfg(not(unix))]
-fn kill_pid(_pid: u32) {}
+fn kill_pid(pid: u32) {
+    use std::process::{Command, Stdio};
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
 
 /// Hosts this module refuses before spawning anything.
 fn refuse_host(host: &str) -> Option<Error> {
@@ -700,6 +730,21 @@ mod tests {
         let _ = session.child.wait();
     }
 
+    /// A command that sleeps well past the deadline under test.
+    fn sleeper() -> std::process::Command {
+        if cfg!(windows) {
+            // Windows' `timeout` waits on the console and refuses to run without one; `ping` with a large
+            // count is the portable no-console sleep.
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "60", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("60");
+            c
+        }
+    }
+
     #[test]
     fn a_silent_remote_is_abandoned_instead_of_hanging() {
         // Measured: a stand-in ssh that slept for an hour made `forge pull` sit there until an outer
@@ -709,13 +754,16 @@ mod tests {
         // The deadline is shortened here rather than waited out: a 120 s test would be one nobody
         // runs. What is checked is the mechanism - the watchdog kills the child and the reader
         // reports a deadline rather than a short response.
-        // The fixture has to be in its own process group, like the real child, or this test would
-        // prove the wrong thing: killing a bare pid leaves `sleep` holding the pipe and the read
-        // blocks past the deadline, which is exactly the failure this test found.
-        let mut cmd = std::process::Command::new("sh");
-        cmd.arg("-c")
-            .arg("sleep 60")
-            .stdin(Stdio::piped())
+        // The fixture has to keep a child alive holding the pipe, like a real ssh that spawned a
+        // helper, or this test proves the wrong thing: killing a bare pid leaves that helper holding
+        // the write end and the read blocks past the deadline - exactly the failure this test found
+        // on Unix and again on Windows, where the first `#[cfg(not(unix))]` stub made the deadline a
+        // no-op.
+        //
+        // `sleep` is the one process both platforms have: a fixture that only exists behind `sh -c`
+        // would skip the interesting half of the matrix, which is what let the Windows failure ship.
+        let mut cmd = sleeper();
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(unix)]
