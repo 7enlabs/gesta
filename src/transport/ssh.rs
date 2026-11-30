@@ -196,6 +196,12 @@ pub struct SshSession {
     stdin: std::process::ChildStdin,
     stdout: std::process::ChildStdout,
     remote: SshRemote,
+    /// Set by the watchdog when it killed the child for running past `READ_TIMEOUT_SECS`.
+    ///
+    /// A pipe that closes because the child was killed looks exactly like a child that finished, so
+    /// without this flag a deadline would be reported as "the response was short" - which sends the
+    /// reader looking for a protocol problem that is not there.
+    timed_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SshSession {
@@ -212,6 +218,8 @@ impl SshSession {
         let destination = remote.destination();
         let mut cmd = Command::new("ssh");
         cmd.arg("-o").arg("BatchMode=yes");
+        cmd.arg("-o")
+            .arg(format!("ConnectTimeout={}", CONNECT_TIMEOUT_SECS));
         if let Some(port) = remote.port {
             cmd.arg("-p").arg(port.to_string());
         }
@@ -224,6 +232,16 @@ impl SshSession {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Its own process group, so the watchdog can kill ssh AND whatever it spawned. Without this a
+        // helper left holding the pipe keeps the read alive past the deadline.
+        #[cfg(unix)]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
 
         let mut child = cmd.spawn().map_err(|e| {
             Error::new(
@@ -246,11 +264,16 @@ impl SshSession {
                 "ssh gave no stdout".to_string(),
             )
         })?;
+        let timed_out = arm_watchdog(
+            child.id(),
+            std::time::Duration::from_secs(READ_TIMEOUT_SECS),
+        );
         Ok(SshSession {
             child,
             stdin,
             stdout,
             remote: remote.clone(),
+            timed_out,
         })
     }
 
@@ -332,6 +355,9 @@ impl SshSession {
         // The child's status is the only signal that the remote command finished cleanly. A server
         // that died after writing half a response leaves a stream that parses as a short but valid
         // one, and reporting that as success would import a truncated history.
+        if self.timed_out.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(self.deadline_error());
+        }
         let status = self.child.wait().map_err(|e| {
             Error::new(
                 crate::support::error::Code::Usage,
@@ -357,22 +383,50 @@ impl SshSession {
     }
 
     fn read_exact_all(&mut self, want: &mut [u8]) -> Result<(), Error> {
-        self.stdout.read_exact(want).map_err(|e| {
+        let read = self.stdout.read_exact(want);
+        // A killed child closes the pipe, so a deadline arrives here as the same "failed to fill whole
+        // buffer" a truncated response gives. Naming it is the difference between "the remote is
+        // silent" and "a protocol bug", and those point at different people.
+        if self.timed_out.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(self.deadline_error());
+        }
+        read.map_err(|e| {
             let extra = self.stderr_text();
+            // The server speaking first is the useful case: `git-upload-pack` writes its reason to
+            // stderr and exits, so "does not exist", "permission denied" and "not a git repository"
+            // all arrive here. Calling that "the advertisement was incomplete" sends the reader
+            // looking for a protocol bug when the answer is in the message that came with it.
             Error::new(
                 crate::support::error::Code::Usage,
-                format!(
-                    "ssh to {} stopped before the advertisement was complete: {}{}",
-                    self.remote.destination(),
-                    e,
-                    if extra.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({})", extra)
-                    }
-                ),
+                if extra.is_empty() {
+                    format!(
+                        "ssh to {} stopped before the ref list arrived: {}. Nothing was written to \
+                         this repository.",
+                        self.remote.destination(),
+                        e
+                    )
+                } else {
+                    format!(
+                        "{} refused the fetch: {}. Nothing was written to this repository.",
+                        self.remote.destination(),
+                        extra
+                    )
+                },
             )
         })
+    }
+
+    fn deadline_error(&self) -> Error {
+        Error::new(
+            crate::support::error::Code::Usage,
+            format!(
+                "ssh to {} sent nothing for {} s, so the transfer was abandoned. A host that accepts \
+                 the connection and then stays silent cannot be told apart from a slow one, so this \
+                 is a deadline rather than a diagnosis.",
+                self.remote.destination(),
+                READ_TIMEOUT_SECS
+            ),
+        )
     }
 
     fn stderr_text(&mut self) -> String {
@@ -397,11 +451,112 @@ impl SshSession {
     }
 }
 
+/// Seconds ssh may spend establishing the connection before giving up.
+const CONNECT_TIMEOUT_SECS: u64 = 20;
+
+/// Seconds a transfer may go without a byte before it is abandoned.
+///
+/// ssh has no deadline for the remote command, so it is enforced on this side. Measured: a stand-in
+/// ssh that slept for an hour made `forge pull` sit there until an outer `timeout 25` killed it, and
+/// printed nothing - for an agent that is a hung job.
+const READ_TIMEOUT_SECS: u64 = 120;
+
 /// How much of a fetch response may be held in memory.
 ///
 /// The existing HTTP path reads a whole pack into memory too, and that is a known limit rather than a
 /// good design; this one at least refuses instead of being killed.
 const MAX_RESPONSE: usize = 1024 * 1024 * 1024;
+
+/// Kill a child that is still running after `deadline`, and say that it was a deadline.
+///
+/// ssh cannot bound the remote command, so it is bounded here. A thread is the cheap way without an
+/// async runtime: sleep, check liveness, kill. Killing a child that already exited is a no-op, so a
+/// transfer that finishes in time pays one short-lived thread and nothing else.
+fn arm_watchdog(
+    pid: u32,
+    deadline: std::time::Duration,
+) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = flag.clone();
+    if pid == 0 {
+        return flag;
+    }
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        while started.elapsed() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if !process_alive(pid) {
+                return;
+            }
+        }
+        if process_alive(pid) {
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            kill_pid(pid);
+        }
+    });
+    flag
+}
+
+/// The one "stay alive for a while" program both platforms ship.
+///
+/// An earlier version of the deadline test used `sh -c 'sleep 60'`, which does not exist on Windows:
+/// the test would have been skipped there and the stub `kill_pid` would have shipped. It did ship, CI
+/// caught it at 60.04 s, and the fixture is now the portable form.
+/// Is this process still running? `kill(pid, 0)` asks the kernel without sending anything.
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+/// Windows has no `kill(pid, 0)`. `OpenProcess` plus `GetExitCodeProcess` is the equivalent, and it
+/// is reached through `tasklist` rather than a new dependency: this runs once per 200 ms for at most
+/// the deadline, and adding `windows-sys` to the tree for one liveness check is not a trade worth
+/// making.
+#[cfg(not(unix))]
+fn process_alive(pid: u32) -> bool {
+    use std::process::{Command, Stdio};
+    let out = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {}", pid), "/NH", "/FO", "CSV"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    match out {
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            // `tasklist` prints "INFO: No tasks are running..." when nothing matches.
+            text.contains(&format!("\"{}\"", pid)) || text.contains(&pid.to_string())
+        }
+        // A machine without `tasklist` is not a machine where this can be answered, and reporting
+        // "dead" would skip the kill. Assume alive so the deadline still fires.
+        Err(_) => true,
+    }
+}
+
+/// Kill the child AND anything it spawned.
+///
+/// Killing the pid alone is not enough and the test proved it: with `sh -c 'sleep 60'` the shell died
+/// and `sleep` kept the write end of the pipe open, so the read stayed blocked for the full 60 s and
+/// the deadline fired late. ssh may spawn helpers of its own, so the whole process group is killed -
+/// the child is put in its own group in `open` for exactly this.
+#[cfg(unix)]
+fn kill_pid(pid: u32) {
+    unsafe {
+        // Negative pid means "the process group led by pid".
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+/// Kill the child AND its tree, which is the Windows equivalent of killing the process group.
+#[cfg(not(unix))]
+fn kill_pid(pid: u32) {
+    use std::process::{Command, Stdio};
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
 
 /// Hosts this module refuses before spawning anything.
 fn refuse_host(host: &str) -> Option<Error> {
@@ -559,6 +714,7 @@ mod tests {
             stdin: writer,
             stdout: reader,
             remote,
+            timed_out: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
 
         // The reader has to return with `cat` still alive and the pipe still open. That is the whole
@@ -571,6 +727,149 @@ mod tests {
         );
 
         let _ = session.child.kill();
+        let _ = session.child.wait();
+    }
+
+    /// A command that stays alive well past the deadline under test, on both platforms.
+    ///
+    /// Two earlier fixtures were wrong in ways that hid the thing being tested:
+    ///   `sh -c 'sleep 60'` does not exist on Windows at all;
+    ///   `ping -n 60 127.0.0.1` on Windows answers the first reply immediately and can exit before
+    ///   the 300 ms deadline, so the watchdog found the process already gone, returned without
+    ///   setting its flag, and the test failed on "the watchdog has to record that it fired" - the
+    ///   fixture had raced the mechanism.
+    ///
+    /// The child now reads its own stdin, which blocks for as long as the parent holds the pipe open
+    /// and exists on both platforms. Nothing to time, nothing to race.
+    fn a_child_that_waits_on_its_pipe() -> std::process::Command {
+        let mut c = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/c", "more"]);
+            c
+        } else {
+            std::process::Command::new("cat")
+        };
+        c.stdin(Stdio::piped());
+        c
+    }
+
+    #[test]
+    fn a_silent_remote_is_abandoned_instead_of_hanging() {
+        // Measured: a stand-in ssh that slept for an hour made `forge pull` sit there until an outer
+        // `timeout 25` killed it, and printed nothing. For an agent that is a hung job with no
+        // diagnosis, so the transfer is now bounded on this side.
+        //
+        // The deadline is shortened here rather than waited out: a 120 s test would be one nobody
+        // runs. What is checked is the mechanism - the watchdog kills the child and the reader
+        // reports a deadline rather than a short response.
+        // The fixture has to keep a child alive holding the pipe, like a real ssh that spawned a
+        // helper, or this test proves the wrong thing: killing a bare pid leaves that helper holding
+        // the write end and the read blocks past the deadline - exactly the failure this test found
+        // on Unix and again on Windows, where the first `#[cfg(not(unix))]` stub made the deadline a
+        // no-op.
+        //
+        // `sleep` is the one process both platforms have: a fixture that only exists behind `sh -c`
+        // would skip the interesting half of the matrix, which is what let the Windows failure ship.
+        let mut cmd = a_child_that_waits_on_its_pipe();
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let writer = child.stdin.take().unwrap();
+        let reader = child.stdout.take().unwrap();
+        let timed_out = arm_watchdog(child.id(), std::time::Duration::from_millis(300));
+        let mut session = SshSession {
+            child,
+            stdin: writer,
+            stdout: reader,
+            remote: SshRemote {
+                user: None,
+                host: "silent".to_string(),
+                port: None,
+                path: "p".to_string(),
+            },
+            timed_out: timed_out.clone(),
+        };
+
+        let started = std::time::Instant::now();
+        let err = session
+            .read_advertisement()
+            .expect_err("a silent remote must not be read forever");
+        let took = started.elapsed();
+        assert!(
+            timed_out.load(std::sync::atomic::Ordering::SeqCst),
+            "the watchdog has to record that it fired"
+        );
+        assert!(
+            took < std::time::Duration::from_secs(10),
+            "the read has to give up quickly once the child is killed, took {:?}",
+            took
+        );
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("sent nothing") && msg.contains("120 s"),
+            "the message has to name the deadline, not a short buffer: {msg}"
+        );
+        let _ = session.child.wait();
+    }
+
+    #[test]
+    fn a_server_that_refuses_says_so_in_its_own_words() {
+        // `git-upload-pack` writes its reason to stderr and exits. Measured against a stand-in that
+        // printed "fatal: repository '/nope/x.git' does not exist": the message opened with "stopped
+        // before the advertisement was complete", which reads as a protocol bug and buries the one
+        // sentence that answers the question.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("echo \"fatal: repository '/nope/x.git' does not exist\" >&2; exit 128")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let writer = child.stdin.take().unwrap();
+        let reader = child.stdout.take().unwrap();
+        let mut session = SshSession {
+            child,
+            stdin: writer,
+            stdout: reader,
+            remote: SshRemote {
+                user: Some("git".to_string()),
+                host: "host.invalid".to_string(),
+                port: None,
+                path: "x.git".to_string(),
+            },
+            timed_out: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+
+        let err = session
+            .read_advertisement()
+            .expect_err("a refusing server is not an advertisement");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("refused the fetch"),
+            "the message has to say the server refused: {msg}"
+        );
+        assert!(
+            msg.contains("does not exist"),
+            "and it has to carry the server's own words: {msg}"
+        );
+        assert!(
+            msg.contains("Nothing was written"),
+            "and it has to say the store is untouched, because that is the question a caller asks \
+             next: {msg}"
+        );
+        assert!(
+            !msg.contains("advertisement was complete"),
+            "the old wording reads as a protocol bug: {msg}"
+        );
         let _ = session.child.wait();
     }
 }

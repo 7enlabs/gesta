@@ -260,6 +260,26 @@ pub fn write_ref(scratch: &Path, branch: &str, head: &str) -> super::super::ZRes
 /// will not honour a hundred `want` lines in one conversation, so the refs have to arrive in several
 /// requests, and every response is a complete pack of its own.
 pub fn unpack_packs_into(scratch: &Path, packs: &[Vec<u8>]) -> super::super::ZResult<()> {
+    // `git` is an undeclared dependency of every git-transport fetch: the pack is unpacked by
+    // `git unpack-objects`, not by this program. Measured with a stand-in ssh whose remote HAS git
+    // while the local PATH does not: the transfer succeeded, the pack arrived, and the command died
+    // with "a fetch needs git to unpack it: No such file or directory" - which names the symptom and
+    // not the requirement.
+    //
+    // Checked once, before the work, so the message can say what is missing and why it is needed.
+    if std::process::Command::new("git")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_err()
+    {
+        return Err(super::super::bad(
+            "reading a git repository needs `git` on PATH: the pack is unpacked by `git \
+             unpack-objects`. Install git, or use a gesta remote, which does not need it."
+                .to_string(),
+        ));
+    }
     std::fs::create_dir_all(scratch)?;
     let init = std::process::Command::new("git")
         .arg("init")
@@ -776,5 +796,68 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn a_fetch_without_git_names_the_dependency_instead_of_the_symptom() {
+        // `git` is an undeclared dependency of every git-transport fetch: the pack is unpacked by
+        // `git unpack-objects`. Measured with a stand-in ssh whose remote HAS git while the local PATH
+        // does not - the transfer succeeded, the pack arrived, and the command died with "a fetch
+        // needs git to unpack it: No such file or directory", which names the symptom and not the
+        // requirement.
+        //
+        // Checked against a real absent binary rather than by reading the source: the child's PATH is
+        // set to a directory that holds no `git`, and the error is inspected. Reading the source is
+        // not a test - it passes when the message is there and the check is not wired in.
+        let bin = crate::support::scratch::scratch("gesta-empty-bin").unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let scratch = crate::support::scratch::scratch("gesta-nogit").unwrap();
+        std::fs::remove_dir_all(&scratch).ok();
+
+        // `unpack_packs_into` spawns `git` through the ambient PATH, so the check is run in a child
+        // of this process rather than by mutating the test process's own environment, which would
+        // race with every other test in the binary.
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "transport::gitclient::tests::a_git_less_child_reports_the_dependency",
+                "--nocapture",
+                "--ignored",
+            ])
+            .env("PATH", &bin)
+            .env("GESTA_NOLOGIT_CHILD", "1")
+            .output()
+            .expect("the test binary has to be runnable");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            text.contains("needs `git` on PATH"),
+            "the child had to name git as the requirement, got: {text}"
+        );
+        assert!(
+            text.contains("a gesta remote"),
+            "and to name the way out of it, got: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&bin);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// The child half of `a_fetch_without_git_names_the_dependency_instead_of_the_symptom`.
+    ///
+    /// Ignored so it only runs when the parent asks for it by name, with a PATH that has no `git`.
+    #[test]
+    #[ignore]
+    fn a_git_less_child_reports_the_dependency() {
+        let scratch = crate::support::scratch::scratch("gesta-nogit-child").unwrap();
+        std::fs::remove_dir_all(&scratch).ok();
+        let err = unpack_packs_into(&scratch, &[]).expect_err("git is not on this PATH");
+        println!("CHILD_ERROR={err}");
+        assert!(
+            format!("{err}").contains("needs `git` on PATH"),
+            "unexpected: {err}"
+        );
     }
 }
