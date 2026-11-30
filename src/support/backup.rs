@@ -148,6 +148,19 @@ pub fn backup(conn: &Connection, dest: &std::path::Path) -> ZResult<BackupReport
         copy.run_to_completion(100, std::time::Duration::from_millis(10), None)?;
     }
 
+    // A sidecar object keeps its body in a file beside the database, and a copy of the database
+    // alone carries the row and not the bytes. The row is present with an empty body, so the copy
+    // opened, verified, reported one object, and `restore-repo` then produced a repository whose
+    // large files were corrupt. `backup` is the thing a user reaches for instead of trusting one
+    // disk, so a backup that omits the bodies is worse than no backup: it passes its own check.
+    //
+    // The bodies are folded into the copy rather than written beside it, because the destination is
+    // a single file by contract (`verify-backup` opens one path, `restore-repo` takes one path).
+    // Folding them in also makes the sealed form self-contained. `get_object_bytes` reads a sidecar
+    // before it reads the row, so the flag has to be cleared as well as the body written.
+    // The flag is an INTEGER NOT NULL DEFAULT 0, not a nullable column.
+    fold_sidecars_in(conn, &staged)?;
+
     // The backup API writes a database without WAL settings, so the result opens as a clean store.
     let check = Connection::open(&staged)?;
     let after = contents(&check)?;
@@ -168,6 +181,61 @@ pub fn backup(conn: &Connection, dest: &std::path::Path) -> ZResult<BackupReport
         branches: after.branches,
         tags: after.tags,
     })
+}
+
+/// Copy every object that lives in a sidecar file into the database copy at `staged`.
+///
+/// Returns how many bodies were folded in. A copy is expected to grow by the size of those bodies:
+/// that is the whole point, since the alternative is a backup that restores to corrupt files.
+fn fold_sidecars_in(conn: &Connection, staged: &std::path::Path) -> ZResult<usize> {
+    let Some(root) = crate::store::db_root(conn) else {
+        // In-memory or unknown root: nothing can be outside the database.
+        return Ok(0);
+    };
+    let has_sidecar: bool = conn
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('objects') WHERE name = 'sidecar'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n == 1)
+        .unwrap_or(false);
+    if !has_sidecar {
+        return Ok(0);
+    }
+    let mut hashes = Vec::new();
+    {
+        let mut stmt = conn.prepare("SELECT hash FROM objects WHERE sidecar != 0")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            hashes.push(row?);
+        }
+    }
+    if hashes.is_empty() {
+        return Ok(0);
+    }
+
+    let mut out = Connection::open(staged)?;
+    let tx = out.transaction()?;
+    let mut folded = 0usize;
+    for hash in &hashes {
+        let Some(body) = crate::store::sidecar::read(&root, hash) else {
+            // The row says the body is outside and the file is not there. Failing now is the only
+            // honest answer: a backup that silently keeps the pointer restores to a corrupt file.
+            return Err(bad_err(format!(
+                "object {} lives outside the database and its file is missing, so a backup cannot \
+                 carry its body",
+                hash
+            )));
+        };
+        tx.execute(
+            "UPDATE objects SET content = ?1, sidecar = 0 WHERE hash = ?2",
+            rusqlite::params![body, hash],
+        )?;
+        folded += 1;
+    }
+    tx.commit()?;
+    Ok(folded)
 }
 
 /// Check a backup file without touching the repository it will replace.
@@ -973,5 +1041,69 @@ mod tests {
             p.display()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A body that lives in a sidecar file must travel inside the backup.
+    ///
+    /// This is the case that shipped broken: `backup` copied the database, the row kept its
+    /// `sidecar` flag and an empty `content`, and the copy opened, passed `PRAGMA integrity_check`
+    /// and reported one object. `restore-repo` then produced a store whose large file was a zero-byte
+    /// object with a recorded length. The file is 6 MB, above `sidecar::INLINE_LIMIT`, so it takes
+    /// the outside-the-database path this test is about.
+    ///
+    /// Reverting `fold_sidecars_in` makes this fail on the body comparison, and `verify` fails first
+    /// with `MISSING object`.
+    #[test]
+    fn a_backup_carries_the_body_of_an_object_that_lives_in_a_sidecar() {
+        let root =
+            std::env::temp_dir().join(format!("gesta-backup-sidecar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".gesta")).unwrap();
+        let conn = crate::store::open_db(&root).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+
+        // Incompressible, so the size on disk is the size of the body and a dropped body cannot be
+        // mistaken for a body that compressed well.
+        let body: Vec<u8> = (0..(crate::store::sidecar::INLINE_LIMIT + 4096))
+            .map(|i| (i * 37 + 11) as u8)
+            .collect();
+        let hash = crate::store::put_object_bytes(&conn, &body).unwrap();
+        // The object must actually be outside the database, or this test proves nothing.
+        assert!(
+            crate::store::sidecar::holds(&root, &hash),
+            "the body was not written to a sidecar, so this test is not about sidecars"
+        );
+
+        let dest = root.join("copy.bak");
+        let report = backup(&conn, &dest).unwrap();
+        assert!(
+            report.bytes > body.len() as u64 / 2,
+            "the copy is smaller than the body it must carry"
+        );
+
+        // Reading the copied store by itself must produce the bytes, with no sidecar directory
+        // beside it: the copy is a single file by contract.
+        let copy = Connection::open(&dest).unwrap();
+        let sidecar_flag: i64 = copy
+            .query_row(
+                "SELECT sidecar FROM objects WHERE hash = ?1",
+                rusqlite::params![hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            sidecar_flag, 0,
+            "the copy still points at a file it does not have"
+        );
+        let stored: Vec<u8> = copy
+            .query_row(
+                "SELECT content FROM objects WHERE hash = ?1",
+                rusqlite::params![hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, body, "the copy holds the row but not the body");
+        drop(copy);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
