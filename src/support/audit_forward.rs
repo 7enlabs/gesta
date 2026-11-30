@@ -430,61 +430,56 @@ mod tests {
         assert!(dropped > 0, "a full queue must be counted, not hidden");
         drop(listener);
     }
-    /// A collector that fails the first `fail_first` requests, then answers 200 and keeps serving
-    /// until it has seen `want_gap`, so the test does not depend on which request happens to be the
-    /// one that carries the note. Every request it reads is returned, so a test can read what
-    /// actually went over the wire.
-    fn collector_until_gap(
-        fail_first: usize,
+    /// A collector that holds its first request open until the test releases it.
+    ///
+    /// This is what makes the overflow a property of the code. While the collector is holding the
+    /// socket the consumer cannot take a line, so a sender that fills the queue is guaranteed to see
+    /// a refusal no matter how fast the machine is. The previous helper relied on the collector being
+    /// slow in wall-clock terms, which is a property of the machine: on a loaded CI VM the consumer
+    /// lagged and the test passed, and on a fast machine it drained between sends, nothing
+    /// overflowed, and the test failed with "the queue must overflow, or this tests nothing" - the
+    /// assertion doing its job and reporting that the fixture had proved nothing (#494).
+    fn gated_collector(
         max_requests: usize,
-    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    ) -> (
+        String,
+        std::sync::mpsc::Sender<()>,
+        std::thread::JoinHandle<Vec<String>>,
+    ) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
             let mut seen: Vec<String> = Vec::new();
             for i in 0..max_requests {
-                let (mut s, _) = match listener.accept() {
-                    Ok(v) => v,
-                    Err(_) => break,
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
                 };
-                let mut raw = Vec::new();
-                let mut chunk = [0u8; 8192];
-                loop {
-                    match s.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            raw.extend_from_slice(&chunk[..n]);
-                            if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                                let head = String::from_utf8_lossy(&raw[..split]).to_lowercase();
-                                let want: Option<usize> = head
-                                    .lines()
-                                    .find_map(|l| l.strip_prefix("content-length:"))
-                                    .and_then(|v| v.trim().parse().ok());
-                                if let Some(want) = want {
-                                    if raw.len() - (split + 4) >= want {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                let mut raw = vec![0u8; 4096];
+                let n = s.read(&mut raw).unwrap_or(0);
+                raw.truncate(n);
                 let text = String::from_utf8_lossy(&raw).to_string();
-                if i < fail_first {
+                seen.push(text.clone());
+                if i == 0 {
+                    // Hold the answer. The consumer is blocked on this read, so nothing drains and
+                    // the queue below cannot overflow only by luck. Dropping the sender on the test
+                    // side releases it: a dropped channel, not a count and not a deadline.
+                    let _ = release_rx.recv();
                     let _ = s.write_all(b"HTTP/1.1 500 Nope\r\nContent-Length: 0\r\n\r\n");
                 } else {
                     let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-                }
-                let carries_gap = text.contains("gesta audit gap");
-                seen.push(text);
-                // Stop once the gap has been delivered and acknowledged, so the test can join.
-                if carries_gap && i >= fail_first {
-                    break;
+                    if text.contains("gesta audit gap") {
+                        break;
+                    }
                 }
             }
             seen
         });
-        (format!("http://127.0.0.1:{}/audit", port), handle)
+        (
+            format!("http://127.0.0.1:{}/audit", port),
+            release_tx,
+            handle,
+        )
     }
 
     #[test]
@@ -497,8 +492,9 @@ mod tests {
         // the queue holds thousands of events, so which request carries the note depends on timing.
         // The first version of this test assumed the second request was the one and failed 2 runs in
         // 3; asserting on `seen.last()` was asserting on a race.
-        let fail_first = 1;
-        let (url, handle) = collector_until_gap(fail_first, 64);
+        // The collector holds its first request open, so the consumer cannot drain and the overflow
+        // below cannot depend on how fast this machine happens to be.
+        let (url, release, handle) = gated_collector(64);
         let f = Forwarder::start(url, None);
 
         let mut accepted = 0usize;
@@ -512,8 +508,12 @@ mod tests {
         }
         assert!(
             dropped > 0,
-            "the queue must overflow, or this tests nothing"
+            "the queue must overflow, or this tests nothing: accepted {accepted} of {} sends",
+            QUEUE_DEPTH + 8
         );
+        // Release the collector now that the loss has happened, so the drain can move and the gap
+        // note has somewhere to go. Dropping the sender is the signal; there is no count to agree on.
+        drop(release);
         // Wait for the consumer to have taken at least one line, then read the counter.
         //
         // Without this the assertion is a race and it reads as a proof. The consumer clears the
@@ -561,7 +561,9 @@ mod tests {
         let with_gap = seen
             .iter()
             .enumerate()
-            .filter(|(i, _)| *i >= fail_first)
+            // The gated collector only fails request 0, so every later request is one whose 200 it
+            // actually sent - which is what "accepted" has to mean here.
+            .filter(|(i, _)| *i >= 1)
             .map(|(_, r)| r)
             .find(|r| r.contains("gesta audit gap"))
             .unwrap_or_else(|| {
@@ -626,21 +628,50 @@ mod tests {
         // checks the mechanism: a lookup that does not answer within the limit returns at the limit,
         // not later. `resolve_with_deadline` is given a limit far below any real resolution and a name
         // whose resolution cannot beat it.
+        // The property is TIME, and the old version measured the network instead.
+        //
+        // It asked for `does-not-exist.invalid` with a 1 ms limit and asserted the result was an
+        // error. That assumes the name cannot resolve, which is not a property of this code: a
+        // resolver that answers NXDOMAIN hijack-style returns in well under a millisecond, the call
+        // returns Ok, and the test failed with "a lookup that cannot answer must be an error, not a
+        // silent success" while the code had done exactly the right thing (#494).
+        //
+        // What #287 was: `to_socket_addrs` blocked for the resolver's whole wait - tens of seconds on
+        // a dead resolver - and it ran before the connect timeout, so the drain stalled and events
+        // were dropped while the timeout that was supposed to bound the call had not started.
+
+        // 1. With no time to wait, nothing can have arrived, so the deadline has to fire and name
+        //    itself rather than report a resolver error it never waited for.
         let start = std::time::Instant::now();
         let outcome = resolve_with_deadline(
+            "does-not-exist.invalid:9".to_string(),
+            std::time::Duration::from_secs(0),
+        );
+        let elapsed = start.elapsed();
+        let err = outcome.expect_err("with a zero deadline nothing can have been resolved yet");
+        assert!(
+            err.contains("no answer within"),
+            "the failure has to name the deadline rather than the resolver: {err}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "the call returned after {elapsed:?}; a zero deadline means no wait at all, and the old \
+             code would have sat in `getaddrinfo` for the resolver's whole schedule"
+        );
+
+        // 2. A tiny deadline is still bounded whatever the network does: the resolver may answer
+        //    inside it - a legitimate result, and exactly the case the old assertion called a failure
+        //    - or the deadline fires. Either way the caller must not pay the resolver's own wait.
+        let start = std::time::Instant::now();
+        let _ = resolve_with_deadline(
             "does-not-exist.invalid:9".to_string(),
             std::time::Duration::from_millis(1),
         );
         let elapsed = start.elapsed();
-
-        assert!(
-            outcome.is_err(),
-            "a lookup that cannot answer must be an error, not a silent success"
-        );
         assert!(
             elapsed < std::time::Duration::from_secs(5),
-            "the call returned after {elapsed:?}; the deadline is the only thing that bounds it and it \
-             must not be the resolver's own wait"
+            "the call returned after {elapsed:?}; the deadline is the only thing that bounds it and \
+             it must not be the resolver's own wait"
         );
     }
 }
