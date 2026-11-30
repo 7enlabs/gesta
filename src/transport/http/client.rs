@@ -89,12 +89,9 @@ pub fn request_with_headers(
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
     if !caller_sets_host {
-        let host = if (u.tls && u.port == 443) || (!u.tls && u.port == 80) {
-            u.host.clone()
-        } else {
-            format!("{}:{}", u.host, u.port)
-        };
-        head.push_str(&format!("Host: {}\r\n", host));
+        // Bracket an IPv6 literal: `::1:8080` is a malformed authority and a strict server answers
+        // 400 (#438).
+        head.push_str(&format!("Host: {}\r\n", super::host_header(&u)));
     }
     for (k, v) in headers {
         head.push_str(k);
@@ -170,12 +167,7 @@ pub fn request_with_headers(
                     u.base_path.clone()
                 }
             );
-            let hop_host = if (u.tls && u.port == 443) || (!u.tls && u.port == 80) {
-                u.host.clone()
-            } else {
-                format!("{}:{}", u.host, u.port)
-            };
-            hop.push_str(&format!("Host: {}\r\n", hop_host));
+            hop.push_str(&format!("Host: {}\r\n", super::host_header(&u)));
             for (k, v) in headers {
                 if k.eq_ignore_ascii_case("host") {
                     continue;
