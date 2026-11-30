@@ -133,6 +133,23 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
         }
     }
 
+    // Anything the per-object loop could not reach (#435).
+    //
+    // The loop above deletes a `deltas` row together with the object it describes, which closed #276
+    // for objects gc removes. It says nothing about a row whose object was already gone - left by a
+    // gc that ran BEFORE that fix. Such a row outlives its object, and when the same content is
+    // stored again later every read of it finds the stale delta first and fails the hash check. The
+    // bytes are fine; the row makes them unreadable, and no normal command would ever remove it.
+    //
+    // One sweep, in the same transaction, so a store that went through the old gc heals on the next
+    // one instead of needing a hand-written DELETE.
+    // Counted separately from `deleted`: this one removes a payload row, not an object, and the
+    // return value is "how many objects went away".
+    let _swept = conn.execute(
+        "DELETE FROM deltas WHERE hash NOT IN (SELECT hash FROM objects)",
+        [],
+    )?;
+
     // Partial groups retain their compressed stream and offsets; only a group with no remaining
     // members can be reclaimed without rewriting live objects.
     conn.execute(
@@ -152,4 +169,79 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
     //
     // Removing unreachable rows still needs the caller to vacuum, and `cmd_gc` does.
     Ok(deleted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gc_sweeps_a_deltas_row_whose_object_is_already_gone() {
+        // #435. The per-object loop deletes a `deltas` row together with its object, which closed
+        // #276 for anything gc removes. It says nothing about a row whose object was already gone -
+        // left by a gc that ran BEFORE that fix. Such a row outlives its object, and when the same
+        // content is stored again later every read of it applies the stale payload first and fails
+        // the hash check. The bytes are fine; the row makes them unreadable.
+        //
+        // Measured through the CLI: planted one row with no object, `gc` with the sweep gives
+        // 1 -> 0, without it 1 -> 1.
+        let conn = crate::store::tests::mem_db();
+        // Through `put_object`, so the row has every column the schema requires. It also has to be
+        // REACHABLE, or gc collects it and the sweep then removes its delta for the right reason -
+        // which is what the first draft of this test measured instead of the property it names.
+        let live = crate::store::put_object(&conn, "x").unwrap();
+        conn.execute(
+            "INSERT INTO changesets(id,message,author,created_at,status,parent,generation)
+             VALUES('cs1','c','a',1,'committed',NULL,1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash)
+             VALUES('cs1','a.txt',NULL,?1)",
+            rusqlite::params![live],
+        )
+        .unwrap();
+        crate::store::set_branch_head(&conn, "main", "cs1").unwrap();
+        // A row with an object, and a row without one.
+        conn.execute(
+            "INSERT INTO deltas(hash, base, payload, created_at) VALUES(?1,'b',x'00',1)",
+            rusqlite::params![live],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO deltas(hash, base, payload, created_at) VALUES('gone','b',x'00',1)",
+            [],
+        )
+        .unwrap();
+
+        let orphans = |c: &rusqlite::Connection| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM deltas WHERE hash NOT IN (SELECT hash FROM objects)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(orphans(&conn), 1, "the fixture has to start with one");
+
+        gc(&conn).unwrap();
+
+        assert_eq!(
+            orphans(&conn),
+            0,
+            "a gc has to heal the state an older gc left behind"
+        );
+        let kept: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM deltas WHERE hash NOT IN (SELECT '') AND hash IN (SELECT hash FROM objects)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            kept, 1,
+            "and it must not touch a delta whose object is there"
+        );
+    }
 }
