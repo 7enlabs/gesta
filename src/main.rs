@@ -856,7 +856,11 @@ fn run() -> ZResult<()> {
             tls,
             key,
         } => cli_remote::cmd_serve(&bind, port, tls.as_deref(), key.as_deref()),
-        Cmd::Fsck { prune, worktree } => cli_remote::cmd_fsck(prune, worktree),
+        Cmd::Fsck {
+            prune,
+            worktree,
+            verify,
+        } => cli_remote::cmd_fsck(prune, worktree, verify),
         Cmd::Gc => cli_remote::cmd_gc(),
         Cmd::Key { sub } => match sub {
             KeyCmd::Generate { path } => cli::cmd_key_generate(path.as_deref()),
