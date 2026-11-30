@@ -369,12 +369,15 @@ fn apply_non_conflicting(
             Some(h) => Some(crate::store::get_object_bytes(conn, &h)?),
             None => None,
         };
-        let dest = root.join(&path);
+        // The path came from `changeset_files`, and `Path::join` does not sanitise (#427): a row of
+        // `../../x` resolved outside the repository, and this loop both wrote and deleted it.
+        let dest = super::diff::target_inside(root, &path)?;
         match want {
             None => {
                 // The changeset deletes this path. Removing a file that is already gone is not an
                 // error: the true state of the world is what this is trying to establish.
-                if dest.exists() {
+                // `symlink_metadata` so a dangling link is removed as a link rather than followed.
+                if std::fs::symlink_metadata(&dest).is_ok() {
                     std::fs::remove_file(&dest)?;
                 }
                 // A directory left empty by that removal is pruned up to the root, so the tree
@@ -397,10 +400,9 @@ fn apply_non_conflicting(
                 }
             }
             Some(bytes) => {
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&dest, &bytes)?;
+                // Through the shared writer, so a path that is a symlink on disk is replaced rather
+                // than written through (#427, the #334 family).
+                super::diff::write_worktree_file(root, &path, None, &bytes)?;
             }
         }
     }
