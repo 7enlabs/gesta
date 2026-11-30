@@ -75,7 +75,20 @@ pub fn cmd_mcp() -> ZResult<()> {
 /// another one, because a view that changed its contents under a reader mid-read would be worse than
 /// a stale view.
 #[cfg(any(windows, target_os = "linux"))]
-pub fn cmd_mount(target: &str, branch: Option<&str>) -> ZResult<()> {
+pub fn cmd_mount(target: Option<String>, branch: Option<&str>) -> ZResult<()> {
+    // clap's message for a missing argument says only that a token is absent. A refusal that names
+    // the shape is what a caller can act on, and a mount is the command where the shape is least
+    // obvious: the target is a directory on Linux and a drive letter or directory on Windows.
+    let Some(target) = target else {
+        return Err(Box::new(crate::support::error::Error::new(
+            crate::support::error::Code::Usage,
+            format!(
+                "mount needs somewhere to mount, for example `gesta mount {}`",
+                if cfg!(windows) { "X:" } else { "/mnt/gesta" }
+            ),
+        )));
+    };
+    let target = &target;
     let (root, conn) = open_repo()?;
     let branch = match branch {
         Some(b) => b.to_string(),

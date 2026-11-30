@@ -429,7 +429,12 @@ pub enum Cmd {
     #[cfg(any(windows, target_os = "linux"))]
     Mount {
         /// Where to mount: a drive letter or a directory on Windows, a directory on Linux
-        target: String,
+        #[arg(
+            long_help = "Optional here so the missing form can carry an example instead of a bare \
+                         `required arguments were not provided` from clap.",
+            required = false
+        )]
+        target: Option<String>,
         /// Branch to show; defaults to the current one
         #[arg(long)]
         branch: Option<String>,
