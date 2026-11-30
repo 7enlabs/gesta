@@ -130,7 +130,47 @@ def zf_repo_view():
 _ZF_REPO_VIEW = None
 
 
+# Nineteen benches under bench/ use a fixed working directory (`ROOT = "/tmp/zf_..."`), so two gate
+# runs at once write into the same tree. Measured: a second run started while the first was still
+# going turned three steps red - `every end to end suite passes`, `mcp json still holds`,
+# `concurrency still holds` - and all three pass when run alone (8/8, 23/23, 20/20).
+#
+# Two failures that only appear under a second copy are worse than no gate: they cannot be told
+# apart from a real regression without killing the other run and repeating everything. One lock,
+# taken for the whole run, is cheaper than making nineteen benches use a private directory, and it
+# is the invariant that matters - this script measures one tree at a time.
+LOCK_PATH = "/tmp/gesta-gate.lock"
+
+
+def _take_lock():
+    import fcntl
+
+    # A nested run is this script calling itself on purpose, which is how the `gate` step checks that
+    # a mistyped step name is refused and that a step that did not run is reported as incomplete.
+    # Those children share the parent's fixtures because they are the parent's own check, so they
+    # inherit the lock rather than competing for it.
+    if os.environ.get("GESTA_GATE_NESTED") == "1":
+        return None
+
+    fh = open(LOCK_PATH, "w")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        print(
+            f"another gate is running (lock: {LOCK_PATH}).\n"
+            "The benches share fixed working directories under /tmp, so two runs corrupt each "
+            "other's fixtures and report failures that are not in the code. Wait for it to finish.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    fh.write(str(os.getpid()))
+    fh.flush()
+    return fh
+
+
 def main():
+    _lock = _take_lock()  # noqa: F841 - held for the life of the process
     only = sys.argv[1] if len(sys.argv) > 1 else None
 
     # Every step this script knows, collected as the run asks for each one. A step name that never
@@ -2470,7 +2510,7 @@ def main():
     if want("gate"):
         # A gate that cannot tell "checked and passed" from "did not check" is the failure it
         # exists to prevent. These are the three outcomes, and they must be distinguishable.
-        rc, out = sh("python3 bench/gate.py tagz", timeout=120)
+        rc, out = sh("GESTA_GATE_NESTED=1 python3 bench/gate.py tagz", timeout=120)
         record(
             "a mistyped step name refuses instead of passing",
             rc == 2 and "nothing was checked" in out,
@@ -2485,7 +2525,8 @@ def main():
         # Exercise the skip path with a step whose tool is definitely absent, so this check does
         # not change meaning when a tool is installed or removed on the machine.
         rc, out = sh(
-            "BUGHUNTER_DIR=/nonexistent/bughunter python3 bench/gate.py bughunter", timeout=120
+            "GESTA_GATE_NESTED=1 BUGHUNTER_DIR=/nonexistent/bughunter python3 bench/gate.py bughunter",
+            timeout=120,
         )
         record(
             "a check that did not run is reported as incomplete, not as a pass",
@@ -2498,7 +2539,7 @@ def main():
             out[-240:],
         )
 
-        rc, out = sh("python3 bench/gate.py gateself", timeout=120)
+        rc, out = sh("GESTA_GATE_NESTED=1 python3 bench/gate.py gateself", timeout=120)
         record(
             "a step name that matches nothing is still refused, so this check cannot lie about itself",
             rc == 2,
