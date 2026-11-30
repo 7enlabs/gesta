@@ -165,10 +165,9 @@ pub fn checkout_sparse(
                 path
             )));
         }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&target, &content)?;
+        // The `starts_with` above is lexical and says nothing about symlinks on the way; `write_safe`
+        // refuses a symlinked component and does the `create_dir_all` itself (#433).
+        crate::support::safe_write::write_safe(root, path, &content)?;
         written += 1;
     }
 

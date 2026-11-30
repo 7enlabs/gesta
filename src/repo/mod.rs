@@ -1042,6 +1042,60 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&outside);
     }
 
+    // `std::os::unix::fs::symlink` does not exist on Windows, and the property is Unix's: the
+    // Windows equivalent needs a privilege the CI runner may not hold, so this is not portable
+    // rather than skipped.
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_refuses_to_write_through_a_symlinked_directory() {
+        // #433: the final path component was handled (#334) but a symlinked PARENT was passed
+        // through. `create_dir_all` follows a symlink, and the plain `fs::write` after it lands
+        // wherever that link pointed.
+        //
+        // No attacker needed. A repository that once had a symlink at `a` and later has a directory
+        // `a/` is ordinary evolution; the leftover link is still on disk when the checkout runs, and
+        // the write loop runs before the delete loop that would have removed it.
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("gesta-symdir-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("gesta-symdir-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // A real repository with a file inside a directory.
+        fs::write(root.join("a.txt"), "x\n").unwrap();
+        std::fs::create_dir_all(root.join("d")).unwrap();
+        fs::write(root.join("d/b.txt"), "IN THE REPO\n").unwrap();
+        let conn = mem_db();
+        let cs = create_changeset(&conn, &root, "tree", "t")
+            .unwrap()
+            .unwrap();
+        commit_one(&conn, &cs.id).unwrap();
+
+        // Now the dangerous state: `d` on disk is a symlink pointing outside, as a leftover from an
+        // earlier tree that had `d` as a symlink. Nothing in the repository mentions it any more.
+        std::fs::remove_dir_all(root.join("d")).unwrap();
+        symlink(&outside, root.join("d")).unwrap();
+
+        // The checkout must refuse rather than write the repository's bytes into `outside`.
+        let result = restore_worktree(&conn, &root, "main");
+
+        assert_eq!(
+            std::fs::read_dir(&outside).map(|d| d.count()).unwrap_or(0),
+            0,
+            "no repository content may be written outside the repository"
+        );
+        assert!(
+            result.is_err(),
+            "a checkout through a symlinked directory must be refused, not performed silently"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
     pub fn commit_files(conn: &Connection, id: &str, msg: &str, files: &[(&str, &str)]) {
         // The parent is the current head, which is what a real commit does. With
         // NULL the fixture only ever exercised the rebuild path, so a defect in

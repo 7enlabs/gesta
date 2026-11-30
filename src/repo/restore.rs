@@ -65,7 +65,12 @@ pub fn restore_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult
                 std::fs::remove_file(&target)?;
             }
         }
-        fs::write(&target, &content)?;
+        // `write_safe` rather than `fs::write`: the final component was handled just above, but a
+        // symlinked PARENT was passed straight through, because `create_dir_all` follows one and the
+        // plain write then lands wherever it pointed (#433). A repository that once had a symlink at
+        // `a` and later has a directory `a/` is enough - no attacker, just normal evolution, with the
+        // leftover link still on disk when the checkout runs.
+        crate::support::safe_write::write_safe(root, path, &content)?;
         written += 1;
     }
 
