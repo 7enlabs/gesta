@@ -1096,6 +1096,35 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&outside);
     }
 
+    #[test]
+    fn no_write_in_the_merge_file_bypasses_the_safe_helper() {
+        // #427a. This is a source check and the reason is worth stating: an end-to-end test cannot
+        // reach the vulnerable line any more, because the #429 guard refuses to move a branch over a
+        // tree whose tracked path is a symlink. Two drafts tried and both passed with `fs::write`
+        // restored - one because a conflict elsewhere returned before the write loop ran, the other
+        // because that guard stopped it first.
+        //
+        // The property is mechanical and the compiler cannot express it: no write in merge_apply.rs
+        // may bypass the symlink-safe helper. A plain `fs::write` there IS the defect, whichever path
+        // reaches it, so the check is on the call sites rather than on a scenario.
+        let src = include_str!("merge_apply.rs");
+        let body = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        let loose: Vec<&str> = body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| l.contains("fs::write(") && !l.contains("write_safe"))
+            .collect();
+        assert!(
+            loose.is_empty(),
+            "these lines write without the symlink-safe helper: {loose:?}"
+        );
+        assert!(
+            body.contains("safe_write::write_safe"),
+            "the write loops have to call write_safe; counting zero loose writes means nothing if \
+             nothing here writes at all"
+        );
+    }
+
     pub fn commit_files(conn: &Connection, id: &str, msg: &str, files: &[(&str, &str)]) {
         // The parent is the current head, which is what a real commit does. With
         // NULL the fixture only ever exercised the rebuild path, so a defect in

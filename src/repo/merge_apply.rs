@@ -11,13 +11,16 @@
 use super::*;
 
 /// Append a conflict copy of a file so a failed merge never loses the other side.
+///
+/// `write_safe`, not `fs::write` (#427): the destination is derived from a repository path, so a
+/// symlinked component on the way to it would put the copy outside the repository - and this is the
+/// one write here whose path is not already a tracked file. `target_inside` covers the lexical half;
+/// `write_safe` covers the links.
 pub fn write_conflict_copy(root: &Path, path: &str, theirs: &str) -> ZResult<String> {
-    let target = root.join(format!("{}.theirs", path));
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&target, theirs)?;
-    Ok(format!("{}.theirs", path))
+    let name = format!("{}.theirs", path);
+    crate::repo::target_inside(root, &name)?;
+    crate::support::safe_write::write_safe(root, &name, theirs.as_bytes())?;
+    Ok(name)
 }
 
 /// Result of a merge attempt.
@@ -398,11 +401,7 @@ pub fn merge_branch(
         // Write what we produced so the user can inspect it, but leave the head
         // alone: a conflicted merge is not a merge.
         for (path, text) in &merged_files {
-            let target_path = root.join(path);
-            if let Some(parent) = target_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&target_path, text)?;
+            crate::support::safe_write::write_safe(root, path, text.as_bytes())?;
         }
         return Ok(MergeOutcome {
             applied: Vec::new(),
@@ -496,11 +495,10 @@ pub fn merge_branch(
 
     // Materialise the merged tree on disk.
     for (path, text) in &merged_files {
-        let target_path = root.join(path);
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&target_path, text)?;
+        // `write_safe`, not `fs::write` (#427): a tracked symlink at this path must be replaced rather
+        // than written through, exactly as `restore_worktree` does since #334. The plain write put the
+        // merged content into whatever the link pointed at.
+        crate::support::safe_write::write_safe(root, path, text.as_bytes())?;
     }
     // And take the removed ones off it, or the worktree contradicts the tree the branch now points
     // at. A missing file is not an error here: the base may have held the path while this worktree
@@ -744,11 +742,10 @@ pub fn cherry_pick(
     tx.commit()?;
 
     for (path, _hash, text) in &picked {
-        let target_path = root.join(path);
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&target_path, text)?;
+        // `write_safe`, not `fs::write` (#427): a tracked symlink at this path must be replaced rather
+        // than written through, exactly as `restore_worktree` does since #334. The plain write put the
+        // merged content into whatever the link pointed at.
+        crate::support::safe_write::write_safe(root, path, text.as_bytes())?;
     }
     for path in &deleted {
         let target_path = root.join(path);
