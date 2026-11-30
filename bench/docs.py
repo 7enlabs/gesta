@@ -45,6 +45,51 @@ def _json_ok(out: str) -> bool:
         return False
 
 
+# Claims the docs make about what this tool does NOT do. Each one is a sentence a reader
+# trusts, and each one was true on the day it was written - which is exactly why they rot.
+#
+# M11 in docs/decisions.md is the case that prompted this: "Reading packfiles" sat in the
+# not-done table after a pack reader shipped, so the docs promised a failure that could no
+# longer happen. A stale "not supported" is worse than a missing line, because nobody
+# rechecks a limitation.
+#
+# Each entry proves the claim still holds by running the thing the claim denies and
+# requiring it to fail. When a feature lands, this check turns red and the docs get fixed in
+# the same commit - rather than the reader discovering it.
+NOT_SUPPORTED_CLAIMS = [
+    (
+        "forge push has no ssh transport",
+        # docs/git-parity.md, section 5. The help text is the honest place to check this: running
+        # the command against an ssh URL stops at the token prompt, which says nothing about the
+        # transport. The help names the protocol it speaks, and that is the claim.
+        "forge push --help",
+        lambda out: "smart http" in out.lower() and "ssh" not in out.lower(),
+    ),
+]
+
+
+def unsupported_claims_still_hold():
+    """Run each "this does not work" claim and require it to still not work.
+
+    A claim that stops failing means the feature arrived and the sentence is now a lie the
+    project is telling about itself.
+    """
+    repo = os.path.join(WORK, "claims")
+    shutil.rmtree(repo, ignore_errors=True)
+    os.makedirs(repo)
+    sh(f"{GESTA} init", cwd=repo)
+    stale = []
+    for label, invocation, check in NOT_SUPPORTED_CLAIMS:
+        r = sh(f"{GESTA} {invocation}", cwd=repo)
+        combined = (r.stdout or "") + (r.stderr or "")
+        # The claim is "this does not work". If it succeeded, the claim is stale.
+        if not check(combined):
+            stale.append(
+                f"{label}: the evidence no longer matches the claim: {combined.strip()[:160]}"
+            )
+    return stale
+
+
 def documented_commands():
     """Every `gesta <path>` the markdown names, as the list of words it uses.
 
@@ -256,7 +301,13 @@ def main():
     for b in behave_bad:
         print(f"    - {b}")
 
-    bad = len(missing) + len(unparsed) + len(flag_bad) + len(no_help) + len(behave_bad)
+    stale_claims = unsupported_claims_still_hold()
+    print(f"\nclaims that the docs make about missing features: {len(NOT_SUPPORTED_CLAIMS)}")
+    print(f"  still true: {len(NOT_SUPPORTED_CLAIMS) - len(stale_claims)}")
+    for sc in stale_claims:
+        print(f"    STALE: {sc}")
+
+    bad = len(missing) + len(unparsed) + len(flag_bad) + len(no_help) + len(behave_bad) + len(stale_claims)
     total = len(documented_commands()) + len(flag_bad) + len(no_help)
     print()
     print(f"{total - bad}/{total} documented surfaces answer")
