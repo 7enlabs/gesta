@@ -879,6 +879,12 @@ pub fn apply_bundle_opts(conn: &Connection, b: &Bundle, move_branch: bool) -> ZR
         )?;
     }
 
+    // The second door into `branches.name` (#439). `branch_create` is documented as the one every
+    // writer goes through, and `decode` does not reject a branch name carrying control characters:
+    // the bundle format escapes a newline into two characters on the wire, so the raw field is a
+    // single token and `decode` accepts it, then `dec_str` restores the real newline. A hand-crafted
+    // bundle therefore wrote a branch with a newline in its name into the receiving database.
+    crate::cli::branch::check_branch_name(&b.branch)?;
     tx.execute(
         "INSERT INTO branches(name, head, created_at, from_branch) VALUES(?1, NULL, ?2, NULL)
          ON CONFLICT(name) DO NOTHING",
@@ -1045,6 +1051,48 @@ mod tests {
             snapshot: Vec::new(),
             deltas: Vec::new(),
         }
+    }
+
+    #[test]
+    fn apply_refuses_a_branch_name_the_wire_made_carryable() {
+        // #439. `branch_create` is documented as "the one door every writer goes through", and it is
+        // not: `apply_bundle_opts` writes `branches.name` straight from a decoded bundle. `decode`
+        // accepts a branch field holding the two characters backslash and `n`, because on the wire
+        // that IS one token, and the decoder then restores the real newline - so a hand-crafted
+        // bundle wrote a branch with a newline in its name into the receiving database.
+        //
+        // The rule now lives in `check_branch_name`, called from both doors. This drives the second
+        // door with the Bundle that `decode` would have produced, and asserts nothing was written
+        // before the check: the refusal has to come before the INSERT, not roll it back after.
+        let dir = crate::support::scratch::scratch("gesta-439").expect("a scratch directory");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join(".gesta")).ok();
+        let conn = crate::store::open_db(&dir).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+
+        let mut b = empty_bundle_with_branch("placeholder");
+        b.branch = "bad\nname".to_string();
+        let err = apply_bundle(&conn, &b)
+            .expect_err("a branch name holding a newline must not land in the database");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("control character"),
+            "the refusal has to name the reason, got: {msg}"
+        );
+        let landed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM branches WHERE name LIKE 'bad%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            landed, 0,
+            "nothing may be written before the name is checked"
+        );
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
