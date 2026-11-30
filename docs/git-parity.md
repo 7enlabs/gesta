@@ -181,17 +181,28 @@ works.
 
 Ref deletion works and is tested (`bench/gate.py git-push`).
 
-### 5. No SSH transport in the commands that speak the protocol themselves
+### 5. SSH transport exists for `forge pull`; `forge push` and `serve` do not have one
 
-A remote for `forge pull`, `forge push` and `serve` is a filesystem path, an HTTP server, or S3. An SSH
-remote there would need the protocol and key handling.
+`forge pull` speaks SSH itself - `src/transport/ssh.rs`, which runs `git-upload-pack` over a channel, so
+an `ssh://` or `git@host:path` remote works without the `git` binary on the client. Two bounds were
+added after a host that accepted the connection and then stayed silent held a job forever:
+`ConnectTimeout` for the handshake and a watchdog for the transfer, with the child in its own process
+group so a killed ssh cannot leave a helper holding the pipe.
 
-`git pull` and `git push` cover it by shelling out, which is honest but depends on the git binary being
-present. So an `ssh://` or `git@host:path` remote reads and writes correctly today through those two
-commands, and does not through `forge pull`. Verified in this container only as far as the fork: it has
-no `ssh` binary, so the command fails with `cannot run ssh: No such file or directory` rather than
-anything about SSH itself - which is the correct failure and is what a machine without an SSH client
-should see.
+Verified in this container, which has no `ssh` binary:
+
+```
+$ gesta forge pull git@nowhere.invalid:x/y.git master
+gesta: could not run ssh to reach git@nowhere.invalid: No such file or directory (os error 2).
+This transport needs an `ssh` client on PATH.
+```
+
+`forge push` still has no SSH transport: its remote is a filesystem path, an HTTP server, or S3. `git
+push` covers that by shelling out, which depends on the git binary being present.
+
+Reading a git repository over any of these transports needs `git` on the client regardless, because the
+pack is unpacked by `git unpack-objects`. That is checked up front and reported as the requirement it
+is, rather than as a missing file.
 
 ### 6. The write is flat; the scan is not
 

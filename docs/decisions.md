@@ -236,6 +236,8 @@ These cost more time than the decisions above, so they stay written down.
 | M9 | The benchmark printed one median per size, and ten runs of the same commit on this machine ranged from 29 ms to 50 ms. | Report the spread beside the number. A single figure from a 70 percent range cannot support a claim, and the person reading it has no way to tell. The report now prints the median of three rounds and the interquartile spread of each. |
 | M10 | Measuring the tree rebuild took four attempts, each wrong in a different way. | `undo` writes every path to disk, so it timed the file system. A fresh branch per sample grew the table being read. Editing one file on both sides made the land a conflict. Leaving `branch switch` inside the timer timed an operation that writes the whole tree. Each produced a plausible curve that described something other than the rebuild. What settled it was holding one variable fixed: at 500 files, `land` took 29, 20 and 30 ms with 5, 50 and 200 changesets of history, so the cost follows the files and not the history. |
 
+| M11 | N5 sat in "not done" after it was finished. | A repository whose objects are all packed has no loose objects, and this list kept saying the bridge would fail on the first real one. Measured: a `git gc --aggressive --prune=now` repository with no loose object directories imports as 6 commits and 35 path changes, read through `src/store/packfile.rs`. A stale "not done" is worse than a missing line, because it is a claim about the present that was true in the past and nobody rechecks. |
+
 ## Not done, and why
 
 | # | Not done | Reason |
@@ -244,7 +246,7 @@ These cost more time than the decisions above, so they stay written down.
 | N2 | A local server and a SQL backend. | Both give up "one binary, one machine, no daemon". They are a separate design, not an increment. |
 | N3 | A lock file for concurrent access. | It turns a working concurrent read into a failure, and a crashed process leaves it stuck with no honest way to prove it stale. WAL plus retries behaves better. |
 | N4 | Guessing at another tool's behaviour to claim compatibility. | An unverified claim is worse than a missing feature. |
-| N5 | Reading packfiles. | A repository whose objects are all packed has no loose objects. `git gc` gives them back. A pack reader is its own piece of work and pretending otherwise would produce a bridge that fails on the first real repository. |
+
 | N6 | Packing several small objects into one row. | It was built and measured, and it made the repository larger: the ratio at the time went from 6.6x git to 7.7x. A pointer into a segment costs more than the seven bytes it replaces, because it is a hash, two integers and a row header. The bodies did shrink, from 98,304 bytes to a 1,959 byte segment, but `object_packed` and its index spent 172,032 bytes finding them. Recorded in docs/storage.md so the idea is not tried again without the number. The ratio on the current build is 14.9x; the packing result stands regardless of the base it was measured against. |
 | N7 | Removing the per-path tables to close the storage gap. | The cost is spread over six tables that each hold a row per tracked path, and every one of them exists to make something faster: the maintained tree, the stat cache, the blame chain. Fewer rows is the fix, not smaller ones, and it costs a capability. Not done. |
 

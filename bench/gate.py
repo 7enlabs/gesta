@@ -189,6 +189,26 @@ def main():
             (r[1] or "")[-400:],
         )
 
+    if want("docs"):
+        # `bench/docs.py` existed and answered a real question - does every command the docs name
+        # still parse and run - but nothing ran it, so the docs drifted: a pack reader shipped while
+        # `docs/decisions.md` still listed "Reading packfiles" as not done, and `docs/git-parity.md`
+        # still said `forge pull` had no SSH transport after one landed.
+        #
+        # The step also keeps the reverse honest. A "this is not supported" sentence is a claim the
+        # project makes about itself, and it rots the moment the feature arrives; the checker runs
+        # each such claim and requires the evidence to still match.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'docs.py')}",
+            cwd=ZF_DIR,
+        )
+        tail = (r[1] or "")[-500:]
+        record(
+            "every command the docs name still answers, and every 'not supported' still is not",
+            r[0] == 0 and "documented surfaces answer" in tail,
+            tail,
+        )
+
     if want("walk-memory"):
         # `status` read every tracked file whole to decide whether it was text, then read the
         # binary ones again to hash and store them. A repository with one large asset therefore
