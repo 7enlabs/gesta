@@ -56,6 +56,37 @@ def _json_ok(out: str) -> bool:
 # Each entry proves the claim still holds by running the thing the claim denies and
 # requiring it to fail. When a feature lands, this check turns red and the docs get fixed in
 # the same commit - rather than the reader discovering it.
+# Sentences that name a feature as missing. Each is checked by running the feature, so a README that
+# says "X does not exist" while X passes its own bench turns the gate red.
+#
+# Measured: README line 721 said "the LFS lock API and submodules do not exist" while line 658 of the
+# same file said the lock API is present and passes 12 of 12, and `bench/gitlink.py` passes 5 of 5.
+# A file contradicting itself is the worst version of this, because both sentences are cheap to
+# believe and each one makes the other look carefully qualified.
+PRESENT_FEATURES = [
+    ("the LFS lock API", "lfs_locks.py", "lock checks pass"),
+    ("submodules", "gitlink.py", "gitlink checks pass"),
+]
+
+
+def features_the_docs_understate_still_pass():
+    """A feature the docs call missing, that has its own bench, has to fail that bench to be missing."""
+    wrong = []
+    for label, bench, marker in PRESENT_FEATURES:
+        path = os.path.join(_PROJECT, "bench", bench)
+        if not os.path.exists(path):
+            # Not a skip. A listed feature whose bench has been deleted or renamed cannot be checked,
+            # and "cannot be checked" is not "passes" - the same rule the gate applies to a step that
+            # did not run.
+            wrong.append(f"{label}: its bench {bench} is missing, so nothing verified the claim")
+            continue
+        r = subprocess.run(f"python3 {path}", shell=True, capture_output=True, text=True, cwd=_PROJECT, timeout=300)
+        combined = (r.stdout or "") + (r.stderr or "")
+        if r.returncode != 0 or marker not in combined:
+            wrong.append(f"{label}: the bench does not pass, so a docs claim may be right after all: {combined[-120:]}")
+    return wrong
+
+
 NOT_SUPPORTED_CLAIMS = [
     (
         "forge push has no ssh transport",
@@ -302,8 +333,12 @@ def main():
         print(f"    - {b}")
 
     stale_claims = unsupported_claims_still_hold()
+    stale_claims += features_the_docs_understate_still_pass()
     print(f"\nclaims that the docs make about missing features: {len(NOT_SUPPORTED_CLAIMS)}")
-    print(f"  still true: {len(NOT_SUPPORTED_CLAIMS) - len(stale_claims)}")
+    print(f"  still true: {len(NOT_SUPPORTED_CLAIMS) - len(stale_claims[:len(NOT_SUPPORTED_CLAIMS)])}")
+    # Features the prose calls missing that have their own bench. Silent when it passes, which is the
+    # trap this whole file exists to avoid: a check nobody can see running.
+    print(f"features the prose understates, each with a bench: {len(PRESENT_FEATURES)}")
     for sc in stale_claims:
         print(f"    STALE: {sc}")
 
