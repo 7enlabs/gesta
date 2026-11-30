@@ -148,6 +148,38 @@ pub fn placement(conn: &Connection, hash: &str) -> ZResult<Placement> {
     })
 }
 
+/// Split size-ordered candidates into groups of at most `max_objects` whose raw sizes sum to at most
+/// `max_bytes`.
+///
+/// Both bounds, because either alone is wrong: a count alone let fifty large objects overrun the
+/// decompression ceiling (#436), and a byte bound alone would put a single small object in a group of
+/// its own, which saves nothing. A candidate larger than the whole budget still gets its own group -
+/// refusing it would leave the object loose forever, and being alone it cannot make a group that
+/// fails to decompress.
+fn group_by_size(
+    candidates: &[(String, i64)],
+    max_objects: usize,
+    max_bytes: usize,
+) -> Vec<&[(String, i64)]> {
+    let mut out: Vec<&[(String, i64)]> = Vec::new();
+    let mut start = 0usize;
+    while start < candidates.len() {
+        let mut end = start;
+        let mut total = 0usize;
+        while end < candidates.len() && end - start < max_objects {
+            let next = candidates[end].1.max(0) as usize;
+            if end > start && total.saturating_add(next) > max_bytes {
+                break;
+            }
+            total = total.saturating_add(next);
+            end += 1;
+        }
+        out.push(&candidates[start..end]);
+        start = end;
+    }
+    out
+}
+
 /// Group every loose object that is large enough to be worth grouping.
 ///
 /// Returns (groups formed, objects moved). Running it twice is a no-op for objects already grouped,
@@ -170,9 +202,21 @@ pub fn repack(conn: &Connection) -> ZResult<(usize, usize)> {
     // Already size-ordered by the query, and grouping neighbours of similar size is the whole point.
     candidates.truncate(candidates.len());
 
+    // Group by count AND total bytes (#436).
+    //
+    // `chunks(GROUP_OBJECTS)` bounded the number of members and said nothing about their size, and
+    // `pack::read` decompresses a WHOLE group through `decompress_bytes`, capped at `MAX_INFLATED`
+    // (1 GiB). Fifty text objects totalling more than that - fifty files of ~25 MB is enough - were
+    // grouped happily by a routine `gc`, and from then on every read of all fifty failed Corrupt:
+    // each one fine on its own, unreadable as a group.
+    //
+    // A group is now sealed before its raw size would reach half the ceiling. Half, not the ceiling
+    // itself: the group also carries a header per member and a joined buffer, so aiming at the exact
+    // limit would put the decompressed result over it.
+    let group_byte_budget = crate::store::MAX_INFLATED / 2;
     let mut groups = 0usize;
     let mut moved = 0usize;
-    for chunk in candidates.chunks(GROUP_OBJECTS) {
+    for chunk in group_by_size(&candidates, GROUP_OBJECTS, group_byte_budget) {
         let mut members: Vec<Member> = Vec::with_capacity(chunk.len());
         let mut total = 0usize;
         for (hash, size) in chunk {
@@ -315,6 +359,85 @@ mod tests {
         assert!(g1 >= 1 && m1 >= 50);
         let (g2, m2) = repack(&conn).unwrap();
         assert_eq!((g2, m2), (0, 0), "a second pass moved objects again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_group_is_cut_by_total_bytes_and_still_reads_back() {
+        // #436. `chunks(GROUP_OBJECTS)` bounded the member COUNT only, and `pack::read` decompresses a
+        // whole group through `decompress_bytes`, capped at MAX_INFLATED (1 GiB). Fifty text objects
+        // summing past that - fifty files of ~25 MB - were grouped by a routine `gc`, and then every
+        // read of all fifty failed Corrupt: each fine alone, unreadable as a group.
+        //
+        // This builds objects whose total is well past a deliberately small budget, so the cap has to
+        // produce more than one group; and it reads every object back, so a cap that split wrongly
+        // (losing a member, or computing an offset from the wrong base) fails here too.
+        let budget = 8192;
+        // The same body the neighbouring tests use, and enough of them that the byte budget has to
+        // split the set: 60 objects of ~2 KiB against a 4 KiB budget.
+        let payloads: Vec<String> = (0..60).map(body).collect();
+        let candidates: Vec<(String, i64)> = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, body)| (format!("h{:<10}", i), body.len() as i64))
+            .collect();
+
+        let groups = group_by_size(&candidates, GROUP_OBJECTS, budget);
+        assert!(
+            groups.len() > 1,
+            "60 objects of ~2 KiB against a {}-byte budget cannot be one group, got {}",
+            budget,
+            groups.len()
+        );
+        let total_members: usize = groups.iter().map(|g| g.len()).sum();
+        assert_eq!(
+            total_members,
+            candidates.len(),
+            "no candidate may be dropped"
+        );
+        for g in &groups {
+            let bytes: i64 = g.iter().map(|(_, s)| *s).sum();
+            assert!(
+                bytes <= budget as i64 || g.len() == 1,
+                "a group of {} objects holds {} bytes, over the {} budget",
+                g.len(),
+                bytes,
+                budget
+            );
+            assert!(g.len() <= GROUP_OBJECTS, "the count bound still holds");
+        }
+
+        // The real path: objects large enough that a group of them crosses MIN_GROUP_BYTES, read back
+        // after repack. This is what the bug broke - once one group passed the decompression ceiling,
+        // every read of every member returned Corrupt.
+        //
+        // The byte CAP itself is checked on the pure function above (`groups`, computed with a small
+        // budget). `repack` uses the production budget (`MAX_INFLATED / 2` = 512 MiB), so a fixture
+        // small enough to run cannot make it split - pushing real size past that here would mean
+        // building half a gigabyte of objects in a unit test, which is not a trade worth making.
+        let (conn, dir) = repo();
+        let big: Vec<String> = (0..6)
+            .map(|i| {
+                let mut t = format!("object {}\n", i);
+                while t.len() < 48 * 1024 {
+                    t.push_str(&format!("filler {} {}\n", t.len(), i));
+                }
+                t
+            })
+            .collect();
+        for body in &big {
+            crate::store::put_object(&conn, body).unwrap();
+        }
+        let (formed, _moved) = repack(&conn).unwrap();
+        assert!(formed >= 1, "these objects are well past MIN_GROUP_BYTES");
+        for body in &big {
+            let hash = crate::store::hash_content(body);
+            assert_eq!(
+                crate::store::get_object(&conn, &hash).unwrap(),
+                *body,
+                "a grouped object must read back byte for byte"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
