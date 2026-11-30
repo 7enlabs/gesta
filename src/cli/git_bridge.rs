@@ -55,6 +55,16 @@ pub fn import(conn: &Connection, git_root: &Path, prefix: Option<&str>) -> ZResu
     // The parent lookup then found nothing, and the parent was written as NULL with nothing reported.
     // A merge history imported with its second parent dropped and its first parent sometimes
     // rewritten as null.
+    // The commits git cut history at. A shallow clone's tip still names its parent in the commit
+    // object, and that parent is NOT in the pack - git records the boundary in `$GIT_DIR/shallow`
+    // instead. Walking past it asks for an object that does not exist, and the import died with
+    // "object 3bfbb52... is in neither a loose object nor a packfile here" on git/git cloned
+    // `--depth 1`. Measured: 4.876 files, 4.981 objects, and the import never started.
+    //
+    // A shallow boundary is a root here, exactly as git treats it: history above it is not claimed to
+    // exist, so nothing is invented and nothing is read that is not there.
+    let shallow: std::collections::HashSet<String> = repo.shallow_boundaries()?;
+
     let mut order: Vec<String> = Vec::new();
     {
         let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -62,7 +72,7 @@ pub fn import(conn: &Connection, git_root: &Path, prefix: Option<&str>) -> ZResu
         // recursing forever. Git cannot produce one; a hand-written pack can.
         let mut on_path: std::collections::HashSet<String> = std::collections::HashSet::new();
         for head in branches.values() {
-            place_parents_first(&repo, head, &mut on_path, &mut done, &mut order)?;
+            place_parents_first(&repo, head, &shallow, &mut on_path, &mut done, &mut order)?;
         }
     }
 
@@ -81,6 +91,13 @@ pub fn import(conn: &Connection, git_root: &Path, prefix: Option<&str>) -> ZResu
                 continue;
             }
             branch_of.insert(hash.clone(), branch.clone());
+            // The same shallow boundary as the ordering walk (#0.5): pushing the parents of a commit
+            // history was cut at asks for an object that is not in the pack, and `read_object` fails
+            // on it. This loop was the second place that did it, which is why fixing only
+            // `place_parents_first` left the same error.
+            if shallow.contains(&hash) {
+                continue;
+            }
             if let Ok(commit) = gitobj::parse_commit(&repo.read_object(&hash)?.body) {
                 for p in &commit.parents {
                     stack.push(p.clone());
@@ -117,7 +134,13 @@ pub fn import(conn: &Connection, git_root: &Path, prefix: Option<&str>) -> ZResu
         // The tree of this commit against the tree of its first parent gives the change. A root
         // commit is compared against nothing, so everything in it is new.
         // The parent's tree, in this store's names, which is what the old side of a row holds.
+        // A shallow boundary is treated as a root: the tree it would be compared against is not in
+        // this pack, so every path in it is new. Without this the change rows were computed against
+        // an object that does not exist, which is the third place the boundary had to be honoured
+        // (#0.5) - the walk, the branch assignment, and here.
+        let at_shallow_root = shallow.contains(hash);
         let parent_tree: HashMap<String, String> = match commit.parents.first() {
+            Some(_) if at_shallow_root => HashMap::new(),
             Some(p) => {
                 let pc = gitobj::parse_commit(&repo.read_object(p)?.body)?;
                 let mut map = HashMap::new();
@@ -148,7 +171,11 @@ pub fn import(conn: &Connection, git_root: &Path, prefix: Option<&str>) -> ZResu
         // it is what made a broken import look like a successful one: the changeset landed, the
         // branch moved, and the history quietly lost the link. Every parent is in `order` before its
         // child now, so a miss here means the ordering failed, and that is reported.
+        // A shallow boundary names a parent this repository does not have, so the changeset it becomes
+        // is a root. Writing the id it names would be a changeset pointing at nothing; writing NULL is
+        // what the boundary means (#0.5).
         let parent_id = match commit.parents.first() {
+            Some(_) if shallow.contains(hash) => None,
             Some(p) => Some(mapped.get(p).cloned().ok_or_else(|| {
                 bad(format!(
                     "{} names parent {} which was not imported before it; the commit order is wrong",
@@ -158,6 +185,7 @@ pub fn import(conn: &Connection, git_root: &Path, prefix: Option<&str>) -> ZResu
             None => None,
         };
         let second_parent = match commit.parents.get(1) {
+            Some(_) if shallow.contains(hash) => None,
             Some(p) => Some(mapped.get(p).cloned().ok_or_else(|| {
                 bad(format!(
                     "{} names second parent {} which was not imported before it; the commit order is wrong",
@@ -316,6 +344,7 @@ pub fn import(conn: &Connection, git_root: &Path, prefix: Option<&str>) -> ZResu
 fn place_parents_first(
     repo: &Repo,
     hash: &str,
+    shallow: &std::collections::HashSet<String>,
     on_path: &mut std::collections::HashSet<String>,
     done: &mut std::collections::HashSet<String>,
     order: &mut Vec<String>,
@@ -338,8 +367,12 @@ fn place_parents_first(
         )));
     }
     let commit = gitobj::parse_commit(&obj.body)?;
-    for p in &commit.parents {
-        place_parents_first(repo, p, on_path, done, order)?;
+    // A shallow boundary is where the walk stops (#0.5). Its parent is named in the commit but is not
+    // in the object store, so following it asks for something that does not exist.
+    if !shallow.contains(hash) {
+        for p in &commit.parents {
+            place_parents_first(repo, p, shallow, on_path, done, order)?;
+        }
     }
     on_path.remove(hash);
     if done.insert(hash.to_string()) {
@@ -2219,5 +2252,89 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&store);
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn a_shallow_clone_imports_as_a_root_instead_of_failing_on_a_missing_parent() {
+        // #0.5. Measured on git/git cloned `--depth 1`: 4.876 files, 4.981 objects, and the import
+        // died with "object 3bfbb52... is in neither a loose object nor a packfile here". A shallow
+        // tip still NAMES its parent inside the commit object, and git records the cut in
+        // `$GIT_DIR/shallow` rather than in the object store.
+        //
+        // Three places had to honour the boundary, and fixing them one at a time is what the three
+        // distinct failures below are about: the ordering walk, the branch assignment, and the parent
+        // tree used to compute the change rows.
+        let src = crate::support::scratch::scratch("gesta-shallow-src").unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        let git = |args: &[&str], cwd: &std::path::Path| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out
+        };
+        git(&["init", "-q"], &src);
+        git(&["config", "user.email", "a@b.c"], &src);
+        git(&["config", "user.name", "a"], &src);
+        for i in 1..=3 {
+            std::fs::write(src.join("f.txt"), format!("v{i}\n")).unwrap();
+            git(&["add", "-A"], &src);
+            git(&["commit", "-qm", &format!("c{i}")], &src);
+        }
+
+        // A depth-1 clone of it: one commit whose parent is named but absent, exactly the shape the
+        // measurement hit.
+        let shallow_dir = crate::support::scratch::scratch("gesta-shallow-clone").unwrap();
+        std::fs::remove_dir_all(&shallow_dir).ok();
+        let out = std::process::Command::new("git")
+            .args([
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                "--no-tags",
+                &format!("file://{}", src.display()),
+                shallow_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "the fixture clone failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            shallow_dir.join(".git/shallow").exists(),
+            "the fixture is not actually shallow, so it would not exercise the boundary"
+        );
+
+        // And it imports. Before the fix this returned the "names parent ... which was not imported
+        // before it" error, because the boundary was honoured in some places and not others.
+        let store = crate::support::scratch::scratch("gesta-shallow-store").unwrap();
+        std::fs::create_dir_all(store.join(".gesta")).unwrap();
+        let conn = crate::store::open_db(&store).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        let got = import(&conn, &shallow_dir, None).expect("a shallow clone has to import");
+        assert_eq!(got.commits, 1, "a depth-1 clone is one commit");
+
+        // The changeset it became is a ROOT: recording the absent parent would be a changeset
+        // pointing at nothing.
+        let (parent, parent2): (Option<String>, Option<String>) = conn
+            .query_row("SELECT parent, parent2 FROM changesets", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert!(parent.is_none(), "a shallow tip is a root here");
+        assert!(parent2.is_none());
+
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&shallow_dir);
+        let _ = std::fs::remove_dir_all(&store);
     }
 }
