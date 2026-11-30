@@ -32,6 +32,35 @@ pub struct BranchCreated {
     pub created: bool,
 }
 
+/// Refuse a name no storage format can carry: empty, or holding a control character.
+///
+/// A branch name is one line and must survive every place it is written (#282). It lives in
+/// `branches.name`, travels as a bundle record, becomes `refs/heads/<name>` in a pkt-line, and is
+/// printed by `ls_refs`. A name carrying a newline is representable in SQLite and in none of those -
+/// and in the bundle format it is an injection: the second line is read back as a record of the
+/// attacker's choosing.
+///
+/// This is a function rather than a block inside `branch_create` because `branch_create` was
+/// documented as "the one door every writer goes through" and is not: `apply_bundle_opts`
+/// (`transport/remote.rs`) writes `branches.name` straight from a decoded bundle (#439). Two doors,
+/// one rule, one place to keep it.
+///
+/// Control characters are the whole rule rather than a list, because `\n`, `\r` and `\t` all break a
+/// tab-separated record the same way, and git's own `refs/heads` rules refuse the rest of C0 anyway.
+pub fn check_branch_name(name: &str) -> ZResult<()> {
+    if name.is_empty() {
+        return Err(bad("a branch needs a name".to_string()));
+    }
+    if let Some(c) = name.chars().find(|c| c.is_control()) {
+        return Err(bad(format!(
+            "branch name {:?} holds the control character {:?}; a branch name is a single line \
+             of text, and the bundle, ref and pkt-line formats cannot carry this one",
+            name, c
+        )));
+    }
+    Ok(())
+}
+
 pub fn branch_create(conn: &Connection, name: &str, from: &str) -> ZResult<BranchCreated> {
     // A branch name is one line and must survive every place it is written (#282).
     //
@@ -45,16 +74,7 @@ pub fn branch_create(conn: &Connection, name: &str, from: &str) -> ZResult<Branc
     // Control characters are the whole rule rather than a list, because `\n`, `\r` and `\t` all
     // break a tab-separated record the same way, and git's own `refs/heads` rules refuse the rest
     // of C0 anyway.
-    if name.is_empty() {
-        return Err(bad("a branch needs a name".to_string()));
-    }
-    if let Some(c) = name.chars().find(|c| c.is_control()) {
-        return Err(bad(format!(
-            "branch name {:?} holds the control character {:?}; a branch name is a single line \
-             of text, and the bundle, ref and pkt-line formats cannot carry this one",
-            name, c
-        )));
-    }
+    check_branch_name(name)?;
     let exists: Option<String> = conn
         .query_row(
             "SELECT name FROM branches WHERE name = ?1",
