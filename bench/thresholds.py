@@ -147,6 +147,17 @@ THRESHOLDS = [
         "note": "14 minutes; this is the front door a git user walks through",
     },
     {
+        "id": "git.import.20k",
+        "what": "git import of a 20,000 file tree in one commit",
+        "budget_ms": 60000,
+        "measured_ms": 28600,
+        "fixture": "20,000 files in 20 directories, one commit, 3.2 MB pack",
+        "where": "container hermes-workspace",
+        "when": "2026-11-30",
+        "checkable": False,
+        "note": "was 252 s before the pack cache and the rename gate; 8.8x. At 20 commits the same tree cost 446.9 s, so history depth is a separate cost these do not address",
+    },
+    {
         "id": "git.import.100k",
         "what": "git import of a 100,000 file tree",
         "budget_ms": 1800000,
@@ -155,7 +166,7 @@ THRESHOLDS = [
         "where": "container hermes-workspace",
         "when": "2026-11-30",
         "checkable": False,
-        "note": "DID NOT FINISH in 30 minutes while writing every object; the curve at 1k, 5k and 20k is what the roadmap needs next",
+        "note": "DID NOT FINISH in 30 minutes before the two fixes above; not re-run after them, so the row stays unmeasured rather than being guessed at",
     },
 ]
 
