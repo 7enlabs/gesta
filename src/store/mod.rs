@@ -57,7 +57,7 @@ pub fn open_db(root: &Path) -> ZResult<Connection> {
 /// The path is `<root>/.gesta/gesta.db`, so the grandparent of the file is the root. A connection that
 /// was never named a file, as in the unit tests' in-memory database, has no root and returns `None`,
 /// which callers treat as "keep the object inline".
-fn db_root(conn: &Connection) -> Option<std::path::PathBuf> {
+pub(crate) fn db_root(conn: &Connection) -> Option<std::path::PathBuf> {
     let path = conn.path()?;
     let dir = std::path::Path::new(path).parent()?; // .gesta
     dir.parent().map(|p| p.to_path_buf()) // the repository
