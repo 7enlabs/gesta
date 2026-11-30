@@ -136,11 +136,37 @@ fn recompute_blame_at(conn: &Connection, path: &str, hash: &str) -> ZResult<()> 
             // harmless and silently puts every caller back on the branch with no previous
             // version: one version means nothing to diff against, and every line is attributed
             // to the rename.
-            crate::repo::history::rename_history(conn, path, 4)?
-                .into_iter()
-                .last()
-                .filter(|earlier| earlier != path)
-                .unwrap_or_else(|| path.to_string())
+            // Only ask when this changeset deleted something, which is the only shape a rename can
+            // have.
+            //
+            // A rename is one path losing its content and another gaining it, in one changeset
+            // (`detect_renames` splits exactly that way). A changeset that deletes nothing cannot
+            // hold a rename, so asking `rename_history` there answers "no" at the price of re-reading
+            // the changeset and scoring content against every file in it.
+            //
+            // Measured on an import of 20,000 files in one commit: the unconditional call cost **323
+            // seconds of a 337 second rebuild**, 20,000 calls with 20,000 "no" answers. A fresh
+            // import of a tree that only adds files has no deletion at all, so this test is one
+            // indexed lookup and the loop skips the expensive question entirely.
+            let deleted_in_this_changeset: bool = conn
+                .query_row(
+                    "SELECT 1 FROM changeset_files
+                      WHERE changeset_id = ?1 AND new_hash IS NULL LIMIT 1",
+                    params![this_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !deleted_in_this_changeset {
+                // No deletion here, so no rename here. The name the lines came from is this path.
+                path.to_string()
+            } else {
+                crate::repo::history::rename_history(conn, path, 4)?
+                    .into_iter()
+                    .last()
+                    .filter(|earlier| earlier != path)
+                    .unwrap_or_else(|| path.to_string())
+            }
         }
     };
 
