@@ -522,7 +522,11 @@ fn pick_main_branch(conn: &Connection) -> ZResult<String> {
     }
     // Fall back to oldest branch, which is what the old code did.
     conn.query_row(
-        "SELECT name FROM branches ORDER BY created_at LIMIT 1",
+        // `rowid` breaks the tie: branches created in the same second share `created_at`, and without
+        // it SQLite is free to return either one, which makes "the oldest branch" a coin toss. A
+        // remote that has no `main` falls back to this, so the branch a clone lands on would vary
+        // between runs.
+        "SELECT name FROM branches ORDER BY created_at, rowid LIMIT 1",
         [],
         |r| r.get::<_, String>(0),
     )
