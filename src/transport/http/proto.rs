@@ -284,11 +284,38 @@ pub struct HttpUrl {
     pub tls: bool,
 }
 
+/// True for the `user@host:path` form git accepts, which is ssh and has no scheme at all.
+///
+/// Checked before the generic "expected a scheme" answer so that `git@github.com:owner/repo.git`
+/// gets the message about the missing transport rather than a message about a typo.
+fn looks_like_scp(url: &str) -> bool {
+    let Some((before, after)) = url.split_once(':') else {
+        return false;
+    };
+    if before.contains('/') || after.starts_with("//") {
+        // `https:` and `http:` have no `/` in the part before the colon, and a scheme-relative url
+        // starts with `//`. Neither is scp syntax.
+        return false;
+    }
+    before.contains('@')
+}
+
 pub fn parse_http_url(url: &str) -> ZResult<HttpUrl> {
     let (rest, tls, default_port) = if let Some(r) = url.strip_prefix("https://") {
         (r, true, 443u16)
     } else if let Some(r) = url.strip_prefix("http://") {
         (r, false, 80u16)
+    } else if url.starts_with("ssh://") || looks_like_scp(url) {
+        // A caller who wrote an ssh url asked for a transport that exists for `forge pull` and not
+        // for the commands that speak the protocol themselves. The old message answered "expected a
+        // scheme" for `ssh://git@host/x/y.git`, which is wrong twice: it has a scheme, and it sends a
+        // reader looking for a typo instead of for the limitation. Name the limitation and the
+        // alternative.
+        return Err(bad(format!(
+            "{} is an ssh remote, and ssh transport is not available here yet. `forge pull` speaks \
+             ssh; `forge push` and `serve` do not. Use an https url and a token, or run `git push`",
+            url
+        )));
     } else {
         return Err(bad(format!(
             "not an http or https url: {} (expected a scheme)",
