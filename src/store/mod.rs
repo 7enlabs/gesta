@@ -313,7 +313,7 @@ pub use tree::*;
 ///
 /// `gc` reads tables that only exist once their feature has been used, and preparing a statement
 /// against a table that is not there is an error rather than an empty result.
-fn table_exists(conn: &Connection, name: &str) -> ZResult<bool> {
+pub(crate) fn table_exists(conn: &Connection, name: &str) -> ZResult<bool> {
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
         params![name],

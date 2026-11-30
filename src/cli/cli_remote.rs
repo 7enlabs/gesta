@@ -431,6 +431,32 @@ pub fn cmd_gc() -> ZResult<()> {
     Ok(())
 }
 
+/// Every object nothing references - the exact set `fsck` reports and `fsck --prune` deletes.
+///
+/// One function for both, because they must agree: the count is what tells the user whether `--prune`
+/// will do anything, and a delete whose predicate drifted from the count would remove something the
+/// report called reachable. `stash_files` is included only when the table is present, the way `gc`
+/// guards it, since a database from an older build has no such table and naming it fails the whole
+/// query with "no such table" (#434).
+pub(crate) fn orphan_objects_query(conn: &rusqlite::Connection) -> ZResult<String> {
+    let has_stash = crate::store::table_exists(conn, "stash_files")?;
+    let stash_clause = if has_stash {
+        " AND NOT EXISTS (SELECT 1 FROM stash_files sf WHERE sf.hash = o.hash)"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "SELECT o.hash FROM objects o WHERE NOT EXISTS (
+            SELECT 1 FROM changeset_files cf WHERE cf.new_hash = o.hash OR cf.old_hash = o.hash
+         ) AND NOT EXISTS (
+            SELECT 1 FROM file_versions fv WHERE fv.hash = o.hash
+         ) AND NOT EXISTS (
+            SELECT 1 FROM snapshot_objects so WHERE so.hash = o.hash
+         ){}",
+        stash_clause
+    ))
+}
+
 pub fn cmd_fsck(prune: bool, worktree: bool) -> ZResult<()> {
     let (root, conn) = open_repo()?;
     let mut problems = 0usize;
@@ -715,17 +741,20 @@ pub fn cmd_fsck(prune: bool, worktree: bool) -> ZResult<()> {
     // Objects nothing references.
     // An object named by a shallow clone's snapshot is reachable: it is the working
     // tree. Counting it as an orphan would let `--prune` delete a file that is on disk.
-    let orphans: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM objects o WHERE NOT EXISTS (
-            SELECT 1 FROM changeset_files cf WHERE cf.new_hash = o.hash OR cf.old_hash = o.hash
-         ) AND NOT EXISTS (
-            SELECT 1 FROM file_versions fv WHERE fv.hash = o.hash
-         ) AND NOT EXISTS (
-            SELECT 1 FROM snapshot_objects so WHERE so.hash = o.hash
-         )",
-        [],
-        |r| r.get(0),
-    )?;
+    //
+    // A stash holds the content of uncommitted files, which by definition is in no `file_versions`
+    // row. Left out of this query, "orphan" was true for every stashed object and `--prune` deleted
+    // it - `stash pop` afterwards could not read it back (#434a). `gc` already treats stash as
+    // reachable; this is the same rule.
+    // `stash_files` is only in the reference list when the table is there. `gc` guards the same
+    // lookup with `table_exists` (#434): a database created by an older build reaches this point
+    // without the table, and a query that names it fails with "no such table" instead of counting
+    // orphans - which is what the first version of this fix did, measured on a fresh repo.
+    let prunable = orphan_objects_query(&conn)?;
+    let orphans: i64 =
+        conn.query_row(&format!("SELECT COUNT(*) FROM ({})", prunable), [], |r| {
+            r.get(0)
+        })?;
 
     if problems == 0 {
         println!(
@@ -738,17 +767,23 @@ pub fn cmd_fsck(prune: bool, worktree: bool) -> ZResult<()> {
     }
 
     if prune && orphans > 0 {
-        let deleted = conn.execute(
-            "DELETE FROM objects WHERE hash IN (
-                SELECT o.hash FROM objects o WHERE NOT EXISTS (
-                    SELECT 1 FROM changeset_files cf WHERE cf.new_hash = o.hash OR cf.old_hash = o.hash
-                ) AND NOT EXISTS (
-                    SELECT 1 FROM file_versions fv WHERE fv.hash = o.hash
-                ) AND NOT EXISTS (
-                    SELECT 1 FROM snapshot_objects so WHERE so.hash = o.hash
-                ))",
+        // One transaction: the object and its delta payload go together (#434b).
+        //
+        // This deleted `objects` only. An object that used to be a delta left its `deltas` row behind,
+        // which is exactly the #276 state - and the next time the same content is written as a whole
+        // object, every read of it fails Corrupt because the stale delta row is preferred.
+        let tx = conn.unchecked_transaction()?;
+        let prunable = &prunable;
+        // The delta rows first: once the objects are gone the same subquery no longer names them.
+        tx.execute(
+            &format!("DELETE FROM deltas WHERE hash IN ({})", prunable),
             [],
         )?;
+        let deleted = tx.execute(
+            &format!("DELETE FROM objects WHERE hash IN ({})", prunable),
+            [],
+        )?;
+        tx.commit()?;
         println!("pruned {} orphan object(s)", deleted);
     }
 
@@ -1694,6 +1729,97 @@ mod tests {
     // The token parsing helpers moved to `cli/tokens.rs` (#379); these tests stayed here because
     // they check how a line is read, which is what the commands above them depend on.
     use crate::cli::tokens::{entries_named, entry_kind, one_entry_named, secret_offset};
+    use rusqlite::params;
+
+    #[test]
+    fn a_stashed_object_is_not_an_orphan_and_a_really_unreferenced_one_is() {
+        // #434a: the orphan query excluded changeset_files, file_versions and snapshot_objects and
+        // NOT stash_files. Stash content of uncommitted files is in none of those, so every stashed
+        // object counted as an orphan and `fsck --prune` deleted it - `stash pop` afterwards answered
+        // "object ... not found (store may be corrupted)" and the edit was gone.
+        //
+        // Measured through the CLI before the fix: `repository is consistent (2 object(s), 1
+        // orphan(s))`, then `--prune`, then `wip.txt: LOST`.
+        // Through `open_db`, the way a command opens a repository: `init_schema` alone does not create
+        // the tables that came later (`stashes`, `stash_files`); the migration on open does.
+        let dir = std::env::temp_dir().join(format!("gesta-orphan-q-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+        let conn = crate::store::open_db(&dir).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        // The late tables (`stashes`, `stash_files`) come from the migration, not from `init_schema`.
+        crate::store::migrate(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+
+        // Two objects, one referenced by a stash only.
+        let stashed = crate::store::put_object(&conn, "STASHED CONTENT").unwrap();
+        let referenced = crate::store::put_object(&conn, "committed").unwrap();
+        conn.execute(
+            "INSERT INTO changesets(id,message,author,created_at,status,generation)
+             VALUES('cs1','c','a',1,'committed',1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash)
+             VALUES('cs1','keep.txt',NULL,?1)",
+            params![referenced],
+        )
+        .unwrap();
+        // `stash_files` is not created by `init_schema` or the migration list, so this test builds
+        // the one table it needs. That is the right shape here: the assertion is about the orphan
+        // QUERY, and a fixture that had to open a stash through the CLI could not then check the
+        // "really unreferenced" arm of the same query in one place.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS stash_files (
+                stash_id INTEGER NOT NULL, path TEXT NOT NULL, hash TEXT NOT NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stashes(id,message,author,created_at) VALUES(1,'wip','a',1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stash_files(stash_id,path,hash) VALUES(1,'wip.txt',?1)",
+            params![stashed],
+        )
+        .unwrap();
+        // And one nothing names at all.
+        let loose = crate::store::put_object(&conn, "nobody names this").unwrap();
+
+        let query = orphan_objects_query(&conn).unwrap();
+        let found: Vec<String> = conn
+            .prepare(&query)
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+
+        assert!(
+            found.contains(&loose),
+            "an object nothing references is still an orphan"
+        );
+        assert!(
+            !found.contains(&stashed),
+            "the stash holds this content; calling it an orphan is what deleted the user's edit"
+        );
+        assert!(
+            !found.contains(&referenced),
+            "and a committed object is never one"
+        );
+        assert_eq!(
+            found.len(),
+            1,
+            "exactly the one loose object, got {found:?}"
+        );
+    }
 
     fn entry(secret: &str, role: &str, name: &str) -> String {
         format!("{secret}:{role}:{name}")
