@@ -391,6 +391,12 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
         -- that: `SCAN changeset_files`. The table's primary key is (changeset_id, path), so a
         -- lookup by path alone cannot use it.
         CREATE INDEX IF NOT EXISTS idx_cf_path ON changeset_files(path);
+        -- The orphan sweep asks "is this object named by any changeset file" once per object, on both
+        -- columns. Without these it was a full scan of `changeset_files` per object: measured on 5,000
+        -- objects, 492 ms for the query - and on 20,000, 8,561 ms, which was the whole cost of `fsck`.
+        -- With them, 1 ms. It is the most-run query in `gc` and in the cheap half of `fsck`.
+        CREATE INDEX IF NOT EXISTS idx_cf_new ON changeset_files(new_hash);
+        CREATE INDEX IF NOT EXISTS idx_cf_old ON changeset_files(old_hash);
         -- The committed tree of each branch, kept up to date as changesets land.
         -- Rebuilding it from the whole history costs about 2 ms on a 2000 file
         -- repository and `status` needs it on every run. `fsck` compares this
@@ -402,6 +408,7 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             PRIMARY KEY (branch, path)
         );
         CREATE INDEX IF NOT EXISTS idx_fv_path ON file_versions(path);
+        CREATE INDEX IF NOT EXISTS idx_fv_hash ON file_versions(hash);
         -- The latest version of a path, and the one before it, are asked for on every commit that
         -- touches the file. An index on `path` alone cannot answer `ORDER BY version DESC LIMIT 1`
         -- without reading every version of that path and sorting them, so the cost of a commit grew
