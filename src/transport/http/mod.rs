@@ -1655,6 +1655,80 @@ mod tests {
     }
 
     #[test]
+    fn a_path_scoped_read_token_cannot_take_a_whole_repository() {
+        // #437. The documented model says "reading is already covered by the path scope", and only
+        // `read_file_at` checked it. `GET /v1/bundle` and the git smart-HTTP advertisement hand back a
+        // whole branch's history and every object it names, so a token scoped to `docs/` could fetch
+        // the rest of the repository through either one.
+        //
+        // Neither route can be filtered: a bundle IS a branch's history, and upload-pack IS its refs.
+        // So the answer is a refusal that says why - the alternative, serving the whole tree, is the
+        // bug; the other alternative, serving nothing silently, leaves the token unable to do its job
+        // with no explanation.
+        let dir = std::env::temp_dir().join(format!("gesta-scoped-read-{}-b", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+        let mut auth = crate::transport::auth::Auth::from_entries(&[
+            "scoped:read:scoped:docs/*".to_string(),
+            "wide:read:wide".to_string(),
+        ]);
+        auth.required = true;
+
+        // The query goes in `query`, not appended to `path`: the router matches on the path alone and
+        // answers 405 for `/v1/bundle?branch=main` because that string is not a route. The first draft
+        // did exactly that and read 405 as "the refusal did not happen".
+        let get = |path: &str, query: Vec<(&str, &str)>| {
+            let req = Request {
+                method: "GET".to_string(),
+                path: path.to_string(),
+                query: query
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                body: Vec::new(),
+                authorization: Some("Bearer scoped".to_string()),
+                git_protocol: None,
+            };
+            route(&dir, &req, &auth, None)
+        };
+
+        let bundle = get("/v1/bundle", vec![("branch", "main")]);
+        assert_eq!(
+            bundle.status, 403,
+            "a token scoped to docs/ fetched the whole branch as a bundle"
+        );
+        assert!(
+            String::from_utf8_lossy(&bundle.body).contains("scoped to particular paths"),
+            "the refusal has to say why: {}",
+            String::from_utf8_lossy(&bundle.body)
+        );
+
+        let advert = get("/info/refs", vec![("service", "git-upload-pack")]);
+        assert_eq!(
+            advert.status, 403,
+            "and it cannot take the whole repository through upload-pack either"
+        );
+
+        // An unscoped read token still works on both: the point is the scope, not reads.
+        let req = Request {
+            method: "GET".to_string(),
+            path: "/v1/bundle".to_string(),
+            query: vec![("branch".to_string(), "main".to_string())],
+            body: Vec::new(),
+            authorization: Some("Bearer wide".to_string()),
+            git_protocol: None,
+        };
+        let wide = route(&dir, &req, &auth, None);
+        assert_ne!(
+            wide.status, 403,
+            "an unscoped read token must still be able to read, got {}",
+            wide.status
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_owner_can_still_release_their_own_lock_without_force() {
         // The check above must not turn into "nobody may ever unlock". A caller releasing the lock
         // they hold needs no privilege: the owner matches, `force` is irrelevant, and this has to

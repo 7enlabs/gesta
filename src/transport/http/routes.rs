@@ -3,6 +3,20 @@ use super::handlers::{
 };
 use super::*;
 
+/// What a whole-repository read returns as its refusal, worded once.
+const PATH_SCOPED_WHOLE_REPO_MESSAGE: &str = "this token is scoped to particular paths, and this \
+endpoint serves a whole repository; use the per-file read endpoint, or ask for an unscoped token";
+
+/// The audit detail when a path-scoped token asks for a whole-repository read, or `None` when the
+/// token is allowed. Unscoped tokens and write tokens are allowed: an empty scope means "every path",
+/// which is what an entry without a scope field grants.
+fn whole_repo_read_denial(grant: Option<&crate::transport::auth::Grant>) -> Option<&'static str> {
+    match grant {
+        Some(g) if !g.scope.is_empty() => Some("path-scoped token asked for a whole repository"),
+        _ => None,
+    }
+}
+
 pub fn route(
     root: &Path,
     req: &Request,
@@ -143,7 +157,31 @@ pub fn route(
             Ok(s) => Response::ok_text(s),
             Err(e) => Response::error(500, "Internal Server Error", e.to_string()),
         },
+        // Two read routes hand back a whole repository - the branch bundle and the git smart-HTTP
+        // advertisement - and neither can be filtered by path: a bundle's identity is its history, and
+        // upload-pack's is its refs. The documented model says reading is covered by the path scope
+        // (#437) and only the per-file route actually checked it, so a token scoped to one directory
+        // could fetch everything through either of these.
+        //
+        // The honest answer for a scoped token is a refusal that says why. Silently serving the whole
+        // tree is the bug; silently serving nothing would leave the token unable to do its stated job
+        // with no explanation.
         ("GET", "/v1/bundle") => {
+            // A path-scoped read token may not take the whole tree (#437).
+            //
+            // The documented model says "reading is already covered by the path scope", and only
+            // `read_file_at` actually checked it: this route hands back the whole chain and every
+            // object of a branch, which for a token scoped to one directory is the rest of the
+            // repository. There is no way to serve a partial bundle - the format is a branch's
+            // history, and a filtered one would be a different object with different hashes - so the
+            // honest answer is to refuse and say why, rather than to quietly ignore the scope.
+            //
+            // A token with no scope, or a write token, is unaffected: `scope.is_empty()` is the
+            // unscoped case and `Role::Write` already implies the whole tree.
+            if let Some(denial) = whole_repo_read_denial(grant.as_ref()) {
+                log_access(root, &who, "bundle", "refused", denial);
+                return Response::error(403, "Forbidden", PATH_SCOPED_WHOLE_REPO_MESSAGE);
+            }
             let branch = req.param("branch").unwrap_or("main");
             let have: HashSet<String> = req
                 .param("have")
@@ -444,6 +482,13 @@ pub fn route(
             let service = req.param("service").unwrap_or("");
             match service {
                 "git-upload-pack" => {
+                    // Same refusal as the bundle route (#437): upload-pack serves a whole repository,
+                    // so a token scoped to particular paths cannot be honoured here either. Refusing
+                    // beats ignoring the scope.
+                    if let Some(denial) = whole_repo_read_denial(grant.as_ref()) {
+                        log_access(root, &who, "git-info-refs", p, denial);
+                        return Response::error(403, "Forbidden", PATH_SCOPED_WHOLE_REPO_MESSAGE);
+                    }
                     // A v2 client says so on every request, including this one. Answering with the v0
                     // ref list would leave it parsing refs as capabilities and failing with a protocol
                     // error that names nothing useful.
