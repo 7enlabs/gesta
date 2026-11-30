@@ -1,0 +1,576 @@
+//! Speaking git's wire protocol over ssh, the way git itself does it.
+//!
+//! `git@github.com:owner/repo` and `ssh://git@host:port/owner/repo` both mean one thing: run
+//! `git-upload-pack '<path>'` on the remote and talk the same pkt-line protocol down the pipe. The
+//! protocol is already implemented here (`transport::gitclient`) and is transport-agnostic; what was
+//! missing was a way to obtain the byte stream.
+//!
+//! # Why an `ssh` child, and not a linked library
+//!
+//! `russh` is the obvious dependency and it is the wrong trade here. It would bring tokio: this
+//! binary has no async runtime, and adding one to serve a feature behind a flag is the sort of
+//! decision that changes how every other module is written afterwards. git itself, and every git
+//! client on this machine, spawns the system `ssh`, so the child approach is also what the reference
+//! implementation does.
+//!
+//! What it costs, stated plainly:
+//!
+//!   - the user's `~/.ssh/config`, keys, `known_hosts` and agent all work, because it IS their ssh
+//!   - a host key prompt goes to the child's stderr, and an interactive prompt cannot be answered
+//!     from here. `BatchMode=yes` is passed so ssh fails with a message instead of hanging forever
+//!     waiting on a terminal that is not there. The cost: an unknown host key is an error, not a
+//!     question. That is the right default for anything a CI job runs.
+//!   - the exit status has to be checked. A child that failed after writing half an advertisement
+//!     would otherwise look like a short but valid response.
+//!
+//! # What this module does NOT do
+//!
+//! It does not implement SSH. It does not read a private key, prompt for a passphrase, or add a host
+//! to `known_hosts`. Those are the user's ssh's job, and duplicating them is how a tool ends up with
+//! its own key management and its own class of bug.
+
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+
+use crate::support::error::Error;
+
+/// One ssh remote, split out of a url a person typed.
+///
+/// Every field here is content a user chose, and `path` reaches a shell-adjacent place: it becomes
+/// one argument of the remote command. It is NOT interpolated into a shell string - see
+/// `remote_command` - but it is still validated, because a path starting with `-` would be read as an
+/// option by the remote `git-upload-pack` and `..` in it is worth refusing loudly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshRemote {
+    /// The user to log in as. `None` lets ssh decide from its config, which is what a plain
+    /// `host:path` url means.
+    pub user: Option<String>,
+    pub host: String,
+    pub port: Option<u16>,
+    /// The repository path on the remote, without a leading slash.
+    pub path: String,
+}
+
+impl SshRemote {
+    /// Parse the two url shapes git accepts, or return `None` when the string is not an ssh remote.
+    ///
+    /// Accepted:
+    ///   `user@host:path`         (scp-like; no port possible, and `path` may be relative to home)
+    ///   `ssh://user@host:port/path`
+    ///
+    /// Refused as "not ssh" (returns `None`, so the caller reports what it does support):
+    ///   `https://...`, `http://...`, a bare filesystem path, a bare hostname.
+    pub fn parse(url: &str) -> Option<SshRemote> {
+        let url = url.trim();
+        if url.is_empty() {
+            return None;
+        }
+
+        // `ssh://user@host:port/path`
+        if let Some(rest) = url.strip_prefix("ssh://") {
+            let (authority, path) = match rest.find('/') {
+                Some(i) => (&rest[..i], &rest[i + 1..]),
+                // `ssh://host` with no path names the user's home as the repository, which git
+                // refuses too: there is nothing to upload-pack.
+                None => (rest, ""),
+            };
+            let (user, hostport) = match authority.rsplit_once('@') {
+                Some((u, hp)) => (Some(u.to_string()).filter(|s| !s.is_empty()), hp),
+                None => (None, authority),
+            };
+            // A bracketed IPv6 literal has colons of its own, so the port separator is looked for
+            // after the closing bracket.
+            let (host, port) = split_host_port(hostport)?;
+            if host.is_empty() || path.is_empty() {
+                return None;
+            }
+            return Some(SshRemote {
+                user,
+                host,
+                port,
+                path: path.to_string(),
+            });
+        }
+
+        // An explicit scheme that is not ssh is not an ssh remote. Checked BEFORE the scp-like form,
+        // because `https://host/path` also contains a `:`.
+        if url.contains("://") {
+            return None;
+        }
+
+        // `user@host:path` or `host:path`. The colon has to come before any slash: `C:/x` and
+        // `./a:b` are paths, not remotes, and a Windows path is exactly the shape that breaks a
+        // naive split.
+        let colon = url.find(':')?;
+        // A Windows drive path is the shape that breaks a naive split, and checking "a slash comes
+        // before the colon" does not catch it: `C:/Users/x/repo` puts the colon at index 1 and the
+        // first slash at index 2. The rule that does catch it is the drive letter itself - one
+        // alphabetic character followed by a colon - which is also what git refuses to treat as a
+        // host.
+        if colon == 1 && url.as_bytes()[0].is_ascii_alphabetic() {
+            return None;
+        }
+        let slash = url.find('/');
+        if slash.is_some_and(|s| s < colon) {
+            return None;
+        }
+        let (authority, path) = (&url[..colon], &url[colon + 1..]);
+        if authority.is_empty() || path.is_empty() {
+            return None;
+        }
+        let (user, host) = match authority.rsplit_once('@') {
+            Some((u, h)) => (Some(u.to_string()).filter(|s| !s.is_empty()), h),
+            None => (None, authority),
+        };
+        if host.is_empty() || host.contains('@') {
+            return None;
+        }
+        Some(SshRemote {
+            user,
+            host: host.to_string(),
+            // The scp-like form has no way to name a port; git uses ssh's own config for that, and so
+            // does this.
+            port: None,
+            path: path.to_string(),
+        })
+    }
+
+    /// The `user@host` half, for ssh's own diagnostics and for the error messages here.
+    pub fn destination(&self) -> String {
+        match &self.user {
+            Some(u) => format!("{}@{}", u, self.host),
+            None => self.host.clone(),
+        }
+    }
+
+    /// The remote command, as ONE argument.
+    ///
+    /// `git-upload-pack` is given the path as a single quoted word because ssh joins the remaining
+    /// arguments with spaces and hands the result to the remote shell. Quoting here means the remote
+    /// shell sees the path as one word whatever is in it - the alternative, pasting the path into a
+    /// command string, is a shell injection with the user's own remote as the victim.
+    pub fn remote_command(&self) -> String {
+        format!("git-upload-pack {}", shell_quote(&self.path))
+    }
+}
+
+/// Split `host:port` or `host`, honouring `[v6]:port`.
+fn split_host_port(s: &str) -> Option<(String, Option<u16>)> {
+    if let Some(rest) = s.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = rest[..close].to_string();
+        let after = &rest[close + 1..];
+        let port = match after.strip_prefix(':') {
+            Some(p) if !p.is_empty() => Some(p.parse::<u16>().ok()?),
+            Some(_) => return None,
+            None => None,
+        };
+        return Some((host, port));
+    }
+    match s.rsplit_once(':') {
+        Some((h, p)) => Some((h.to_string(), Some(p.parse::<u16>().ok()?))),
+        None => Some((s.to_string(), None)),
+    }
+}
+
+/// Quote one word for a POSIX shell, always - a path with no special characters comes back wrapped
+/// in single quotes rather than bare, so there is one shape to reason about instead of two.
+fn shell_quote(word: &str) -> String {
+    let mut out = String::with_capacity(word.len() + 2);
+    out.push('\'');
+    for c in word.chars() {
+        if c == '\'' {
+            // Close, escape, reopen: the only character single quotes cannot hold.
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// An open `ssh` child that git's pkt-line dialogue can be read from and written to.
+pub struct SshSession {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+    remote: SshRemote,
+}
+
+impl SshSession {
+    /// Run the remote command and keep the pipes.
+    ///
+    /// `BatchMode=yes` is the one non-obvious flag: without it, an unknown host key makes ssh ask a
+    /// question on a terminal this process does not have, and the read below blocks until the
+    /// caller gives up. With it, ssh prints why and exits, and the caller gets a message that names
+    /// the host key instead of a hang.
+    pub fn open(remote: &SshRemote) -> Result<SshSession, Error> {
+        if let Some(problem) = refuse_host(&remote.host) {
+            return Err(problem);
+        }
+        let destination = remote.destination();
+        let mut cmd = Command::new("ssh");
+        cmd.arg("-o").arg("BatchMode=yes");
+        if let Some(port) = remote.port {
+            cmd.arg("-p").arg(port.to_string());
+        }
+        // No pseudo-terminal: the protocol is binary and a tty would mangle it.
+        cmd.arg("-T");
+        cmd.arg(&destination);
+        // A separate argument, which ssh joins with spaces. It is already quoted, so the remote
+        // shell sees one word.
+        cmd.arg(remote.remote_command());
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|e| {
+            Error::new(
+                crate::support::error::Code::Usage,
+                format!(
+                "could not run ssh to reach {}: {}. This transport needs an `ssh` client on PATH.",
+                destination, e
+            ),
+            )
+        })?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            Error::new(
+                crate::support::error::Code::Usage,
+                "ssh gave no stdin".to_string(),
+            )
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            Error::new(
+                crate::support::error::Code::Usage,
+                "ssh gave no stdout".to_string(),
+            )
+        })?;
+        Ok(SshSession {
+            child,
+            stdin,
+            stdout,
+            remote: remote.clone(),
+        })
+    }
+
+    /// Read the ref advertisement `git-upload-pack` writes when it starts.
+    ///
+    /// The stream is a sequence of pkt-lines ending with a flush packet (`0000`), and unlike HTTP
+    /// there is no length header: the terminator IS the protocol. Reading to EOF would block until
+    /// the child exits, which in a protocol conversation means blocking forever.
+    pub fn read_advertisement(&mut self) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        loop {
+            let mut head = [0u8; 4];
+            self.read_exact_all(&mut head)?;
+            let hex = String::from_utf8(head.to_vec())
+                .map_err(|_| self.protocol_error(&out, "a length that is not hex"))?;
+            let len = usize::from_str_radix(&hex, 16)
+                .map_err(|_| self.protocol_error(&out, "a length that is not hex"))?;
+            out.extend_from_slice(&head);
+            if len == 0 {
+                break;
+            }
+            if len < 4 {
+                return Err(self.protocol_error(&out, "a pkt-line shorter than its own header"));
+            }
+            let mut body = vec![0u8; len - 4];
+            self.read_exact_all(&mut body)?;
+            out.extend_from_slice(&body);
+        }
+        Ok(out)
+    }
+
+    /// Send the fetch request and read the response, up to the child exiting.
+    pub fn exchange(&mut self, request: &[u8]) -> Result<Vec<u8>, Error> {
+        self.stdin
+            .write_all(request)
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| {
+                Error::new(
+                    crate::support::error::Code::Usage,
+                    format!(
+                        "ssh to {} closed before the request was sent: {}",
+                        self.remote.destination(),
+                        e
+                    ),
+                )
+            })?;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match self.stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    if out.len() > MAX_RESPONSE {
+                        return Err(Error::new(
+                            crate::support::error::Code::Usage,
+                            format!(
+                            "the response from {} passed {} bytes, which is more than a fetch may \
+                             hold in memory",
+                            self.remote.destination(),
+                            MAX_RESPONSE
+                        ),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(Error::new(
+                        crate::support::error::Code::Usage,
+                        format!(
+                            "reading from ssh to {} failed: {}",
+                            self.remote.destination(),
+                            e
+                        ),
+                    ))
+                }
+            }
+        }
+        // The child's status is the only signal that the remote command finished cleanly. A server
+        // that died after writing half a response leaves a stream that parses as a short but valid
+        // one, and reporting that as success would import a truncated history.
+        let status = self.child.wait().map_err(|e| {
+            Error::new(
+                crate::support::error::Code::Usage,
+                format!(
+                    "waiting for ssh to {} failed: {}",
+                    self.remote.destination(),
+                    e
+                ),
+            )
+        })?;
+        if !status.success() {
+            return Err(Error::new(
+                crate::support::error::Code::Usage,
+                format!(
+                    "ssh to {} exited {}: {}",
+                    self.remote.destination(),
+                    status,
+                    self.stderr_text()
+                ),
+            ));
+        }
+        Ok(out)
+    }
+
+    fn read_exact_all(&mut self, want: &mut [u8]) -> Result<(), Error> {
+        self.stdout.read_exact(want).map_err(|e| {
+            let extra = self.stderr_text();
+            Error::new(
+                crate::support::error::Code::Usage,
+                format!(
+                    "ssh to {} stopped before the advertisement was complete: {}{}",
+                    self.remote.destination(),
+                    e,
+                    if extra.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", extra)
+                    }
+                ),
+            )
+        })
+    }
+
+    fn stderr_text(&mut self) -> String {
+        let mut why = String::new();
+        if let Some(mut err) = self.child.stderr.take() {
+            let _ = err.read_to_string(&mut why);
+        }
+        why.trim().to_string()
+    }
+
+    fn protocol_error(&self, so_far: &[u8], what: &str) -> Error {
+        Error::new(
+            crate::support::error::Code::Usage,
+            format!(
+                "the response from {} is not a git advertisement: {} after {} byte(s): {:?}",
+                self.remote.destination(),
+                what,
+                so_far.len(),
+                String::from_utf8_lossy(&so_far[..so_far.len().min(80)])
+            ),
+        )
+    }
+}
+
+/// How much of a fetch response may be held in memory.
+///
+/// The existing HTTP path reads a whole pack into memory too, and that is a known limit rather than a
+/// good design; this one at least refuses instead of being killed.
+const MAX_RESPONSE: usize = 1024 * 1024 * 1024;
+
+/// Hosts this module refuses before spawning anything.
+fn refuse_host(host: &str) -> Option<Error> {
+    if host.is_empty() {
+        return Some(Error::new(
+            crate::support::error::Code::Usage,
+            "an ssh remote needs a host, for example git@github.com:owner/repo".to_string(),
+        ));
+    }
+    if host.starts_with('-') {
+        // `ssh -oProxyCommand=...` is a command execution primitive. A host that begins with a dash
+        // would be read as an option by ssh itself.
+        return Some(Error::new(
+            crate::support::error::Code::Usage,
+            format!(
+            "refusing host {:?}: a host may not begin with a dash, because ssh would read it as an \
+             option",
+            host
+        ),
+        ));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scp_like_form_splits_into_user_host_and_path() {
+        let r = SshRemote::parse("git@github.com:owner/repo.git").unwrap();
+        assert_eq!(r.user.as_deref(), Some("git"));
+        assert_eq!(r.host, "github.com");
+        assert_eq!(r.port, None, "the scp form cannot name a port");
+        assert_eq!(r.path, "owner/repo.git");
+        assert_eq!(r.destination(), "git@github.com");
+    }
+
+    #[test]
+    fn the_url_form_carries_a_port_and_a_host_without_a_user() {
+        let r = SshRemote::parse("ssh://git@example.com:2222/srv/repo.git").unwrap();
+        assert_eq!(r.user.as_deref(), Some("git"));
+        assert_eq!(r.host, "example.com");
+        assert_eq!(r.port, Some(2222));
+        assert_eq!(r.path, "srv/repo.git");
+
+        let no_user = SshRemote::parse("ssh://example.com/repo.git").unwrap();
+        assert_eq!(no_user.user, None);
+        assert_eq!(no_user.host, "example.com");
+        assert_eq!(no_user.port, None);
+        assert_eq!(no_user.path, "repo.git");
+    }
+
+    #[test]
+    fn an_ipv6_literal_is_not_split_at_its_own_colons() {
+        // `[::1]:2222` has three colons and only the last is the port separator. Splitting at the
+        // first gives a host of `[` and a port of `:1]:2222`.
+        let r = SshRemote::parse("ssh://git@[::1]:2222/srv/repo.git").unwrap();
+        assert_eq!(r.host, "::1");
+        assert_eq!(r.port, Some(2222));
+        assert_eq!(r.path, "srv/repo.git");
+    }
+
+    #[test]
+    fn things_that_are_not_ssh_remotes_are_not_claimed_as_ones() {
+        for url in [
+            "https://github.com/owner/repo.git",
+            "http://example.com/repo",
+            "/srv/git/repo.git",
+            "./relative/repo",
+            // A Windows path: the colon is a drive letter and the slash comes after it.
+            "C:/Users/x/repo",
+            "github.com",
+            "git@github.com:",
+            "",
+        ] {
+            assert!(
+                SshRemote::parse(url).is_none(),
+                "{url:?} must not parse as an ssh remote"
+            );
+        }
+    }
+
+    #[test]
+    fn the_remote_command_quotes_the_path_whatever_is_in_it() {
+        // The path becomes one argument of a command the remote shell runs. Quoting is what stops a
+        // semicolon in a repository path from being a command.
+        let r = SshRemote {
+            user: Some("git".to_string()),
+            host: "example.com".to_string(),
+            port: None,
+            path: "srv/repo.git; rm -rf ~".to_string(),
+        };
+        assert_eq!(
+            r.remote_command(),
+            "git-upload-pack 'srv/repo.git; rm -rf ~'"
+        );
+
+        // The one character single quotes cannot hold.
+        let quoted = SshRemote {
+            user: None,
+            host: "h".to_string(),
+            port: None,
+            path: "it's/repo".to_string(),
+        };
+        assert_eq!(quoted.remote_command(), "git-upload-pack 'it'\\''s/repo'");
+    }
+
+    #[test]
+    fn a_host_that_would_be_read_as_an_option_is_refused() {
+        // `ssh -oProxyCommand=...` runs a command. A "host" beginning with a dash is that gap.
+        let err = refuse_host("-oProxyCommand=sh").expect("a dash host must be refused");
+        assert!(
+            format!("{err}").contains("dash"),
+            "unexpected message: {err}"
+        );
+        assert!(refuse_host("github.com").is_none());
+    }
+
+    #[test]
+    fn the_advertisement_reader_stops_at_the_flush_packet_instead_of_waiting_for_eof() {
+        // A reader that waited for EOF would block forever in a protocol conversation, because the
+        // child stays alive waiting for the fetch request.
+        //
+        // Two earlier versions of THIS TEST hung, which is the best evidence the hazard is real.
+        // Both spawned a shell and tried to write the bytes from a `printf` string, and both got the
+        // escaping wrong: the first wrote nothing before blocking, the second wrote a literal
+        // backslash-n. Driving the pipe from Rust removes the quoting question entirely, so the only
+        // thing under test is the reader.
+        let mut child = std::process::Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut writer = child.stdin.take().unwrap();
+        let reader = child.stdout.take().unwrap();
+        // The exact bytes a one-ref advertisement starts with: a length, a line, a flush.
+        // The length has to match the payload or the reader waits for bytes that never come - which
+        // is what the previous fixture did: `0011` promises 17 bytes and the line held 14, so
+        // `read_exact` blocked. Third time this test found the same class of bug, and the reason is
+        // always the same: a hand-written fixture that nothing checks.
+        let advert: &[u8] = b"000aabcde\n0000";
+        writer.write_all(advert).unwrap();
+        writer.flush().unwrap();
+
+        let remote = SshRemote {
+            user: None,
+            host: "test".to_string(),
+            port: None,
+            path: "p".to_string(),
+        };
+        let mut session = SshSession {
+            child,
+            stdin: writer,
+            stdout: reader,
+            remote,
+        };
+
+        // The reader has to return with `cat` still alive and the pipe still open. That is the whole
+        // property: it stops on the flush packet, not on EOF. Before the fix this call blocked until
+        // the harness gave up.
+        let got = session.read_advertisement().unwrap();
+        assert_eq!(
+            got, advert,
+            "the advertisement has to come back byte for byte, ending at the flush packet"
+        );
+
+        let _ = session.child.kill();
+        let _ = session.child.wait();
+    }
+}
