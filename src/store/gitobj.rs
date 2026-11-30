@@ -459,6 +459,27 @@ impl Repo {
     }
 
     /// Every branch, by short name.
+    /// The commits git recorded as shallow boundaries, read from `$GIT_DIR/shallow`.
+    ///
+    /// One full object id per line, empty when the repository has full history. A shallow clone keeps
+    /// the parent ids inside its commits and simply does not have the objects, so this file is the
+    /// only place that says where history was cut.
+    pub fn shallow_boundaries(&self) -> ZResult<std::collections::HashSet<String>> {
+        let path = self.git_dir.join("shallow");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(std::collections::HashSet::new())
+            }
+            Err(e) => return Err(bad(format!("could not read {}: {}", path.display(), e))),
+        };
+        Ok(text
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect())
+    }
+
     pub fn branches(&self) -> ZResult<BTreeMap<String, String>> {
         let mut out = BTreeMap::new();
         // `git gc` moves branch refs out of `refs/heads/` and into `packed-refs`, so a repository
