@@ -189,41 +189,52 @@ pub fn parse(input: &str) -> Result<Json, String> {
             MAX_INPUT_BYTES
         ));
     }
-    let bytes: Vec<char> = input.chars().collect();
+    // Bytes, not `Vec<char>` (#449).
+    //
+    // `input.chars().collect()` turned a 64 MiB input into a 64 Mi-element vector of 4-byte chars:
+    // measured, RSS grew by 262,152 kB for a 67,108,864-byte input - exactly 4.00x. The limit at the
+    // top bounds the heap but does not remove the multiplier, and the multiplier is what a container
+    // with a tight memory limit dies on.
+    //
+    // Every structural character in JSON is ASCII, and UTF-8 is self-synchronising: a byte below 0x80
+    // is its own character and a continuation byte is always >= 0x80, so scanning bytes can never
+    // mistake the middle of a multi-byte sequence for syntax. `input` is a `&str`, so the bytes are
+    // already known-valid UTF-8; a string body decodes one char at a time in `parse_string`.
+    let bytes = input.as_bytes();
     let mut i = 0usize;
-    let v = parse_value(&bytes, &mut i, 0)?;
-    skip_ws(&bytes, &mut i);
+    let v = parse_value(bytes, &mut i, 0)?;
+    skip_ws(bytes, &mut i);
     if i != bytes.len() {
         return Err(format!("trailing input at position {}", i));
     }
     Ok(v)
 }
 
-fn skip_ws(b: &[char], i: &mut usize) {
-    while *i < b.len() && matches!(b[*i], ' ' | '\t' | '\n' | '\r') {
+fn skip_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\n' | b'\r') {
         *i += 1;
     }
 }
 
-fn parse_value(b: &[char], i: &mut usize, depth: usize) -> Result<Json, String> {
+fn parse_value(b: &[u8], i: &mut usize, depth: usize) -> Result<Json, String> {
     skip_ws(b, i);
     if *i >= b.len() {
         return Err("unexpected end of input".into());
     }
     match b[*i] {
-        '{' => parse_object(b, i, depth),
-        '[' => parse_array(b, i, depth),
-        '"' => Ok(Json::Str(parse_string(b, i)?)),
-        't' => expect(b, i, "true").map(|_| Json::Bool(true)),
-        'f' => expect(b, i, "false").map(|_| Json::Bool(false)),
-        'n' => expect(b, i, "null").map(|_| Json::Null),
-        c if c == '-' || c.is_ascii_digit() => parse_number(b, i),
-        c => Err(format!("unexpected character {:?}", c)),
+        b'{' => parse_object(b, i, depth),
+        b'[' => parse_array(b, i, depth),
+        b'"' => Ok(Json::Str(parse_string(b, i)?)),
+        b't' => expect(b, i, "true").map(|_| Json::Bool(true)),
+        b'f' => expect(b, i, "false").map(|_| Json::Bool(false)),
+        b'n' => expect(b, i, "null").map(|_| Json::Null),
+        c if c == b'-' || c.is_ascii_digit() => parse_number(b, i),
+        c => Err(format!("unexpected character {:?}", c as char)),
     }
 }
 
-fn expect(b: &[char], i: &mut usize, word: &str) -> Result<(), String> {
-    for want in word.chars() {
+fn expect(b: &[u8], i: &mut usize, word: &str) -> Result<(), String> {
+    for want in word.bytes() {
         if *i >= b.len() || b[*i] != want {
             return Err(format!("expected {:?}", word));
         }
@@ -232,7 +243,7 @@ fn expect(b: &[char], i: &mut usize, word: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_object(b: &[char], i: &mut usize, depth: usize) -> Result<Json, String> {
+fn parse_object(b: &[u8], i: &mut usize, depth: usize) -> Result<Json, String> {
     if depth >= MAX_DEPTH {
         return Err(format!(
             "nested deeper than {} levels; refusing rather than recursing until the stack runs out",
@@ -242,7 +253,7 @@ fn parse_object(b: &[char], i: &mut usize, depth: usize) -> Result<Json, String>
     *i += 1; // {
     let mut map = BTreeMap::new();
     skip_ws(b, i);
-    if *i < b.len() && b[*i] == '}' {
+    if *i < b.len() && b[*i] == b'}' {
         *i += 1;
         return Ok(Json::Obj(map));
     }
@@ -250,7 +261,7 @@ fn parse_object(b: &[char], i: &mut usize, depth: usize) -> Result<Json, String>
         skip_ws(b, i);
         let key = parse_string(b, i)?;
         skip_ws(b, i);
-        if *i >= b.len() || b[*i] != ':' {
+        if *i >= b.len() || b[*i] != b':' {
             return Err("expected ':' after object key".into());
         }
         *i += 1;
@@ -261,19 +272,19 @@ fn parse_object(b: &[char], i: &mut usize, depth: usize) -> Result<Json, String>
             return Err("unterminated object".into());
         }
         match b[*i] {
-            ',' => {
+            b',' => {
                 *i += 1;
             }
-            '}' => {
+            b'}' => {
                 *i += 1;
                 return Ok(Json::Obj(map));
             }
-            c => return Err(format!("unexpected {:?} in object", c)),
+            c => return Err(format!("unexpected {:?} in object", c as char)),
         }
     }
 }
 
-fn parse_array(b: &[char], i: &mut usize, depth: usize) -> Result<Json, String> {
+fn parse_array(b: &[u8], i: &mut usize, depth: usize) -> Result<Json, String> {
     if depth >= MAX_DEPTH {
         return Err(format!(
             "nested deeper than {} levels; refusing rather than recursing until the stack runs out",
@@ -283,7 +294,7 @@ fn parse_array(b: &[char], i: &mut usize, depth: usize) -> Result<Json, String> 
     *i += 1; // [
     let mut items = Vec::new();
     skip_ws(b, i);
-    if *i < b.len() && b[*i] == ']' {
+    if *i < b.len() && b[*i] == b']' {
         *i += 1;
         return Ok(Json::Arr(items));
     }
@@ -294,91 +305,126 @@ fn parse_array(b: &[char], i: &mut usize, depth: usize) -> Result<Json, String> 
             return Err("unterminated array".into());
         }
         match b[*i] {
-            ',' => {
+            b',' => {
                 *i += 1;
             }
-            ']' => {
+            b']' => {
                 *i += 1;
                 return Ok(Json::Arr(items));
             }
-            c => return Err(format!("unexpected {:?} in array", c)),
+            c => return Err(format!("unexpected {:?} in array", c as char)),
         }
     }
 }
 
-fn parse_string(b: &[char], i: &mut usize) -> Result<String, String> {
-    if *i >= b.len() || b[*i] != '"' {
+fn parse_string(b: &[u8], i: &mut usize) -> Result<String, String> {
+    if *i >= b.len() || b[*i] != b'"' {
         return Err("expected a string".into());
     }
     *i += 1;
     let mut out = String::new();
     while *i < b.len() {
         match b[*i] {
-            '"' => {
+            b'"' => {
                 *i += 1;
                 return Ok(out);
             }
-            '\\' => {
+            b'\\' => {
                 *i += 1;
                 if *i >= b.len() {
                     return Err("trailing backslash".into());
                 }
                 match b[*i] {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    '/' => out.push('/'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    'b' => out.push('\u{8}'),
-                    'f' => out.push('\u{c}'),
-                    'u' => {
-                        let hex: String = b.get(*i + 1..*i + 5).unwrap_or(&[]).iter().collect();
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'b' => out.push('\u{8}'),
+                    b'f' => out.push('\u{c}'),
+                    b'u' => {
+                        let hex = String::from_utf8_lossy(b.get(*i + 1..*i + 5).unwrap_or(&[]))
+                            .into_owned();
                         let code = u32::from_str_radix(&hex, 16)
                             .map_err(|_| format!("bad unicode escape {:?}", hex))?;
                         *i += 4;
                         out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
                     }
-                    c => return Err(format!("bad escape \\{}", c)),
+                    c => return Err(format!("bad escape \\{}", c as char)),
                 }
                 *i += 1;
             }
-            c => {
-                out.push(c);
-                *i += 1;
+            _ => {
+                // The one place a char has to be decoded: everything else in this parser compares
+                // ASCII bytes, and a string body is the only place arbitrary UTF-8 lives.
+                //
+                // Decode ONE character, bounded to the four bytes UTF-8 can use.
+                //
+                // The first draft validated `&b[*i..]` - the whole remainder - for every character,
+                // which is quadratic: a 16 MiB string took longer than a 200-second timeout to fail,
+                // and the guard test that found it was written to measure memory, not time. UTF-8
+                // encodes a character in at most four bytes, so the window is four.
+                let window = &b[*i..(*i + 4).min(b.len())];
+                let (ch, used) = match std::str::from_utf8(window) {
+                    Ok(text) => {
+                        let c = text
+                            .chars()
+                            .next()
+                            .ok_or_else(|| format!("invalid utf-8 at byte {}", *i))?;
+                        (c, c.len_utf8())
+                    }
+                    Err(e) => {
+                        // A truncated window is expected at the very end of the input; a real error
+                        // inside it is not.
+                        let valid = e.valid_up_to();
+                        if valid == 0 {
+                            return Err(format!("invalid utf-8 at byte {}", *i));
+                        }
+                        let c = std::str::from_utf8(&window[..valid])
+                            .ok()
+                            .and_then(|t| t.chars().next())
+                            .ok_or_else(|| format!("invalid utf-8 at byte {}", *i))?;
+                        (c, c.len_utf8())
+                    }
+                };
+                out.push(ch);
+                *i += used;
             }
         }
     }
     Err("unterminated string".into())
 }
 
-fn parse_number(b: &[char], i: &mut usize) -> Result<Json, String> {
+fn parse_number(b: &[u8], i: &mut usize) -> Result<Json, String> {
     let start = *i;
-    if *i < b.len() && b[*i] == '-' {
+    if *i < b.len() && b[*i] == b'-' {
         *i += 1;
     }
     while *i < b.len() && b[*i].is_ascii_digit() {
         *i += 1;
     }
     let mut is_float = false;
-    if *i < b.len() && b[*i] == '.' {
+    if *i < b.len() && b[*i] == b'.' {
         is_float = true;
         *i += 1;
         while *i < b.len() && b[*i].is_ascii_digit() {
             *i += 1;
         }
     }
-    if *i < b.len() && (b[*i] == 'e' || b[*i] == 'E') {
+    if *i < b.len() && (b[*i] == b'e' || b[*i] == b'E') {
         is_float = true;
         *i += 1;
-        if *i < b.len() && (b[*i] == '+' || b[*i] == '-') {
+        if *i < b.len() && (b[*i] == b'+' || b[*i] == b'-') {
             *i += 1;
         }
         while *i < b.len() && b[*i].is_ascii_digit() {
             *i += 1;
         }
     }
-    let text: String = b[start..*i].iter().collect();
+    // The number spans ASCII bytes only (`parse_number` walks nothing else), so this cannot split a
+    // multi-byte sequence.
+    let text = String::from_utf8_lossy(&b[start..*i]).into_owned();
     if is_float {
         text.parse::<f64>()
             .map(Json::Float)
@@ -565,6 +611,42 @@ mod tests {
         assert!(
             e.contains("over the") && e.contains(&MAX_INPUT_BYTES.to_string()),
             "the refusal must name the limit: {e}"
+        );
+    }
+
+    #[test]
+    fn the_parser_does_not_materialise_the_input_at_char_width() {
+        // #449. `parse` began with `input.chars().collect::<Vec<char>>()`, turning a 64 MiB input into
+        // 64 Mi elements of 4 bytes each. Measured in a standalone program: RSS grew by 262,152 kB for
+        // 67,108,864 bytes - exactly 4.00x - and that multiplier is what a container with a tight
+        // memory limit dies on. `MAX_INPUT_BYTES` bounds the heap but does not remove it.
+        //
+        // NOT MEASURED BY RSS HERE, and the reason is a real one: RSS is per-process, the test harness
+        // runs tests in parallel, and any other test's allocation lands in the same number. Two drafts
+        // of this test asserted on RSS and one of them passed alone while failing in the full suite -
+        // which is the worst shape for a guard, because the failure looks like a regression in whatever
+        // ran beside it.
+        //
+        // So this asserts the MECHANISM instead: the entry point hands the parser borrowed bytes, not a
+        // freshly allocated `Vec<char>`. That is checked on the source, which is the only place the
+        // distinction is visible once the function is inlined - and it fails loudly the day someone
+        // puts the collect back.
+        let src = include_str!("json.rs");
+        let body = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        assert!(
+            !body.contains("chars().collect::<Vec<char>>"),
+            "the parser must not collect the whole input into a Vec<char>: that is the 4x"
+        );
+        assert!(
+            body.contains("input.as_bytes()"),
+            "and it has to start from the borrowed bytes, or the check above passes vacuously"
+        );
+        // The one place a char really has to be decoded is inside a string, and it is bounded to the
+        // four bytes UTF-8 can use. An unbounded `from_utf8` on the remainder is quadratic - the first
+        // version of this refactor did exactly that and a 16 MiB document did not finish in 200s.
+        assert!(
+            body.contains("let window = &b[*i..(*i + 4).min(b.len())];"),
+            "the string decoder has to decode one character in a four-byte window"
         );
     }
 }
