@@ -292,6 +292,31 @@ fn main() {
 ///
 /// Returning None is not a failure: clap's own message already prints the usage line, so a command
 /// absent from this table is no worse off than before.
+/// What to say when a git verb that this tool spells differently is typed.
+///
+/// Only for verbs whose absence is a naming choice rather than a missing feature, and each line names
+/// the command that does the work. A verb with no equivalent gets no entry: inventing one would be
+/// the wrong suggestion this table exists to replace.
+///
+/// Not aliases. An alias would let an agent believe it is using git and hide the difference; a
+/// sentence says what happened and what to type. Whether the seven are worth implementing is a
+/// design decision, and the harness can measure it - it cannot measure a sentence that was never
+/// written.
+fn git_equivalent(argv: &[String]) -> Option<(String, &'static str)> {
+    let typed = argv.get(1)?;
+    let hint = match typed.as_str() {
+        "add" => "Write the file, then `gesta changeset create <message>` records it.",
+        "commit" => "`gesta changeset commit <id>` turns a changeset into history.",
+        "push" => "`gesta forge push <url> <branch>` pushes to a git server.",
+        "pull" => "`gesta forge pull <url> <branch>` fetches from a git server.",
+        "clone" => "`gesta remote clone <url>` for a gesta remote, `gesta git import <path>` for a git one.",
+        "merge" => "`gesta land <branch>` merges a branch into this one.",
+        "reset" => "`gesta restore <path>` puts tracked files back, `gesta changeset discard` drops a pending one.",
+        _ => return None,
+    };
+    Some((typed.clone(), hint))
+}
+
 fn example_for(argv: &[String]) -> Option<&'static str> {
     let words: Vec<&str> = argv
         .iter()
@@ -413,6 +438,21 @@ fn run() -> ZResult<()> {
                 if let Some(hint) = example_for(&std::env::args().collect::<Vec<_>>()) {
                     eprint!("{}", text);
                     eprintln!("\n{}", hint);
+                    std::process::exit(2);
+                }
+            }
+            // A model that has used git types `gesta add` and `gesta commit`, and clap answers with
+            // a Levenshtein suggestion - `gesta add` came back as "did you mean: land", which is the
+            // nearest word and the wrong one. A wrong suggestion is worse than none: it sends the
+            // reader to a command that does something else.
+            //
+            // Measured: driving the harness tasks with a model, `gate add`/`gesta commit` were the
+            // first commands it tried on every task that failed, and seven of the fifteen most
+            // familiar git verbs do not exist here.
+            if text.contains("unrecognized subcommand") {
+                if let Some((typed, hint)) = git_equivalent(&std::env::args().collect::<Vec<_>>()) {
+                    eprint!("{}", text);
+                    eprintln!("\ngesta has no `{}`. {}", typed, hint);
                     std::process::exit(2);
                 }
             }
@@ -1117,5 +1157,58 @@ mod tests {
         );
 
         super::cli::JSON_REQUESTED.store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod git_equivalent_tests {
+    use super::git_equivalent;
+
+    fn argv(s: &[&str]) -> Vec<String> {
+        std::iter::once("gesta".to_string())
+            .chain(s.iter().map(|x| x.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_git_verb_this_tool_spells_differently_gets_the_right_sentence() {
+        // Measured by driving the harness tasks with a model: `gesta add` and `gesta commit` were the
+        // first commands it tried on every task that failed, and clap's own answer to `add` was
+        // "did you mean: land" - the nearest word by edit distance and the wrong one. A wrong
+        // suggestion is worse than none, because it sends the reader to a command that does
+        // something else.
+        //
+        // Seven of the fifteen most familiar git verbs have no command here. Each entry is checked
+        // for the sentence that actually helps, not merely for being present.
+        for (typed, must_mention) in [
+            ("add", "changeset create"),
+            ("commit", "changeset commit"),
+            ("push", "forge push"),
+            ("pull", "forge pull"),
+            ("clone", "remote clone"),
+            ("merge", "land"),
+            ("reset", "restore"),
+        ] {
+            let got = git_equivalent(&argv(&[typed]))
+                .unwrap_or_else(|| panic!("`gesta {typed}` must say what to type instead"));
+            assert_eq!(got.0, typed);
+            assert!(
+                got.1.contains(must_mention),
+                "the sentence for `{typed}` has to name `{must_mention}`, got: {}",
+                got.1
+            );
+        }
+    }
+
+    #[test]
+    fn a_word_that_is_not_a_git_verb_is_left_to_the_parser() {
+        // No entry means no sentence, so clap's own message stands. Inventing a suggestion for an
+        // unknown word is the failure this table exists to replace, not to repeat.
+        for word in ["frobnicate", "statsu", "", "help"] {
+            assert!(
+                git_equivalent(&argv(&[word])).is_none(),
+                "`{word}` must not get an invented suggestion"
+            );
+        }
     }
 }

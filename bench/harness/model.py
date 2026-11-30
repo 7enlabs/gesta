@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Drive the harness tasks with a real language model, and price what it takes.
+
+The harness proves the checks can pass and can fail, using a static reference answer. It says
+nothing about what a model does, and docs/harness.md has said so since it was written: "No task
+drives a language model". A project that claims to be for agents and never measured an agent has a
+claim, not evidence.
+
+This runs each task's goal through a model, executes the commands it asks for in a fresh
+repository, and grades the result with the task's own checks. It reports the three figures the study
+named as the missing ones: solved, tokens, seconds.
+
+Token counts come from the provider usage field, not from bytes divided by four. The estimate was
+honest for comparing static answers; it is not honest for a model, because a token is a token and
+the provider bills them.
+
+Run:
+
+    OPENROUTER_API_KEY=... python3 bench/harness/model.py --model <model>
+
+Nothing here reads a credential from a file or prints one. The key arrives in the environment and
+leaves in the request header.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import tasks as task_mod  # noqa: E402
+
+PROJECT = os.path.dirname(os.path.dirname(HERE))
+GESTA = os.environ.get("GESTA_BIN", os.path.join(PROJECT, "target", "release", "gesta"))
+ENDPOINT = os.environ.get("GESTA_MODEL_ENDPOINT", "https://openrouter.ai/api/v1/chat/completions")
+
+SYSTEM = (
+    "You are working in an empty directory on a Unix shell. The version-control tool available is "
+    "`gesta`, a git-like tool. You have sh, printf, cat, grep.\n\n"
+    "Answer with shell commands only, one per line, no prose and no markdown fences. Use "
+    "`gesta --help` or `gesta <command> --help` as your first line if you need to learn the commands."
+)
+
+MAX_TURNS = 6
+
+
+def _env(gesta_bin: str) -> dict:
+    """The environment a task shell gets: the binary on PATH, nothing else changed."""
+    e = dict(os.environ)
+    e["PATH"] = os.path.dirname(os.path.abspath(gesta_bin)) + os.pathsep + e.get("PATH", "")
+    return e
+
+
+def call_model(key: str, model: str, messages: list, timeout: int = 120):
+    """One request. Returns the reply and the token counts the provider reported."""
+    body = json.dumps(
+        {
+            "model": model,
+            "messages": messages,
+            "temperature": 0,
+            # A reasoning model spends completion tokens thinking before it writes anything, and
+            # 400 was spent entirely on reasoning: finish_reason "length", content null, six turns
+            # of an empty reply. Measured against nvidia/nemotron-3.5-lightning, whose usage
+            # reported 60 completion tokens and 60 of them in reasoning_tokens.
+            "max_tokens": 2000,
+        }
+    ).encode()
+    req = urllib.request.Request(
+        ENDPOINT,
+        data=body,
+        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        doc = json.load(r)
+    text = doc["choices"][0]["message"].get("content") or ""
+    usage = doc.get("usage") or {}
+    return (
+        text,
+        int(usage.get("prompt_tokens") or 0),
+        int(usage.get("completion_tokens") or 0),
+    )
+
+
+def commands_from(reply: str) -> list:
+    """The shell lines in a reply, with fences and narration stripped."""
+    out = []
+    for raw in reply.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("```"):
+            continue
+        if line.startswith("$ "):
+            line = line[2:].strip()
+        out.append(line)
+    return out
+
+
+def build_repo(task, gesta_bin: str, workdir: str) -> None:
+    for line in task.setup:
+        subprocess.run(
+            line, shell=True, cwd=workdir, env=_env(gesta_bin), capture_output=True, timeout=120
+        )
+
+
+def run_line(line: str, workdir: str, gesta_bin: str, budget: int):
+    try:
+        p = subprocess.run(
+            line, shell=True, cwd=workdir, env=_env(gesta_bin),
+            capture_output=True, text=True, timeout=budget,
+        )
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except subprocess.TimeoutExpired:
+        return -1, "<timeout>"
+
+
+def grade(task, workdir: str, gesta_bin: str):
+    """All the task's checks, stopping at the first that fails so the reply can name it."""
+    for check in task.checks:
+        p = subprocess.run(
+            check, shell=True, cwd=workdir, env=_env(gesta_bin),
+            capture_output=True, text=True, timeout=120,
+        )
+        if p.returncode != 0:
+            return False, check
+    return True, ""
+
+
+def attempt(task, key: str, model: str, gesta_bin: str, verbose: bool) -> dict:
+    """One task, up to MAX_TURNS corrections. The result is a row in the report."""
+    workdir = tempfile.mkdtemp(prefix="m-" + task.name[:12] + "-")
+    prompt_tokens = completion_tokens = 0
+    started = time.monotonic()
+    solved = False
+    turns = 0
+    try:
+        build_repo(task, gesta_bin, workdir)
+        messages = [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": "Task: " + task.goal},
+        ]
+        for _ in range(MAX_TURNS):
+            turns += 1
+            try:
+                reply, pt, ct = call_model(key, model, messages)
+            except Exception as exc:  # noqa: BLE001 - unreachable provider is a result
+                detail = ""
+                if isinstance(exc, urllib.error.HTTPError):
+                    detail = exc.read().decode("utf-8", "replace")[:200]
+                return {
+                    "task": task.name,
+                    "solved": False,
+                    "error": (detail or (type(exc).__name__ + ": " + str(exc)))[:240],
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "tokens": prompt_tokens + completion_tokens,
+                    "seconds": round(time.monotonic() - started, 2),
+                    "turns": turns,
+                }
+            prompt_tokens += pt
+            completion_tokens += ct
+            cmds = commands_from(reply)
+            if verbose:
+                print("\n    turn %d: %s" % (turns, cmds), file=sys.stderr)
+
+            # Run the commands FIRST, then grade. Grading before running meant a model that
+            # answered correctly on turn 1 was never executed: it saw "still failing" for work it had
+            # just written, and the next turns were spent re-reading help. Measured on
+            # nvidia/nemotron-3.5-lightning, whose turn 2 was exactly the reference answer.
+            outputs = []
+            for line in cmds:
+                _rc, out = run_line(line, workdir, gesta_bin, task.budget)
+                outputs.append(("$ " + line + "\n" + out[-600:]).rstrip())
+
+            ok, failed = grade(task, workdir, gesta_bin)
+            if ok:
+                solved = True
+                break
+            messages.append({"role": "assistant", "content": reply})
+            feedback = "Output:\n" + "\n\n".join(outputs)
+            if failed:
+                feedback += "\n\nStill failing: " + failed
+            messages.append({"role": "user", "content": feedback})
+
+        if not solved:
+            ok, _ = grade(task, workdir, gesta_bin)
+            solved = ok
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    return {
+        "task": task.name,
+        "solved": solved,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "tokens": prompt_tokens + completion_tokens,
+        "seconds": round(time.monotonic() - started, 2),
+        "turns": turns,
+    }
+
+
+def main(argv: list) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--gesta", default=GESTA)
+    ap.add_argument("--tasks", default="", help="comma separated names, empty for all")
+    ap.add_argument("--only-first", action="store_true")
+    ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--out", default="")
+    args = ap.parse_args(argv[1:])
+
+    key = os.environ.get("OPENROUTER_API_KEY") or os.environ.get("GESTA_MODEL_KEY")
+    if not key:
+        print(
+            "no key: set OPENROUTER_API_KEY (or GESTA_MODEL_KEY). This driver never reads a "
+            "key from a file and never prints one.",
+            file=sys.stderr,
+        )
+        return 2
+    if not os.path.exists(args.gesta):
+        print("no binary at " + args.gesta, file=sys.stderr)
+        return 2
+
+    chosen = list(task_mod.TASKS)
+    if args.tasks:
+        names = set(n.strip() for n in args.tasks.split(",") if n.strip())
+        chosen = [t for t in chosen if t.name in names]
+    if args.only_first:
+        chosen = chosen[:1]
+
+    results = []
+    for task in chosen:
+        print("  %-26s ..." % task.name, end="", flush=True)
+        r = attempt(task, key, args.model, args.gesta, args.verbose)
+        results.append(r)
+        mark = "solved" if r["solved"] else ("error" if r.get("error") else "unsolved")
+        print(" %-9s %5d tokens  %6.1fs  %d turn(s)"
+              % (mark, r.get("tokens", 0), r["seconds"], r["turns"]))
+
+    solved = sum(1 for r in results if r["solved"])
+    tokens = sum(r.get("tokens", 0) for r in results)
+    seconds = sum(r["seconds"] for r in results)
+    errors = [r for r in results if r.get("error")]
+
+    print()
+    print("model:   " + args.model)
+    print("solved:  %d/%d" % (solved, len(results)))
+    print(
+        "tokens:  %d (prompt %d, completion %d)"
+        % (
+            tokens,
+            sum(r.get("prompt_tokens", 0) for r in results),
+            sum(r.get("completion_tokens", 0) for r in results),
+        )
+    )
+    print("seconds: %.1f" % seconds)
+    if errors:
+        print("errors:  %d" % len(errors))
+        for e in errors:
+            print("  - %s: %s" % (e["task"], e["error"][:140]))
+
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as fh:
+            json.dump(
+                {"model": args.model, "solved": solved, "tokens": tokens, "results": results},
+                fh,
+                indent=2,
+            )
+        print("\nwritten to " + args.out)
+    return 0 if solved == len(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
