@@ -392,18 +392,26 @@ impl SshSession {
         }
         read.map_err(|e| {
             let extra = self.stderr_text();
+            // The server speaking first is the useful case: `git-upload-pack` writes its reason to
+            // stderr and exits, so "does not exist", "permission denied" and "not a git repository"
+            // all arrive here. Calling that "the advertisement was incomplete" sends the reader
+            // looking for a protocol bug when the answer is in the message that came with it.
             Error::new(
                 crate::support::error::Code::Usage,
-                format!(
-                    "ssh to {} stopped before the advertisement was complete: {}{}",
-                    self.remote.destination(),
-                    e,
-                    if extra.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({})", extra)
-                    }
-                ),
+                if extra.is_empty() {
+                    format!(
+                        "ssh to {} stopped before the ref list arrived: {}. Nothing was written to \
+                         this repository.",
+                        self.remote.destination(),
+                        e
+                    )
+                } else {
+                    format!(
+                        "{} refused the fetch: {}. Nothing was written to this repository.",
+                        self.remote.destination(),
+                        extra
+                    )
+                },
             )
         })
     }
@@ -753,6 +761,58 @@ mod tests {
         assert!(
             msg.contains("sent nothing") && msg.contains("120 s"),
             "the message has to name the deadline, not a short buffer: {msg}"
+        );
+        let _ = session.child.wait();
+    }
+
+    #[test]
+    fn a_server_that_refuses_says_so_in_its_own_words() {
+        // `git-upload-pack` writes its reason to stderr and exits. Measured against a stand-in that
+        // printed "fatal: repository '/nope/x.git' does not exist": the message opened with "stopped
+        // before the advertisement was complete", which reads as a protocol bug and buries the one
+        // sentence that answers the question.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("echo \"fatal: repository '/nope/x.git' does not exist\" >&2; exit 128")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let writer = child.stdin.take().unwrap();
+        let reader = child.stdout.take().unwrap();
+        let mut session = SshSession {
+            child,
+            stdin: writer,
+            stdout: reader,
+            remote: SshRemote {
+                user: Some("git".to_string()),
+                host: "host.invalid".to_string(),
+                port: None,
+                path: "x.git".to_string(),
+            },
+            timed_out: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+
+        let err = session
+            .read_advertisement()
+            .expect_err("a refusing server is not an advertisement");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("refused the fetch"),
+            "the message has to say the server refused: {msg}"
+        );
+        assert!(
+            msg.contains("does not exist"),
+            "and it has to carry the server's own words: {msg}"
+        );
+        assert!(
+            msg.contains("Nothing was written"),
+            "and it has to say the store is untouched, because that is the question a caller asks \
+             next: {msg}"
+        );
+        assert!(
+            !msg.contains("advertisement was complete"),
+            "the old wording reads as a protocol bug: {msg}"
         );
         let _ = session.child.wait();
     }
