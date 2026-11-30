@@ -33,7 +33,9 @@ pub enum Node {
     /// The branch root.
     Root,
     Dir,
-    File { size: u64 },
+    File {
+        size: u64,
+    },
 }
 
 /// A branch's paths, and the directories implied by them.

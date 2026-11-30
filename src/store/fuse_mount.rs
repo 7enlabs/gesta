@@ -78,10 +78,7 @@ impl BranchFs {
 
     /// The inode for a path, assigning one the first time it is asked for.
     fn ino_of(&self, path: &str) -> u64 {
-        let mut map = self
-            .inodes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.inodes.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ino) = map.get(path) {
             return *ino;
         }
@@ -143,7 +140,6 @@ impl BranchFs {
             }),
         }
     }
-
 }
 
 impl Filesystem for BranchFs {
@@ -199,7 +195,10 @@ impl Filesystem for BranchFs {
             reply.error(Errno::EROFS);
             return;
         }
-        if !matches!(self.index.lookup(&path), Some(super::treeindex::Node::File { .. })) {
+        if !matches!(
+            self.index.lookup(&path),
+            Some(super::treeindex::Node::File { .. })
+        ) {
             // Opening a directory for reading is not an error in POSIX, but this driver is asked for
             // files; a directory open is answered so a caller that probes it does not fail.
             if self.index.is_dir(&path) {
