@@ -183,7 +183,7 @@ Ref deletion works and is tested (`bench/gate.py git-push`).
 
 ### 5. SSH transport exists for `forge pull`; `forge push` and `serve` do not have one
 
-`forge pull` speaks SSH itself - `src/transport/ssh.rs`, which runs `git-upload-pack` over a channel — so
+`forge pull` speaks SSH itself - `src/transport/ssh.rs`, which runs `git-upload-pack` over a channel, so
 an `ssh://` or `git@host:path` remote works without the `git` binary on the client. Two bounds were
 added after a host that accepted the connection and then stayed silent held a job forever:
 `ConnectTimeout` for the handshake and a watchdog for the transfer, with the child in its own process
