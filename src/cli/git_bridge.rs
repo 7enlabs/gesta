@@ -162,11 +162,16 @@ pub fn import(conn: &Connection, git_root: &Path, prefix: Option<&str>) -> ZResu
         // subrepository pointing at the commit the child was at. Without this the path is not in the
         // tree at all, and an export cannot put it back.
         let links = gitlinks(&repo, &commit.tree, "")?;
-        for (path, child_commit) in &links {
-            crate::repo::subrepo::record_imported(conn, path, child_commit)?;
-        }
-
         let id = store::new_changeset_id(conn, &commit.message, &name)?;
+        // Recorded AFTER the id exists, so the row can name the changeset that introduced it.
+        //
+        // It used to be recorded before, with only a timestamp, and the export compared timestamps to
+        // decide whether the submodule existed yet. Two stamps taken a moment apart can land in
+        // different seconds, so the answer was sometimes wrong: a gitlink that had just been imported
+        // could be filtered out of its own commit.
+        for (path, child_commit) in &links {
+            crate::repo::subrepo::record_imported_at(conn, path, child_commit, Some(&id))?;
+        }
         // A parent that is not in the map is a bug in the walk, not a root commit. Writing NULL for
         // it is what made a broken import look like a successful one: the changeset landed, the
         // branch moved, and the history quietly lost the link. Every parent is in `order` before its
@@ -702,28 +707,40 @@ fn write_tree_for(conn: &Connection, repo: &Repo, changeset: &str) -> ZResult<St
     // Timestamps made in one burst can share a second, which makes the cut-off coarse; that is a
     // limitation of what the store records, and it is still strictly better than ignoring time
     // entirely. A real fix needs a history table, which is a schema change and not this bug.
-    let at: i64 = conn.query_row(
-        "SELECT created_at FROM changesets WHERE id = ?1",
-        rusqlite::params![changeset],
-        |r| r.get(0),
-    )?;
-    // `subrepo::list` used to call `init_schema` for us; the query is written out here so it can
-    // filter on `created_at`, so the schema has to be ensured explicitly. `subrepos` is created by
-    // `migrate`, not `init_schema` - a store written before submodules existed has no table, and a
-    // test built with `mem_db` never ran the migration.
     crate::store::migrate(conn)?;
+    // Which subrepositories existed at this changeset.
+    //
+    // The ORDER answers it, not the clock. A row written by the importer carries `changeset_id`, so it
+    // counts when that changeset is this one or an ancestor of it; a row written by `add` has no
+    // changeset and falls back to its timestamp, which is all it has.
+    //
+    // The clock alone was a flake. The importer stamps `subrepos.created_at` while building the commit
+    // and `changesets.created_at` when the id is created a moment later, so the two can land in
+    // different seconds: measured, 2 runs in 40 put the subrepository one second AFTER the changeset
+    // that introduced it. `created_at <= ?1` then dropped the gitlink and the export wrote a tree with
+    // `.gitmodules` and no submodule - a success report for a lost submodule.
+    let reachable = crate::store::ancestors(conn, changeset)?;
     let subs: Vec<crate::repo::subrepo::Sub> = {
-        let mut stmt = conn.prepare(
-            "SELECT path, remote, pinned FROM subrepos WHERE created_at <= ?1 ORDER BY path",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![at], |r| {
-            Ok(crate::repo::subrepo::Sub {
-                path: r.get(0)?,
-                remote: r.get(1)?,
-                pinned: r.get(2)?,
-            })
+        let mut stmt =
+            conn.prepare("SELECT path, remote, pinned, changeset_id FROM subrepos ORDER BY path")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                crate::repo::subrepo::Sub {
+                    path: r.get(0)?,
+                    remote: r.get(1)?,
+                    pinned: r.get(2)?,
+                },
+                r.get::<_, Option<String>>(3)?,
+            ))
         })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
+        let mut kept: Vec<crate::repo::subrepo::Sub> = Vec::new();
+        for row in rows {
+            let (sub, id) = row?;
+            if crate::repo::subrepo::exists_at(&reachable, changeset, id.as_deref()) {
+                kept.push(sub);
+            }
+        }
+        kept
     };
     for sub in subs {
         if sub.pinned.is_empty() {

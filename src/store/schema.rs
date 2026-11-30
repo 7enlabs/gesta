@@ -606,6 +606,16 @@ pub fn migrate(conn: &Connection) -> ZResult<bool> {
     // symlink. Without this column every file is a `100644` blob, so importing a repository that marks
     // a script executable and exporting it back gives git a script it will not run. The column is null
     // for every row written before it existed, and null means `100644`, which is what those rows are.
+    // A subrepository has to say WHICH changeset introduced it, not only when.
+    //
+    // The importer records the subrepository while building the commit and creates the changeset id
+    // after, so `created_at` is taken at a different moment than the changeset's and the two can land
+    // in different seconds. Measured: 2 runs in 40 stamped the subrepository one second after the
+    // changeset that introduced it, and `subrepos.created_at <= changeset.created_at` then left the
+    // gitlink out of the exported tree - the tree held `.gitmodules` and the ordinary files, so the
+    // export reported success and the submodule was simply gone. It read as a random failure because
+    // the two clocks usually agree.
+    let _ = ensure_column(conn, "subrepos", "changeset_id", "TEXT")?;
     let _ = ensure_column(conn, "changeset_files", "mode", "TEXT")?;
     init_schema(conn)?;
     // Stamped last: a database reaching this line has the full shape, so the next open can skip the
