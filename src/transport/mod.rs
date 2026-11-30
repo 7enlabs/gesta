@@ -3,7 +3,6 @@
 pub mod auth;
 pub mod forge;
 pub mod gitclient;
-pub mod ssh;
 pub mod gitserver;
 pub mod http;
 pub mod keyring;
@@ -15,5 +14,6 @@ pub mod s3;
 pub mod sign;
 pub mod signal;
 pub mod sigv4;
+pub mod ssh;
 #[cfg(feature = "tls")]
 pub mod tls;

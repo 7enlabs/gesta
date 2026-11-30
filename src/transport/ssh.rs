@@ -1,4 +1,3 @@
-
 //! Speaking git's wire protocol over ssh, the way git itself does it.
 //!
 //! `git@github.com:owner/repo` and `ssh://git@host:port/owner/repo` both mean one thing: run
@@ -34,7 +33,6 @@ use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
 use crate::support::error::Error;
-
 
 /// One ssh remote, split out of a url a person typed.
 ///
@@ -228,19 +226,26 @@ impl SshSession {
             .stderr(Stdio::piped());
 
         let mut child = cmd.spawn().map_err(|e| {
-            Error::new(crate::support::error::Code::Usage, format!(
+            Error::new(
+                crate::support::error::Code::Usage,
+                format!(
                 "could not run ssh to reach {}: {}. This transport needs an `ssh` client on PATH.",
                 destination, e
-            ))
+            ),
+            )
         })?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| Error::new(crate::support::error::Code::Usage, "ssh gave no stdin".to_string()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| Error::new(crate::support::error::Code::Usage, "ssh gave no stdout".to_string()))?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            Error::new(
+                crate::support::error::Code::Usage,
+                "ssh gave no stdin".to_string(),
+            )
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            Error::new(
+                crate::support::error::Code::Usage,
+                "ssh gave no stdout".to_string(),
+            )
+        })?;
         Ok(SshSession {
             child,
             stdin,
@@ -283,11 +288,14 @@ impl SshSession {
             .write_all(request)
             .and_then(|_| self.stdin.flush())
             .map_err(|e| {
-                Error::new(crate::support::error::Code::Usage, format!(
-                    "ssh to {} closed before the request was sent: {}",
-                    self.remote.destination(),
-                    e
-                ))
+                Error::new(
+                    crate::support::error::Code::Usage,
+                    format!(
+                        "ssh to {} closed before the request was sent: {}",
+                        self.remote.destination(),
+                        e
+                    ),
+                )
             })?;
         let mut out = Vec::new();
         let mut buf = [0u8; 64 * 1024];
@@ -297,21 +305,27 @@ impl SshSession {
                 Ok(n) => {
                     out.extend_from_slice(&buf[..n]);
                     if out.len() > MAX_RESPONSE {
-                        return Err(Error::new(crate::support::error::Code::Usage, format!(
+                        return Err(Error::new(
+                            crate::support::error::Code::Usage,
+                            format!(
                             "the response from {} passed {} bytes, which is more than a fetch may \
                              hold in memory",
                             self.remote.destination(),
                             MAX_RESPONSE
-                        )));
+                        ),
+                        ));
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    return Err(Error::new(crate::support::error::Code::Usage, format!(
-                        "reading from ssh to {} failed: {}",
-                        self.remote.destination(),
-                        e
-                    )))
+                    return Err(Error::new(
+                        crate::support::error::Code::Usage,
+                        format!(
+                            "reading from ssh to {} failed: {}",
+                            self.remote.destination(),
+                            e
+                        ),
+                    ))
                 }
             }
         }
@@ -319,19 +333,25 @@ impl SshSession {
         // that died after writing half a response leaves a stream that parses as a short but valid
         // one, and reporting that as success would import a truncated history.
         let status = self.child.wait().map_err(|e| {
-            Error::new(crate::support::error::Code::Usage, format!(
-                "waiting for ssh to {} failed: {}",
-                self.remote.destination(),
-                e
-            ))
+            Error::new(
+                crate::support::error::Code::Usage,
+                format!(
+                    "waiting for ssh to {} failed: {}",
+                    self.remote.destination(),
+                    e
+                ),
+            )
         })?;
         if !status.success() {
-            return Err(Error::new(crate::support::error::Code::Usage, format!(
-                "ssh to {} exited {}: {}",
-                self.remote.destination(),
-                status,
-                self.stderr_text()
-            )));
+            return Err(Error::new(
+                crate::support::error::Code::Usage,
+                format!(
+                    "ssh to {} exited {}: {}",
+                    self.remote.destination(),
+                    status,
+                    self.stderr_text()
+                ),
+            ));
         }
         Ok(out)
     }
@@ -339,16 +359,19 @@ impl SshSession {
     fn read_exact_all(&mut self, want: &mut [u8]) -> Result<(), Error> {
         self.stdout.read_exact(want).map_err(|e| {
             let extra = self.stderr_text();
-            Error::new(crate::support::error::Code::Usage, format!(
-                "ssh to {} stopped before the advertisement was complete: {}{}",
-                self.remote.destination(),
-                e,
-                if extra.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", extra)
-                }
-            ))
+            Error::new(
+                crate::support::error::Code::Usage,
+                format!(
+                    "ssh to {} stopped before the advertisement was complete: {}{}",
+                    self.remote.destination(),
+                    e,
+                    if extra.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", extra)
+                    }
+                ),
+            )
         })
     }
 
@@ -361,13 +384,16 @@ impl SshSession {
     }
 
     fn protocol_error(&self, so_far: &[u8], what: &str) -> Error {
-        Error::new(crate::support::error::Code::Usage, format!(
-            "the response from {} is not a git advertisement: {} after {} byte(s): {:?}",
-            self.remote.destination(),
-            what,
-            so_far.len(),
-            String::from_utf8_lossy(&so_far[..so_far.len().min(80)])
-        ))
+        Error::new(
+            crate::support::error::Code::Usage,
+            format!(
+                "the response from {} is not a git advertisement: {} after {} byte(s): {:?}",
+                self.remote.destination(),
+                what,
+                so_far.len(),
+                String::from_utf8_lossy(&so_far[..so_far.len().min(80)])
+            ),
+        )
     }
 }
 
@@ -380,18 +406,22 @@ const MAX_RESPONSE: usize = 1024 * 1024 * 1024;
 /// Hosts this module refuses before spawning anything.
 fn refuse_host(host: &str) -> Option<Error> {
     if host.is_empty() {
-        return Some(Error::new(crate::support::error::Code::Usage, 
+        return Some(Error::new(
+            crate::support::error::Code::Usage,
             "an ssh remote needs a host, for example git@github.com:owner/repo".to_string(),
         ));
     }
     if host.starts_with('-') {
         // `ssh -oProxyCommand=...` is a command execution primitive. A host that begins with a dash
         // would be read as an option by ssh itself.
-        return Some(Error::new(crate::support::error::Code::Usage, format!(
+        return Some(Error::new(
+            crate::support::error::Code::Usage,
+            format!(
             "refusing host {:?}: a host may not begin with a dash, because ssh would read it as an \
              option",
             host
-        )));
+        ),
+        ));
     }
     None
 }
@@ -484,7 +514,10 @@ mod tests {
     fn a_host_that_would_be_read_as_an_option_is_refused() {
         // `ssh -oProxyCommand=...` runs a command. A "host" beginning with a dash is that gap.
         let err = refuse_host("-oProxyCommand=sh").expect("a dash host must be refused");
-        assert!(format!("{err}").contains("dash"), "unexpected message: {err}");
+        assert!(
+            format!("{err}").contains("dash"),
+            "unexpected message: {err}"
+        );
         assert!(refuse_host("github.com").is_none());
     }
 
@@ -498,7 +531,6 @@ mod tests {
         // escaping wrong: the first wrote nothing before blocking, the second wrote a literal
         // backslash-n. Driving the pipe from Rust removes the quoting question entirely, so the only
         // thing under test is the reader.
-        use std::io::Read as _;
         let mut child = std::process::Command::new("cat")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -506,7 +538,7 @@ mod tests {
             .spawn()
             .unwrap();
         let mut writer = child.stdin.take().unwrap();
-        let mut reader = child.stdout.take().unwrap();
+        let reader = child.stdout.take().unwrap();
         // The exact bytes a one-ref advertisement starts with: a length, a line, a flush.
         // The length has to match the payload or the reader waits for bytes that never come - which
         // is what the previous fixture did: `0011` promises 17 bytes and the line held 14, so

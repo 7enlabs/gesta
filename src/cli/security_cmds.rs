@@ -277,6 +277,169 @@ pub fn cmd_forge_push(
     Ok(())
 }
 
+/// Fetch a branch over ssh, the way `git clone` does.
+///
+/// The protocol is the same one `pull_from_git` speaks: `git-upload-pack` writes an advertisement,
+/// the client answers with `want` lines, and a pack comes back. The difference is the pipe: this runs
+/// `ssh <host> git-upload-pack '<path>'` and talks down it, so the user's own ssh config and keys do
+/// the authentication and this code never sees a credential.
+///
+/// `git-upload-pack` over ssh speaks protocol v0 by default (no `version=2` line, unlike the HTTP
+/// route where a client can ask for v2 with a header), which is what `parse_refs` and `wants_body`
+/// already handle.
+fn pull_over_ssh(
+    root: &std::path::Path,
+    conn: &rusqlite::Connection,
+    remote: &crate::transport::ssh::SshRemote,
+    branch: &str,
+    remote_name: &str,
+    author: &str,
+    json: bool,
+) -> ZResult<()> {
+    use crate::transport::gitclient as git;
+
+    let mut session = crate::transport::ssh::SshSession::open(remote)?;
+    let advert = session.read_advertisement()?;
+    let refs = git::parse_refs(&advert)?;
+    let (branch, head, sideband) = git::target(&refs, Some(branch)).map_err(|e| {
+        crate::bad(format!(
+            "{} does not advertise branch {}: {}",
+            remote.destination(),
+            branch,
+            e
+        ))
+    })?;
+
+    // Every tag commit, for the reason `pull_from_git` documents at length: a tag whose commit is an
+    // ancestor of the head is not equal to it, so asking only for the head loses them.
+    let all_tags = git::tags(&refs);
+    let tags = all_tags.clone();
+    let mut wants: Vec<String> = vec![head.clone()];
+    for t in &all_tags {
+        if !wants.contains(&t.commit) {
+            wants.push(t.commit.clone());
+        }
+    }
+    let mut caps = vec!["ofs-delta", "agent=gesta/0"];
+    if refs.supports("side-band-64k") {
+        caps.push("side-band-64k");
+    }
+    let request = git::wants_body(&wants, &caps);
+    let raw = session.exchange(&request)?;
+    let pack = git::parse_pack_response(&raw, sideband)?;
+
+    // The remote writes git shas; gesture's names are changesets, so the pack becomes an import like
+    // any other git repository.
+    let scratch = std::env::temp_dir().join(format!("gesta-sshfetch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let done = (|| -> ZResult<()> {
+        git::unpack_into(&scratch, &pack, &branch, &head)
+            .map_err(|e| crate::bad(format!("unpack: {e}")))?;
+        crate::cli::git_bridge::import(conn, &scratch, None)
+            .map_err(|e| crate::bad(format!("import: {e}")))?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    done?;
+
+    let local_head: String = crate::store::resolve_rev(conn, &head)?.ok_or_else(|| {
+        crate::bad(format!(
+            "the pack was imported but no changeset claims git commit {head}, so the fetch cannot be merged"
+        ))
+    })?;
+
+    let mut tagged = 0usize;
+    for t in &tags {
+        let Some(cs) = crate::store::resolve_rev(conn, &t.commit)? else {
+            continue;
+        };
+        conn.execute(
+            "INSERT INTO tags(name, changeset_id, message, created_at) VALUES(?1, ?2, NULL, ?3)
+             ON CONFLICT(name) DO UPDATE SET changeset_id = excluded.changeset_id",
+            rusqlite::params![t.name, cs, crate::now()],
+        )?;
+        tagged += 1;
+    }
+
+    // The tracking branch, so a second pull knows what it already has and `log forge/main` works.
+    //
+    // The row has to exist BEFORE anything reads it. `branch_head` refuses a name it does not know,
+    // so asking for its current head first was itself the failure - and it arrived AFTER the import
+    // had succeeded, which made a pull that worked report an error. Measured through the CLI over a
+    // stand-in ssh: the changeset and the file arrived and the command still exited on "no such
+    // branch: forge/master".
+    let tracking = format!("{}/{}", remote_name, branch);
+    let before: Option<String> = conn
+        .query_row(
+            "SELECT head FROM branches WHERE name = ?1",
+            rusqlite::params![tracking],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    conn.execute(
+        "INSERT INTO branches(name, head, created_at, from_branch) VALUES(?1, NULL, ?2, ?3)
+         ON CONFLICT(name) DO NOTHING",
+        rusqlite::params![tracking, crate::now(), branch],
+    )?;
+    crate::store::set_branch_head(conn, &tracking, &local_head)?;
+    crate::store::refresh_branch_tree(conn, &tracking)?;
+    let applied = if before.as_deref() == Some(local_head.as_str()) {
+        0
+    } else {
+        1
+    };
+
+    let current = crate::store::current_branch(conn)?;
+    if current == branch
+        && crate::store::branch_head(conn, &current)?.as_deref() != Some(local_head.as_str())
+    {
+        crate::cli::cli_remote::merge_fetched(
+            conn,
+            root,
+            remote_name,
+            &branch,
+            &local_head,
+            author,
+        )?;
+    }
+    crate::repo::materialise(conn, root, &current)?;
+    if let Err(e) = crate::repo::rebuild_all_blame(conn) {
+        eprintln!("blame rebuild after this transfer failed: {}", e);
+    }
+    crate::store::refresh_branch_tree(conn, &branch)?;
+    crate::support::ops::record(conn, "pull", Some(&local_head), Some(remote_name))?;
+
+    if json {
+        crate::cli::jsonutil::emit(Json::obj(vec![
+            ("remote", Json::str(remote_name.to_string())),
+            ("branch", Json::str(branch.clone())),
+            ("head", Json::str(local_head.clone())),
+            ("applied", Json::Int(applied as i64)),
+            ("tags", Json::Int(tagged as i64)),
+            ("transport", Json::str("ssh")),
+        ]));
+    } else {
+        println!(
+            "pulled {} from {} ({}) into {} over ssh",
+            branch,
+            remote_name,
+            remote.destination(),
+            current
+        );
+        println!("  head is now {}", local_head);
+        if tagged > 0 {
+            println!(
+                "  {} tag(s) recorded ({} of {} advertised)",
+                tagged,
+                tagged,
+                tags.len()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Fetch a branch from a server that speaks this tool's bundle route.
 ///
 /// The read half of `forge push`, against the same server. It deliberately does not pretend to be
@@ -291,6 +454,15 @@ pub fn cmd_forge_pull(
     author: &str,
     json: bool,
 ) -> ZResult<()> {
+    // An ssh remote is a different transport, not a different URL of the same one: there is no HTTP
+    // request to make and no token to send. It is checked FIRST, because `git@host:path` would
+    // otherwise be handed to the HTTP client as a base url and fail somewhere inside a URL parser
+    // with a message about nothing a person recognises.
+    if let Some(remote) = crate::transport::ssh::SshRemote::parse(url) {
+        let (root, conn) = open_repo()?;
+        return pull_over_ssh(&root, &conn, &remote, branch, remote_name, author, json);
+    }
+
     let (root, conn) = open_repo()?;
     let base = url.trim_end_matches('/');
     let tok = token
