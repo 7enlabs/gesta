@@ -470,13 +470,15 @@ fn run() -> ZResult<()> {
                     source,
                     target,
                     author,
+                    strategy,
                 },
         } if json => {
             let source = source.ok_or_else(|| {
                 bad("branch merge needs the branch to merge: `gesta branch merge feature --target main`"
                     .to_string())
             })?;
-            cli::cmd_branch_merge_json(&source, &target, &author)
+            let strategy = repo::merge_apply::Strategy::from_flag(strategy.as_deref())?;
+            cli::cmd_branch_merge_json(&source, &target, &author, strategy)
         }
         Cmd::Branch { sub } if json => cli::cmd_branch_json(sub),
         Cmd::Changeset { sub } if json => cli::cmd_changeset_json(sub),

@@ -82,7 +82,7 @@ pub use blame::*;
 // Applying a merge and a cherry-pick: moved to `repo/merge_apply.rs` (#379). Re-exported so
 // `repo::merge_branch`, `repo::merge_preview`, `repo::cherry_pick` and `repo::MergeOutcome` keep
 // working at every call site.
-mod merge_apply;
+pub mod merge_apply;
 pub use merge_apply::*;
 
 // Diff and review: moved to `repo/diff.rs` (#379). Re-exported so `repo::diff_revs`,
