@@ -160,13 +160,13 @@ THRESHOLDS = [
     {
         "id": "git.import.100k",
         "what": "git import of a 100,000 file tree",
-        "budget_ms": 1800000,
-        "measured_ms": None,
-        "fixture": "the export above, 100,102 loose objects, 403 MB",
+        "budget_ms": 1200000,
+        "measured_ms": 651000,
+        "fixture": "the export above, 100,102 loose objects, 403 MB, 100,000 files in one commit",
         "where": "container hermes-workspace",
         "when": "2026-11-30",
         "checkable": False,
-        "note": "DID NOT FINISH in 30 minutes before the two fixes above; not re-run after them, so the row stays unmeasured rather than being guessed at",
+        "note": "10 min 51 s after the pack cache and the rename gate; before them it did not finish in 30 minutes. 3.8x per file worse than the 20k tree (6.5 ms against 1.4), so something outside the two fixed paths still scales badly",
     },
 ]
 
