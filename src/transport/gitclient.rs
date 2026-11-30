@@ -241,12 +241,25 @@ pub fn parse_pack_response(raw: &[u8], sideband: bool) -> super::super::ZResult<
 /// The same two step the push path takes: `git unpack-objects` because the importer reads loose
 /// objects and not a pack, then a ref write because `import` reads `refs/heads` and a pack carries no
 /// refs.
-pub fn unpack_into(
-    scratch: &Path,
-    pack: &[u8],
-    branch: &str,
-    head: &str,
-) -> super::super::ZResult<()> {
+/// Write one `refs/heads/<branch>` into a scratch repository.
+///
+/// Split out of `unpack_into` because a batched fetch unpacks several packs into ONE scratch and
+/// writes the refs once at the end. Writing the ref inside the unpack meant the ref followed whichever
+/// pack arrived last, which for a multi-request fetch is an arbitrary choice.
+pub fn write_ref(scratch: &Path, branch: &str, head: &str) -> super::super::ZResult<()> {
+    let refs = scratch.join("refs").join("heads");
+    std::fs::create_dir_all(&refs)?;
+    std::fs::write(refs.join(branch), format!("{head}\n"))?;
+    Ok(())
+}
+
+/// Unpack one or more packs into a single scratch repository, initialising it once.
+///
+/// A pack is self-contained, so several can be unpacked into the same object store: `unpack-objects`
+/// skips an object it already holds. That is what makes a batched fetch possible at all - the server
+/// will not honour a hundred `want` lines in one conversation, so the refs have to arrive in several
+/// requests, and every response is a complete pack of its own.
+pub fn unpack_packs_into(scratch: &Path, packs: &[Vec<u8>]) -> super::super::ZResult<()> {
     std::fs::create_dir_all(scratch)?;
     let init = std::process::Command::new("git")
         .arg("init")
@@ -261,34 +274,35 @@ pub fn unpack_into(
             String::from_utf8_lossy(&init.stderr).trim()
         )));
     }
-    let mut child = std::process::Command::new("git")
-        .arg("--git-dir")
-        .arg(scratch)
-        .arg("unpack-objects")
-        .arg("-q")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| super::super::bad(format!("a fetch needs git to unpack it: {e}")))?;
-    child
-        .stdin
-        .as_mut()
-        .ok_or_else(|| super::super::bad("git unpack-objects got no stdin".to_string()))?
-        .write_all(pack)
-        .map_err(|e| super::super::bad(format!("the received pack could not be written: {e}")))?;
-    let out = child
-        .wait_with_output()
-        .map_err(|e| super::super::bad(format!("git unpack-objects did not finish: {e}")))?;
-    if !out.status.success() {
-        return Err(super::super::bad(format!(
-            "the pack the server sent could not be unpacked: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
+    for (i, pack) in packs.iter().enumerate() {
+        let mut child = std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(scratch)
+            .arg("unpack-objects")
+            .arg("-q")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| super::super::bad(format!("a fetch needs git to unpack it: {e}")))?;
+        child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| super::super::bad("git unpack-objects got no stdin".to_string()))?
+            .write_all(pack)
+            .map_err(|e| super::super::bad(format!("pack {} could not be written: {e}", i + 1)))?;
+        let out = child
+            .wait_with_output()
+            .map_err(|e| super::super::bad(format!("git unpack-objects did not finish: {e}")))?;
+        if !out.status.success() {
+            return Err(super::super::bad(format!(
+                "pack {} of {} could not be unpacked: {}",
+                i + 1,
+                packs.len(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
     }
-    let refs = scratch.join("refs").join("heads");
-    std::fs::create_dir_all(&refs)?;
-    std::fs::write(refs.join(branch), format!("{head}\n"))?;
     Ok(())
 }
 
@@ -398,6 +412,33 @@ pub fn wants_body(shas: &[String], caps: &[&str]) -> Vec<u8> {
     out.extend_from_slice(b"0000");
     out.extend_from_slice(&pkt(b"done\n"));
     out
+}
+
+/// How many `want` lines to put in one request.
+///
+/// Measured on jquery/jquery against GitHub: asking for 99 tag commits in one conversation did not
+/// return them - the response carried the branch and dropped the rest, with no error. Twenty per
+/// request is comfortably inside what the servers tested here honour, and the cost of being wrong
+/// downward is one extra round trip rather than a lost ref.
+pub const WANTS_PER_REQUEST: usize = 20;
+
+/// Split the commits to fetch into requests a server will actually honour.
+///
+/// The branch head always goes first and always in its own batch leader position: the first request
+/// carries the capabilities, and a server that receives `want <sha>` with no capabilities answers
+/// without side-band framing, which parses differently.
+///
+/// Duplicates are removed first. A tag on the branch head names the same commit, and asking for it
+/// twice makes the server send the same pack twice.
+pub fn request_batches(wants: &[String], per_request: usize) -> Vec<Vec<String>> {
+    let per = per_request.max(1);
+    let mut seen = std::collections::HashSet::new();
+    let unique: Vec<String> = wants
+        .iter()
+        .filter(|w| seen.insert((*w).clone()))
+        .cloned()
+        .collect();
+    unique.chunks(per).map(|c| c.to_vec()).collect()
 }
 
 /// The `Accept` header for the refs request. A server that sees the dumb protocol headers answers
@@ -594,5 +635,146 @@ mod tests {
             text.ends_with("done\n"),
             "and the request ends with done: {text:?}"
         );
+    }
+
+    #[test]
+    fn wants_are_split_into_batches_a_server_will_honour() {
+        // #0.2. One request asking for 99 tag commits was measured on jquery/jquery and the server
+        // dropped them silently - the response carried the branch and nothing else, with no error. A
+        // pack is self-contained, so several requests can be unpacked into one object store and
+        // imported once.
+        let wants: Vec<String> = (0..45).map(|i| format!("{:040x}", i)).collect();
+        let batches = request_batches(&wants, 20);
+        assert_eq!(
+            batches.len(),
+            3,
+            "45 wants at 20 per request is three requests"
+        );
+        assert_eq!(batches[0].len(), 20);
+        assert_eq!(batches[1].len(), 20);
+        assert_eq!(batches[2].len(), 5, "the remainder is its own request");
+        // Nothing may be dropped, and the order has to be preserved: the first batch carries the
+        // capabilities and the branch head.
+        let flat: Vec<String> = batches.into_iter().flatten().collect();
+        assert_eq!(flat, wants);
+    }
+
+    #[test]
+    fn a_commit_named_twice_is_asked_for_once() {
+        // A tag on the branch head names the same commit, and asking twice makes the server send the
+        // same pack twice - twice the bytes for one answer.
+        let wants = vec![
+            "a".repeat(40),
+            "b".repeat(40),
+            "a".repeat(40),
+            "c".repeat(40),
+        ];
+        let batches = request_batches(&wants, 20);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0].len(),
+            3,
+            "the duplicate is gone: {:?}",
+            batches[0]
+        );
+        assert_eq!(batches[0][0], "a".repeat(40), "and the first stays first");
+    }
+
+    #[test]
+    fn several_packs_unpack_into_one_scratch_and_keep_every_object() {
+        // The point of batching is that N packs land in ONE object store. A version that built a
+        // fresh scratch per pack would leave only the last pack's objects, so the import would find a
+        // branch whose history is missing.
+        //
+        // Two real packs are built with git: a base commit, then a second commit that builds on it.
+        // Unpacking both must leave both objects readable.
+        let src = crate::support::scratch::scratch("gesta-batch-src").unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&src)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "a@b.c"]);
+        git(&["config", "user.name", "a"]);
+        std::fs::write(src.join("a.txt"), "one\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "one"]);
+        let first = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(src.join("b.txt"), "two\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "two"]);
+        let second = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // One pack per commit, exactly the shape a batched fetch receives.
+        let pack_of = |rev: &str| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-C",
+                    src.to_str().unwrap(),
+                    "pack-objects",
+                    "--stdout",
+                    "--revs",
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut child = out;
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(format!("{rev}\n").as_bytes())
+                .unwrap();
+            let done = child.wait_with_output().unwrap();
+            assert!(done.status.success());
+            done.stdout
+        };
+        let packs = vec![pack_of(&first), pack_of(&second)];
+
+        let scratch = crate::support::scratch::scratch("gesta-batch-dst").unwrap();
+        std::fs::remove_dir_all(&scratch).ok();
+        unpack_packs_into(&scratch, &packs).unwrap();
+        write_ref(&scratch, "main", &second).unwrap();
+
+        // Both objects have to be there: `cat-file -e` fails on a missing one.
+        for rev in [&first, &second] {
+            let out = std::process::Command::new("git")
+                .args([
+                    "--git-dir",
+                    scratch.to_str().unwrap(),
+                    "cat-file",
+                    "-e",
+                    rev,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "object {rev} is missing after unpacking {} pack(s): {}",
+                packs.len(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

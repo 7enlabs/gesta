@@ -301,6 +301,12 @@ fn pull_over_ssh(
     let mut session = crate::transport::ssh::SshSession::open(remote)?;
     let advert = session.read_advertisement()?;
     let refs = git::parse_refs(&advert)?;
+    // The advertisement is read from this session, and this session is then spent: a
+    // `git-upload-pack` child answers ONE request and exits, so a second `exchange` on the same pipe
+    // fails with a broken pipe. Measured over the stand-in ssh on a repository with 25 tags: the first
+    // pack arrived and the second request died. HTTP keeps the connection, ssh does not - each batch
+    // needs its own child.
+    drop(session);
     let (branch, head, sideband) = git::target(&refs, Some(branch)).map_err(|e| {
         crate::bad(format!(
             "{} does not advertise branch {}: {}",
@@ -324,17 +330,40 @@ fn pull_over_ssh(
     if refs.supports("side-band-64k") {
         caps.push("side-band-64k");
     }
-    let request = git::wants_body(&wants, &caps);
-    let raw = session.exchange(&request)?;
-    let pack = git::parse_pack_response(&raw, sideband)?;
+    // One request per batch, several packs, one unpack (#0.2).
+    //
+    // A server that was handed 99 `want` lines in one conversation was measured dropping them
+    // silently on jquery/jquery, so the refs have to arrive across several exchanges. Over ssh the
+    // stream is a single child, so this is one `exchange` per batch down the same pipe.
+    let batches = git::request_batches(&wants, git::WANTS_PER_REQUEST);
+    let mut packs: Vec<Vec<u8>> = Vec::new();
+    for (i, batch) in batches.iter().enumerate() {
+        let request = git::wants_body(batch, &caps);
+        // A fresh child per batch: upload-pack answers one request and exits, so the pipe from the
+        // advertisement cannot be reused.
+        let mut child_session = crate::transport::ssh::SshSession::open(remote)?;
+        let child_advert = child_session.read_advertisement()?;
+        // The advertisement has to be consumed before the request, or the parser would read it as
+        // part of the pack response.
+        let _ = git::parse_refs(&child_advert)?;
+        let raw = child_session.exchange(&request).map_err(|e| {
+            crate::bad(format!(
+                "fetch {} of {} over ssh failed: {}",
+                i + 1,
+                batches.len(),
+                e
+            ))
+        })?;
+        packs.push(git::parse_pack_response(&raw, sideband)?);
+    }
 
-    // The remote writes git shas; gesture's names are changesets, so the pack becomes an import like
+    // The remote writes git shas; gesta's names are changesets, so the pack becomes an import like
     // any other git repository.
     let scratch = std::env::temp_dir().join(format!("gesta-sshfetch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     let done = (|| -> ZResult<()> {
-        git::unpack_into(&scratch, &pack, &branch, &head)
-            .map_err(|e| crate::bad(format!("unpack: {e}")))?;
+        git::unpack_packs_into(&scratch, &packs).map_err(|e| crate::bad(format!("unpack: {e}")))?;
+        git::write_ref(&scratch, &branch, &head).map_err(|e| crate::bad(format!("ref: {e}")))?;
         crate::cli::git_bridge::import(conn, &scratch, None)
             .map_err(|e| crate::bad(format!("import: {e}")))?;
         Ok(())
@@ -695,29 +724,49 @@ fn pull_from_git(
             wants.push(t.commit.clone());
         }
     }
-    let want = git::wants_body(&wants, &caps);
+    // Several requests, one pack each, unpacked into one scratch.
+    //
+    // A single request asking for 99 tag commits was measured on jquery/jquery and the server dropped
+    // them silently. A pack is self-contained, so N requests can be unpacked into the same object
+    // store and imported once - which is the fix the roadmap recorded as the remaining work for 0.2.
+    let batches = git::request_batches(&wants, git::WANTS_PER_REQUEST);
     let fetch_url = format!("{}/git-upload-pack", base.trim_end_matches('/'));
-    let (status, raw) = crate::transport::http::request_with_auth(
-        "POST",
-        &fetch_url,
-        Some(&want),
-        auth.as_deref(),
-        Some(git::FETCH_CONTENT_TYPE),
-    )?;
-    if status != 200 {
-        return Err(crate::bad(format!(
-            "the server refused the fetch of {branch} ({}): {}",
-            status,
-            String::from_utf8_lossy(&raw).trim()
-        )));
+    let mut packs: Vec<Vec<u8>> = Vec::new();
+    let mut pack_bytes = 0usize;
+    for (i, batch) in batches.iter().enumerate() {
+        let want = git::wants_body(batch, &caps);
+        let (status, raw) = crate::transport::http::request_with_auth(
+            "POST",
+            &fetch_url,
+            Some(&want),
+            auth.as_deref(),
+            Some(git::FETCH_CONTENT_TYPE),
+        )?;
+        if status != 200 {
+            return Err(crate::bad(format!(
+                "the server refused fetch {} of {} for {branch} ({}): {}",
+                i + 1,
+                batches.len(),
+                status,
+                String::from_utf8_lossy(&raw).trim()
+            )));
+        }
+        let one = git::parse_pack_response(&raw, sideband)?;
+        pack_bytes += one.len();
+        packs.push(one);
     }
-    let pack = git::parse_pack_response(&raw, sideband)?;
+    crate::support::ops::record(
+        &conn,
+        "fetch",
+        Some(&head),
+        Some(&format!("{} request(s)", batches.len())),
+    )?;
 
     let scratch = std::env::temp_dir().join(format!("gesta-gitfetch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     let done = (|| -> ZResult<()> {
-        git::unpack_into(&scratch, &pack, &branch, &head)
-            .map_err(|e| crate::bad(format!("unpack: {e}")))?;
+        git::unpack_packs_into(&scratch, &packs).map_err(|e| crate::bad(format!("unpack: {e}")))?;
+        git::write_ref(&scratch, &branch, &head).map_err(|e| crate::bad(format!("ref: {e}")))?;
         crate::cli::git_bridge::import(&conn, &scratch, None)
             .map_err(|e| crate::bad(format!("import: {e}")))?;
         Ok(())
@@ -797,10 +846,11 @@ fn pull_from_git(
     // tags sit on release branches `main` never merged. Naming the count is the difference between
     // "this tool dropped my tags" and "these tags live on branches I did not fetch".
     println!(
-        "fetched {} from {} ({} byte(s) of pack, {} of {} tag(s)) into {}",
+        "fetched {} from {} ({} byte(s) in {} pack(s), {} of {} tag(s)) into {}",
         branch,
         base,
-        pack.len(),
+        pack_bytes,
+        packs.len(),
         tagged,
         all_tags.len(),
         current
