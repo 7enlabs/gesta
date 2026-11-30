@@ -371,12 +371,15 @@ fn merge_and_record(
     source: &str,
     target: &str,
     author: &str,
+    strategy: repo::merge_apply::Strategy,
 ) -> ZResult<repo::MergeOutcome> {
     // A `branch merge` is a landing: the change stops being private here. `pre-land` used to run only
     // on the review queue's path through `land_branch`, so a repository that installed the hook and
     // merged directly never had it fire - the guard was listed as installed and did nothing.
     repo::hooks::run(root, "pre-land", &[source, target])?;
-    let out = store::with_retry(|| repo::merge_branch(conn, root, source, target, author))?;
+    let out = store::with_retry(|| {
+        repo::merge_apply::merge_branch_with(conn, root, source, target, author, strategy)
+    })?;
     // Recorded only when something landed. A conflicted merge moved nothing and a no-op merge changed
     // nothing, and an audit row for either would say a landing happened when it did not.
     if !out.applied.is_empty() {
@@ -386,9 +389,14 @@ fn merge_and_record(
 }
 
 /// Print the conflicts of a merge attempt as JSON.
-pub fn cmd_branch_merge_json(source: &str, target: &str, author: &str) -> ZResult<()> {
+pub fn cmd_branch_merge_json(
+    source: &str,
+    target: &str,
+    author: &str,
+    strategy: repo::merge_apply::Strategy,
+) -> ZResult<()> {
     let (root, conn) = open_repo()?;
-    let out = merge_and_record(&root, &conn, source, target, author)?;
+    let out = merge_and_record(&root, &conn, source, target, author, strategy)?;
     emit(crate::support::json::Json::obj(vec![
         (
             "merged",
@@ -433,9 +441,14 @@ pub fn cmd_merge_preview(source: &str, target: &str) -> ZResult<()> {
     Ok(())
 }
 
-pub fn cmd_branch_merge(source: &str, target: &str, author: &str) -> ZResult<()> {
+pub fn cmd_branch_merge(
+    source: &str,
+    target: &str,
+    author: &str,
+    strategy: repo::merge_apply::Strategy,
+) -> ZResult<()> {
     let (root, conn) = open_repo()?;
-    let out = merge_and_record(&root, &conn, source, target, author)?;
+    let out = merge_and_record(&root, &conn, source, target, author, strategy)?;
 
     if !out.conflicts.is_empty() {
         eprintln!(
@@ -628,13 +641,15 @@ pub fn cmd_branch_json(sub: crate::BranchCmd) -> YResultAlias {
             source,
             target,
             author,
+            strategy,
         } => {
             let source = need_name(
                 "branch merge needs the branch to merge",
                 "gesta branch merge feature --target main",
                 source,
             )?;
-            cmd_branch_merge_json(&source, &target, &author)?;
+            let strategy = repo::merge_apply::Strategy::from_flag(strategy.as_deref())?;
+            cmd_branch_merge_json(&source, &target, &author, strategy)?;
             Ok(())
         }
         crate::BranchCmd::Conflicts { source, target } => cmd_merge_preview(&source, &target),
@@ -685,13 +700,15 @@ pub fn dispatch_branch_text(sub: crate::BranchCmd) -> ZResult<()> {
             source,
             target,
             author,
+            strategy,
         } => {
             let source = need(
                 "branch merge needs the branch to merge",
                 "gesta branch merge feature --target main",
                 source,
             )?;
-            cmd_branch_merge(&source, &target, &author)
+            let strategy = repo::merge_apply::Strategy::from_flag(strategy.as_deref())?;
+            cmd_branch_merge(&source, &target, &author, strategy)
         }
         crate::BranchCmd::Info { name } => {
             let name = need(
@@ -813,14 +830,21 @@ mod tests {
         install_failing_pre_land(&dir);
 
         let head_before = crate::store::branch_head(&conn, "main").unwrap();
-        let err = merge_and_record(&dir, &conn, "feat", "main", "t")
-            .err()
-            .unwrap_or_else(|| {
-                panic!(
-                    "a failing pre-land hook must stop the merge; the branch still moved to {:?}",
-                    crate::store::branch_head(&conn, "main").unwrap()
-                )
-            });
+        let err = merge_and_record(
+            &dir,
+            &conn,
+            "feat",
+            "main",
+            "t",
+            repo::merge_apply::Strategy::Merge,
+        )
+        .err()
+        .unwrap_or_else(|| {
+            panic!(
+                "a failing pre-land hook must stop the merge; the branch still moved to {:?}",
+                crate::store::branch_head(&conn, "main").unwrap()
+            )
+        });
         let msg = err.to_string();
         assert!(
             msg.contains("hook") || msg.contains("pre-land") || msg.contains("7"),
@@ -848,7 +872,15 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM operations", [], |r| r.get(0))
             .unwrap();
 
-        let out = merge_and_record(&dir, &conn, "feat", "main", "t").unwrap();
+        let out = merge_and_record(
+            &dir,
+            &conn,
+            "feat",
+            "main",
+            "t",
+            repo::merge_apply::Strategy::Merge,
+        )
+        .unwrap();
         assert!(
             !out.applied.is_empty(),
             "the merge must have applied something"

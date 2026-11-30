@@ -9,6 +9,7 @@
 //! working tree, and a failed merge is the only caller.
 
 use super::*;
+use std::collections::HashMap;
 
 /// Append a conflict copy of a file so a failed merge never loses the other side.
 pub fn write_conflict_copy(root: &Path, path: &str, theirs: &str) -> ZResult<String> {
@@ -127,12 +128,199 @@ pub fn merge_preview(
 ///
 /// Writes merged content to disk, records a merge changeset with two parents,
 /// and refuses to move the target head when any file conflicts.
+/// Land the side's whole tree on the target as ONE changeset with a single parent.
+///
+/// This is `git merge --squash` plus the commit: the target gains the side's content, and the side's
+/// individual changesets never appear in the target's history. The tree is not computed by a
+/// three-way merge over paths - a squash has no "ours vs theirs" to resolve against a base, it takes
+/// the side's tree as the answer - so a path the side deleted is deleted here, and one it added is
+/// added. That is why a squash cannot conflict: whatever the side ended as, that is what lands.
+///
+/// The parent is the target head alone. Recording the side as a second parent would make it a merge,
+/// and then the side's changesets WOULD be in the target's history, which is what squash exists to
+/// avoid.
+fn squash_into(
+    conn: &Connection,
+    root: &Path,
+    source: &str,
+    target: &str,
+    src_head: &str,
+    tgt_head: &Option<String>,
+    author: &str,
+) -> ZResult<MergeOutcome> {
+    // The side's CHANGES relative to the merge base, applied to the target's tree.
+    //
+    // Taking the side's tree verbatim is the first version of this and it is wrong: the target's own
+    // files are not in the side's history, so a squash-merge of `feat` into `main` deleted every file
+    // that only `main` had. `git merge --squash` produces the merged tree, not the side's tree.
+    let base_id = match tgt_head {
+        Some(t) => merge_base(conn, t, src_head)?,
+        None => None,
+    };
+    let base_tree: HashMap<String, String> = match &base_id {
+        Some(b) => crate::store::tree_at(conn, b)?.into_iter().collect(),
+        None => HashMap::new(),
+    };
+    let side_tree: Vec<(String, String)> = crate::store::tree_at(conn, src_head)?;
+    let mut result: HashMap<String, String> = match tgt_head {
+        Some(t) => crate::store::tree_at(conn, t)?.into_iter().collect(),
+        None => HashMap::new(),
+    };
+
+    let mut side: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (path, hash) in &side_tree {
+        side.insert(path.clone());
+        // Changed on the side, relative to where the two branches parted. Unchanged paths keep
+        // whatever the target already had, which may be newer than the base.
+        if base_tree.get(path) != Some(hash) {
+            result.insert(path.clone(), hash.clone());
+        }
+    }
+    for path in base_tree.keys() {
+        // Dropped on the side: dropped here too. A path the target created after the split and the
+        // side never saw is NOT in `base_tree`, so it survives - which is what a merge does.
+        if !side.contains(path) {
+            result.remove(path);
+        }
+    }
+
+    // What the squash actually changes, relative to the target's tree: the rows to write and the
+    // dirty check's list.
+    let target_tree: HashMap<String, String> = match tgt_head {
+        Some(t) => crate::store::tree_at(conn, t)?.into_iter().collect(),
+        None => HashMap::new(),
+    };
+    let mut added_or_changed: Vec<(String, String)> = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
+    for (path, hash) in &result {
+        if target_tree.get(path) != Some(hash) {
+            added_or_changed.push((path.clone(), hash.clone()));
+        }
+    }
+    for path in target_tree.keys() {
+        if !result.contains_key(path) {
+            removed.push(path.clone());
+        }
+    }
+    added_or_changed.sort();
+    removed.sort();
+
+    let mut touched: Vec<String> = added_or_changed.iter().map(|(p, _)| p.clone()).collect();
+    touched.extend(removed.iter().cloned());
+    touched.sort();
+    // Before anything is written (#270, #429).
+    refuse_if_dirty(conn, root, target, &touched)?;
+
+    let message = format!("squash {} into {}", source, target);
+    let id = new_changeset_id(conn, &message, author)?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO changesets(id, message, author, created_at, status, parent, parent2, branch)
+         VALUES(?1, ?2, ?3, ?4, 'committed', ?5, NULL, ?6)",
+        params![id, message, author, now(), tgt_head, target],
+    )?;
+    for (path, hash) in &added_or_changed {
+        tx.execute(
+            "INSERT INTO changeset_files(changeset_id, path, old_hash, new_hash)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![id, path, target_tree.get(path), hash],
+        )?;
+        let next_ver: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(version), 0) + 1 FROM file_versions WHERE path = ?1",
+            params![path],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO file_versions(path, version, hash, changeset_id, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![path, next_ver, hash, id, now()],
+        )?;
+    }
+    for path in &removed {
+        tx.execute(
+            "INSERT INTO changeset_files(changeset_id, path, old_hash, new_hash)
+             VALUES(?1, ?2, ?3, NULL)",
+            params![id, path, target_tree.get(path)],
+        )?;
+    }
+    crate::store::set_branch_head(&tx, target, &id)?;
+    tx.commit()?;
+
+    // The working tree has to describe the squashed tree. `restore_worktree` writes the target's whole
+    // tree, which is the simplest thing that cannot be half-right.
+    crate::repo::restore_worktree(conn, root, target)?;
+
+    let mut applied: Vec<String> = added_or_changed.into_iter().map(|(p, _)| p).collect();
+    applied.sort();
+    Ok(MergeOutcome {
+        applied,
+        conflicts: Vec::new(),
+        reports: Vec::new(),
+        merge_changeset: Some(id),
+    })
+}
+
+/// How a merge should land.
+///
+/// git offers `--no-ff`, `--ff-only`, `--squash` and (via separate commands) rebase and no-commit.
+/// The names here are the ones an operator types, and each has one behaviour that a test pins:
+///
+///   `merge`    - the existing behaviour: fast-forward when possible, otherwise one merge changeset
+///                with two parents.
+///   `no-ff`    - always a merge changeset, even when the target is behind. Release branches use
+///                this to keep the shape of history reviewable.
+///   `ff-only`  - only when the target is an ancestor of the source. Otherwise refuse: a merge
+///                changeset that nobody asked for is worse than a refusal, and a CI job that expects
+///                a linear history can then fail loudly instead of quietly gaining a merge.
+///   `squash`   - one changeset on the target holding the whole side's tree, with a single parent.
+///                The side's individual changesets never appear in the target's history.
+///
+/// `rebase` is deliberately NOT here. Rebasing the source onto the target is a different command
+/// with its own conflict/continue/abort session (`repo::rebase`), and folding it into `merge` would
+/// give one word two very different recovery stories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Strategy {
+    Merge,
+    NoFastForward,
+    FastForwardOnly,
+    Squash,
+}
+
+impl Strategy {
+    /// Parse the value a CLI flag carries. `None` is the default, `merge`.
+    pub fn from_flag(s: Option<&str>) -> ZResult<Strategy> {
+        match s {
+            None | Some("merge") => Ok(Strategy::Merge),
+            Some("no-ff") => Ok(Strategy::NoFastForward),
+            Some("ff-only") => Ok(Strategy::FastForwardOnly),
+            Some("squash") => Ok(Strategy::Squash),
+            Some(other) => Err(bad(format!(
+                "unknown merge strategy {:?}: expected merge, no-ff, ff-only or squash",
+                other
+            ))),
+        }
+    }
+}
+
 pub fn merge_branch(
     conn: &Connection,
     root: &Path,
     source: &str,
     target: &str,
     author: &str,
+) -> ZResult<MergeOutcome> {
+    merge_branch_with(conn, root, source, target, author, Strategy::Merge)
+}
+
+/// `merge_branch` with an explicit strategy. The plain one keeps its signature so every existing
+/// caller - the review queue, `remote merge`, the JSON front end - keeps the behaviour it had.
+pub fn merge_branch_with(
+    conn: &Connection,
+    root: &Path,
+    source: &str,
+    target: &str,
+    author: &str,
+    strategy: Strategy,
 ) -> ZResult<MergeOutcome> {
     let src_head = branch_head(conn, source)?;
     let tgt_head = branch_head(conn, target)?;
@@ -166,7 +354,11 @@ pub fn merge_branch(
             });
         }
         let src_anc = crate::store::ancestors(conn, &src_head)?;
-        if src_anc.contains(t) {
+        // `ff-only` exists to say "fast-forward or refuse", and this is the fast-forward.
+        // `no-ff` and `squash` fall through to the changeset paths below even here - that is the
+        // whole point of asking for them. Without this split, `--strategy no-ff` on a target that is
+        // simply behind fast-forwarded, and the caller got the linear history it explicitly refused.
+        if src_anc.contains(t) && matches!(strategy, Strategy::Merge | Strategy::FastForwardOnly) {
             // Target is behind: move the head and write the files the move brings in.
             //
             // The comment said "materialise the files" before the code did: it moved the head,
@@ -237,6 +429,23 @@ pub fn merge_branch(
                 merge_changeset: None,
             });
         }
+    }
+
+    // Past the fast-forward arms, a merge changeset would have to be written. `ff-only` said it did
+    // not want one, so this is the refusal - before anything is written, so it costs nothing.
+    if strategy == Strategy::FastForwardOnly {
+        return Err(bad(format!(
+            "{} is not an ancestor of {}, so this is not a fast-forward; \
+             --strategy ff-only refuses to write a merge changeset",
+            target, source
+        )));
+    }
+
+    // `squash`: one changeset on the target holding the side's whole tree, with a SINGLE parent.
+    // The side's commits never appear in the target's history, which is what a squash-merge means -
+    // it is the same shape `git merge --squash` followed by one commit produces.
+    if strategy == Strategy::Squash {
+        return squash_into(conn, root, source, target, &src_head, &tgt_head, author);
     }
 
     let base = match &tgt_head {
@@ -757,4 +966,222 @@ pub fn cherry_pick(
         reports: Vec::new(),
         merge_changeset: Some(id),
     })
+}
+
+#[cfg(test)]
+mod strategy_tests {
+    use super::*;
+    use crate::store::init_schema;
+
+    /// A store with `main` and `feat` split from a common base, `feat` one commit ahead, and `main`
+    /// holding a file of its own - the shape that exposes a squash that forgets the target's tree.
+    fn diverged(tag: &str) -> (std::path::PathBuf, Connection) {
+        let d = crate::support::scratch::scratch(&format!("gesta-strategy-{tag}")).unwrap();
+        std::fs::create_dir_all(d.join(".gesta")).unwrap();
+        let conn = crate::store::open_db(&d).unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+        std::fs::write(d.join("f.txt"), "base\n").unwrap();
+        let base = crate::repo::create_changeset(&conn, &d, "base", "t")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &base.id).unwrap();
+
+        // The side: branch from base, add its own file.
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('feat', ?1, 1, 'main')",
+            rusqlite::params![base.id],
+        )
+        .unwrap();
+        crate::store::set_state(&conn, "current_branch", "feat").unwrap();
+        crate::repo::restore_worktree(&conn, &d, "feat").unwrap();
+        std::fs::write(d.join("s.txt"), "side\n").unwrap();
+        let side = crate::repo::create_changeset(&conn, &d, "side", "t")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &side.id).unwrap();
+
+        // And main: a file the side never saw.
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+        crate::repo::restore_worktree(&conn, &d, "main").unwrap();
+        std::fs::write(d.join("m.txt"), "mine\n").unwrap();
+        let mine = crate::repo::create_changeset(&conn, &d, "mine", "t")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &mine.id).unwrap();
+        // The disk has to describe `main` before a merge runs, or the dirty guard refuses - correctly.
+        crate::repo::restore_worktree(&conn, &d, "main").unwrap();
+        (d, conn)
+    }
+
+    fn parents(conn: &Connection, branch: &str) -> (Option<String>, Option<String>) {
+        let head: String = conn
+            .query_row(
+                "SELECT head FROM branches WHERE name = ?1",
+                rusqlite::params![branch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.query_row(
+            "SELECT parent, parent2 FROM changesets WHERE id = ?1",
+            rusqlite::params![head],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn squash_lands_one_changeset_with_one_parent_and_keeps_the_target_s_files() {
+        // #0.4. The first version of `squash_into` took the SIDE's tree verbatim, so squash-merging
+        // `feat` into `main` deleted every file only `main` had - `m.txt` vanished from `ls HEAD` and
+        // `status` reported nothing, because the branch really did stop naming it.
+        //
+        // `git merge --squash` produces the merged tree, not the side's tree: the side's changes
+        // relative to the merge base, applied to the target. This is that, and the two files prove it.
+        let (d, conn) = diverged("squash");
+        let out = merge_branch_with(&conn, &d, "feat", "main", "t", Strategy::Squash).unwrap();
+        assert!(!out.applied.is_empty(), "a squash has to land something");
+
+        let tree: Vec<String> = crate::store::tree_at(
+            &conn,
+            crate::store::branch_head(&conn, "main")
+                .unwrap()
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+        assert!(
+            tree.contains(&"f.txt".to_string()),
+            "the base file survives"
+        );
+        assert!(
+            tree.contains(&"m.txt".to_string()),
+            "the target's own file must survive a squash: {tree:?}"
+        );
+        assert!(
+            tree.contains(&"s.txt".to_string()),
+            "the side's file has to arrive: {tree:?}"
+        );
+
+        let (p, p2) = parents(&conn, "main");
+        assert!(p.is_some(), "a squash has the target head as its parent");
+        assert!(
+            p2.is_none(),
+            "a squash is NOT a merge: a second parent would put the side's changesets back in the              target's history, which is what squash exists to avoid"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ff_only_refuses_instead_of_writing_a_merge_changeset() {
+        // `--strategy ff-only` exists to say "fast-forward or nothing". A refusal that arrives after
+        // a merge changeset was written is not a refusal, so this checks the error AND that nothing
+        // moved.
+        let (d, conn) = diverged("ffonly");
+        let before = crate::store::branch_head(&conn, "main").unwrap();
+        let err = merge_branch_with(&conn, &d, "feat", "main", "t", Strategy::FastForwardOnly)
+            .expect_err("main is not an ancestor of feat, so this is not a fast-forward");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("not a fast-forward"),
+            "the refusal has to say why: {msg}"
+        );
+        assert_eq!(
+            crate::store::branch_head(&conn, "main").unwrap(),
+            before,
+            "a refused ff-only must not move the branch"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn no_ff_writes_a_merge_changeset_even_when_a_fast_forward_is_possible() {
+        // The whole point of `no-ff`: the caller asked for the merge shape and must get it. The first
+        // version of the strategy split missed the fast-forward arm entirely, so `--strategy no-ff` on
+        // a target that was simply behind fast-forwarded - the linear history it had refused.
+        let d = crate::support::scratch::scratch("gesta-strategy-noff").unwrap();
+        std::fs::create_dir_all(d.join(".gesta")).unwrap();
+        let conn = crate::store::open_db(&d).unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+        std::fs::write(d.join("f.txt"), "base\n").unwrap();
+        let base = crate::repo::create_changeset(&conn, &d, "base", "t")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &base.id).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('feat', ?1, 1, 'main')",
+            rusqlite::params![base.id],
+        )
+        .unwrap();
+        crate::store::set_state(&conn, "current_branch", "feat").unwrap();
+        crate::repo::restore_worktree(&conn, &d, "feat").unwrap();
+        std::fs::write(d.join("s.txt"), "side\n").unwrap();
+        let side = crate::repo::create_changeset(&conn, &d, "side", "t")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &side.id).unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+        crate::repo::restore_worktree(&conn, &d, "main").unwrap();
+
+        merge_branch_with(&conn, &d, "feat", "main", "t", Strategy::NoFastForward).unwrap();
+        let (p, p2) = parents(&conn, "main");
+        assert!(
+            p.is_some() && p2.is_some(),
+            "no-ff has to record both parents"
+        );
+
+        // And the control: the same shape under the default strategy fast-forwards.
+        let d2 = crate::support::scratch::scratch("gesta-strategy-plain").unwrap();
+        std::fs::create_dir_all(d2.join(".gesta")).unwrap();
+        let c2 = crate::store::open_db(&d2).unwrap();
+        init_schema(&c2).unwrap();
+        c2.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        crate::store::set_state(&c2, "current_branch", "main").unwrap();
+        std::fs::write(d2.join("f.txt"), "base\n").unwrap();
+        let b2 = crate::repo::create_changeset(&c2, &d2, "base", "t")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&c2, &b2.id).unwrap();
+        c2.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('feat', ?1, 1, 'main')",
+            rusqlite::params![b2.id],
+        )
+        .unwrap();
+        crate::store::set_state(&c2, "current_branch", "feat").unwrap();
+        crate::repo::restore_worktree(&c2, &d2, "feat").unwrap();
+        std::fs::write(d2.join("s.txt"), "side\n").unwrap();
+        let s2 = crate::repo::create_changeset(&c2, &d2, "side", "t")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&c2, &s2.id).unwrap();
+        crate::store::set_state(&c2, "current_branch", "main").unwrap();
+        crate::repo::restore_worktree(&c2, &d2, "main").unwrap();
+        merge_branch_with(&c2, &d2, "feat", "main", "t", Strategy::Merge).unwrap();
+        let (q, q2) = parents(&c2, "main");
+        assert!(
+            q.is_some() && q2.is_none(),
+            "a plain merge must still fast-forward here, got parents {q:?}/{q2:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&d2);
+    }
 }

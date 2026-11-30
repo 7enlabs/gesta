@@ -31,6 +31,18 @@ pub struct Cli {
 /// `git clone --depth 0` answers `fatal: depth 0 is not a positive number` and does nothing. A
 /// separate function rather than clap's `range`, because the message is the part worth matching: a
 /// caller migrating a script gets the sentence git gave them.
+/// Validate `--strategy` in clap rather than in the handler, so a typo is refused by the same code
+/// that prints the usage line and the exit code is the usage one.
+pub fn merge_strategy(s: &str) -> Result<String, String> {
+    match s {
+        "merge" | "no-ff" | "ff-only" | "squash" => Ok(s.to_string()),
+        other => Err(format!(
+            "unknown merge strategy {:?}: expected merge, no-ff, ff-only or squash",
+            other
+        )),
+    }
+}
+
 fn depth_at_least_one(s: &str) -> Result<usize, String> {
     let n: usize = s
         .parse()
@@ -772,6 +784,9 @@ pub enum BranchCmd {
         target: String,
         #[arg(long, default_value = "agent")]
         author: String,
+        /// How to land: merge, no-ff, ff-only or squash
+        #[arg(long, value_parser = crate::cli::args::merge_strategy)]
+        strategy: Option<String>,
     },
     Info {
         name: Option<String>,
