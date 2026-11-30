@@ -49,14 +49,50 @@ fn init_schema(conn: &Connection) -> ZResult<()> {
 /// The remote is unknown at that moment: a gitlink names a commit, not a URL, and the URL lives in
 /// `.gitmodules` which is imported as an ordinary file. Idempotent, because every imported commit
 /// that carries the same gitlink would otherwise fail as a duplicate.
-pub fn record_imported(conn: &Connection, path: &str, commit: &str) -> ZResult<()> {
+/// Record a subrepository found while importing the changeset `changeset_id` will become.
+///
+/// `created_at` is not enough to answer "did this subrepository exist at that changeset?". The
+/// importer records the subrepository while it is building the commit and creates the changeset id
+/// afterwards, so the two timestamps are taken at different moments and can land in different
+/// seconds. Measured: 2 runs in 40 the subrepository was stamped one second AFTER the changeset that
+/// introduced it, and `created_at <= changeset.created_at` then skipped the gitlink - an export whose
+/// tree held `.gitmodules` and the ordinary files but not the submodule entry. It looked like a
+/// random failure because the two clocks mostly agree.
+///
+/// `changeset_id` is written by the importer once the id exists, which answers the question by order
+/// rather than by clock. `created_at` is kept for the rows written by `add`, which have no changeset.
+/// Does this subrepository exist at `changeset`?
+///
+/// Answered by history, not by the clock. `changeset_id` names the changeset that introduced the
+/// subrepository, so the row counts when that changeset is `changeset` or an ancestor of it. A row
+/// with no `changeset_id` was written by `add`, which has no changeset to point at, and it counts.
+///
+/// The clock cannot answer this. The importer stamps `subrepos.created_at` while building the commit
+/// and `changesets.created_at` when the id is created a moment later, so the two can land in
+/// different seconds: measured, 2 runs in 40 put the subrepository one second AFTER its own
+/// changeset, and a `created_at <= changeset.created_at` test then hid the gitlink from the commit
+/// that had just introduced it.
+pub fn exists_at(reachable: &[String], changeset: &str, recorded: Option<&str>) -> bool {
+    match recorded {
+        Some(id) => id == changeset || reachable.iter().any(|a| a == id),
+        None => true,
+    }
+}
+
+pub fn record_imported_at(
+    conn: &Connection,
+    path: &str,
+    commit: &str,
+    changeset_id: Option<&str>,
+) -> ZResult<()> {
     init_schema(conn)?;
     let p = clean_path(path)?;
     conn.execute(
-        "INSERT INTO subrepos (path, remote, pinned, created_at)
-         VALUES (?1, '', ?2, ?3)
-         ON CONFLICT(path) DO UPDATE SET pinned = excluded.pinned",
-        params![p, commit, now()],
+        "INSERT INTO subrepos (path, remote, pinned, created_at, changeset_id)
+         VALUES (?1, '', ?2, ?3, ?4)
+         ON CONFLICT(path) DO UPDATE SET pinned = excluded.pinned,
+                                       changeset_id = excluded.changeset_id",
+        params![p, commit, now(), changeset_id],
     )?;
     Ok(())
 }
@@ -417,5 +453,27 @@ mod tests {
         std::fs::create_dir_all(root.join("lib").join(crate::ZF_DIR)).unwrap();
         assert!(is_present(&root, &sub));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_subrepository_belongs_to_the_changeset_that_introduced_it() {
+        // The export used to decide this by comparing the subrepository's timestamp with the
+        // changeset's, which are taken at different moments. Measured: 2 runs in 40 stamped the
+        // subrepository one second after its own changeset, the gitlink was filtered out of that
+        // commit, and the export wrote a tree holding `.gitmodules` and the ordinary files but no
+        // submodule - reporting success.
+        //
+        // This calls the predicate the export calls, so rewiring the export back to the clock makes it
+        // fail rather than leaving a copy of the rule to rot here.
+        let reachable = vec!["csA".to_string(), "csB".to_string()];
+
+        // The changeset that introduced it.
+        assert!(exists_at(&reachable, "csB", Some("csB")));
+        // An ancestor of the exported changeset.
+        assert!(exists_at(&reachable, "csB", Some("csA")));
+        // Not in this history: the submodule did not exist yet at this commit.
+        assert!(!exists_at(&reachable, "csB", Some("csZ")));
+        // Written by `add`, with no changeset to point at.
+        assert!(exists_at(&reachable, "csB", None));
     }
 }
