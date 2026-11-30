@@ -386,7 +386,18 @@ pub fn commit_one(conn: &Connection, id: &str) -> ZResult<usize> {
             )
             .map(|(p, p2)| if p2.is_none() { p } else { None })
             .unwrap_or(None);
-        matches!((recorded.as_deref(), parent.as_deref()), (Some(r), Some(p)) if !r.is_empty() && r == p)
+        match (recorded.as_deref(), parent.as_deref()) {
+            // The first commit in a branch, with no record yet: the tree it just wrote IS what the disk
+            // holds, because the commit was built from this disk. Without this arm a new repository
+            // never got its first record, and every later `status` fell back to calling a path the
+            // branch has and the disk never had `D` - the bug #342 fixed and #453 reopened.
+            (None, None) => true,
+            (Some(r), Some(p)) => !r.is_empty() && r == p,
+            // A record that says "" means a checkout that materialised nothing (an older repository, or
+            // a `restore` that wrote the tree from history). It is not evidence either way, so it is
+            // not advanced here.
+            _ => false,
+        }
     };
     if parent_is_checkout {
         crate::store::set_state(&tx, &format!("checkout_head:{branch}"), id)?;
@@ -502,6 +513,80 @@ mod tests {
             .unwrap();
         assert_eq!(stored, 1, "the empty file's object has to exist");
         assert_eq!(referenced, 1, "and the changeset has to name it");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn scratch_453(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("gesta-firstrec-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".gesta")).unwrap();
+        d
+    }
+
+    fn fresh_453(tag: &str) -> (std::path::PathBuf, rusqlite::Connection) {
+        let d = scratch_453(tag);
+        let conn = crate::store::open_db(&d).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+        (d, conn)
+    }
+
+    #[test]
+    fn the_first_commit_records_what_the_disk_holds() {
+        // #453, reopening #342. `commit_one` advanced `checkout_head:<branch>` only when the commit's
+        // parent matched the EXISTING record. A new repository has no record, so the first commit never
+        // wrote one and nothing else in the commit path did either - `restore_worktree` normally does,
+        // and a commit does not call it.
+        //
+        // With no record, `wt_delta` cannot tell "this disk never had the file" from "the user deleted
+        // it", and falls back to `D`. Measured through the CLI: with the arm removed, a branch carrying
+        // a path this disk never held printed `deleted (1): D them.txt`; with it, `not checked out`.
+        let (d, conn) = fresh_453("main");
+        std::fs::write(d.join("a.txt"), b"a\n").unwrap();
+
+        let cs = create_changeset(&conn, &d, "first", "t").unwrap().unwrap();
+        commit_one(&conn, &cs.id).unwrap();
+
+        assert_eq!(
+            crate::store::get_state(&conn, "checkout_head:main")
+                .unwrap()
+                .as_deref(),
+            Some(cs.id.as_str()),
+            "the first commit has to record the tree it just wrote, or every later status is blind"
+        );
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_record_of_nothing_is_never_advanced() {
+        // The other side of the same arm: (None, Some(parent)) and (Some(""), Some(parent)) are not
+        // evidence that the disk holds the commit, so the record must not move. Advancing it there
+        // would hide a real difference between the branch and the disk behind a record that claims
+        // they agree.
+        let (d, conn) = fresh_453("second");
+        std::fs::write(d.join("a.txt"), b"a\n").unwrap();
+        let first = create_changeset(&conn, &d, "first", "t").unwrap().unwrap();
+        commit_one(&conn, &first.id).unwrap();
+        crate::store::set_state(&conn, "checkout_head:main", "").unwrap();
+
+        std::fs::write(d.join("b.txt"), b"b\n").unwrap();
+        let second = create_changeset(&conn, &d, "second", "t").unwrap().unwrap();
+        commit_one(&conn, &second.id).unwrap();
+
+        assert_eq!(
+            crate::store::get_state(&conn, "checkout_head:main")
+                .unwrap()
+                .as_deref(),
+            Some(""),
+            "a record of empty is not evidence either way and must not be advanced"
+        );
 
         let _ = std::fs::remove_dir_all(&d);
     }
