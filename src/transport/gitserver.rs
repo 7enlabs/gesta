@@ -786,9 +786,80 @@ pub fn receive_pack_scoped(
                 }
                 continue;
             }
-            // Not a deletion and nothing to unpack: the new id is a commit the server already holds,
-            // which happens when a client re-pushes a branch that is already there.
-            out.extend_from_slice(&pkt_line(format!("ok {}\n", c.name).as_bytes()));
+            // Not a deletion and nothing to unpack: the client says the branch should point at
+            // `c.new`, and claims the server already holds those objects (#440).
+            //
+            // This used to answer `ok` without looking, on the reasoning that a push carrying no
+            // objects must be a move to a commit the server already has. That is the assumption the
+            // client is allowed to be wrong about: a client whose own store disagrees, or a
+            // hand-written request, claims a head the server has never seen, and the server answered
+            // `ok <ref>` anyway while the branch stayed where it was. git then prints
+            // `- [new branch]` and the next fetch shows the old head again.
+            //
+            // So the claim is checked: the target must already be a changeset here. `ng` is the honest
+            // answer when it is not, and it is the answer git already knows how to report.
+            let conn = crate::store::open_db(root)?;
+            // The stale check the packed path already had (`c.old` must match what is there now).
+            // Without it a push from a client whose view is behind overwrites nothing - the branch is
+            // not moved - but gets `ok` and stops trying, and the skew is only discovered on the next
+            // fetch. #440 counted this as the third missing gate.
+            if c.old != zero {
+                let was = before
+                    .iter()
+                    .find(|(b, _)| b == branch)
+                    .map(|(_, sha)| sha.clone());
+                if was.as_deref() != Some(c.old.as_str()) {
+                    out.extend_from_slice(
+                        pkt_line(
+                            format!(
+                                "ng {} the branch moved on the server since the client last fetched\n",
+                                c.name
+                            )
+                            .as_bytes(),
+                        )
+                        .as_slice(),
+                    );
+                    continue;
+                }
+            }
+            // The same mapping the packed path uses: the client names a git commit id, and the
+            // changeset that carries it is the thing a branch head can point at
+            // (`changesets.git_commit`). Looking in `changesets.id` here was the first draft of this
+            // fix and it could never match: ids look like `csdeadbeefdead`, and the parser upstream
+            // refuses anything that is not forty or sixty-four hex digits.
+            let target: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM changesets WHERE git_commit = ?1",
+                    rusqlite::params![c.new],
+                    |r| r.get(0),
+                )
+                .ok();
+            match target {
+                None => {
+                    out.extend_from_slice(
+                        pkt_line(
+                            format!(
+                                "ng {} the objects for {} are not here, and this push carried none\n",
+                                c.name, c.new
+                            )
+                            .as_bytes(),
+                        )
+                        .as_slice(),
+                    );
+                }
+                Some(id) => {
+                    // The branch is moved to it. Answering ok and leaving the old head in place is
+                    // the same lie in a quieter form.
+                    //
+                    // `set_branch_head` plus `refresh_branch_tree`, not a bare UPDATE: the tree has to
+                    // follow the head or every file of the new commit reads as a local change, which
+                    // is what #271 was about on the refusing side.
+                    crate::store::set_branch_head(&conn, branch, &id)?;
+                    crate::store::refresh_branch_tree(&conn, branch)?;
+                    crate::support::ops::record(&conn, "push move", Some(&c.name), Some(&c.new))?;
+                    out.extend_from_slice(&pkt_line(format!("ok {}\n", c.name).as_bytes()));
+                }
+            }
         }
         out.extend_from_slice(&flush());
         return Ok(out);
@@ -1576,6 +1647,114 @@ mod tests {
         assert_eq!(size, 300, "the size varint did not survive");
         assert_eq!(kind, 3, "the type is a blob");
     }
+    #[test]
+    fn an_empty_push_that_names_an_unknown_head_is_refused_not_ok() {
+        // #440. An empty pack was treated as "a move to a commit the server already holds" and answered
+        // `ok <ref>` without looking. A client whose own store disagrees, or a hand-written request,
+        // claims a head the server has never seen: the server said ok, the branch stayed where it was,
+        // and git printed `- [new branch]` while the next fetch showed the old head again.
+        //
+        // Two cases, and they have to be told apart - answering `ng` to both would break the ordinary
+        // "re-push a branch that is already there" that this path exists for.
+        let d = std::env::temp_dir().join(format!("gesta-emptypush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".gesta")).unwrap();
+        let conn = crate::store::open_db(&d).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        std::fs::write(d.join("a.txt"), "one\n").unwrap();
+        let first = crate::repo::create_changeset(&conn, &d, "first", "t")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &first.id).unwrap();
+        // The id a client names is the git commit, not the changeset id, and it has to be the one the
+        // import recorded - so read it back instead of assuming its shape.
+        let head: String = conn
+            .query_row("SELECT head FROM branches WHERE name = 'main'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        // A repository written locally has no git commit id: `git_commit` is filled in by the
+        // importer, and `commit_one` does not invent one. A client can only name a commit the server
+        // advertised, so the fixture stamps the id the advertisement would carry.
+        let git_head = "a".repeat(39) + "b";
+        conn.execute(
+            "UPDATE changesets SET git_commit = ?1 WHERE id = ?2",
+            rusqlite::params![git_head, head],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('side', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let zero = "0".repeat(40);
+        // `old` is what the client believes the branch holds. `side` does not exist yet, so the
+        // honest client value is zero - the same thing git sends for a branch it has never seen. Using
+        // `git_head` there made the stale check answer first, and the test then proved the wrong
+        // refusal.
+        let empty_push = |old: &str, new: &str| {
+            let cmd = format!("{} {} refs/heads/side\0 report-status", old, new);
+            let payload = cmd.as_bytes();
+            let mut body = Vec::new();
+            body.extend_from_slice(format!("{:04x}", payload.len() + 4).as_bytes());
+            body.extend_from_slice(payload);
+            body.extend_from_slice(b"0000");
+            String::from_utf8_lossy(
+                &receive_pack_scoped(&d, &body, None, None, "tester")
+                    .expect("an empty push is not a transport error"),
+            )
+            .to_string()
+        };
+
+        // A head the server has never seen: refused, and it says what is missing. Forty hex digits is
+        // the shape the parser accepts as a commit id, so the refusal under test is the missing-object
+        // one, not "that is not an oid".
+        let unknown = "f".repeat(40);
+        let reply = empty_push(&zero, &unknown);
+        assert!(
+            reply.contains("ng refs/heads/side"),
+            "an unknown head must not be accepted: {reply}"
+        );
+        assert!(
+            reply.contains("are not here"),
+            "the refusal has to say the objects are missing: {reply}"
+        );
+        let conn = crate::store::open_db(&d).unwrap();
+        let side: Option<String> = conn
+            .query_row("SELECT head FROM branches WHERE name = 'side'", [], |r| {
+                r.get(0)
+            })
+            .ok();
+        assert_ne!(
+            side,
+            Some(unknown.clone()),
+            "the refused head must not have been written"
+        );
+
+        // A head the server does hold: accepted, and the branch actually moves. Answering ok and
+        // leaving the old head in place is the same lie in a quieter form.
+        let reply = empty_push(&zero, &git_head);
+        assert!(
+            reply.contains("ok refs/heads/side"),
+            "a known head has to be accepted: {reply}"
+        );
+        let side: String = conn
+            .query_row("SELECT head FROM branches WHERE name = 'side'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(side, head, "the accepted push has to move the branch");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn a_push_that_deletes_a_ref_is_a_deletion_not_a_success() {
         // A push with no pack used to answer `ok` for every command without touching anything, so git
