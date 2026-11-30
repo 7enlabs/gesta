@@ -239,6 +239,23 @@ def main():
             (r[1] or "")[-400:],
         )
 
+    if want("thresholds"):
+        # Every number this project states as a threshold, in one file, with the measurement that
+        # produced it. The gate re-measures the cheap ones and prints the rest with the date they were
+        # taken, so a budget that has drifted is visible rather than quoted from prose.
+        #
+        # It also refuses a row that states a budget with no measurement behind it: a threshold
+        # without a number is a guess that the next reader will treat as a finding.
+        rc, out = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'thresholds.py')} --check",
+            cwd=ZF_DIR,
+        )
+        record(
+            "every stated threshold has a measurement behind it, and the cheap ones still hold",
+            rc == 0,
+            out[-600:],
+        )
+
     if want("docs"):
         # `bench/docs.py` existed and answered a real question - does every command the docs name
         # still parse and run - but nothing ran it, so the docs drifted: a pack reader shipped while
