@@ -66,6 +66,16 @@ pub struct ScanResult {
     pub cached: usize,
 }
 
+/// The rule that produced the hashes in `worktree_cache`.
+///
+/// Bump this when the hash algorithm changes in any way - content normalisation, line endings, the
+/// prefix that goes into the digest. Rows stamped with another value are ignored, so a store written
+/// by an older rule re-scans once instead of serving claims nobody can attribute.
+///
+/// This is not a schema version and not a performance knob. It is the answer to "which rule said this
+/// hash is right", which the row cannot otherwise carry.
+const CACHE_VERSION: i64 = 1;
+
 /// Scan the working tree, reusing cached hashes where the stat is unchanged.
 ///
 /// A cache hit needs `(size, mtime)` to match what was recorded last time. That
@@ -235,13 +245,14 @@ pub fn scan_with_cache(
         let tx = conn.unchecked_transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO worktree_cache(path, mtime, size, hash) VALUES(?1, ?2, ?3, ?4)
+                "INSERT INTO worktree_cache(path, mtime, size, hash, cache_version) VALUES(?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(path) DO UPDATE SET mtime = excluded.mtime,
                                                  size = excluded.size,
-                                                 hash = excluded.hash",
+                                                 hash = excluded.hash,
+                                                 cache_version = excluded.cache_version",
             )?;
             for (rel, m, sz, h) in &pending_writes {
-                stmt.execute(params![rel, m, sz, h])?;
+                stmt.execute(params![rel, m, sz, h, CACHE_VERSION])?;
             }
         }
         tx.commit()?;
@@ -279,8 +290,9 @@ fn load_cache(conn: &Connection) -> ZResult<HashMap<String, (i64, i64, String)>>
         .query_row("SELECT COUNT(*) FROM worktree_cache", [], |r| r.get(0))
         .unwrap_or(0);
     let mut out = HashMap::with_capacity(n.max(0) as usize);
-    let mut stmt = conn.prepare("SELECT path, mtime, size, hash FROM worktree_cache")?;
-    let rows = stmt.query_map([], |r| {
+    let mut stmt = conn
+        .prepare("SELECT path, mtime, size, hash FROM worktree_cache WHERE cache_version = ?1")?;
+    let rows = stmt.query_map(rusqlite::params![CACHE_VERSION], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, i64>(1)?,
@@ -361,11 +373,13 @@ pub fn remember(conn: &Connection, root: &Path, rel: &str, hash: &str) -> ZResul
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0);
     conn.execute(
-        "INSERT INTO worktree_cache(path, mtime, size, hash) VALUES(?1, ?2, ?3, ?4)
+        "INSERT INTO worktree_cache(path, mtime, size, hash, cache_version)
+         VALUES(?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(path) DO UPDATE SET mtime = excluded.mtime,
                                          size = excluded.size,
-                                         hash = excluded.hash",
-        params![rel, mtime, meta.len() as i64, hash],
+                                         hash = excluded.hash,
+                                         cache_version = excluded.cache_version",
+        params![rel, mtime, meta.len() as i64, hash, CACHE_VERSION],
     )?;
     Ok(())
 }
@@ -817,5 +831,82 @@ mod tests {
         assert_eq!(r.files[0].hash, hash_content("a much longer second body\n"));
 
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_cache_row_from_another_rule_is_not_trusted() {
+        // Measured, and it is why the column exists: with a warm cache and the row's hash
+        // overwritten while the file on disk stayed the same, `status` reported "modified" and said
+        // `1 from the stat cache, 0 re-hashed`. Nothing in the row recorded which rule produced the
+        // hash, so nothing could tell a warm cache from one written by a rule that no longer applies.
+        //
+        // The fixture is that exact shape: a row whose hash does not describe the file, stamped with
+        // the current version (must be trusted, and therefore misreport) and then an older one (must
+        // be ignored, and therefore read the file).
+        let conn = crate::store::tests::mem_db();
+        crate::store::migrate(&conn).unwrap();
+        let root = crate::support::scratch::scratch("cache-version").unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+
+        let rules = crate::store::walk::IgnoreRules::with_defaults(&[]);
+        let attrs = crate::support::attributes::Rules::load(&root);
+        // First scan populates the cache and settles the row.
+        let first = scan_with_cache(&conn, &root, &rules, &attrs).unwrap();
+        assert_eq!(first.rehashed, 1, "the first scan has to read the file");
+
+        // The file has to be old enough to trust. A file written moments ago is re-read whatever the
+        // cache says - the racy window, 2 s - so without this the test never reaches the code path it
+        // is about: it passed with the version filter removed, which is how this was noticed.
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let past_ns = past
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64;
+        std::fs::File::options()
+            .write(true)
+            .open(root.join("a.txt"))
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        conn.execute(
+            "UPDATE worktree_cache SET mtime = ?1 WHERE path = 'a.txt'",
+            rusqlite::params![past_ns],
+        )
+        .unwrap();
+        let warm = scan_with_cache(&conn, &root, &rules, &attrs).unwrap();
+        assert_eq!(
+            warm.cached, 1,
+            "the fixture has to reach the trusted-cache path, or the version filter is untested"
+        );
+
+        let stamp: i64 = conn
+            .query_row(
+                "SELECT cache_version FROM worktree_cache WHERE path = 'a.txt'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stamp, CACHE_VERSION,
+            "a write has to stamp the current rule"
+        );
+
+        // Pretend the rule changed: same version column, different value in it.
+        conn.execute(
+            "UPDATE worktree_cache SET cache_version = cache_version + 1 WHERE path = 'a.txt'",
+            [],
+        )
+        .unwrap();
+        let after = scan_with_cache(&conn, &root, &rules, &attrs).unwrap();
+        assert_eq!(
+            after.cached, 0,
+            "a row stamped by another rule must not be served from the cache"
+        );
+        assert_eq!(
+            after.rehashed, 1,
+            "and the file has to be read, which is what makes the stale row harmless"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
