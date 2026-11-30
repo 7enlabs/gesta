@@ -655,7 +655,7 @@ fn blame_survives_a_line_inserted_in_the_middle() {
         crate::repo::create_changeset(&conn, &d, "step", author).unwrap();
         let id: String = conn
             .query_row(
-                "SELECT id FROM changesets WHERE status='pending' ORDER BY created_at DESC LIMIT 1",
+                "SELECT id FROM changesets WHERE status='pending' ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 [],
                 |r| r.get(0),
             )
@@ -794,7 +794,7 @@ pub(crate) mod tests {
         create_changeset(&conn, &dir, "seed", "alice").unwrap();
         let id: String = conn
             .query_row(
-                "SELECT id FROM changesets ORDER BY created_at DESC LIMIT 1",
+                "SELECT id FROM changesets ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 [],
                 |r| r.get(0),
             )
