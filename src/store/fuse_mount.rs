@@ -127,7 +127,7 @@ impl BranchFs {
                 ino: INodeNo(self.ino_of(path)),
                 size,
                 // Rounded up to whole 512-byte blocks, which is what `du` and `stat` report.
-                blocks: (size + 511) / 512,
+                blocks: size.div_ceil(512),
                 atime: entry_time(),
                 mtime: entry_time(),
                 ctime: entry_time(),
