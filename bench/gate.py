@@ -1280,6 +1280,8 @@ def main():
 
         # A subcommand with no JSON form must answer with an error document, not prose: the
         # shape stays parseable so a caller learns the code instead of failing to parse.
+
+
         # `changeset diff` used to be the example here, and #561 gave it a JSON form, so this step
         # began failing on a command that now succeeds - the check itself went stale, not the code.
         # `undo` is a command that still has no JSON form, and it is refused before it runs.
@@ -4453,6 +4455,15 @@ def main():
                 server.wait(timeout=10)
             except Exception:
                 server.kill()
+
+    if want("request-body-memory"):
+        # A request body is held whole in memory, and the two ceilings multiply: nothing caps the
+        # product of MAX_BODY and MAX_CONNECTIONS. Recorded rather than fixed here, because the fix
+        # is a design choice (stream to disk, or a total budget) and this step exists so the number
+        # cannot drift unnoticed in the meantime.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/request_body_memory.py'")
+        record("a request body costs its size in RSS, and the ceilings multiply", rc == 0,
+               out[-400:] if rc != 0 else "6 checks")
 
     if want("git-roundtrip"):
         # export -> git fsck -> import back, and compare the content rather than the ids: ids are local,
