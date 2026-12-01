@@ -4451,6 +4451,14 @@ def main():
             except Exception:
                 server.kill()
 
+    if want("concurrent-writes"):
+        # Over HTTP every writer shares one process and one store, unlike the 8-agent command line
+        # test where each holds its own connection. What is asserted is that all of them succeed and
+        # the store stays consistent; the times are printed because this box's spread is 4x.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/concurrent_writes.py'")
+        record("writes that arrive at once over HTTP all succeed", rc == 0,
+               out[-500:] if rc != 0 else "4 sizes x 3 runs")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces
