@@ -71,6 +71,57 @@ def record(name, ok, detail=""):
             print(f"         {line}")
 
 
+# Step groups, so a person can run the part they changed without knowing 374 step names.
+#
+# A group is a PREFIX, declared once here. `want("group:git")` matches `git`, `git-push`, `git-remote`
+# and so on, which means a new step lands in a group by its name and nothing has to be added to a
+# second list that could fall out of step with the first. The longest matching prefix wins, which is
+# why `git-push` belongs to `git` and not to `push`.
+_GROUP_PREFIXES = [
+    ("build", "core"),
+    ("test", "core"),
+    ("clippy", "core"),
+    ("fmt", "core"),
+    ("no-panic", "core"),
+    ("secrets", "core"),
+    ("docs", "core"),
+    ("bench-index", "core"),
+    ("thresholds", "core"),
+    ("git", "git"),
+    ("pack", "git"),
+    ("packfile", "git"),
+    ("protocol", "git"),
+    ("fetch", "git"),
+    ("push", "git"),
+    ("sidecar", "git"),
+    ("submodule", "git"),
+    ("backup", "data"),
+    ("s3", "data"),
+    ("disk", "data"),
+    ("store", "data"),
+    ("gc", "data"),
+    ("sign", "data"),
+    ("key", "data"),
+    ("token", "auth"),
+    ("branch-scope", "auth"),
+    ("writer-scope", "auth"),
+    ("serve", "auth"),
+    ("audit", "auth"),
+    ("secrets-scan", "auth"),
+    ("path", "auth"),
+]
+
+
+def _in_group(step: str, group: str) -> bool:
+    """Whether `step` belongs to `group`, decided by the longest matching prefix in the table."""
+    best = None
+    for prefix, g in _GROUP_PREFIXES:
+        if step == prefix or step.startswith(prefix + "-"):
+            if best is None or len(prefix) > best[0]:
+                best = (len(prefix), g)
+    return (best[1] if best else "other") == group
+
+
 def _all_checks_passed(out):
     """True when the bench printed a ratio and every check in it passed.
 
@@ -201,6 +252,16 @@ def main():
     # "the tree is releasable" - a run that checked one thing while the caller asked for two, and
     # said the tree was releasable on that basis. That is the exact failure this file refuses at
     # every other step: a name that did not run must never read as a pass.
+    # `--groups` lists what can be typed, so the table above is discoverable rather than a secret in
+    # the source. It exits before any step runs.
+    if "--groups" in sys.argv[1:]:
+        names = sorted({g for _, g in _GROUP_PREFIXES} | {"other"})
+        print("step groups (run one with `gate.py group:<name>`):")
+        for g in names:
+            print(f"  group:{g}")
+        print("\nA step joins a group by its name prefix; see _GROUP_PREFIXES in this file.")
+        sys.exit(0)
+
     wanted = sys.argv[1:] or None
 
     # Every step this script knows, collected as the run asks for each one. A step name that never
@@ -213,7 +274,12 @@ def main():
 
     def want(step):
         known_steps.append(step)
-        if wanted is None or step in wanted:
+        # `group:<name>` selects every step whose prefix maps to that group. It goes through the same
+        # selection as a plain name, so `hit_steps` and the typo guard below see it identically.
+        matched = wanted is None or step in wanted or any(
+            w.startswith("group:") and _in_group(step, w[len("group:"):]) for w in (wanted or [])
+        )
+        if matched:
             if wanted is not None:
                 selected_any[0] = True
                 hit_steps.add(step)
@@ -5651,7 +5717,18 @@ def main():
         # releasable": one step checked, two asked for, and a release claim made on the strength of
         # the one. A name that matched nothing is a typo whether or not another name in the same
         # command matched.
-        missing = [w for w in wanted if w not in hit_steps]
+        # A `group:` name matched by its members is not missing: it never appears in `hit_steps` as a
+        # step, because it is a selector rather than a step. Counting it as a miss reported
+        # "no step name is 'group:core'" for a group that ran nineteen.
+        ran_groups = {w[len("group:"):] for w in wanted if w.startswith("group:")}
+        satisfied_groups = {
+            g for g in ran_groups if any(_in_group(st, g) for st in hit_steps)
+        }
+        missing = [
+            w for w in wanted
+            if w not in hit_steps
+            and not (w.startswith("group:") and w[len("group:"):] in satisfied_groups)
+        ]
         if missing:
             import difflib as _dl
             # "step" means two things here: a name on the command line, and one assertion in the
