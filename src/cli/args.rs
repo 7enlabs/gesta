@@ -282,6 +282,15 @@ pub enum Cmd {
         /// Limit to one path or directory instead of the whole tree
         path: Option<String>,
     },
+    /// Which branch a changeset sits on, and how far back, the way git spells it
+    ///
+    /// `log` shows history forwards; this answers the other direction. "Which branch is this change on,
+    /// and how many changesets deep" has no answer today except reading `log` on every branch and
+    /// comparing, which is the kind of question that gets answered wrong by hand.
+    NameRev {
+        /// Changeset, branch, tag or HEAD. Defaults to HEAD, like git.
+        rev: Option<String>,
+    },
     /// How many changesets each author made, the way git spells it
     ///
     /// The first question a team report asks. Answering it today means `log --json` and counting by
