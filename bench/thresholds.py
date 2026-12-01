@@ -28,6 +28,21 @@ ZF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "
 # and whether the gate can re-measure it.
 THRESHOLDS = [
     {
+        "id": "backup.restore.93mb",
+        "what": "sealed backup of a store, and restoring it",
+        "budget_ms": 5000,
+        "measured_ms": 3240,
+        "fixture": "62 MB store, 20 changesets, 30,000 objects, 7,500 files at head",
+        "where": "box hermes-work, 4 vCPU",
+        "when": "2026-12-01",
+        "checkable": False,
+        "note": "backup 1.02 s to a 32.5 MB sealed file (zlib), restore 3.24 s, verify reads it back "
+        "as 20 changesets and 30,000 objects, fsck after restore says consistent with 0 orphans, "
+        "and checkout writes 7,500 files. The budget covers the restore, which is the slower half. "
+        "Restore needs an existing repository and --yes, so the old row's wording of 'not a "
+        "repository' was the command refusing a destination with nowhere to restore into",
+    },
+    {
         "id": "serve.concurrent",
         "what": "concurrent requests a server answers, and how the expensive route scales",
         "budget_ms": 500,
