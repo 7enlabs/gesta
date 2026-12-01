@@ -375,6 +375,7 @@ extern "C" {
     fn libc_kill(pid: i32, sig: i32) -> i32;
 }
 
+#[cfg(unix)]
 const SIGKILL: i32 = 9;
 
 /// Stop a hook and everything it started.
