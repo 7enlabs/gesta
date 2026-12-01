@@ -4458,6 +4458,13 @@ def main():
         record("gesta -> git -> gesta keeps the history and the content", rc == 0,
                out[-500:] if rc != 0 else "6 checks")
 
+    if want("stale-push"):
+        # Two people clone, both push. The second is stale. Refusing it is the only safe answer that
+        # does not need a merge; overwriting would lose the first push silently.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/stale_push.py'")
+        record("a stale push is refused and loses nothing", rc == 0,
+               out[-500:] if rc != 0 else "10 checks")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces
