@@ -4494,6 +4494,12 @@ def main():
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/concurrent_bundles.py'")
         record("bundles fetched at the same time are not serialised", rc == 0,
                out[-500:] if rc != 0 else "4 sizes")
+    if want("stale-push"):
+        # Two people clone, both push. The second is stale. Refusing it is the only safe answer that
+        # does not need a merge; overwriting would lose the first push silently.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/stale_push.py'")
+        record("a stale push is refused and loses nothing", rc == 0,
+               out[-500:] if rc != 0 else "10 checks")
     if want("status-breakdown"):
         # Printed, not asserted against a budget: this box's spread is 4x (#530) and a threshold on a
         # 300 ms measurement would fail for the machine. What it records is the shape, by removing one
