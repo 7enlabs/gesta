@@ -4451,6 +4451,13 @@ def main():
             except Exception:
                 server.kill()
 
+    if want("git-roundtrip"):
+        # export -> git fsck -> import back, and compare the content rather than the ids: ids are local,
+        # so a round trip that recreates every byte can still number its changesets differently.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/git_roundtrip.py'")
+        record("gesta -> git -> gesta keeps the history and the content", rc == 0,
+               out[-500:] if rc != 0 else "6 checks")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces
