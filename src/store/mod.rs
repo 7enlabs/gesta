@@ -235,6 +235,17 @@ pub use version::*;
 /// only consulted versions would resurrect deleted files. This is the same rule
 /// `tree_at` follows.
 pub fn hash_at_point(conn: &Connection, path: &str, changeset: &str) -> ZResult<Option<String>> {
+    // Same boundary as `latest_hash` and `write_safe`, on the path that `show` takes. Without it the
+    // three disagreed: a planted row named `../../pwned.txt` was refused by `ls`, `checkout`,
+    // `restore` and `export` but still printed by `show`, so a read handed back content for a path no
+    // write would place.
+    if !crate::support::paths::is_repo_relative(path) {
+        return Err(bad(format!(
+            "{}: a tracked path must be relative and stay inside the repository. Refused: it is \
+             absolute, climbs out, or is malformed.",
+            path
+        )));
+    }
     let reachable = ancestors(conn, changeset)?;
     if reachable.is_empty() {
         return Ok(None);
@@ -263,6 +274,17 @@ pub fn hash_at_point(conn: &Connection, path: &str, changeset: &str) -> ZResult<
 
 /// Latest committed content hash for `path` on `branch`.
 pub fn latest_hash(conn: &Connection, path: &str, branch: &str) -> ZResult<Option<String>> {
+    // The same boundary as `write_safe`, on the read side. A tree entry is data, and a row naming
+    // `../../x` is one that no checkout may place; reading it back as if it were a tracked path makes
+    // the read and the write disagree about what exists, which is how a file that cannot be written
+    // can still be printed. Refused rather than looked up, so the answer names the path.
+    if !crate::support::paths::is_repo_relative(path) {
+        return Err(bad(format!(
+            "{}: a tracked path must be relative and stay inside the repository. Refused: it is \
+             absolute, climbs out, or is malformed.",
+            path
+        )));
+    }
     match branch_head(conn, branch)? {
         Some(head) => hash_at_point(conn, path, &head),
         None => Ok(None),

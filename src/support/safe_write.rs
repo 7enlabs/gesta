@@ -20,6 +20,25 @@ use crate::support::error::{Code, Error};
 /// parent directory in the chain is a symlink that would let the write escape
 /// `root`, the write is refused.
 pub fn write_safe(root: &Path, rel: &str, content: &[u8]) -> crate::ZResult<usize> {
+    // The path shape is checked before it is joined, because `root.join("../../x")` is a path outside
+    // `root` and every check below this line is about symlinks. Measured on a store with a planted
+    // row named `../../pwned.txt`: `gesta checkout ../../pwned.txt` answered "checked out
+    // ../../pwned.txt (6 bytes)" and the file appeared at `/pwned.txt`, two levels above a repository
+    // in `/tmp/sec4`. No component was a symlink, so every guard here was satisfied.
+    //
+    // A tree entry is data - it can come from a bundle, an import, or a hand-edited database - so this
+    // is a boundary check, not a courtesy to the caller. One predicate, and it is the same one the
+    // tree reader uses, so the two answers cannot disagree.
+    if !crate::support::paths::is_repo_relative(rel) {
+        return Err(Box::new(Error::new(
+            Code::Usage,
+            format!(
+                "refusing to write {}: a file path must be relative and stay inside the repository. \
+                 Refused: it is absolute, climbs out, or is malformed.",
+                rel
+            ),
+        )));
+    }
     let target = root.join(rel);
 
     if let Some(parent) = target.parent() {
@@ -168,6 +187,42 @@ fn first_file_where_a_directory_is_needed(root: &Path, rel: &str) -> Option<std:
 // same way its tests are, so the file compiles on a platform where neither can run.
 #[cfg(all(test, unix))]
 mod tests {
+
+    #[test]
+    fn a_path_that_climbs_out_is_refused_before_it_is_joined() {
+        // Measured before this check: a planted tree row named `../../pwned.txt` made
+        // `gesta checkout ../../pwned.txt` answer "checked out ../../pwned.txt (6 bytes)" and create
+        // the file at `/pwned.txt` - two levels above a repository in `/tmp/sec4`. Every guard in this
+        // module is about symlinks, and no component of that path was one, so the write went through.
+        //
+        // The assertion is on the FILESYSTEM, not only on the error: a check that refuses with a
+        // message but still writes would pass an error-only test.
+        let root = std::env::temp_dir().join(format!("zf_sw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = root
+            .parent()
+            .unwrap()
+            .join(format!("zf_sw_escaped_{}", std::process::id()));
+        let _ = std::fs::remove_file(&outside);
+
+        // The path that would land on the file above: one level up, then that name.
+        let rel = format!("../{}", outside.file_name().unwrap().to_string_lossy());
+        let err = write_safe(&root, &rel, b"pwned\n").unwrap_err().to_string();
+        assert!(
+            err.contains("must be relative") && err.contains("climbs out"),
+            "the refusal must name the rule and the path: {err}"
+        );
+        assert!(
+            !outside.exists(),
+            "nothing may be written outside the repository: {}",
+            outside.display()
+        );
+
+        // And the same path spelled with more climbs, which `root.join` also resolves outside.
+        assert!(write_safe(&root, "../../pwned.txt", b"x").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
     #[test]
     fn a_file_where_a_directory_is_needed_is_cleared_rather_than_failing_the_checkout() {
         // jquery has `build` as a file in its early tags and as a directory at HEAD; one measured

@@ -837,6 +837,31 @@ fn write_tree_for(conn: &Connection, repo: &Repo, changeset: &str) -> ZResult<St
         return repo.write_object(Kind::Tree, &body);
     }
 
+    // A tree entry that climbs out is refused here rather than written and left for git to reject.
+    //
+    // Measured: a planted row named `../../pwned.txt` exported into a repository whose index held
+    // `100644 blob aa93b25\t../../pwned.txt`. `git clone` then answered
+    // "error: invalid path '../../pwned.txt'" and "fatal: unable to checkout working tree", and
+    // `git fsck` reported `hasDotdot: contains '..'` on two trees. Nothing escaped this machine - git
+    // refuses the same paths - but the export produced a repository that cannot be checked out, and it
+    // reported success.
+    let bad_paths: Vec<&str> = files
+        .iter()
+        .map(|(p, _, _)| p.as_str())
+        .filter(|p| !crate::support::paths::is_repo_relative(p))
+        .collect();
+    if !bad_paths.is_empty() {
+        let mut named: Vec<String> = bad_paths.iter().map(|p| p.to_string()).collect();
+        named.sort();
+        return Err(bad(format!(
+            "{} tree entr{} cannot be exported: git refuses a path that is absolute, climbs out, or \
+             is malformed, and a repository holding one cannot be checked out. Refused: {}",
+            named.len(),
+            if named.len() == 1 { "y" } else { "ies" },
+            named.join(", ")
+        )));
+    }
+
     // Group the paths by their directory, and write each file's blob once.
     let mut by_dir: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
     for (path, hash, mode) in &files {
