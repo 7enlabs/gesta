@@ -403,11 +403,13 @@ mod tests {
 
         let rules = crate::store::walk::IgnoreRules::with_defaults(&[]);
         let exclude = vec!["vendor/lib".to_string()];
-        let found: Vec<String> = crate::store::walk::scan_files_excluding(&root, &rules, &exclude)
-            .unwrap()
-            .iter()
-            .map(|(r, _)| r.to_string())
-            .collect();
+        let found: Vec<String> =
+            crate::store::walk::scan_files_counting_skips(&root, &rules, &exclude)
+                .unwrap()
+                .0
+                .iter()
+                .map(|(r, _)| r.to_string())
+                .collect();
 
         assert!(found.contains(&"own.txt".to_string()));
         assert!(

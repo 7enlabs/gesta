@@ -64,6 +64,10 @@ pub struct ScanResult {
     pub unreadable: Vec<String>,
     /// Paths served straight from the cache.
     pub cached: usize,
+    /// Convention directories the walk stepped over, so a caller can say what it did not look in.
+    /// A `status` that reports a tree clean while a populated `build/` sits on disk is telling the
+    /// truth about what it walked and a lie about what is there.
+    pub skipped_dirs: Vec<String>,
 }
 
 /// The rule that produced the hashes in `worktree_cache`.
@@ -87,6 +91,20 @@ pub fn scan_with_cache(
     root: &Path,
     rules: &IgnoreRules,
     attrs: &crate::support::attributes::Rules,
+) -> ZResult<ScanResult> {
+    scan_with_cache_opts(conn, root, rules, attrs, false)
+}
+
+/// The same scan, told whether to descend into convention directories.
+///
+/// `clean --ignored` says it means every untracked file, and a `build/` that `status` never reads
+/// would otherwise be a directory the flag silently cannot reach.
+pub fn scan_with_cache_opts(
+    conn: &Connection,
+    root: &Path,
+    rules: &IgnoreRules,
+    attrs: &crate::support::attributes::Rules,
+    descend_conventions: bool,
 ) -> ZResult<ScanResult> {
     let known = load_cache(conn)?;
     // Sized up front. Growing a vector of 2000 entries by doubling copies every
@@ -114,7 +132,11 @@ pub fn scan_with_cache(
     // A submodule checkout holds another repository's files and must never be recorded as
     // this repository's own. Both kinds of pointer are excluded here so the walk has one list.
     let excluded = crate::store::walk::excluded_paths(conn, root);
-    let walked = crate::store::walk::scan_files_excluding(root, rules, &excluded)?;
+    let (walked, skipped_dirs) = if descend_conventions {
+        crate::store::walk::scan_files_all(root, rules, &excluded)?
+    } else {
+        crate::store::walk::scan_files_counting_skips(root, rules, &excluded)?
+    };
     for (rel, meta) in walked {
         // Nanoseconds, not seconds. Two writes inside one second with the same
         // size are indistinguishable at second resolution, and the cache would
@@ -278,6 +300,7 @@ pub fn scan_with_cache(
         files,
         rehashed,
         cached,
+        skipped_dirs,
         unreadable,
     })
 }

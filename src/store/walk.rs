@@ -26,6 +26,31 @@ const SKIP_DIRS: &[&str] = &[
     "__pycache__",
 ];
 
+/// What a walk found, and which convention directories it did not look inside.
+///
+/// A pair rather than two return values because they are one answer: the file list is only the whole
+/// truth alongside the directories it excludes.
+pub type Walked = (Vec<(String, fs::Metadata)>, Vec<String>);
+
+/// The directories in `SKIP_DIRS` that are skipped for speed rather than because they belong to a
+/// version-control system.
+///
+/// The four VCS directories are never repository content under any name, so nothing is hidden by
+/// leaving them out. The other eight are ordinary names a project may legitimately use for source:
+/// a Bazel or CMake tree keeps real files in `build/`, and gesta's own `bench/build*.py` files live
+/// next to a `build/` directory. Skipping them is a speed decision measured at 23.8 ms per 10,000
+/// files, and a speed decision that silently drops files is one a user must be told about - which is
+/// what `ScanResult::skipped_dirs` is for.
+pub const CONVENTION_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "__pycache__",
+];
+
 /// A gitignore-style pattern.
 ///
 /// Supports the subset that actually matters in practice: `*` (any run of
@@ -478,11 +503,39 @@ pub const DEFAULT_IGNORES: &[&str] = &[
 /// would record those files as this repository's own, which is how a nested
 /// repository turns into a commit that swallows its child. The paths are skipped
 /// before descending, so the child tree is never read at all.
-pub fn scan_files_excluding(
+/// The same walk, also reporting which convention directories it stepped over.
+///
+/// Every caller but one only wants the files; this returns them alone.
+/// The caller that does want it is `status`: it prints a tree as "clean" while a populated `build/`
+/// sits on disk, and a user who does not know those directories are skipped has no way to find out.
+pub fn scan_files_counting_skips(
     root: &Path,
     rules: &IgnoreRules,
     exclude: &[String],
-) -> std::io::Result<Vec<(String, fs::Metadata)>> {
+) -> std::io::Result<Walked> {
+    scan_files_inner(root, rules, exclude, false)
+}
+
+/// Every file, including the ones inside convention directories.
+///
+/// The VCS directories are still skipped: `.gesta/` holds the database this process is reading, and
+/// listing its files as repository content would offer to commit and delete them. `build/` and the
+/// rest are ordinary directories a project may put source in, and a caller that says "I mean
+/// everything" has to get everything.
+pub fn scan_files_all(
+    root: &Path,
+    rules: &IgnoreRules,
+    exclude: &[String],
+) -> std::io::Result<Walked> {
+    scan_files_inner(root, rules, exclude, true)
+}
+
+fn scan_files_inner(
+    root: &Path,
+    rules: &IgnoreRules,
+    exclude: &[String],
+    descend_conventions: bool,
+) -> std::io::Result<Walked> {
     // Two phases, because they cost different things and only one of them parallelises. Readdir is
     // one call per directory and the walk is already cheap; stat is one syscall per file and on this
     // filesystem it dominates. Measured on 100,003 files: 78 ms of stats against 17 ms of readdir,
@@ -492,6 +545,8 @@ pub fn scan_files_excluding(
     // stack means a file's repository path is one concatenation instead of a component walk over an
     // absolute path, which measured 21 ms per 100,000 files.
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
+    // Convention directories met at this level, so `status` can name them instead of staying silent.
+    let mut skipped_dirs: Vec<String> = Vec::new();
     while let Some((dir, prefix)) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(e) => e,
@@ -521,7 +576,20 @@ pub fn scan_files_excluding(
             // Only a directory is skipped. The list names directories never descended into, and
             // checking it before the type test dropped a regular file called `build` or `dist` from
             // every scan with no warning - a file the user asked to track and never could.
-            if ftype.is_dir() && SKIP_DIRS.contains(&name.as_ref()) {
+            let is_convention = CONVENTION_DIRS.contains(&name.as_ref());
+            let is_vcs = SKIP_DIRS.contains(&name.as_ref()) && !is_convention;
+            // A convention directory is walked when the caller asked for everything; a VCS
+            // directory never is, on any call, because it is not content under any name.
+            if ftype.is_dir() && (is_vcs || (is_convention && !descend_conventions)) {
+                // The VCS directories are never content, so they are not worth mentioning. The rest
+                // are named so a caller can say "I did not look in build/".
+                if is_convention {
+                    skipped_dirs.push(if prefix.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{}/{}", prefix, name)
+                    });
+                }
                 continue;
             }
             // One allocation: the prefix, a separator and the name. A `PathBuf` was built here before
@@ -559,7 +627,7 @@ pub fn scan_files_excluding(
     // Sorted order is not used by any caller. The scan's result becomes a map keyed by relative
     // path, and the tests ask whether a path is present. Sorting 100,002 PathBuf values measured
     // 79 ms of a 244 ms walk, because comparing paths compares components rather than bytes.
-    Ok(stat_in_parallel(found, STAT_THREADS))
+    Ok((stat_in_parallel(found, STAT_THREADS), skipped_dirs))
 }
 
 /// How many threads the stat phase uses.
@@ -951,6 +1019,49 @@ mod tests {
     }
 
     #[test]
+    fn a_convention_dir_is_named_when_it_is_skipped_and_walked_when_asked() {
+        // The bug this guards: a populated `build/` was reported as a clean tree with no hint that
+        // the walker never looked, and a commit that should have carried `build/keep.txt` said
+        // "1 file(s)" and lost it. Skipping is a speed decision, so it has to be announced, and a
+        // caller that means "everything" has to get everything.
+        let tmp = tmpdir("convention");
+        fs::create_dir_all(tmp.join("build")).unwrap();
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::create_dir_all(tmp.join(".gesta")).unwrap();
+        fs::write(tmp.join("build/keep.txt"), "real source").unwrap();
+        fs::write(tmp.join("src/a.rs"), "fn main(){}").unwrap();
+        fs::write(tmp.join(".gesta/gesta.db"), "db").unwrap();
+        let r = rules(&[]);
+
+        let (default_files, skipped) = scan_files_counting_skips(&tmp, &r, &[]).unwrap();
+        let default_paths: Vec<&str> = default_files.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(
+            !default_paths.contains(&"build/keep.txt"),
+            "the default walk skips build/, which is the speed decision under test"
+        );
+        assert_eq!(
+            skipped,
+            vec!["build".to_string()],
+            "a skipped convention directory must be named, not left invisible"
+        );
+        assert!(
+            !skipped.contains(&".gesta".to_string()),
+            "the repository directory is not content under any name, so naming it would be noise"
+        );
+
+        let (all_files, _) = scan_files_all(&tmp, &r, &[]).unwrap();
+        let all_paths: Vec<&str> = all_files.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(
+            all_paths.contains(&"build/keep.txt"),
+            "a caller that means everything gets everything"
+        );
+        assert!(
+            !all_paths.iter().any(|p| p.starts_with(".gesta/")),
+            "the repository's own database is never repository content, even to a full scan"
+        );
+    }
+
+    #[test]
     fn scan_prunes_vendor_dirs_and_ignored_paths() {
         let tmp = tmpdir("scan");
         for d in [".gesta", "target", "node_modules", "src", "secret"] {
@@ -965,8 +1076,9 @@ mod tests {
         fs::write(tmp.join("app.rs"), "fn main(){}").unwrap();
 
         let r = IgnoreRules::with_defaults(&["secret/".to_string(), ".env".to_string()]);
-        let got: Vec<String> = scan_files_excluding(&tmp, &r, &[])
+        let got: Vec<String> = scan_files_counting_skips(&tmp, &r, &[])
             .unwrap()
+            .0
             .iter()
             .map(|(r, _)| r.clone())
             .collect();
@@ -994,8 +1106,9 @@ mod tests {
         }
 
         let rules = IgnoreRules::with_defaults(&[]);
-        let got: Vec<String> = scan_files_excluding(&tmp, &rules, &[])
+        let got: Vec<String> = scan_files_counting_skips(&tmp, &rules, &[])
             .unwrap()
+            .0
             .iter()
             .map(|(r, _)| r.clone())
             .collect();
