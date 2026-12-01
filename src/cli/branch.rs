@@ -165,6 +165,27 @@ pub fn branch_switch(
 ) -> ZResult<BranchSwitched> {
     let previous = crate::store::current_branch(conn).ok();
     let target = branch_head(conn, name)?;
+    // If target is empty, remove everything tracked by the branch we are leaving.
+    // Doing this BEFORE set_state so `previous` is still the old branch.
+    if target.is_none() {
+        if let Some(prev) = &previous {
+            if prev != name {
+                if let Ok(Some(head)) = crate::store::branch_head(conn, prev) {
+                    if let Ok(files) = crate::store::tree_at(conn, &head) {
+                        for (path, _hash) in files {
+                            // Inline target_inside: repo-relative path joined with root
+                            if crate::support::paths::is_repo_relative(&path) {
+                                let target_path = root.join(&path);
+                                if target_path.exists() {
+                                    let _ = fs::remove_file(&target_path);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     set_state(conn, "current_branch", name)?;
     // Switching branches must make the working tree match the new head, or the
     // next status would report every file as modified.

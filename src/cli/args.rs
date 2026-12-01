@@ -91,6 +91,23 @@ pub enum GitCmd {
 
 #[derive(Subcommand)]
 pub enum Cmd {
+    /// Merge a branch into another, the way git spells it
+    ///
+    /// `branch merge` is where the code lives and it takes `--target main` as a default; this is the
+    /// name a git user types. Measured with an agent A/B: after `switch` was added, the model still had
+    /// to be told `gesta branch merge <source> --target <target>` in its system prompt, which is a fact
+    /// git users get for free. One word, and the prompt hint is unnecessary.
+    Merge {
+        /// Branch to merge into the current one
+        source: Option<String>,
+        #[arg(long, default_value = "main")]
+        target: String,
+        #[arg(long, default_value = "agent")]
+        author: String,
+        /// How to land: merge, no-ff, ff-only or squash
+        #[arg(long, value_parser = crate::cli::args::merge_strategy)]
+        strategy: Option<String>,
+    },
     /// Switch to a branch, the way git spells it
     ///
     /// `branch switch` is where the code lives; this is the name a git user types and the name a model
