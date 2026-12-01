@@ -4488,6 +4488,13 @@ def main():
         record("undo reports the files it deletes, not only the ones it writes", rc == 0,
                out[-500:] if rc != 0 else "10 checks")
 
+    if want("body-budget"):
+        # MAX_BODY capped one body and MAX_CONNECTIONS capped how many, and nothing capped the product:
+        # 128 x 512 MB = 64 GB. This holds the total to 1 GiB and checks the bytes come back.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/body_budget.py'")
+        record("the in-flight body budget bounds memory and gives the bytes back", rc == 0,
+               out[-500:] if rc != 0 else "6 checks")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces

@@ -17,6 +17,7 @@ Every script under `bench/`, with the first line of its own docstring. Generated
 | `bench/bisect_run.py` | Does one command drive a whole bisect search, including the case git calls "skip"? |
 | `bench/blame_cases.py` | Blame cases: which changeset a line belongs to, across renames and edits. |
 | `bench/blame_rename.py` | Does blame survive a rename, and does a chain cross a merge? |
+| `bench/body_budget.py` | The two ceilings multiplied: a total budget for request bodies in memory. |
 | `bench/branch_diff_cost.py` | What a flat branch tree costs when two branches are compared. |
 | `bench/branch_protect.py` | Does a protected branch actually refuse a push, and does a second credential let it through? |
 | `bench/bughunter/scenarios.py` | Black-box regression scenarios; no network, real credentials, or user data. |

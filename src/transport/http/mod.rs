@@ -106,6 +106,65 @@ fn build_request_head(
 /// answer a team stops answering anyone.
 const MAX_CONNECTIONS: usize = 128;
 
+/// How many bytes of request bodies may be held at once, across every connection.
+///
+/// `MAX_BODY` caps one body and `MAX_CONNECTIONS` caps how many are in flight, and nothing capped
+/// their product, so the real ceiling on memory was 128 x 512 MB = 64 GB - eight times the RAM of the
+/// box this was measured on:
+///
+///     256 MB body  ->  peak RSS +250 MB, 1:1 with bytes sent
+///     the store, released at once  ->  back to 8 MB, so it is a peak and not a leak
+///
+/// A total rather than a smaller `MAX_BODY`, because the size a single body needs is legitimate: a
+/// 400 MB clone works today (20.0 s) and lowering the per-body cap would refuse it. What is not
+/// legitimate is 128 of them at the same time.
+///
+/// 1 GiB: four times the largest body one request may send, so a single big push still fits with room,
+/// and two thirds below the 1.5 GiB this box can spare.
+const MAX_BODIES_IN_FLIGHT: usize = 1024 * 1024 * 1024;
+
+/// How many bytes of request bodies are held right now, across every connection.
+static BODIES_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Reserve `bytes` of the in-flight body budget, or report that it is spent.
+///
+/// The reservation is a guard: dropping it gives the bytes back, including on a panic or an early
+/// return, which matters because the body reader has several paths that end before the request does.
+fn reserve_body_bytes(bytes: usize) -> Option<BodyReservation> {
+    use std::sync::atomic::Ordering;
+    let mut current = BODIES_IN_FLIGHT.load(Ordering::Relaxed);
+    loop {
+        if current + bytes > MAX_BODIES_IN_FLIGHT {
+            return None;
+        }
+        match BODIES_IN_FLIGHT.compare_exchange_weak(
+            current,
+            current + bytes,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Some(BodyReservation(bytes)),
+            Err(seen) => current = seen,
+        }
+    }
+}
+
+/// Returns its bytes to the in-flight budget when it goes out of scope.
+///
+/// Held by the `Request`, not by the reader: the reader returns while the body is still in memory, and
+/// releasing there made the budget lie about what was held.
+pub(crate) struct BodyReservation(usize);
+
+impl Drop for BodyReservation {
+    fn drop(&mut self) {
+        std::sync::atomic::AtomicUsize::fetch_sub(
+            &BODIES_IN_FLIGHT,
+            self.0,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
 /// Claim one connection slot, or report that the ceiling is reached.
 ///
 /// **Never waits.** An earlier version waited here for a slot to free, and this function is called
@@ -534,6 +593,22 @@ fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
         )));
     }
 
+    // Held for as long as this body lives, so the total across connections is what the budget
+    // measures. `want` is bounded by MAX_BODY above, so the claim cannot be larger than that.
+    // Held to the end of this function on purpose: the guard gives the bytes back when the body is
+    // no longer in memory, which is when this reader's result has been handed on.
+    let reservation = match reserve_body_bytes(want) {
+        Some(r) => r,
+        None => {
+            return Err(bad(format!(
+            "a request body of {:.0} MB would put more than {:.0} MB of bodies in memory at once, \
+                 which this server does not do; retry when another upload finishes",
+            want as f64 / (1024.0 * 1024.0),
+            MAX_BODIES_IN_FLIGHT as f64 / (1024.0 * 1024.0)
+        )))
+        }
+    };
+
     let mut body = buf[head_end..].to_vec();
     while body.len() < want {
         let n = stream.read(&mut chunk)?;
@@ -551,6 +626,7 @@ fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
         body,
         authorization,
         git_protocol,
+        _body_budget: Some(reservation),
     })
 }
 
@@ -1722,6 +1798,7 @@ mod tests {
             body: vec![],
             authorization: None,
             git_protocol: None,
+            _body_budget: None,
         };
         let resp = route(
             Path::new("/tmp/does-not-matter"),
@@ -1741,6 +1818,7 @@ mod tests {
             body: vec![],
             authorization: None,
             git_protocol: None,
+            _body_budget: None,
         };
         let resp = route(
             Path::new("/tmp/does-not-matter"),
@@ -1760,6 +1838,7 @@ mod tests {
             body: vec![],
             authorization: None,
             git_protocol: None,
+            _body_budget: None,
         };
         let resp = route(
             Path::new("/tmp/does-not-matter"),
@@ -1825,6 +1904,7 @@ mod tests {
             body: format!("{{\"lock\":{{\"id\":\"{}\"}},\"force\":true}}", lock_id).into_bytes(),
             authorization: None,
             git_protocol: None,
+            _body_budget: None,
         };
         // A server WITH tokens configured, because that is the case the refusal is about: there,
         // `who` is a name the client typed into a header nothing verified, and `force` would let a
@@ -1888,6 +1968,7 @@ mod tests {
                 body: Vec::new(),
                 authorization: Some("Bearer scoped".to_string()),
                 git_protocol: None,
+                _body_budget: None,
             };
             route(&dir, &req, &auth, None)
         };
@@ -1917,6 +1998,7 @@ mod tests {
             body: Vec::new(),
             authorization: Some("Bearer wide".to_string()),
             git_protocol: None,
+            _body_budget: None,
         };
         let wide = route(&dir, &req, &auth, None);
         assert_ne!(
@@ -1957,6 +2039,7 @@ mod tests {
             // notice the two disagreeing.
             authorization: Some("Basic b3duZXI6d2hhdGV2ZXI=".to_string()),
             git_protocol: None,
+            _body_budget: None,
         };
         let auth = crate::transport::auth::Auth::from_entries(&[]);
         let resp = route(&dir, &req, &auth, None);
@@ -2077,6 +2160,7 @@ mod tests {
             body: format!("{{\"lock\":{{\"id\":\"{}\"}},\"force\":true}}", lock_id).into_bytes(),
             authorization: Some("Basic YWxpY2U6eA==".to_string()), // alice:x
             git_protocol: None,
+            _body_budget: None,
         };
         // `required` false: no tokens in the file, which is what `Auth::from_entries(&[])` builds.
         let auth = crate::transport::auth::Auth::from_entries(&[]);
