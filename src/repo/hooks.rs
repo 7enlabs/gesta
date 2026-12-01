@@ -266,9 +266,22 @@ fn replace_atomically_named(path: &Path, bytes: &[u8], tmp: &Path) -> ZResult<()
             return Err(e.into());
         }
     }
-    if let Err(e) = std::fs::rename(tmp, path) {
-        let _ = std::fs::remove_file(tmp);
-        return Err(e.into());
+    // A rename onto an existing file is refused on Windows, so the plain `rename` made
+    // `hook install` fail whenever the record file already existed - which is every install after the
+    // first. Measured on `build (windows)` in CI: `concurrent_installs_keep_every_entry` failed with
+    // "install of hook-N failed" for a store that was not damaged, and `two_writers_never_share_the_temp_file`
+    // passed, because that test only ever writes once per path.
+    //
+    // `support/private_file.rs` already carries this fallback under `#[cfg(not(unix))]`; this is the
+    // same two-step, written here rather than shared because the two files have no other reason to
+    // depend on each other. Removing the destination first loses atomicity and keeps the finished
+    // write, which is the better of the two outcomes.
+    if std::fs::rename(tmp, path).is_err() {
+        let _ = std::fs::remove_file(path);
+        if let Err(e) = std::fs::rename(tmp, path) {
+            let _ = std::fs::remove_file(tmp);
+            return Err(e.into());
+        }
     }
     Ok(())
 }
