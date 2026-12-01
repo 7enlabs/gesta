@@ -63,6 +63,33 @@ impl Code {
         }
     }
 
+    /// The HTTP status this code means when it reaches a server response.
+    ///
+    /// Every failure used to answer `500 Internal Server Error`, so a caller that named a branch
+    /// that does not exist, or sent a body the store refused, was told the **server** was broken:
+    ///
+    ///     POST /v1/changeset  {"branch": "nope", ...}  ->  500 "no such branch: nope"
+    ///
+    /// A caller reading 500 retries, escalates, or opens a bug; a caller reading 4xx fixes its
+    /// request. The classification already existed in `Code`; the status was the one place it was
+    /// thrown away.
+    pub fn status(self) -> u16 {
+        match self {
+            // The caller named something that is not there. Its request was well formed and its
+            // answer is "no", so 404 rather than 400.
+            Code::NotFound | Code::PathNotFound => 404,
+            // The request itself cannot be carried out as sent: wrong arguments, a working tree in
+            // the way, an unfinished merge.
+            Code::Usage | Code::DirtyWorktree | Code::Unmerged => 400,
+            Code::Auth => 401,
+            // The server could not reach something it depends on. That is ours, not the caller's.
+            Code::Remote => 502,
+            // The store or an object failed its own integrity check: the data is damaged.
+            Code::Corrupt => 500,
+            Code::NotARepo | Code::Other => 500,
+        }
+    }
+
     /// What a caller should do about it, short enough to print on one line.
     pub fn advice(self) -> &'static str {
         match self {
@@ -223,9 +250,15 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_message_has_no_code_of_its_own() {
+    fn a_plain_message_is_a_usage_failure() {
+        // This test used to assert `Code::Other`, which was the defect written down as a rule:
+        // `bad()` wrapped a bare `String`, so all 494 of its callers reached an HTTP client as
+        // **500 Internal Server Error**. Naming a branch that does not exist, asking to commit a
+        // change that changes nothing, sending a path that is not there - each is the caller's
+        // request, and none of them is the server failing.
         let boxed = crate::bad("something else");
-        assert_eq!(code_of(boxed.as_ref()), Code::Other);
+        assert_eq!(code_of(boxed.as_ref()), Code::Usage);
+        assert_eq!(code_of(boxed.as_ref()).status(), 400);
     }
 
     #[test]
