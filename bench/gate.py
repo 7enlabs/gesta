@@ -1280,7 +1280,10 @@ def main():
 
         # A subcommand with no JSON form must answer with an error document, not prose: the
         # shape stays parseable so a caller learns the code instead of failing to parse.
-        refused = sh_out(f"{ZF} --json changeset diff {cid}", cwd=d)
+        # `changeset diff` used to be the example here, and #561 gave it a JSON form, so this step
+        # began failing on a command that now succeeds - the check itself went stale, not the code.
+        # `undo` is a command that still has no JSON form, and it is refused before it runs.
+        refused = sh_out(f"{ZF} undo --json", cwd=d)
         try:
             err = _json.loads(refused[1])
             ok_ref = refused[0] != 0 and err.get("error", {}).get("code") == "usage"
@@ -4457,6 +4460,13 @@ def main():
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/git_roundtrip.py'")
         record("gesta -> git -> gesta keeps the history and the content", rc == 0,
                out[-500:] if rc != 0 else "6 checks")
+
+    if want("undo-reports"):
+        # `materialise` returned one number - the tree size - printed as "file(s) written". An undo
+        # that deleted every tracked file therefore said "0 file(s) written", which reads as a no-op.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/undo_reports_deletions.py'")
+        record("undo reports the files it deletes, not only the ones it writes", rc == 0,
+               out[-500:] if rc != 0 else "10 checks")
 
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
