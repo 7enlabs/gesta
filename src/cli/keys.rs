@@ -181,7 +181,8 @@ pub fn cmd_sign(id: &str, key_path: Option<&str>) -> ZResult<()> {
         None => crate::transport::sign::default_key_path(),
     };
     let key = crate::transport::sign::SigningKey::load(&path)?;
-    let signature = key.sign_changeset(id, &message, &author, parent.as_deref());
+    let files = crate::transport::sign::files_of(&conn, id)?;
+    let signature = key.sign_changeset(id, &message, &author, parent.as_deref(), &files);
     conn.execute(
         "UPDATE changesets SET signature = ?2, signer = ?3 WHERE id = ?1",
         rusqlite::params![id, signature, key.public_hex()],
@@ -282,12 +283,14 @@ pub fn cmd_verify(id: Option<&str>, key_hex: Option<&str>) -> ZResult<()> {
     };
     let hashed = check_changeset_objects(&conn, &id, &objects)?;
 
-    crate::transport::sign::verify(
+    let files = crate::transport::sign::files_of(&conn, &id)?;
+    crate::transport::sign::verify_files(
         &public,
         &id,
         &message,
         &author,
         parent.as_deref(),
+        &files,
         &signature,
     )?;
     println!(

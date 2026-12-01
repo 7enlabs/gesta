@@ -65,6 +65,87 @@ pub fn signed_payload(id: &str, message: &str, author: &str, parent: Option<&str
     out
 }
 
+/// One file as a signature sees it: the path, both hashes and the mode.
+pub type SignedFile = (String, Option<String>, Option<String>, String);
+
+/// The exact bytes a **v3** signature covers: everything v2 covers, plus every file the changeset
+/// names.
+///
+/// v2 did not include the file list, and that was a hole. `verify` checked that the objects hashed to
+/// their names, which says the store is not corrupt - it says nothing about *which* objects the
+/// changeset points at. Measured on a signed changeset:
+///
+///     signed, verified rc 0                  content on disk: "SAFE CONTENT"
+///     new_hash repointed to another valid object
+///     verify rc 0, same key                  content on disk: "MALWARE CONTENT"
+///
+/// The attacker needs write access to the store, which is exactly the access a signature exists to
+/// detect. A signature that survives the content changing protects the words and not the code.
+///
+/// The encoding is the same length-prefixed form as v2, so a field holding a newline cannot shift the
+/// next one, and the file list is length-prefixed as a whole before its entries.
+pub fn signed_payload_v3(
+    id: &str,
+    message: &str,
+    author: &str,
+    parent: Option<&str>,
+    files: &[SignedFile],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"gesta-changeset-v3\n");
+    for (name, value) in [
+        ("id", id),
+        ("parent", parent.unwrap_or("-")),
+        ("author", author),
+        ("message", message),
+    ] {
+        out.extend_from_slice(name.as_bytes());
+        out.push(b':');
+        out.extend_from_slice(value.len().to_string().as_bytes());
+        out.push(b':');
+        out.extend_from_slice(value.as_bytes());
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"files:");
+    out.extend_from_slice(files.len().to_string().as_bytes());
+    out.push(b':');
+    for (path, old, new, mode) in files {
+        for value in [
+            Some(path.as_str()),
+            old.as_deref(),
+            new.as_deref(),
+            Some(mode.as_str()),
+        ] {
+            let value = value.unwrap_or("-");
+            out.extend_from_slice(value.len().to_string().as_bytes());
+            out.push(b':');
+            out.extend_from_slice(value.as_bytes());
+            out.push(b',');
+        }
+    }
+    out.push(b'\n');
+    out
+}
+
+/// The files a changeset names, in the order the signature covers them.
+///
+/// Ordered by path so the same changeset always produces the same payload: a signature over an
+/// unordered list would verify or not depending on how the rows came back.
+pub fn files_of(conn: &rusqlite::Connection, id: &str) -> ZResult<Vec<SignedFile>> {
+    let mut stmt = conn.prepare(
+        "SELECT path, old_hash, new_hash, mode FROM changeset_files WHERE changeset_id = ?1 ORDER BY path",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 /// A key pair on disk: the private seed, hex encoded, three lines of context.
 pub struct SigningKey {
     pair: Ed25519KeyPair,
@@ -137,9 +218,13 @@ impl SigningKey {
         message: &str,
         author: &str,
         parent: Option<&str>,
+        files: &[SignedFile],
     ) -> String {
-        let payload = signed_payload(id, message, author, parent);
-        hex::encode(self.pair.sign(&payload).as_ref())
+        let payload = signed_payload_v3(id, message, author, parent, files);
+        // The version travels with the signature. Without it, a v3 signature whose file list was
+        // changed would fail v3 and then **pass v2**, because v2 does not look at the files at all -
+        // so the fallback would silently turn the new check back into the old one.
+        format!("v3:{}", hex::encode(self.pair.sign(&payload).as_ref()))
     }
 }
 
@@ -171,6 +256,12 @@ fn legacy_payload(id: &str, message: &str, author: &str, parent: Option<&str>) -
 }
 
 /// Check a signature against a public key.
+/// Check a signature against a changeset whose files are not supplied.
+///
+/// A v3 signature covers the file list, so this cannot verify one: with no files the payload is not
+/// the payload that was signed. Only the tests use it, to exercise the identity fields and the v2
+/// fallback without standing up a store - `verify_files` is what every caller in the binary uses.
+#[cfg(test)]
 pub fn verify(
     public_hex: &str,
     id: &str,
@@ -179,11 +270,44 @@ pub fn verify(
     parent: Option<&str>,
     signature_hex: &str,
 ) -> ZResult<()> {
+    verify_files(public_hex, id, message, author, parent, &[], signature_hex)
+}
+
+/// Check a signature against a changeset, including the files it names.
+pub fn verify_files(
+    public_hex: &str,
+    id: &str,
+    message: &str,
+    author: &str,
+    parent: Option<&str>,
+    files: &[SignedFile],
+    signature_hex: &str,
+) -> ZResult<()> {
     let public =
         hex::decode(public_hex.trim()).map_err(|_| bad("the public key is not valid hex"))?;
+    let (version, signature_hex) = match signature_hex.trim().strip_prefix("v3:") {
+        Some(rest) => ("v3", rest),
+        None => ("v2", signature_hex.trim()),
+    };
     let signature =
-        hex::decode(signature_hex.trim()).map_err(|_| bad("the signature is not valid hex"))?;
+        hex::decode(signature_hex).map_err(|_| bad("the signature is not valid hex"))?;
     let key = UnparsedPublicKey::new(&ring::signature::ED25519, &public);
+
+    if version == "v3" {
+        // A v3 signature covers the file list, so it is the only payload tried. Falling back to v2
+        // here would accept a changeset whose content had been swapped, which is the whole point of
+        // v3.
+        return key
+            .verify(&signed_payload_v3(id, message, author, parent, files), &signature)
+            .map_err(|_| {
+                bad(format!(
+                    "signature does not match changeset {} as recorded: the message, the author, the \
+                     parent or the files it names were changed after signing",
+                    id
+                ))
+            });
+    }
+
     if key
         .verify(&signed_payload(id, message, author, parent), &signature)
         .is_ok()
@@ -217,7 +341,7 @@ mod tests {
         let path = temp_key("round");
         let _ = std::fs::remove_file(&path);
         let key = SigningKey::generate(&path).unwrap();
-        let sig = key.sign_changeset("csabc", "a message", "alice", Some("csparent"));
+        let sig = key.sign_changeset("csabc", "a message", "alice", Some("csparent"), &[]);
         verify(
             &key.public_hex(),
             "csabc",
@@ -235,7 +359,7 @@ mod tests {
         let path = temp_key("tamper-msg");
         let _ = std::fs::remove_file(&path);
         let key = SigningKey::generate(&path).unwrap();
-        let sig = key.sign_changeset("csabc", "the real message", "alice", None);
+        let sig = key.sign_changeset("csabc", "the real message", "alice", None, &[]);
         let err = verify(
             &key.public_hex(),
             "csabc",
@@ -255,7 +379,7 @@ mod tests {
         let path = temp_key("tamper-author");
         let _ = std::fs::remove_file(&path);
         let key = SigningKey::generate(&path).unwrap();
-        let sig = key.sign_changeset("csabc", "m", "alice", None);
+        let sig = key.sign_changeset("csabc", "m", "alice", None, &[]);
         assert!(verify(&key.public_hex(), "csabc", "m", "mallory", None, &sig).is_err());
         let _ = std::fs::remove_file(&path);
     }
@@ -265,7 +389,7 @@ mod tests {
         let path = temp_key("tamper-parent");
         let _ = std::fs::remove_file(&path);
         let key = SigningKey::generate(&path).unwrap();
-        let sig = key.sign_changeset("csabc", "m", "alice", Some("csp1"));
+        let sig = key.sign_changeset("csabc", "m", "alice", Some("csp1"), &[]);
         assert!(verify(&key.public_hex(), "csabc", "m", "alice", Some("csp2"), &sig).is_err());
         // Also a parent that was removed.
         assert!(verify(&key.public_hex(), "csabc", "m", "alice", None, &sig).is_err());
@@ -280,7 +404,7 @@ mod tests {
         let _ = std::fs::remove_file(&b);
         let ka = SigningKey::generate(&a).unwrap();
         let kb = SigningKey::generate(&b).unwrap();
-        let sig = ka.sign_changeset("csabc", "m", "alice", None);
+        let sig = ka.sign_changeset("csabc", "m", "alice", None, &[]);
         assert!(
             verify(&kb.public_hex(), "csabc", "m", "alice", None, &sig).is_err(),
             "a signature verified against the wrong key"
