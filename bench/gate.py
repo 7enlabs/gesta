@@ -4480,6 +4480,15 @@ def main():
         record("gesta -> git -> gesta keeps the history and the content", rc == 0,
                out[-500:] if rc != 0 else "6 checks")
 
+    if want("delta-pull"):
+        # The roadmap listed "a route that sends only what is missing" as missing. It is there: a pull
+        # that brings one changed file adds exactly one object to the client. Counted from `stats`, not
+        # from a byte proxy - the first attempt used a proxy whose counter was shared without a lock and
+        # reported a negative byte count.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/delta_pull.py'")
+        record("a pull that brings one file adds one object", rc == 0,
+               out[-500:] if rc != 0 else "2 rounds")
+
     if want("two-servers"):
         # WAL plus a busy timeout is supposed to let two processes write one store. This checks the
         # whole path: both servers answer, every acknowledged write is recorded, and the tree holds
