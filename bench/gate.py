@@ -4456,6 +4456,13 @@ def main():
             except Exception:
                 server.kill()
 
+    if want("concurrent-writes"):
+        # Over HTTP every writer shares one process and one store, unlike the 8-agent command line
+        # test where each holds its own connection. What is asserted is that all of them succeed and
+        # the store stays consistent; the times are printed because this box's spread is 4x.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/concurrent_writes.py'")
+        record("writes that arrive at once over HTTP all succeed", rc == 0,
+               out[-500:] if rc != 0 else "4 sizes x 3 runs")
     if want("brief-states"):
         # `brief` is what an agent runs before its first edit; a field that is present but always the
         # same value reads as an answer and is worse than a missing one, so the bench asserts values
@@ -4487,6 +4494,13 @@ def main():
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/concurrent_bundles.py'")
         record("bundles fetched at the same time are not serialised", rc == 0,
                out[-500:] if rc != 0 else "4 sizes")
+    if want("status-breakdown"):
+        # Printed, not asserted against a budget: this box's spread is 4x (#530) and a threshold on a
+        # 300 ms measurement would fail for the machine. What it records is the shape, by removing one
+        # cost at a time, so a change that moves the work between phases is visible.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/status_breakdown.py --files 40000'")
+        record("status on a large tree is broken down by removing one cost at a time", rc == 0,
+               out[-500:] if rc != 0 else "fixed, tree, walk, remainder")
     if want("delta-pull"):
         # The roadmap listed "a route that sends only what is missing" as missing. It is there: a pull
         # that brings one changed file adds exactly one object to the client. Counted from `stats`, not
