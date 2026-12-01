@@ -4487,6 +4487,13 @@ def main():
         record("gesta -> git -> gesta keeps the history and the content", rc == 0,
                out[-500:] if rc != 0 else "6 checks")
 
+    if want("status-breakdown"):
+        # Printed, not asserted against a budget: this box's spread is 4x (#530) and a threshold on a
+        # 300 ms measurement would fail for the machine. What it records is the shape, by removing one
+        # cost at a time, so a change that moves the work between phases is visible.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/status_breakdown.py --files 40000'")
+        record("status on a large tree is broken down by removing one cost at a time", rc == 0,
+               out[-500:] if rc != 0 else "fixed, tree, walk, remainder")
     if want("delta-pull"):
         # The roadmap listed "a route that sends only what is missing" as missing. It is there: a pull
         # that brings one changed file adds exactly one object to the client. Counted from `stats`, not
