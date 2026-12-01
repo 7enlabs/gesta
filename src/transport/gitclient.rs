@@ -330,6 +330,40 @@ pub fn unpack_packs_into(scratch: &Path, packs: &[Vec<u8>]) -> super::super::ZRe
 ///
 /// A server that advertises no branch is a repository with no commits; asking it for a pack would
 /// produce an error that says "no pack" rather than "nothing to fetch", so that is answered here.
+/// What to say when the branch asked for is not there.
+///
+/// A hosted repository advertises every pull request as a ref, and one real repository sent 3,000 of
+/// them: naming all of them turned the error into 89 KB of `refs/pull/...`. The reader wanted the name
+/// of the default branch and a short list of the branches, so that is what this builds. HEAD's own
+/// symref is the answer to "which branch should I have asked for", and it is one line.
+fn no_such_branch(refs: &Refs, branch: &str) -> String {
+    if refs.refs.is_empty() {
+        return format!("the server has no branch {branch}. It advertises nothing");
+    }
+    let default = refs.default_branch();
+    let branches: Vec<&str> = refs
+        .refs
+        .iter()
+        .filter_map(|(n, _)| n.strip_prefix("refs/heads/"))
+        .collect();
+    let mut out = match &default {
+        Some(d) => format!("the server has no branch {branch}. Its default branch is {d}"),
+        None => format!("the server has no branch {branch}"),
+    };
+    match branches.len() {
+        0 => out.push_str(", and it advertises no branch at all"),
+        1..=10 => {
+            out.push_str(", and it has: ");
+            out.push_str(&branches.join(", "));
+        }
+        n => {
+            out.push_str(&format!(", and it has {n} branches, beginning with: "));
+            out.push_str(&branches[..10].join(", "));
+        }
+    }
+    out
+}
+
 pub fn target(refs: &Refs, asked: Option<&str>) -> super::super::ZResult<(String, String, bool)> {
     let branch = match asked {
         Some(b) => b.to_string(),
@@ -343,20 +377,7 @@ pub fn target(refs: &Refs, asked: Option<&str>) -> super::super::ZResult<(String
     };
     let head = refs
         .sha_of(&branch)
-        .ok_or_else(|| {
-            super::super::bad(format!(
-                "the server has no branch {branch}. It has: {}",
-                if refs.refs.is_empty() {
-                    "nothing".to_string()
-                } else {
-                    refs.refs
-                        .iter()
-                        .map(|(n, _)| n.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                }
-            ))
-        })?
+        .ok_or_else(|| super::super::bad(no_such_branch(refs, &branch)))?
         .to_string();
     let sideband = refs.supports("side-band-64k") || refs.supports("side-band");
     Ok((branch, head, sideband))
@@ -560,10 +581,41 @@ mod tests {
         let refs = parse_refs(REAL_ADVERTISEMENT).unwrap();
         let e = target(&refs, Some("nope")).unwrap_err().to_string();
         assert!(e.contains("no branch nope"), "{e}");
+        // The branch name without its `refs/heads/` prefix, because that is what the reader types on
+        // the next command, and the default branch named up front, because that is the branch they
+        // probably wanted.
+        assert!(e.contains("master"), "it names the branches it has: {e}");
         assert!(
-            e.contains("refs/heads/master"),
-            "it names the branches it has: {e}"
+            e.contains("default branch is master"),
+            "it names the branch HEAD points at: {e}"
         );
+        assert!(!e.contains("refs/heads/"), "raw ref names: {e}");
+    }
+
+    #[test]
+    fn a_hosted_repository_with_thousands_of_pull_refs_does_not_get_them_all_listed() {
+        // A real advertisement from a hosted repository carries one `refs/pull/N/head` per pull
+        // request. Naming every ref turned this error into 89,236 bytes on a repository that had
+        // three branches, which is unreadable and hides the one fact the reader needs.
+        let mut raw: Vec<u8> = Vec::new();
+        raw.extend(pkt(
+            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HEAD\0side-band-64k symref=HEAD:refs/heads/main\n",
+        ));
+        raw.extend(pkt(
+            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/main\n",
+        ));
+        for n in 0..2000 {
+            raw.extend(pkt(format!(
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/pull/{n}/head\n"
+            )
+            .as_bytes()));
+        }
+        raw.extend(pkt(b""));
+        let refs = parse_refs(&raw).unwrap();
+        let e = target(&refs, Some("trunk")).unwrap_err().to_string();
+        assert!(e.len() < 300, "error is {} bytes: {e}", e.len());
+        assert!(e.contains("default branch is main"), "{e}");
+        assert!(!e.contains("refs/pull"), "pull refs leaked: {e}");
     }
 
     #[test]
