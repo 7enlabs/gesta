@@ -14,8 +14,9 @@
 // with the same crate-level attributes. Measured: 3180 errors, every one inside `#[cfg(test)]`.
 //
 // So the rule is enforced where it can be, and the enforcement is a command rather than an attribute:
-// `cargo clippy --release --bins -- -D warnings` answers 0 on this tree, and `bench/gate.py` runs it.
-// `Cargo.toml` keeps `unwrap_used = "warn"` so an unwrap somebody adds shows up in review either way.
+// `cargo clippy --release --bins -- -D warnings -W clippy::unwrap_used` answers 0 on this tree, and
+// `bench/gate.py no-panic` runs exactly that. Nothing is left in Cargo.toml, because a repo-wide `warn`
+// there becomes an error under `-D warnings` and lands right back on the test module.
 
 mod cli;
 mod repo;
