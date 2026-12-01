@@ -4487,6 +4487,13 @@ def main():
         record("gesta -> git -> gesta keeps the history and the content", rc == 0,
                out[-500:] if rc != 0 else "6 checks")
 
+    if want("concurrent-bundles"):
+        # The roadmap read 32 bundles as "linear, 14x one request" and planned a thread pool around it.
+        # Measured now, 8 at once costs 3.1x one request, not 8x. The assertion only claims parallelism;
+        # the times are printed because this box's spread is 4x.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/concurrent_bundles.py'")
+        record("bundles fetched at the same time are not serialised", rc == 0,
+               out[-500:] if rc != 0 else "4 sizes")
     if want("stale-push"):
         # Two people clone, both push. The second is stale. Refusing it is the only safe answer that
         # does not need a merge; overwriting would lose the first push silently.
