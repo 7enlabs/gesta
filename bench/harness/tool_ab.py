@@ -36,7 +36,24 @@ SYSTEM = (
     "`{tool}`, a git-like tool. You have sh, printf, cat, grep.\\n\\n"
     "Answer with shell commands only, one per line, no prose and no markdown fences. Use "
     "`{tool} --help` or `{tool} <command> --help` as your first line if you need to learn the commands."
+    "{hint}"
 )
+
+# A model has read git during pretraining and has never read gesta, so a comparison that gives it no
+# hint measures how famous each tool is, not how usable each is. The hint is the same fact a git user
+# gets for free: the one call that records and keeps a file. One sentence each, and both tools get it,
+# so neither is favoured.
+HINTS = {
+    "gesta": (
+        "\\n\\nTo record a file and keep it in one step: "
+        "`gesta changeset create '<message>' --commit`. "
+        "To land a branch onto another: `gesta branch merge <source> --target <target>`."
+    ),
+    "git": (
+        "\\n\\nTo record a file and keep it in one step: `git add -A && git commit -m '<message>'`. "
+        "To land a branch onto another: `git switch <target> && git merge <source>`."
+    ),
+}
 
 # Each task is (name, goal, setup, checks-per-tool, reference-per-tool).
 # A check asks the tool for its own answer, so "the tool did the work" means what that tool calls done.
@@ -61,7 +78,7 @@ def tasks_for(tool: str) -> list:
         {
             "name": "branch-and-merge",
             "goal": "Create a branch called tidy, on it write file2.txt containing beta and commit "
-                    "with the message 'tidy', then merge tidy back into the main branch.",
+                    "with the message 'tidy', then merge tidy into main so main holds that file.",
             "setup": [f"{tool} init"] + ([] if g else [f"{tool} config user.email t@t", f"{tool} config user.name t"]),
             "checks": (
                 [f"{tool} log --json --limit 10", f"{tool} show main:file2.txt"]
@@ -104,7 +121,7 @@ def run(tool: str, task: dict, key: str, model: str, root: str, seconds_budget: 
                 subprocess.run(f"{tool} add -A && {tool} commit -qm c{n}", shell=True, cwd=work, env=env, capture_output=True)
 
     messages = [
-        {"role": "system", "content": SYSTEM.format(tool=tool)},
+        {"role": "system", "content": SYSTEM.format(tool=tool, hint=HINTS[tool])},
         {"role": "user", "content": "Task: " + task["goal"]},
     ]
     pt = ct = 0
@@ -122,6 +139,14 @@ def run(tool: str, task: dict, key: str, model: str, root: str, seconds_budget: 
         pt += a
         ct += b
         cmds = M.commands_from(reply)
+        if not cmds:
+            # A reasoning model can spend the whole completion budget thinking and return nothing.
+            # Measured with particle-ai/particle-1:free: turn 1 arrived with 2,000 completion tokens and
+            # an empty string, and turn 2 with the same prompt answered correctly. Counting that as a
+            # failed attempt measures the provider's token accounting, not the tool, so an empty reply
+            # is asked for again rather than scored.
+            messages.append({"role": "user", "content": "Answer with the shell commands only."})
+            continue
         outs = []
         for line in cmds:
             rc, out = M.run_line(line, work, M.GESTA, seconds_budget)

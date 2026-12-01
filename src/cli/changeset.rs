@@ -17,7 +17,8 @@ pub fn cmd_changeset_create_paths(
     session: Option<&str>,
     intent: Option<&str>,
     paths: &[String],
-) -> ZResult<()> {
+    commit: bool,
+) -> ZResult<String> {
     let (root, conn) = open_repo()?;
     let branch = current_branch(&conn)?;
 
@@ -38,7 +39,11 @@ pub fn cmd_changeset_create_paths(
         // `create_outcome` returned the error for this case, so reaching here is impossible today.
         // Kept as a plain return rather than `unreachable!` so a future change to `create_outcome`
         // degrades into "no output" instead of a panic in the middle of a repository operation.
-        return Ok(());
+        //
+        // The empty string is the honest answer for "no changeset exists": a caller that asked for
+        // `--commit` must not commit something it was not given, and an empty id fails that lookup
+        // rather than committing whatever happens to be pending.
+        return Ok(String::new());
     };
     // Recorded after the row exists, because the id comes from the snapshot.
     if session.is_some() || intent.is_some() {
@@ -59,8 +64,13 @@ pub fn cmd_changeset_create_paths(
     for rel in &cs.deleted {
         println!("  D {}", rel);
     }
-    println!("\nnext: gesta changeset commit {}", cs.id);
-    Ok(())
+    // "next:" is an instruction, and an instruction that is wrong is worse than none: with
+    // `--commit` there is no next step, and printing one sends the reader to run a command that
+    // refuses because the changeset is already committed.
+    if !commit {
+        println!("\nnext: gesta changeset commit {}", cs.id);
+    }
+    Ok(cs.id.clone())
 }
 
 /// What a snapshot request produced, and how the command reports it.
@@ -388,13 +398,36 @@ pub fn cmd_changeset_json(sub: crate::ChangesetCmd) -> YResultAlias {
             paths,
             session,
             intent,
-        } => cmd_changeset_create_json(
-            &message,
-            &author,
-            session.as_deref(),
-            intent.as_deref(),
-            &paths,
-        ),
+            commit,
+        } => {
+            // JSON is what a program consumes, and a program that asked for `--commit` wants one
+            // document for one operation. Committing here rather than telling the caller to run a
+            // second command is the whole point of the flag.
+            // One command, one document. Running both emitters printed two JSON objects, so a
+            // caller that parsed stdout got "Extra data" on the second. The create emitter is told to
+            // stay quiet and the commit emitter writes the single answer, because the interesting
+            // state after `--commit` is the committed changeset, not the pending one it came from.
+            if commit {
+                cmd_changeset_create_json(
+                    &message,
+                    &author,
+                    session.as_deref(),
+                    intent.as_deref(),
+                    &paths,
+                    true,
+                )?;
+                cmd_changeset_commit_json(None)
+            } else {
+                cmd_changeset_create_json(
+                    &message,
+                    &author,
+                    session.as_deref(),
+                    intent.as_deref(),
+                    &paths,
+                    false,
+                )
+            }
+        }
         crate::ChangesetCmd::Commit { id } => cmd_changeset_commit_json(id.as_deref()),
         // A caller that asked for JSON and got text has a silent failure: it parses nothing and
         // branches on nothing, and the run looks successful. Refuse rather than print prose.
@@ -412,6 +445,7 @@ fn cmd_changeset_create_json(
     session: Option<&str>,
     intent: Option<&str>,
     paths: &[String],
+    commit: bool,
 ) -> YResultAlias {
     let (root, conn) = open_repo()?;
     let branch = current_branch(&conn)?;
@@ -451,16 +485,20 @@ fn cmd_changeset_create_json(
                 .collect(),
         )
     };
-    emit(Json::obj(vec![
-        ("changed", Json::Bool(true)),
-        ("changeset", Json::str(cs.id.clone())),
-        ("branch", Json::str(branch)),
-        ("files", entries(&cs.files)),
-        (
-            "deleted",
-            Json::arr(cs.deleted.iter().cloned().map(Json::str).collect()),
-        ),
-    ]));
+    // With `--commit` the caller emits one document for the whole command, and it is the commit's.
+    // Two JSON objects on one stdout is not a document, it is a parse error.
+    if !commit {
+        emit(Json::obj(vec![
+            ("changed", Json::Bool(true)),
+            ("changeset", Json::str(cs.id.clone())),
+            ("branch", Json::str(branch)),
+            ("files", entries(&cs.files)),
+            (
+                "deleted",
+                Json::arr(cs.deleted.iter().cloned().map(Json::str).collect()),
+            ),
+        ]));
+    }
     Ok(())
 }
 

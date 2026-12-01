@@ -520,6 +520,7 @@ fn run() -> ZResult<()> {
             let strategy = repo::merge_apply::Strategy::from_flag(strategy.as_deref())?;
             cli::cmd_branch_merge_json(&source, &target, &author, strategy)
         }
+        Cmd::Switch { name } if json => cli::cmd_branch_json(crate::BranchCmd::Switch { name }),
         Cmd::Branch { sub } if json => cli::cmd_branch_json(sub),
         Cmd::Changeset { sub } if json => cli::cmd_changeset_json(sub),
         Cmd::Notes { sub } => cli::cmd_notes(sub),
@@ -588,15 +589,21 @@ fn run() -> ZResult<()> {
                 paths,
                 session,
                 intent,
+                commit,
             } => {
                 let session = session.or_else(|| std::env::var("GESTA_SESSION").ok());
-                cli::cmd_changeset_create_paths(
+                let made = cli::cmd_changeset_create_paths(
                     &message,
                     &author,
                     session.as_deref(),
                     intent.as_deref(),
                     &paths,
-                )
+                    commit,
+                );
+                match made {
+                    Ok(id) if commit => cli::cmd_changeset_commit(Some(&id)),
+                    other => other.map(|_| ()),
+                }
             }
             ChangesetCmd::Commit { id } => cli::cmd_changeset_commit(id.as_deref()),
             ChangesetCmd::Apply { id } => cli::cmd_changeset_apply(&id),
@@ -735,6 +742,7 @@ fn run() -> ZResult<()> {
         // The text path goes through the same dispatch as everything else: the match that used to
         // live here duplicated `dispatch_branch_text` arm for arm, so a change had to be made in
         // two places or one of them silently kept the old behaviour.
+        Cmd::Switch { name } => cli::dispatch_branch_text(crate::BranchCmd::Switch { name }),
         Cmd::Branch { sub } => cli::dispatch_branch_text(sub),
         Cmd::Forge { sub } => match sub {
             ForgeCmd::Push {
