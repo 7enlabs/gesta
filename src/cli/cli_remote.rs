@@ -403,6 +403,62 @@ pub fn cmd_inspect(
 // fsck / stats / ignore.
 
 /// Remove unreachable objects and vacuum the database.
+/// Objects that survive only because a committed changeset names them, with no ref able to reach them.
+///
+/// `gc` and `fsck` answer "reachable" differently on purpose and the difference is invisible:
+/// `store::gc` keeps every `status='committed'` changeset, while `orphan_objects_query` asks only
+/// whether some row mentions the hash. After a branch is deleted both say the same thing - nothing to
+/// reclaim - and neither says there are bytes nobody can reach. That is the number this counts.
+///
+/// It reports; it does not delete. Deleting would turn a durable-history policy into a data-loss one
+/// without the user choosing it.
+pub(crate) fn unreachable_but_kept(conn: &rusqlite::Connection) -> ZResult<(i64, i64)> {
+    // Every hash a live ref can reach: each branch head, its ancestors, and the trees of both.
+    let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut stmt = conn.prepare("SELECT name FROM branches")?;
+    let names: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for name in &names {
+        let head = match crate::store::branch_head(conn, name) {
+            Ok(Some(h)) => h,
+            _ => continue,
+        };
+        for cs in crate::store::ancestors(conn, &head)? {
+            for (_, hash) in crate::store::tree_at(conn, &cs)? {
+                live.insert(hash);
+            }
+            live.insert(cs);
+        }
+    }
+    // Tags are refs too.
+    let mut stmt = conn.prepare("SELECT changeset_id FROM tags")?;
+    let tagged: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for head in &tagged {
+        for cs in crate::store::ancestors(conn, head)? {
+            for (_, hash) in crate::store::tree_at(conn, &cs)? {
+                live.insert(hash);
+            }
+            live.insert(cs);
+        }
+    }
+
+    let mut stmt = conn.prepare("SELECT hash, COALESCE(size,0) FROM objects")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    let mut count = 0i64;
+    let mut bytes = 0i64;
+    for row in rows {
+        let (hash, size) = row?;
+        if !live.contains(&hash) {
+            count += 1;
+            bytes += size;
+        }
+    }
+    Ok((count, bytes))
+}
+
 pub fn cmd_gc() -> ZResult<()> {
     let (_root, conn) = open_repo()?;
     let deleted = crate::store::gc(&conn)?;
@@ -425,6 +481,23 @@ pub fn cmd_gc() -> ZResult<()> {
         println!(
             "gc: a committed change is kept whether or not a branch still points at it, so deleting \n    a branch frees nothing and there is no command that reclaims it today; `fsck --prune` \n    removes only objects no committed change names, which after a delete is none of them"
         );
+        // The number the message above only implies. Named separately because "there is no command"
+        // is a fact about the tool, while "1 object, 4,194,304 byte(s)" is a fact about this store,
+        // and the second one is what a person deciding whether to care needs.
+        match unreachable_but_kept(&conn) {
+            Ok((n, bytes)) if n > 0 => {
+                println!(
+                    "gc: {} object(s), {} byte(s) can no longer be reached from any branch or tag; \
+                     they are kept because their changeset is committed",
+                    n, bytes
+                );
+            }
+            Ok(_) => {}
+            // A count that cannot be computed must not read as "nothing stranded". The first version
+            // of this used `if let Ok(..)`, so a wrong column name printed nothing and looked like a
+            // clean store rather than a broken query.
+            Err(e) => println!("gc: could not count objects kept without a ref: {}", e),
+        }
     }
     if groups > 0 {
         println!(
@@ -1794,6 +1867,24 @@ mod tests {
             removed, 0,
             "and it says so, rather than reporting a reclaim"
         );
+
+        // The count this change added, on the store this test builds: the changeset is on `main`, so
+        // every object IS reachable and the answer must be zero. Asserting zero is the useful half  -
+        // it pins that the walk from a branch head actually finds the tree, so a broken query cannot
+        // pass by counting everything. The non-zero direction is proven end to end on a branch that
+        // is deleted (see the commit message): "gc: 1 object(s), 4194304 byte(s) can no longer be
+        // reached from any branch or tag".
+        //
+        // The first version of the query named a column `changeset` on `tags` (it is `changeset_id`)
+        // and the caller wrapped it in `if let Ok(..)`, so it printed nothing and looked like a clean
+        // store. This cannot catch that on its own; the `match` in `cmd_gc` that prints
+        // "could not count objects kept without a ref" is what makes it visible.
+        let (count, bytes) = unreachable_but_kept(&conn).unwrap();
+        assert_eq!(
+            count, 0,
+            "every object here is reachable from main, so the stranded count must be zero"
+        );
+        assert_eq!(bytes, 0, "and no bytes stranded with it");
         let _ = std::fs::remove_dir_all(&dir);
     }
     use super::*;
