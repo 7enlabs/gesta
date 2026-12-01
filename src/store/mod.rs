@@ -955,6 +955,62 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn last_deletion_tells_a_dropped_file_from_one_that_never_existed() {
+        // `show` answered "does not exist at main" for both, so a reader who deleted a file last week
+        // read it as a typo. A delete is a row with `new_hash IS NULL`, which is the difference.
+        let conn = mem_db();
+        let h = put_object(&conn, "g\n").unwrap();
+        for (id, ts) in [("cs1", 100i64), ("cs2", 200i64)] {
+            conn.execute(
+                "INSERT INTO changesets(id, message, author, created_at, status, parent, branch)
+                 VALUES(?1, 'm', 'a', ?2, 'committed', NULL, 'main')",
+                rusqlite::params![id, ts],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO changeset_files(changeset_id, path, old_hash, new_hash)
+             VALUES('cs1', 'gone.txt', NULL, ?1)",
+            rusqlite::params![h],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO changeset_files(changeset_id, path, old_hash, new_hash)
+             VALUES('cs2', 'gone.txt', ?1, NULL)",
+            rusqlite::params![h],
+        )
+        .unwrap();
+
+        let got = last_deletion(&conn, "gone.txt").unwrap();
+        assert_eq!(
+            got.map(|(cs, _)| cs),
+            Some("cs2".to_string()),
+            "the delete row must be found, and the LATEST one when there are several"
+        );
+        assert_eq!(
+            last_deletion(&conn, "never.txt").unwrap(),
+            None,
+            "a path with no delete row must not be reported as deleted"
+        );
+        // A path that was only ever ADDED has no delete row, so the answer must be None. This is the
+        // assertion that fails when `new_hash IS NULL` is dropped: the ordering alone still picks
+        // "cs2" for `gone.txt`, so a test that only looks at a deleted path proves nothing about the
+        // predicate. Measured: with the predicate removed, the rest of this test still passed.
+        conn.execute(
+            "INSERT INTO changeset_files(changeset_id, path, old_hash, new_hash)
+             VALUES('cs1', 'added-only.txt', NULL, ?1)",
+            rusqlite::params![h],
+        )
+        .unwrap();
+        assert_eq!(
+            last_deletion(&conn, "added-only.txt").unwrap(),
+            None,
+            "a path that was only ever added has not been deleted"
+        );
+        assert_eq!(last_deletion(&conn, "gone.txt").unwrap().unwrap().1, 200);
+    }
+
+    #[test]
     fn hash_is_stable_and_distinct() {
         assert_eq!(hash_content("abc"), hash_content("abc"));
         assert_ne!(hash_content("abc"), hash_content("abd"));

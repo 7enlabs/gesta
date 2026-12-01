@@ -65,6 +65,25 @@ pub fn resolve_version_for_path(
         .optional()?)
 }
 
+/// When a path was last deleted, as `(changeset, created_at)`, or `None` if it has no delete row.
+///
+/// `show` answered "does not exist" for a file that had been tracked and dropped, which reads as "you
+/// typed it wrong". The store already knows the difference: a delete writes a row with
+/// `new_hash IS NULL`, so this is one query, and it belongs beside the other history lookups.
+pub fn last_deletion(conn: &Connection, path: &str) -> ZResult<Option<(String, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT cf.changeset_id, cs.created_at FROM changeset_files cf
+         JOIN changesets cs ON cs.id = cf.changeset_id
+         WHERE cf.path = ?1 AND cf.new_hash IS NULL
+         ORDER BY cs.created_at DESC, cf.changeset_id DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![path])?;
+    match rows.next()? {
+        Some(r) => Ok(Some((r.get(0)?, r.get(1)?))),
+        None => Ok(None),
+    }
+}
+
 pub fn resolve_rev(conn: &Connection, rev: &str) -> ZResult<Option<String>> {
     let rev = rev.trim();
 

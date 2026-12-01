@@ -508,11 +508,26 @@ pub fn cmd_show(spec: &str, json: bool) -> ZResult<()> {
             }
         },
     };
+    // Computed before the closure because it is a fallible query and `ok_or_else` cannot carry `?`.
+    let was_deleted = crate::store::last_deletion(&conn, &path)?;
     let hash = hash_at_point(&conn, &path, &cs)?.ok_or_else(|| {
-        // Without a colon, the name the reader typed went in as a path against the current branch.
-        // Saying so here is what separates "this file is not in the tree" from "this branch does
-        // not exist", which the bare `does not exist at main` leaves the reader to guess between.
-        let message = if named_path {
+        // "Does not exist" is true of two different histories: a path that was never in the tree, and
+        // a path that was there and then deleted. The store records the difference - a delete writes a
+        // row with `new_hash IS NULL` - and a reader who deleted a file last week reads the first
+        // sentence as "you typed it wrong".
+        //
+        // Measured: after a commit that dropped `a.txt`, `gesta show main:a.txt` answered
+        // "a.txt does not exist at main" with no hint that the file had been tracked.
+        let message = if let Some((which, when)) = was_deleted.clone() {
+            let at = crate::support::clock::format_short(when);
+            format!(
+                "{} is not at {}, because it was deleted there. The last delete is in {} ({})",
+                path, rev, which, at
+            )
+        } else if named_path {
+            // Without a colon, the name the reader typed went in as a path against the current branch.
+            // Saying so here is what separates "this file is not in the tree" from "this branch does
+            // not exist", which the bare `does not exist at main` leaves the reader to guess between.
             format!("{} does not exist at {}", path, rev)
         } else {
             // A hint that contains `<file>` is a template, and a reader who pastes it gets a shell
