@@ -229,7 +229,17 @@ pub(super) fn record_checkout(conn: &Connection, branch: &str) -> ZResult<()> {
     crate::store::set_state(conn, &format!("checkout_head:{branch}"), &head)
 }
 
-pub fn materialise(conn: &Connection, root: &Path, branch: &str) -> ZResult<usize> {
+/// Put the branch's tree on disk, and say what happened to the disk.
+///
+/// Returns `(written, removed)`. The count used to be one number, `files.len()` - the size of the tree
+/// - which meant an `undo` that deleted every tracked file reported **"0 file(s) written"**:
+///
+///     undo   rc 0   "undid commit cs449f34e86606 (operation 1, 0 file(s) written)"
+///   files  ['.gesta']      <- a.txt was gone
+///
+/// Deletion is not a write, so one number could not describe it. Reporting it as zero is how a
+/// destructive undo reads like a no-op.
+pub fn materialise(conn: &Connection, root: &Path, branch: &str) -> ZResult<(usize, usize)> {
     // An empty branch is a tree with no paths, not a reason to do nothing. Returning early here
     // left every file the repository had tracked sitting on disk after an `undo` moved the head
     // back to the first changeset's parent, and `status` then reported all of them as new files,
@@ -256,6 +266,7 @@ pub fn materialise(conn: &Connection, root: &Path, branch: &str) -> ZResult<usiz
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
+    let mut removed = 0usize;
     for path in known {
         if wanted.contains(path.as_str()) {
             continue;
@@ -264,8 +275,8 @@ pub fn materialise(conn: &Connection, root: &Path, branch: &str) -> ZResult<usiz
         let Ok(target) = target_inside(root, &path) else {
             continue;
         };
-        if target.is_file() {
-            let _ = fs::remove_file(&target);
+        if target.is_file() && fs::remove_file(&target).is_ok() {
+            removed += 1;
         }
         // An empty directory left behind by the removal is noise, not data.
         if let Some(dir) = target.parent() {
@@ -290,7 +301,7 @@ pub fn materialise(conn: &Connection, root: &Path, branch: &str) -> ZResult<usiz
         let _target = target_inside(root, path)?;
         safe_write::write_safe(root, path, &content)?;
     }
-    Ok(files.len())
+    Ok((files.len(), removed))
 }
 
 #[cfg(test)]
