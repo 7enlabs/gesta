@@ -9,6 +9,7 @@ license = "MIT"
 name = "gesta"
 path = "src/main.rs"
 
+
 [dependencies]
 # 0.43 pulls libsqlite3-sys 0.40, the first version patched for
 # RUSTSEC-2026-0459 (CVE-2026-119375 in the bundled SQLite).

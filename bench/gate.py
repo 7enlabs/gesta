@@ -212,6 +212,26 @@ def main():
         warns = len(re.findall(r"^warning: [a-z]", out, re.M))
         record("clippy clean", rc == 0 and warns == 0, f"{warns} warning(s)\n{out[-400:]}")
 
+    if want("no-panic"):
+        # `unwrap` in the shipped binary is a panic waiting for a caller, and this program's panic
+        # strategy is `abort`, so a panic is not a stack trace a user can ignore - it ends the process
+        # with a store possibly half-written.
+        #
+        # The step is `--bins`, not `--all-targets`, and that is the whole point: cargo compiles
+        # `bin "gesta"` and `bin "gesta" test` with the same crate-level attributes, so `deny` in
+        # Cargo.toml or `#![deny]` in main.rs both fail on the 3,179 `unwrap`s that live in
+        # `#[cfg(test)]` and are correct there. Measured: `--all-targets` with `-D warnings` answers
+        # 3,180 errors, all of them test code; `--bins` answers 0.
+        rc, out = sh(
+            "bash -lc 'source $HOME/.cargo/env && "
+            "cargo clippy --release --bins -- -D warnings -W clippy::unwrap_used'"
+        )
+        record(
+            "no unwrap in the shipped binary",
+            rc == 0,
+            out[-400:] if rc != 0 else "0 sites",
+        )
+
     if want("fmt"):
         # `cargo fmt --check` had never run here: the component was not installed, so a check that
         # reported an error nobody saw looked like a check that passed. 623 diffs had accumulated.
