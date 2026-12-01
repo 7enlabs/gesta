@@ -4385,6 +4385,14 @@ def main():
             except Exception:
                 server.kill()
 
+    if want("brief-states"):
+        # `brief` is what an agent runs before its first edit; a field that is present but always the
+        # same value reads as an answer and is worse than a missing one, so the bench asserts values
+        # across five states rather than key presence.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/brief_states.py'")
+        record("brief describes every state an agent can arrive in", rc == 0,
+               out[-500:] if rc != 0 else "14 checks")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces
