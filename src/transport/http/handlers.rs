@@ -4,7 +4,34 @@ use super::*;
 pub(super) enum ChangeErr {
     Bad(String),
     Denied(String),
+    /// The caller named a branch, path or changeset that is not there. Its request was well formed
+    /// and the answer is "no", so it is not a server failure:
+    ///
+    ///     POST /v1/changeset {"branch": "nope"}  ->  used to be 500 "no such branch: nope"
+    ///
+    /// A caller reading 500 retries or opens a bug; a caller reading 404 fixes the name.
+    NotFound(String),
     Internal(String),
+}
+
+/// Turn a `gesta` error into the variant its code already names, instead of folding every failure
+/// into `Internal`. `Code` classifies; folding threw the classification away at the last step.
+fn change_err(e: Box<dyn std::error::Error>) -> ChangeErr {
+    use crate::support::error::Code;
+    let message = e.to_string();
+    let code = match e.downcast_ref::<crate::support::error::Error>() {
+        Some(err) => err.code,
+        // Not a `gesta` error, so nothing classified it. 500 is the honest answer.
+        None => return ChangeErr::Internal(message),
+    };
+    match code {
+        Code::NotFound | Code::PathNotFound => ChangeErr::NotFound(message),
+        Code::Auth => ChangeErr::Denied(message),
+        Code::Usage | Code::DirtyWorktree | Code::Unmerged | Code::NotARepo => {
+            ChangeErr::Bad(message)
+        }
+        Code::Remote | Code::Corrupt | Code::Other => ChangeErr::Internal(message),
+    }
 }
 
 /// Build a changeset straight from a JSON body, with no working copy.
@@ -154,7 +181,7 @@ pub(super) fn create_changeset_from_json(
             None,
         )
     })
-    .map_err(|e| ChangeErr::Internal(e.to_string()))?;
+    .map_err(change_err)?;
 
     let mut out = vec![
         ("id", Json::str(result.id.clone())),

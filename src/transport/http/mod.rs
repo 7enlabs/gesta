@@ -452,6 +452,37 @@ fn handle_connection(
     Ok(())
 }
 
+/// The status and reason for a failure on its way to a response.
+///
+/// A handler returns `Box<dyn Error>`, so the classification has to be recovered before it can become
+/// a status. A boxed error that is not a `gesta` `Error` came from somewhere the code did not
+/// classify, and 500 is the honest answer for it.
+fn status_of(e: &(dyn std::error::Error + 'static)) -> (u16, &'static str) {
+    match e.downcast_ref::<crate::support::error::Error>() {
+        Some(err) => (err.code.status(), reason_for(err.code.status())),
+        None => (500, "Internal Server Error"),
+    }
+}
+
+/// The reason phrase for a status this server produces.
+///
+/// Kept beside `Code::status` rather than pulled in from a table, because the set is small and a
+/// status with no phrase is a bug worth noticing.
+fn reason_for(status: u16) -> &'static str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
 fn read_request(stream: &mut TcpStream) -> ZResult<Request> {
     read_request_generic(stream)
 }
@@ -640,7 +671,13 @@ fn read_file_at(
     }
     let conn = match crate::store::open_db(root) {
         Ok(c) => c,
-        Err(e) => return Response::error(500, "Internal Server Error", e.to_string()),
+        Err(e) => {
+            return Response::error(
+                status_of(e.as_ref()).0,
+                status_of(e.as_ref()).1,
+                e.to_string(),
+            )
+        }
     };
     let rev = match rev {
         Some(r) => r.to_string(),
@@ -650,7 +687,13 @@ fn read_file_at(
             // somebody committed it.
             let branch = match crate::store::current_branch(&conn) {
                 Ok(b) => b,
-                Err(e) => return Response::error(500, "Internal Server Error", e.to_string()),
+                Err(e) => {
+                    return Response::error(
+                        status_of(e.as_ref()).0,
+                        status_of(e.as_ref()).1,
+                        e.to_string(),
+                    )
+                }
             };
             let pending: Option<String> = conn
                 .query_row(
@@ -674,7 +717,13 @@ fn read_file_at(
                 format!("no such branch, tag or changeset: {}", rev),
             )
         }
-        Err(e) => return Response::error(500, "Internal Server Error", e.to_string()),
+        Err(e) => {
+            return Response::error(
+                status_of(e.as_ref()).0,
+                status_of(e.as_ref()).1,
+                e.to_string(),
+            )
+        }
     };
     match crate::store::hash_at_point(&conn, &path, &resolved) {
         Ok(Some(hash)) => match crate::store::get_object(&conn, &hash) {
@@ -688,14 +737,22 @@ fn read_file_at(
                 );
                 Response::ok_text(content)
             }
-            Err(e) => Response::error(500, "Internal Server Error", e.to_string()),
+            Err(e) => Response::error(
+                status_of(e.as_ref()).0,
+                status_of(e.as_ref()).1,
+                e.to_string(),
+            ),
         },
         Ok(None) => Response::error(
             404,
             "Not Found",
             format!("{} does not exist at {}", path, rev),
         ),
-        Err(e) => Response::error(500, "Internal Server Error", e.to_string()),
+        Err(e) => Response::error(
+            status_of(e.as_ref()).0,
+            status_of(e.as_ref()).1,
+            e.to_string(),
+        ),
     }
 }
 
@@ -1166,7 +1223,7 @@ mod tests {
         let msg = match create_changeset_from_json(&dir, &payload, "t", Some(&g)) {
             Ok(_) => panic!("a token scoped to main created a changeset on release"),
             Err(ChangeErr::Denied(m)) => m,
-            Err(ChangeErr::Bad(m)) | Err(ChangeErr::Internal(m)) => {
+            Err(ChangeErr::Bad(m)) | Err(ChangeErr::NotFound(m)) | Err(ChangeErr::Internal(m)) => {
                 panic!("the branch scope must refuse with Denied, got {m}")
             }
         };
