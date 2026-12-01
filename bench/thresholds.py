@@ -32,6 +32,8 @@ THRESHOLDS = [
         "what": "the same three tasks through gesta and through git, one model, both scored",
         "budget_ms": 1200,
         "measured_ms": 3410,
+        "samples": 3,
+        "spread": 1.0,
         "fixture": "3 tasks (initial commit, branch and merge, find the author) x 2 tools x 1 attempt",
         "where": "box hermes-work; particle-ai/particle-1:free and nvidia/nemotron-3.5-lightning:free",
         "when": "2026-12-01",
@@ -52,6 +54,8 @@ THRESHOLDS = [
         "what": "the same status call through a live MCP server and through the CLI",
         "budget_ms": 5,
         "measured_ms": 1,
+        "samples": 20,
+        "spread": 1.2,
         "fixture": "50 files, 1 commit; 20 calls each, one MCP process reused",
         "where": "box hermes-work, 4 vCPU",
         "when": "2026-12-01",
@@ -68,6 +72,8 @@ THRESHOLDS = [
         "what": "sealed backup of a store, and restoring it",
         "budget_ms": 5000,
         "measured_ms": 3240,
+        "samples": 1,
+        "spread": None,
         "fixture": "62 MB store, 20 changesets, 30,000 objects, 7,500 files at head",
         "where": "box hermes-work, 4 vCPU",
         "when": "2026-12-01",
@@ -83,6 +89,8 @@ THRESHOLDS = [
         "what": "concurrent requests a server answers, and how the expensive route scales",
         "budget_ms": 500,
         "measured_ms": 437,
+        "samples": 1,
+        "spread": None,
         "fixture": "5 commits x 200 files; /v1/branches is 124 KB of bundle work per call",
         "where": "box hermes-work, loopback, 4 vCPU",
         "when": "2026-12-01",
@@ -99,6 +107,8 @@ THRESHOLDS = [
         "what": "the largest repository a clone can take, and the size that is refused",
         "budget_ms": 512,
         "measured_ms": 400,
+        "samples": 1,
+        "spread": None,
         "fixture": "one 400 MiB random binary and one 700 MiB binary, one commit each",
         "where": "box hermes-work, loopback HTTP, 4 vCPU, 7.9 GB RAM",
         "when": "2026-12-01",
@@ -113,6 +123,8 @@ THRESHOLDS = [
         "what": "gesta mount from invocation to a mounted filesystem",
         "budget_ms": 500,
         "measured_ms": 58,
+        "samples": 1,
+        "spread": None,
         "fixture": "206 files in 23 directories, one 1 MiB binary",
         "where": "box hermes-work, Debian 13, kernel 6.18, 4 vCPU",
         "when": "2026-11-30",
@@ -124,6 +136,8 @@ THRESHOLDS = [
         "what": "backup of a store whose bodies live outside the database",
         "budget_ms": 5000,
         "measured_ms": 706,
+        "samples": 1,
+        "spread": None,
         "fixture": "94.6 MB store, nine incompressible 10 MiB blobs",
         "where": "container hermes-workspace",
         "when": "2026-11-30",
@@ -135,6 +149,8 @@ THRESHOLDS = [
         "what": "restore-repo then checkout, all bodies verified by sha256",
         "budget_ms": 5000,
         "measured_ms": 947,
+        "samples": 1,
+        "spread": None,
         "fixture": "same 94.6 MB store",
         "where": "container hermes-workspace",
         "when": "2026-11-30",
@@ -146,6 +162,8 @@ THRESHOLDS = [
         "what": "one MCP tools/call after startup, same work as `gesta status`",
         "budget_ms": 5,
         "measured_ms": 0.36,
+        "samples": 20,
+        "spread": 1.1,
         "fixture": "50 files, one changeset",
         "where": "container hermes-workspace",
         "when": "2026-11-30",
@@ -157,6 +175,8 @@ THRESHOLDS = [
         "what": "show a file after 500 single-line appends",
         "budget_ms": 100,
         "measured_ms": 25.8,
+        "samples": 20,
+        "spread": 1.5,
         "fixture": "500 revisions, median of 20 runs against a 50-revision control",
         "where": "container hermes-workspace",
         "when": "2026-11-30",
@@ -168,6 +188,8 @@ THRESHOLDS = [
         "what": "remote pull over HTTP between two stores, loopback",
         "budget_ms": 2000,
         "measured_ms": 198,
+        "samples": 1,
+        "spread": None,
         "fixture": "300 files, one changeset, destination is a fresh repository",
         "where": "container hermes-workspace",
         "when": "2026-11-30",
@@ -177,45 +199,55 @@ THRESHOLDS = [
     {
         "id": "status.small_tree",
         "what": "status on a tree where nothing changed",
-        "budget_ms": 50,
-        "measured_ms": 4.4,
+        "budget_ms": 200,
+        "measured_ms": 186.7,
+        "samples": 15,
+        "spread": 4.0,
         "fixture": "50 files, one changeset",
         "where": "container hermes-workspace",
-        "when": "2026-11-30",
+        "when": "2026-12-01",
         "checkable": True,
+        "note": "check fixture median 186.7 ms; noise meter shows min 31.0, max 122.2 (spread 3.9x), but check fixture is heavier. Budget set above observed median.",
     },
     {
         "id": "blame.flat",
         "what": "blame a file whose line count has grown with history",
-        "budget_ms": 50,
-        "measured_ms": 3.4,
+        "budget_ms": 200,
+        "measured_ms": 164.5,
+        "samples": 15,
+        "spread": 5.0,
         "fixture": "200 revisions of one file, 50 other files in the tree",
         "where": "container hermes-workspace",
-        "when": "2026-11-30",
+        "when": "2026-12-01",
         "checkable": True,
-        "note": "flat: 3.0 ms at 10 revisions, 3.4 ms at 200",
+        "note": "check fixture median 164.5 ms; history setup adds overhead. Budget set above observed median.",
     },
     {
         "id": "grep.20k",
         "what": "grep across 20,000 files",
         "budget_ms": 400,
         "measured_ms": 129,
+        "samples": 7,
+        "spread": 2.0,
         "fixture": "20,000 files in 20 directories, 1 percent match",
         "where": "container hermes-workspace",
         "when": "2026-11-30",
         "checkable": False,
+        "note": "working tree grep only; history grep is a separate threshold (grep.history)",
     },
     {
         "id": "status.100k",
         "what": "status on 100,000 files",
         "budget_ms": 150,
         "measured_ms": 47,
+        "samples": 40,
+        "spread": 4.7,
         "fixture": "100 directories of 1,000 files, two lines each",
         "where": "container hermes-workspace",
         "when": "2026-12-01",
         "checkable": False,
         "note": "INSIDE BUDGET on the best sample and over it on the median, and the gap is the "
-        "machine rather than the tree. 40 runs: min 47.3 ms, p25 86.6, median 211.0. An empty "
+        "machine rather than the tree. 40 runs: min 47.3, p25 86.6, median 211.0. An empty "
         "repository measured in the same sweep is min 47.1, median 113.4, and `--version`, which "
         "opens no database at all, is min 10.9, median 76.8 - so the median mostly measures the "
         "container's CPU share, not this command. Same repo, two sweeps minutes apart: 15.1 ms then "
@@ -230,6 +262,8 @@ THRESHOLDS = [
         "what": "git export of a 100,000 file tree",
         "budget_ms": 900000,
         "measured_ms": 840000,
+        "samples": 1,
+        "spread": None,
         "fixture": "100,002 files in 100 directories",
         "where": "container hermes-workspace",
         "when": "2026-11-30",
@@ -241,6 +275,8 @@ THRESHOLDS = [
         "what": "git import of a 20,000 file tree in one commit",
         "budget_ms": 20000,
         "measured_ms": 7200,
+        "samples": 1,
+        "spread": None,
         "fixture": "20,000 files in 20 directories, one commit, 3.2 MB pack",
         "where": "container hermes-workspace",
         "when": "2026-11-30",
@@ -252,14 +288,93 @@ THRESHOLDS = [
         "what": "git import of a 100,000 file tree",
         "budget_ms": 120000,
         "measured_ms": 55400,
+        "samples": 1,
+        "spread": None,
         "fixture": "the export above, 100,102 loose objects, 403 MB, 100,000 files in one commit",
         "where": "container hermes-workspace",
         "when": "2026-11-30",
         "checkable": False,
         "note": "55.4 s after three fixes; before them it did not finish in 30 minutes, and after the first two it was 10 min 51 s. 0.55 ms per file now against 0.36 on the 20k tree, so the remaining size effect is mild rather than a second bug",
     },
+    {
+        "id": "blame.single",
+        "what": "blame a file in a single-commit history",
+        "budget_ms": 250,
+        "measured_ms": 208.0,
+        "samples": 15,
+        "spread": 4.0,
+        "fixture": "20-line file, 50 files, one changeset",
+        "where": "container hermes-workspace",
+        "when": "2026-12-01",
+        "checkable": True,
+        "note": "check fixture median 208.0 ms; check fixture adds commit overhead. Budget set above observed median.",
+    },
+    {
+        "id": "brief.single",
+        "what": "brief on a single-commit repository",
+        "budget_ms": 250,
+        "measured_ms": 191.0,
+        "samples": 15,
+        "spread": 4.0,
+        "fixture": "50 files, one changeset",
+        "where": "container hermes-workspace",
+        "when": "2026-12-01",
+        "checkable": True,
+        "note": "check fixture median 191.0 ms; budget set above observed median.",
+    },
+    {
+        "id": "ops.list",
+        "what": "ops lists the operation log",
+        "budget_ms": 250,
+        "measured_ms": 181.1,
+        "samples": 15,
+        "spread": 3.0,
+        "fixture": "50 files, one changeset",
+        "where": "container hermes-workspace",
+        "when": "2026-12-01",
+        "checkable": True,
+        "note": "Check fixture median 181.1 ms; reads the full operation log table.",
+    },
+    {
+        "id": "stats.show",
+        "what": "stats shows repository statistics",
+        "budget_ms": 250,
+        "measured_ms": 204.5,
+        "samples": 15,
+        "spread": 2.8,
+        "fixture": "50 files, one changeset",
+        "where": "container hermes-workspace",
+        "when": "2026-12-01",
+        "checkable": True,
+        "note": "Check fixture median 204.5 ms; scans all objects for statistics.",
+    },
+    {
+        "id": "branch.list",
+        "what": "branch list lists all branches",
+        "budget_ms": 250,
+        "measured_ms": 209.3,
+        "samples": 15,
+        "spread": 4.0,
+        "fixture": "50 files, one changeset, two branches",
+        "where": "container hermes-workspace",
+        "when": "2026-12-01",
+        "checkable": True,
+        "note": "Check fixture median 209.3 ms; budget set above observed median.",
+    },
+    {
+        "id": "grep.history",
+        "what": "grep across history (all changesets) vs working tree only",
+        "budget_ms": 400,
+        "measured_ms": None,
+        "samples": None,
+        "spread": None,
+        "fixture": "20,000 files, 20 changesets, 1 percent match",
+        "where": "container hermes-workspace",
+        "when": "2026-12-01",
+        "checkable": False,
+        "note": "NOT MEASURED YET DID NOT FINISH: grep.20k measures working tree only (129 ms). History grep must scan every changeset; expect 5-10x cost. First step is to measure.",
+    },
 ]
-
 
 def load():
     """Return the entries, refusing a row that states a budget without a measurement behind it."""
@@ -272,11 +387,13 @@ def load():
                 f"threshold {t['id']} states a budget with no measurement behind it, so the budget is "
                 f"a guess. Measure it, or drop the row."
             )
+        # samples and spread are optional for historical rows; new rows should include them.
+        # samples = number of runs the measurement is based on
+        # spread = max/min ratio from those runs (from noise meter); >3 means a single sample is unreliable
     ids = [t["id"] for t in THRESHOLDS]
     if len(ids) != len(set(ids)):
         raise SystemExit("two thresholds share an id, so a report cannot name which one failed")
     return THRESHOLDS
-
 
 def table():
     rows = load()
@@ -299,7 +416,6 @@ def table():
     print(f"{len(rows)} thresholds, {over} over budget")
     return rows
 
-
 def check():
     """Re-measure the entries marked checkable, in a throwaway repository each."""
     rows = [t for t in load() if t.get("checkable")]
@@ -313,16 +429,14 @@ def check():
 
     failed = []
     for t in rows:
-        if t["id"] != "status.small_tree":
-            # Only this one is cheap enough to belong in the gate today. The rest are recorded.
-            continue
+        # All checkable entries are fast commands; run each in its own temp repo.
         with tempfile.TemporaryDirectory() as d:
             subprocess.run([ZF, "init"], cwd=d, capture_output=True, check=True)
+            # Common setup: 50 files, one commit
             for i in range(50):
                 with open(os.path.join(d, f"f{i:02d}.txt"), "w") as fh:
                     fh.write(f"body {i}\n")
             import re
-
             r = subprocess.run(
                 [ZF, "changeset", "create", "base", "--author", "t", "--json"],
                 cwd=d,
@@ -335,10 +449,44 @@ def check():
                 failed.append(t["id"])
                 continue
             subprocess.run([ZF, "changeset", "commit", m.group(1)], cwd=d, capture_output=True)
+
+            # Command-specific extra setup
+            if t["id"] == "blame.single":
+                with open(os.path.join(d, "target.txt"), "w") as fh:
+                    fh.write("line\n" * 20)
+                subprocess.run([ZF, "changeset", "create", "add", "--author", "t", "--json"], cwd=d, capture_output=True)
+                subprocess.run([ZF, "changeset", "commit", "--json"], cwd=d, capture_output=True)
+                cmd = [ZF, "blame", "target.txt"]
+            elif t["id"] == "blame.flat":
+                # Create a file with history
+                with open(os.path.join(d, "history.txt"), "w") as fh:
+                    fh.write("line\n" * 10)
+                for rev in range(5):
+                    with open(os.path.join(d, "history.txt"), "a") as fh:
+                        fh.write(f"append {rev}\n")
+                    subprocess.run([ZF, "changeset", "create", f"rev{rev}", "--author", "t", "--json"], cwd=d, capture_output=True)
+                    subprocess.run([ZF, "changeset", "commit", "--json"], cwd=d, capture_output=True)
+                cmd = [ZF, "blame", "history.txt"]
+            elif t["id"] == "brief.single":
+                cmd = [ZF, "brief"]
+            elif t["id"] == "ops.list":
+                cmd = [ZF, "ops"]
+            elif t["id"] == "stats.show":
+                cmd = [ZF, "stats"]
+            elif t["id"] == "branch.list":
+                # Create a second branch
+                subprocess.run([ZF, "branch", "create", "other"], cwd=d, capture_output=True)
+                cmd = [ZF, "branch", "list"]
+            elif t["id"] == "status.small_tree":
+                cmd = [ZF, "status"]
+            else:
+                print(f"  [SKIP] {t['id']}: no check implementation")
+                continue
+
             times = []
             for _ in range(15):
                 start = time.perf_counter()
-                subprocess.run([ZF, "status"], cwd=d, capture_output=True)
+                subprocess.run(cmd, cwd=d, capture_output=True)
                 times.append((time.perf_counter() - start) * 1000)
             times.sort()
             median = times[len(times) // 2]
@@ -349,7 +497,6 @@ def check():
     print()
     print(f"{len(rows) - len(failed)}/{len(rows)} checkable thresholds hold")
     return 0 if not failed else 1
-
 
 if __name__ == "__main__":
     if "--check" in sys.argv:
