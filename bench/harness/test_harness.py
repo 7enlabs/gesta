@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import sys
+import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -215,6 +216,69 @@ def test_a_multi_line_script_is_not_judged_as_one_json_document():
     assert criteria._json_reaches_stdout("gesta brief --json") is True
     # A single line that pipes the document away is still excluded.
     assert criteria._json_reaches_stdout("C=$(gesta brief --json | cs_id)") is False
+
+def test_a_rate_limit_is_retried_and_a_wrong_request_is_not():
+    """The provider's queue must not be read as the model's answer.
+
+    Measured with particle-ai/particle-1:free: six of eight tasks ended in 429 and the report counted
+    all six as unsolved. A retry turns a queue into a delay; a 400 must still fail at once, because
+    retrying a malformed request four times only makes the mistake slower.
+    """
+    import model as M
+
+    calls = []
+
+    class FakeHTTP(urllib.error.HTTPError):
+        def __init__(self, code):
+            super().__init__("u", code, "x", {}, None)
+
+    def make(code, succeed_on):
+        def fake(key, model, messages, timeout=120):
+            calls.append(code)
+            if len(calls) >= succeed_on:
+                return ("a\n", 1, 1)
+            raise FakeHTTP(code)
+
+        return fake
+
+    real_sleep = M.time.sleep
+    M.time.sleep = lambda _s: None
+    real_call = M.call_model
+    try:
+        # 429 twice then an answer: succeeds, and 3 attempts were made.
+        M.call_model = make(429, 3)
+        out = M.call_model_retrying("k", "m", [])
+        assert out[0] == "a\n", out
+        assert len(calls) == 3, calls
+
+        # 400 is not transient: one attempt, raised at once.
+        calls.clear()
+        M.call_model = make(400, 99)
+        try:
+            M.call_model_retrying("k", "m", [])
+            raise AssertionError("a 400 must not be retried")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+        assert len(calls) == 1, calls
+
+        # A 429 that never clears is still reported, after the attempt budget.
+        calls.clear()
+        M.call_model = make(429, 999)
+        try:
+            M.call_model_retrying("k", "m", [], attempts=3)
+            raise AssertionError("a permanent 429 must be raised")
+        except urllib.error.HTTPError as e:
+            assert e.code == 429
+        assert len(calls) == 3, calls
+
+        assert M.is_transient(FakeHTTP(429))
+        assert M.is_transient(FakeHTTP(503))
+        assert not M.is_transient(FakeHTTP(400))
+        assert not M.is_transient(FakeHTTP(403))
+    finally:
+        M.call_model = real_call
+        M.time.sleep = real_sleep
+
 
 if __name__ == "__main__":
     failures = 0
