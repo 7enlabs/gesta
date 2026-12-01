@@ -110,7 +110,11 @@ Every script under `bench/`, with the first line of its own docstring. Generated
 | `bench/tiny_files.py` | What does a tree of tiny files actually cost, now? |
 | `bench/tls.py` | Check TLS end to end: a real handshake, a real push, and real refusals. |
 | `bench/token_rotate.py` | Does the old secret stop working after a rotation, and the new one start? |
+<<<<<<< HEAD
 | `bench/two_servers_one_store.py` | Two servers, one store: do writes that land through both survive? |
+=======
+| `bench/undo_reports_deletions.py` | `undo` says what it did to the disk, including what it deleted. |
+>>>>>>> origin/main
 | `bench/walk_memory.py` | Measure peak RSS of `gesta status` on a repository holding one large binary. |
 | `bench/worktree.py` | Does a second working tree share one repository without copying it? |
 | `bench/worktree_edge.py` | Edge cases for worktrees and submodules, the two modules with the fewest unit tests. |
