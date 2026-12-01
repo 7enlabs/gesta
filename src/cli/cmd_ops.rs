@@ -525,6 +525,69 @@ pub fn cmd_notes(sub: crate::NotesCmd) -> ZResult<()> {
     }
 }
 
+/// `reflog`: one line per ref per operation, newest first.
+pub fn cmd_reflog(limit: usize, ref_name: Option<&str>) -> ZResult<()> {
+    let (_root, conn) = open_repo()?;
+    let mut entries = crate::support::ops::reflog(&conn, limit)?;
+    if let Some(want) = ref_name {
+        entries.retain(|e| {
+            e.ref_name == want
+                || e.ref_name == format!("refs/heads/{want}")
+                || e.ref_name == format!("refs/tags/{want}")
+        });
+    }
+    if entries.is_empty() {
+        match ref_name {
+            Some(r) => println!("no recorded operation moved {} (0 entries)", r),
+            None => println!("no operations recorded yet, so no ref has moved"),
+        }
+        return Ok(());
+    }
+    for e in entries {
+        // Git's columns: new position, then what it was before, then the action. A ref that had no
+        // head yet reads as `(empty)` rather than a blank column, because a blank looks like a bug.
+        let new = e.position.as_deref().unwrap_or("(empty)");
+        let old = e.previous.as_deref().unwrap_or("(none)");
+        println!(
+            "{} {} {}  {}  {}",
+            new,
+            if old == "(none)" { "" } else { old },
+            fmt_ts(e.created_at),
+            e.kind,
+            e.ref_name
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_reflog_json(limit: usize, ref_name: Option<&str>) -> YResultAlias {
+    let (_root, conn) = open_repo()?;
+    let mut entries = crate::support::ops::reflog(&conn, limit)?;
+    if let Some(want) = ref_name {
+        entries.retain(|e| {
+            e.ref_name == want
+                || e.ref_name == format!("refs/heads/{want}")
+                || e.ref_name == format!("refs/tags/{want}")
+        });
+    }
+    emit(Json::arr(
+        entries
+            .into_iter()
+            .map(|e| {
+                Json::obj(vec![
+                    ("op", Json::int(e.op_id)),
+                    ("ref", Json::str(e.ref_name)),
+                    ("new", e.position.map(Json::str).unwrap_or(Json::Null)),
+                    ("old", e.previous.map(Json::str).unwrap_or(Json::Null)),
+                    ("kind", Json::str(e.kind)),
+                    ("created_at", Json::int(e.created_at)),
+                ])
+            })
+            .collect(),
+    ));
+    Ok(())
+}
+
 #[cfg(test)]
 mod label_tests {
     use super::short_label;

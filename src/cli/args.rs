@@ -282,6 +282,19 @@ pub enum Cmd {
         /// Limit to one path or directory instead of the whole tree
         path: Option<String>,
     },
+    /// Where every ref pointed after each operation, the way git spells it
+    ///
+    /// `ops` lists what happened; this lists what it did to the refs. The snapshot has been stored on
+    /// every recorded operation since undo was written, and nothing read it: recovering a lost commit
+    /// meant reading the SQLite file by hand. `git reflog` answers the same question with the same
+    /// shape, so the name and the columns are git's.
+    Reflog {
+        /// How many entries, newest first
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Only entries where this ref moved
+        ref_name: Option<String>,
+    },
     /// Write the whole repository to one file: every branch, tag and blame range
     Backup {
         /// Destination file. Replaced if it exists
