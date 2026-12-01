@@ -265,6 +265,23 @@ pub enum Cmd {
         /// fires on a typo is not a safety net
         file: Option<String>,
     },
+    /// Delete files the repository does not track, the way git spells it
+    ///
+    /// `status` reports these as "new files", `restore .` puts tracked content back, but nothing here
+    /// removed them: a tree full of build output had to be cleaned by hand. Defaults to a dry run
+    /// because the command is destructive and irreversible - git chose the same default for the same
+    /// reason, and `--force` is the same word git uses to mean "yes, actually".
+    Clean {
+        /// Also delete files the ignore rules would have hidden. Git spells this `-x`; `status` never
+        /// reports them, so removing them needs asking for them by name.
+        #[arg(long)]
+        ignored: bool,
+        /// Delete for real. Without this the command lists what it would remove and deletes nothing.
+        #[arg(long)]
+        force: bool,
+        /// Limit to one path or directory instead of the whole tree
+        path: Option<String>,
+    },
     /// Write the whole repository to one file: every branch, tag and blame range
     Backup {
         /// Destination file. Replaced if it exists

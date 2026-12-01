@@ -465,6 +465,11 @@ fn run() -> ZResult<()> {
     cli::JSON_REQUESTED.store(json, std::sync::atomic::Ordering::Relaxed);
     match cli.cmd {
         Cmd::Status if json => cli::cmd_status_json(),
+        Cmd::Clean {
+            ignored,
+            force,
+            path,
+        } if json => cli::cmd_clean_json(ignored, force, path.as_deref()),
         Cmd::Log {
             limit, envelope, ..
         } if json => cli::cmd_log_json(limit, envelope),
@@ -699,6 +704,11 @@ fn run() -> ZResult<()> {
             cli::cmd_checkout(file.as_deref(), changeset.as_deref())
         }
         Cmd::Restore { file } => cli::cmd_restore(file.as_deref()),
+        Cmd::Clean {
+            ignored,
+            force,
+            path,
+        } => cli::cmd_clean(ignored, force, path.as_deref()),
         Cmd::Backup { dest, json_backup } => {
             let dest = dest.ok_or_else(|| {
                 bad("backup needs a destination file: `gesta backup repo.gesta`".to_string())
