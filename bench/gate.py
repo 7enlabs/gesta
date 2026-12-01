@@ -212,6 +212,13 @@ def main():
         warns = len(re.findall(r"^warning: [a-z]", out, re.M))
         record("clippy clean", rc == 0 and warns == 0, f"{warns} warning(s)\n{out[-400:]}")
 
+    if want("bench-index"):
+        # A generated index nobody regenerates is a paragraph that lies. `--check` compares the file
+        # on disk with what the generator would write, so adding a script without running
+        # `python3 bench/index.py` fails here instead of leaving the index short by one.
+        rc, out = sh("bash -lc 'cd {root} && python3 bench/index.py --check'".format(root="$(pwd)"))
+        record("bench index is current", rc == 0, out[-300:] if rc != 0 else out.strip()[-60:])
+
     if want("no-panic"):
         # `unwrap` in the shipped binary is a panic waiting for a caller, and this program's panic
         # strategy is `abort`, so a panic is not a stack trace a user can ignore - it ends the process
