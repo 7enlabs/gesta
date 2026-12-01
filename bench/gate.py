@@ -4456,6 +4456,30 @@ def main():
             except Exception:
                 server.kill()
 
+    if want("concurrent-writes"):
+        # Over HTTP every writer shares one process and one store, unlike the 8-agent command line
+        # test where each holds its own connection. What is asserted is that all of them succeed and
+        # the store stays consistent; the times are printed because this box's spread is 4x.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/concurrent_writes.py'")
+        record("writes that arrive at once over HTTP all succeed", rc == 0,
+               out[-500:] if rc != 0 else "4 sizes x 3 runs")
+    if want("brief-states"):
+        # `brief` is what an agent runs before its first edit; a field that is present but always the
+        # same value reads as an answer and is worse than a missing one, so the bench asserts values
+        # across five states rather than key presence.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/brief_states.py'")
+        record("brief describes every state an agent can arrive in", rc == 0,
+               out[-500:] if rc != 0 else "14 checks")
+
+    if want("request-body-memory"):
+        # A request body is held whole in memory, and the two ceilings multiply: nothing caps the
+        # product of MAX_BODY and MAX_CONNECTIONS. Recorded rather than fixed here, because the fix
+        # is a design choice (stream to disk, or a total budget) and this step exists so the number
+        # cannot drift unnoticed in the meantime.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/request_body_memory.py'")
+        record("a request body costs its size in RSS, and the ceilings multiply", rc == 0,
+               out[-400:] if rc != 0 else "6 checks")
+
     if want("git-roundtrip"):
         # export -> git fsck -> import back, and compare the content rather than the ids: ids are local,
         # so a round trip that recreates every byte can still number its changesets differently.
@@ -4469,6 +4493,30 @@ def main():
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/stale_push.py'")
         record("a stale push is refused and loses nothing", rc == 0,
                out[-500:] if rc != 0 else "10 checks")
+    if want("status-breakdown"):
+        # Printed, not asserted against a budget: this box's spread is 4x (#530) and a threshold on a
+        # 300 ms measurement would fail for the machine. What it records is the shape, by removing one
+        # cost at a time, so a change that moves the work between phases is visible.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/status_breakdown.py --files 40000'")
+        record("status on a large tree is broken down by removing one cost at a time", rc == 0,
+               out[-500:] if rc != 0 else "fixed, tree, walk, remainder")
+    if want("delta-pull"):
+        # The roadmap listed "a route that sends only what is missing" as missing. It is there: a pull
+        # that brings one changed file adds exactly one object to the client. Counted from `stats`, not
+        # from a byte proxy - the first attempt used a proxy whose counter was shared without a lock and
+        # reported a negative byte count.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/delta_pull.py'")
+        record("a pull that brings one file adds one object", rc == 0,
+               out[-500:] if rc != 0 else "2 rounds")
+
+    if want("two-servers"):
+        # WAL plus a busy timeout is supposed to let two processes write one store. This checks the
+        # whole path: both servers answer, every acknowledged write is recorded, and the tree holds
+        # them after commit. It reads the tree only after `changeset commit`, because `ls` shows the
+        # committed head and pending changesets look exactly like lost writes there.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/two_servers_one_store.py'")
+        record("two servers write one store without loss", rc == 0,
+               out[-500:] if rc != 0 else "7 checks")
 
     if want("undo-reports"):
         # `materialise` returned one number - the tree size - printed as "file(s) written". An undo
@@ -4476,6 +4524,13 @@ def main():
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/undo_reports_deletions.py'")
         record("undo reports the files it deletes, not only the ones it writes", rc == 0,
                out[-500:] if rc != 0 else "10 checks")
+
+    if want("body-budget"):
+        # MAX_BODY capped one body and MAX_CONNECTIONS capped how many, and nothing capped the product:
+        # 128 x 512 MB = 64 GB. This holds the total to 1 GiB and checks the bytes come back.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/body_budget.py'")
+        record("the in-flight body budget bounds memory and gives the bytes back", rc == 0,
+               out[-500:] if rc != 0 else "6 checks")
 
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
