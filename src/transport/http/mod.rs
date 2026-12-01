@@ -106,26 +106,59 @@ fn build_request_head(
 /// answer a team stops answering anyone.
 const MAX_CONNECTIONS: usize = 128;
 
-/// Run `work` on a thread, at most `MAX_CONNECTIONS` at a time.
+/// Claim one connection slot, or report that the ceiling is reached.
 ///
-/// The slot is taken before the spawn and given back when the work returns, so a worker that is
-/// slow holds its slot for as long as it runs. A caller over the ceiling waits here rather than
-/// being dropped: the socket is already accepted, and refusing it would turn a busy moment into a
-/// client error.
-fn spawn_bounded<F>(slots: Arc<std::sync::Mutex<usize>>, work: F)
+/// **Never waits.** An earlier version waited here for a slot to free, and this function is called
+/// from the accept loop, so a full ceiling stopped the loop that accepts everybody:
+///
+///     measured: 258 sockets that send a header and never finish (ceiling is 128)
+///     a well-behaved client on the same server -> no answer, 10 s client timeout
+///     the 258 sockets closed                  -> answered in 2 ms
+///
+/// The connections themselves were cheap: 258 of them cost 2,580 kB of RSS and 130 threads, about
+/// 10 kB each. What did the harm was the blocking wait, not the sockets.
+///
+/// Claiming a slot without waiting means the caller still owns the socket when there is none, so it
+/// can answer the refusal itself, which is what `refuse_over_ceiling` is for.
+fn take_slot(slots: &Arc<std::sync::Mutex<usize>>) -> Option<SlotGuard> {
+    let mut n = slots.lock().unwrap_or_else(|e| e.into_inner());
+    if *n >= MAX_CONNECTIONS {
+        return None;
+    }
+    *n += 1;
+    Some(SlotGuard(Arc::clone(slots)))
+}
+
+/// Answer a connection that arrived while every slot was busy, then close it.
+///
+/// A refusal costs one write and needs no slot. `503` rather than `429`: the ceiling is a concurrency
+/// limit inside the server, not a per-client quota. Before this, a caller over the ceiling held a
+/// socket nothing would ever write to, which from the client side is a hang.
+fn refuse_over_ceiling(mut stream: std::net::TcpStream) {
+    use std::io::Write;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let body = format!(
+        "the server is handling {} connections, its ceiling; retry shortly\n",
+        MAX_CONNECTIONS
+    );
+    let _ = write!(
+        stream,
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\
+         \r\nConnection: close\r\nRetry-After: 1\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.flush();
+}
+
+/// Run `work` on a thread that already holds `slot`.
+///
+/// The slot comes from `take_slot`, so the decision at the ceiling is made by the caller while it
+/// still owns the socket.
+fn spawn_bounded<F>(slot: SlotGuard, work: F)
 where
     F: FnOnce() + Send + 'static,
 {
-    loop {
-        {
-            let mut n = slots.lock().unwrap_or_else(|e| e.into_inner());
-            if *n < MAX_CONNECTIONS {
-                *n += 1;
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
     std::thread::spawn(move || {
         // The slot comes back through a drop guard, not after `work()` returns (#283).
         //
@@ -134,7 +167,7 @@ where
         // the wait loop above spins forever: the accept loop takes no more connections and the server
         // goes silent while the process is still alive. One panic per connection is enough to get
         // there, so this is reachable by anything that can make a handler panic.
-        let _slot = SlotGuard(slots);
+        let _slot = slot;
         work();
     });
 }
@@ -202,8 +235,12 @@ pub fn serve_tls(
         let auth = Arc::clone(&auth);
         let auth_path = Arc::clone(&auth_path);
         let cfg = Arc::clone(&cfg);
-        let slots = Arc::clone(&slots);
-        spawn_bounded(slots, move || {
+        // Claimed on this thread, so a refusal still owns the socket to answer it.
+        let Some(slot) = take_slot(&slots) else {
+            refuse_over_ceiling(stream);
+            continue;
+        };
+        spawn_bounded(slot, move || {
             // A TLS client that finishes the handshake and then goes silent held a worker for as
             // long as the socket lived: the plaintext path set a read timeout and this one did not,
             // so the encrypted listener was the easier one to exhaust.
@@ -331,8 +368,12 @@ pub fn serve(
             let auth = Arc::clone(&accept_auth);
             let auth_path = Arc::clone(&accept_auth_path);
             let forward = Arc::clone(&accept_forward);
-            let slots = Arc::clone(&accept_slots);
-            spawn_bounded(slots, move || {
+            // Claimed on this thread, so a refusal still owns the socket to answer it.
+            let Some(slot) = take_slot(&accept_slots) else {
+                refuse_over_ceiling(stream);
+                continue;
+            };
+            spawn_bounded(slot, move || {
                 let _ =
                     handle_connection(stream, &root, &auth, &auth_path, forward.as_ref().as_ref());
             });
@@ -676,6 +717,22 @@ pub use client::*;
 mod tests {
     use super::*;
 
+    fn grant_to(branches: &[&str]) -> crate::transport::auth::Grant {
+        crate::transport::auth::Grant {
+            name: "t".to_string(),
+            role: crate::transport::auth::Role::Write,
+            scope: Vec::new(),
+            expires_at: None,
+            branches: branches.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn grant_to_paths(paths: &[&str]) -> crate::transport::auth::Grant {
+        let mut g = grant_to(&[]);
+        g.scope = paths.iter().map(|s| s.to_string()).collect();
+        g
+    }
+
     #[test]
     fn an_ipv6_literal_host_loses_its_brackets_before_a_connection_is_attempted() {
         // #320: both halves of the URL parser kept the brackets, so host became `[::1]` and
@@ -762,7 +819,8 @@ mod tests {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
         let handle = std::thread::spawn(move || {
-            spawn_bounded(s2, || panic!("a handler panicked"));
+            let slot = take_slot(&s2).expect("a counter at zero has a free slot");
+            spawn_bounded(slot, || panic!("a handler panicked"));
         });
         let _ = handle.join();
         std::panic::set_hook(prev);
@@ -1019,73 +1077,74 @@ mod tests {
     }
 
     #[test]
-    fn the_connection_ceiling_holds_and_releases_its_slots() {
-        // One thread per connection with no ceiling is the shape that turns a busy moment into an
-        // outage: a caller that opens sockets and never speaks costs a thread each, and the server
-        // that was meant to answer a team answers nobody. This checks the ceiling is real and that
-        // a finished worker gives its slot back.
+    fn the_connection_ceiling_refuses_at_once_and_never_waits() {
+        // The defect this guards was a **wait**, not a limit. `spawn_bounded` used to block until a
+        // slot freed, and it is called from the accept loop, so a full ceiling stopped the loop that
+        // accepts everybody:
         //
-        // The workers sleep rather than wait on a latch: `spawn_bounded` blocks the caller once the
-        // ceiling is reached, so a latch the caller holds would deadlock the spawn loop against its
-        // own workers, and an earlier version of this test did exactly that.
+        //     measured: 258 sockets that send a header and never finish (ceiling is 128)
+        //     a well-behaved client on the same server -> no answer, 10 s client timeout
+        //     the 258 sockets closed                  -> answered in 2 ms
+        //
+        // Hence two assertions: the ceiling is real, and reaching it costs no wait.
         let slots = Arc::new(std::sync::Mutex::new(0usize));
-        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        for _ in 0..(MAX_CONNECTIONS + 40) {
-            let running = Arc::clone(&running);
-            let peak = Arc::clone(&peak);
-            spawn_bounded(Arc::clone(&slots), move || {
-                let now = running.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                peak.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
-                std::thread::sleep(std::time::Duration::from_millis(30));
-                running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            });
-        }
-        // Wait for the SLOTS, not for the workers.
-        //
-        // `spawn_bounded` releases its slot after `work()` returns, so `running` reaching 0 says the
-        // closures are done while up to 40 slots are still held by the threads that are about to
-        // release them. Reading `slots` at that moment saw 40 and failed on Windows, where the thread
-        // that decrements runs later than on Linux - the assertion was correct and the wait was not.
-        // `slots` is the thing being asserted, so it is the thing to wait on.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        loop {
-            let left = *slots.lock().unwrap_or_else(|e| e.into_inner());
-            if left == 0 || std::time::Instant::now() > deadline {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let peak = peak.load(std::sync::atomic::Ordering::SeqCst);
+        let held: Vec<SlotGuard> = (0..MAX_CONNECTIONS)
+            .map(|i| take_slot(&slots).unwrap_or_else(|| panic!("slot {i} refused")))
+            .collect();
+        assert_eq!(*slots.lock().unwrap(), MAX_CONNECTIONS);
+
+        let started = std::time::Instant::now();
         assert!(
-            peak <= MAX_CONNECTIONS,
-            "peak concurrency {peak} exceeded the ceiling of {MAX_CONNECTIONS}"
+            take_slot(&slots).is_none(),
+            "a {}-th connection was granted a slot past the ceiling of {MAX_CONNECTIONS}",
+            MAX_CONNECTIONS + 1
         );
+        let waited = started.elapsed();
         assert!(
-            peak > MAX_CONNECTIONS / 2,
-            "only {peak} workers ran at once, so the ceiling was not exercised"
+            waited < std::time::Duration::from_millis(50),
+            "refusing at the ceiling took {waited:?}: the caller waits for a slot instead of being \
+             told there is none, which is what stalled the accept loop"
         );
-        let left = *slots.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Every slot returns when its worker ends, so one busy moment does not leave the server
+        // permanently at its ceiling.
+        drop(held);
         assert_eq!(
-            left, 0,
-            "workers finished but {left} slots were never released"
+            *slots.lock().unwrap(),
+            0,
+            "the slots were not released, so the server stays at its ceiling forever"
+        );
+        assert!(
+            take_slot(&slots).is_some(),
+            "a slot could not be taken again after every worker ended"
         );
     }
 
-    fn grant_to(branches: &[&str]) -> crate::transport::auth::Grant {
-        crate::transport::auth::Grant {
-            name: "t".to_string(),
-            role: crate::transport::auth::Role::Write,
-            scope: Vec::new(),
-            expires_at: None,
-            branches: branches.iter().map(|s| s.to_string()).collect(),
-        }
-    }
-
-    fn grant_to_paths(paths: &[&str]) -> crate::transport::auth::Grant {
-        let mut g = grant_to(&[]);
-        g.scope = paths.iter().map(|s| s.to_string()).collect();
-        g
+    #[test]
+    fn a_refused_connection_is_told_so_in_one_write() {
+        // A caller over the ceiling must learn it was refused. Before, it held a socket nothing would
+        // ever write to, which from the client side is indistinguishable from a hang.
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a loopback listener");
+        let addr = listener.local_addr().expect("the listener has an address");
+        let client = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut s = std::net::TcpStream::connect(addr).expect("connect to the listener");
+            let mut got = String::new();
+            let _ = s.read_to_string(&mut got);
+            got
+        });
+        let (stream, _) = listener.accept().expect("the client connected");
+        refuse_over_ceiling(stream);
+        let answer = client.join().expect("the client thread finished");
+        assert!(
+            answer.starts_with("HTTP/1.1 503"),
+            "a refused caller must be told, got: {answer:?}"
+        );
+        assert!(
+            answer.contains(&MAX_CONNECTIONS.to_string()),
+            "the refusal should name the ceiling it hit, got: {answer:?}"
+        );
     }
 
     #[test]
