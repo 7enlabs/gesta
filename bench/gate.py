@@ -4456,6 +4456,14 @@ def main():
             except Exception:
                 server.kill()
 
+    if want("brief-states"):
+        # `brief` is what an agent runs before its first edit; a field that is present but always the
+        # same value reads as an answer and is worse than a missing one, so the bench asserts values
+        # across five states rather than key presence.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/brief_states.py'")
+        record("brief describes every state an agent can arrive in", rc == 0,
+               out[-500:] if rc != 0 else "14 checks")
+
     if want("request-body-memory"):
         # A request body is held whole in memory, and the two ceilings multiply: nothing caps the
         # product of MAX_BODY and MAX_CONNECTIONS. Recorded rather than fixed here, because the fix
@@ -4479,6 +4487,14 @@ def main():
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/concurrent_bundles.py'")
         record("bundles fetched at the same time are not serialised", rc == 0,
                out[-500:] if rc != 0 else "4 sizes")
+    if want("delta-pull"):
+        # The roadmap listed "a route that sends only what is missing" as missing. It is there: a pull
+        # that brings one changed file adds exactly one object to the client. Counted from `stats`, not
+        # from a byte proxy - the first attempt used a proxy whose counter was shared without a lock and
+        # reported a negative byte count.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/delta_pull.py'")
+        record("a pull that brings one file adds one object", rc == 0,
+               out[-500:] if rc != 0 else "2 rounds")
 
     if want("two-servers"):
         # WAL plus a busy timeout is supposed to let two processes write one store. This checks the
@@ -4495,6 +4511,13 @@ def main():
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/undo_reports_deletions.py'")
         record("undo reports the files it deletes, not only the ones it writes", rc == 0,
                out[-500:] if rc != 0 else "10 checks")
+
+    if want("body-budget"):
+        # MAX_BODY capped one body and MAX_CONNECTIONS capped how many, and nothing capped the product:
+        # 128 x 512 MB = 64 GB. This holds the total to 1 GiB and checks the bytes come back.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/body_budget.py'")
+        record("the in-flight body budget bounds memory and gives the bytes back", rc == 0,
+               out[-500:] if rc != 0 else "6 checks")
 
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line

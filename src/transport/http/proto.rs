@@ -57,6 +57,13 @@ pub struct Request {
     /// Raw `Git-Protocol` header value. A v2 client sends `version=2` on every request,
     /// and that header is the only way to tell a v2 body from a v0 one before parsing it.
     pub git_protocol: Option<String>,
+    /// Holds this body's share of the in-flight budget for as long as the body is in memory.
+    ///
+    /// It used to live in the reader, where it was dropped when the `Request` was returned - at which
+    /// point the body was still very much in memory, so the budget reported bytes it had already
+    /// handed on. Measured: three 512 MB bodies left the budget spent, and the next 8 MB request was
+    /// refused.
+    pub(crate) _body_budget: Option<super::BodyReservation>,
 }
 
 impl Request {
