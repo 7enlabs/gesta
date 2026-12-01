@@ -630,7 +630,7 @@ pub fn cmd_land(source: &str, onto: &str, expect: Option<&str>, author: &str) ->
     // history and is reported as deleted on disk, which looks like data loss.
     let current = current_branch(&conn)?;
     let refreshed = if current == onto {
-        Some(repo::materialise(&conn, &root, onto)?)
+        Some(repo::materialise(&conn, &root, onto)?.0)
     } else {
         None
     };
