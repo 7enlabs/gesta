@@ -539,6 +539,93 @@ pub fn cmd_history_json(file: &str) -> YResultAlias {
     Ok(())
 }
 
+/// One line per author: count, then name. Git's order (count descending) and git's shape, minus the
+/// message list, because a report wants the number and the message list is `log`.
+pub fn cmd_shortlog(grep: Option<&str>, range: Option<&str>) -> ZResult<()> {
+    let (_root, conn) = open_repo()?;
+    let rows = shortlog_counts(&conn, grep, range)?;
+    if rows.is_empty() {
+        println!("no changesets to count");
+        return Ok(());
+    }
+    let total: i64 = rows.iter().map(|(_, n)| *n).sum();
+    for (author, n) in rows {
+        println!("{:>6}  {}", n, author);
+    }
+    let authors = rows_len(&conn, grep, range)?;
+    println!("\n{} author(s), {} changeset(s)", authors, total);
+    Ok(())
+}
+
+pub fn cmd_shortlog_json(grep: Option<&str>, range: Option<&str>) -> YResultAlias {
+    let (_root, conn) = open_repo()?;
+    let rows = shortlog_counts(&conn, grep, range)?;
+    emit(Json::arr(
+        rows.into_iter()
+            .map(|(author, n)| {
+                Json::obj(vec![
+                    ("author", Json::str(author)),
+                    ("changesets", Json::int(n)),
+                ])
+            })
+            .collect(),
+    ));
+    Ok(())
+}
+
+/// Counts per author, most prolific first.
+///
+/// One GROUP BY rather than a scan of `log --json`: the answer is a count, and making a caller parse
+/// every changeset to add up integers is a place to get the sum wrong.
+fn shortlog_counts(
+    conn: &rusqlite::Connection,
+    grep: Option<&str>,
+    range: Option<&str>,
+) -> ZResult<Vec<(String, i64)>> {
+    // Only committed changesets count. A pending changeset is work in progress that may never land,
+    // and counting it would make the report disagree with `log`.
+    let mut sql = String::from("SELECT author, COUNT(*) FROM changesets WHERE status='committed'");
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    if let Some(g) = grep {
+        sql.push_str(" AND message LIKE ?");
+        params.push(Box::new(format!("%{}%", g)));
+    }
+    if let Some(r) = range {
+        // `<from>..<to>` over changeset ids. Ancestors are a recursive walk, so a range that names a
+        // missing id is checked first and refused rather than silently counting nothing.
+        let ids = crate::store::ancestors(conn, r)?;
+        if ids.is_empty() {
+            return Err(bad(format!(
+                "no changeset {}: a range counts history, and that id has none",
+                r
+            )));
+        }
+        let list = ids
+            .iter()
+            .map(|i| format!("'{}'", i.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(",");
+        sql.push_str(&format!(" AND id IN ({})", list));
+    }
+    sql.push_str(" GROUP BY author ORDER BY COUNT(*) DESC, author ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
+    let rows = stmt.query_map(refs.as_slice(), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// How many distinct authors the same filter matched. The sum of the counts is the total changesets;
+/// the length of the list is the author count, and the two were being confused in the summary line.
+fn rows_len(
+    conn: &rusqlite::Connection,
+    grep: Option<&str>,
+    range: Option<&str>,
+) -> ZResult<usize> {
+    Ok(shortlog_counts(conn, grep, range)?.len())
+}
+
 #[cfg(test)]
 mod ignore_rev_tests {
     use super::*;

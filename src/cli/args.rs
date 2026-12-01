@@ -282,6 +282,18 @@ pub enum Cmd {
         /// Limit to one path or directory instead of the whole tree
         path: Option<String>,
     },
+    /// How many changesets each author made, the way git spells it
+    ///
+    /// The first question a team report asks. Answering it today means `log --json` and counting by
+    /// hand, which is a JSON parse per reader and a place to get the count wrong.
+    Shortlog {
+        /// Limit to changesets whose message contains this text
+        #[arg(long)]
+        grep: Option<String>,
+        /// Count a range of history instead of the whole repository
+        #[arg(long)]
+        range: Option<String>,
+    },
     /// Where every ref pointed after each operation, the way git spells it
     ///
     /// `ops` lists what happened; this lists what it did to the refs. The snapshot has been stored on
