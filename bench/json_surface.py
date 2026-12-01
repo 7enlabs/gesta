@@ -1,18 +1,18 @@
+"""The JSON surface of tag, diff and blame, checked as a caller reads it.
+
+Every document parsed, every flag honoured. Written because the tests that existed asserted on
+functions, and these three bugs lived in the seam between a parsed flag and the handler it reached:
+`--json tag v1.0` created nothing, `--json diff --name-only` ignored the flag, and `--json blame
+--ignore-rev` skipped the list that changes which changeset a line belongs to. A unit test on
+`write_tag` passes while the dispatch above it throws the arguments away.
+"""
+
 import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
-
-# The JSON surface of tag, diff and blame, checked as a caller reads it: every document parsed,
-# every flag honoured.
-#
-# Written because the tests that existed asserted on functions, and these three bugs lived in the
-# seam between a parsed flag and the handler it reached: `--json tag v1.0` created nothing,
-# `--json diff --name-only` ignored the flag, and `--json blame --ignore-rev` skipped the list that
-# changes which changeset a line belongs to. A unit test on `write_tag` passes while the dispatch
-# above it throws the arguments away.
 ZF = os.environ.get("ZF_BIN", os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", "gesta"))
 
