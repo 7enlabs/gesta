@@ -530,6 +530,30 @@ pub fn redo(conn: &Connection, root: &std::path::Path) -> ZResult<String> {
 }
 
 /// Put back the most recently undone operation.
+/// Best-effort removal of empty directories under `root`, bottom-up.
+/// Silently ignores non-empty directories and errors.
+#[allow(dead_code)]
+pub fn remove_empty_dirs_if_any(root: &std::path::Path) {
+    use std::fs;
+    let mut dirs: Vec<_> = fs::read_dir(root)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .collect();
+    while let Some(dir) = dirs.pop() {
+        if dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for e in entries.flatten() {
+                    dirs.push(e.path());
+                }
+            }
+            let _ = fs::remove_dir(&dir);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

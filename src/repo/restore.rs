@@ -2,6 +2,11 @@ use super::*;
 
 /// Restore every tracked file of `branch` to its committed content, and remove
 /// tracked files that should not exist. Untracked files are left alone.
+///
+/// When `branch` has no head (empty branch), the working tree must be emptied of everything
+/// tracked by the CURRENT checkout. Otherwise switching from a populated branch to an empty one
+/// leaves the old files behind as "untracked", and a later merge into the empty branch sees them
+/// as uncommitted edits and refuses.
 pub fn restore_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<(usize, usize)> {
     let head = match branch_head(conn, branch)? {
         Some(h) => h,

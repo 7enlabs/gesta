@@ -742,6 +742,17 @@ fn run() -> ZResult<()> {
         // The text path goes through the same dispatch as everything else: the match that used to
         // live here duplicated `dispatch_branch_text` arm for arm, so a change had to be made in
         // two places or one of them silently kept the old behaviour.
+        Cmd::Merge {
+            source,
+            target,
+            author,
+            strategy,
+        } => cli::dispatch_branch_text(crate::BranchCmd::Merge {
+            source,
+            target,
+            author,
+            strategy,
+        }),
         Cmd::Switch { name } => cli::dispatch_branch_text(crate::BranchCmd::Switch { name }),
         Cmd::Branch { sub } => cli::dispatch_branch_text(sub),
         Cmd::Forge { sub } => match sub {

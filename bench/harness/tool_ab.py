@@ -47,7 +47,7 @@ HINTS = {
     "gesta": (
         "\\n\\nTo record a file and keep it in one step: "
         "`gesta changeset create '<message>' --commit`. "
-        "To land a branch onto another: `gesta branch merge <source> --target <target>`."
+        "To land a branch onto another: `gesta merge <source>`."
     ),
     "git": (
         "\\n\\nTo record a file and keep it in one step: `git add -A && git commit -m '<message>'`. "
