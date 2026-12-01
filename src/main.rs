@@ -256,6 +256,24 @@ fn quiet_broken_pipe() {
 /// The condition for the refusal at the end of `run` (#326). Its own function so the rule can be
 /// stated in a test without driving a command: the state that decides is two flags, and that is a
 /// value.
+/// Commands that change something and have no JSON form, so `--json` must be refused before they run.
+///
+/// A command that cannot answer in JSON is not a reason to do the work first and complain after: the
+/// caller asked for a document and got an exit code, while the branch had already moved.
+fn cmd_has_json_form(cmd: &Cmd) -> bool {
+    !matches!(
+        cmd,
+        Cmd::Init { .. }
+            | Cmd::Anonymise { .. }
+            | Cmd::Checkout { .. }
+            | Cmd::Undo
+            | Cmd::Redo
+            | Cmd::Gc
+            | Cmd::Fsck { .. }
+            | Cmd::Stats
+    )
+}
+
 fn json_asked_and_unanswered() -> bool {
     cli::JSON_REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
         && !cli::JSON_PRINTED.load(std::sync::atomic::Ordering::Relaxed)
@@ -478,6 +496,25 @@ fn run() -> ZResult<()> {
     };
     let json = cli.json;
     cli::JSON_REQUESTED.store(json, std::sync::atomic::Ordering::Relaxed);
+    // A command with a side effect must refuse `--json` BEFORE it runs, not after.
+    //
+    // The check after the match is the right safety net for a command somebody adds later, but it is
+    // the wrong first line of defence for a command that already did something. Measured on
+    // `undo --json`: the undo ran (reset a branch, wrote one file) and only then printed "this command
+    // has no JSON form" and exited 2 - so the caller learned nothing about what had happened to the
+    // repository, from a command that reported failure.
+    //
+    // These eleven have a side effect or a long run, and none of them has a JSON form today. The list
+    // is checked against the binary by `bench/json_surface.py`, so adding a JSON form to one of them
+    // without removing it here fails a gate step rather than silently rejecting a working flag.
+    if json && !cmd_has_json_form(&cli.cmd) {
+        return Err(Box::new(error::Error::new(
+            error::Code::Usage,
+            "this command has no JSON form; drop --json, or run `gesta --help` to see the commands \
+             that do. Nothing was done.",
+        )));
+    }
+
     match cli.cmd {
         Cmd::Status if json => cli::cmd_status_json(),
         Cmd::Clean {
