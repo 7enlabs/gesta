@@ -4468,6 +4468,7 @@ def main():
         # does not need a merge; overwriting would lose the first push silently.
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/stale_push.py'")
         record("a stale push is refused and loses nothing", rc == 0,
+               out[-500:] if rc != 0 else "10 checks")
 
     if want("undo-reports"):
         # `materialise` returned one number - the tree size - printed as "file(s) written". An undo
