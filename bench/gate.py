@@ -4458,6 +4458,14 @@ def main():
         record("gesta -> git -> gesta keeps the history and the content", rc == 0,
                out[-500:] if rc != 0 else "6 checks")
 
+    if want("status-breakdown"):
+        # Printed, not asserted against a budget: this box's spread is 4x (#530) and a threshold on a
+        # 300 ms measurement would fail for the machine. What it records is the shape, by removing one
+        # cost at a time, so a change that moves the work between phases is visible.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/status_breakdown.py --files 40000'")
+        record("status on a large tree is broken down by removing one cost at a time", rc == 0,
+               out[-500:] if rc != 0 else "fixed, tree, walk, remainder")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces
