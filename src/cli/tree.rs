@@ -700,6 +700,227 @@ pub fn cmd_restore(file: Option<&str>) -> ZResult<()> {
     Ok(())
 }
 
+/// Files the repository does not track, and a delete when asked for one.
+///
+/// The list comes from `diff_worktree`, the same call `status` makes. Counting them again here would
+/// be a second definition of "untracked" that drifts from the first, and the first is the one the
+/// user reads before deciding to run this.
+pub fn cmd_clean(ignored: bool, force: bool, path: Option<&str>) -> ZResult<()> {
+    let (root, conn) = open_repo()?;
+    let branch = current_branch(&conn)?;
+    let mut doomed: Vec<String> = if ignored {
+        // `diff_worktree` applied the ignore rules, so asking it cannot see what those rules hid.
+        // This scan drops every rule EXCEPT the one that hides the repository itself: `clean -x`
+        // removes build output and dependencies, and deleting `.gesta/` would delete the repository
+        // the command is running inside. Git keeps `.git` for the same reason.
+        let only_repo_dir = crate::store::walk::IgnoreRules::new(vec!["/.gesta/".to_string()]);
+        let attrs = crate::support::attributes::Rules::load(&root);
+        let scanned = crate::store::cache::scan_with_cache(&conn, &root, &only_repo_dir, &attrs)?;
+        let committed = repo::committed_tree(&conn, &branch)?;
+        scanned
+            .files
+            .into_iter()
+            .filter(|f| !committed.contains_key(&f.rel))
+            .map(|f| f.rel)
+            .collect()
+    } else {
+        repo::diff_worktree(&conn, &root, &branch)?.added
+    };
+
+    // A path argument narrows the list rather than replacing it: `clean src/` means the untracked
+    // files under `src/`, not every file under `src/`.
+    if let Some(only) = path {
+        let prefix = normalise(only);
+        let prefix = prefix.trim_end_matches('/').to_string();
+        doomed.retain(|p| p == &prefix || p.starts_with(&(prefix.clone() + "/")));
+    }
+    doomed.sort();
+
+    if doomed.is_empty() {
+        println!(
+            "nothing to clean: the working tree has no {} files",
+            if ignored {
+                "untracked or ignored"
+            } else {
+                "untracked"
+            }
+        );
+        return Ok(());
+    }
+
+    if !force {
+        println!(
+            "would remove {} file(s); nothing was deleted. Re-run with --force:",
+            doomed.len()
+        );
+        for f in &doomed {
+            println!("  {}", f);
+        }
+        return Ok(());
+    }
+
+    let mut removed = 0usize;
+    let mut bytes_freed: u64 = 0;
+    let mut refused: Vec<(String, String)> = Vec::new();
+    for rel in &doomed {
+        // Same guard `restore_worktree` writes files through: an entry may not climb out of the
+        // repository. A tree entry that says `../../etc/passwd` is a path, not a file to delete.
+        if !crate::support::paths::is_repo_relative(rel) {
+            refused.push((rel.clone(), "outside the repository".to_string()));
+            continue;
+        }
+        let full = root.join(rel);
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(m) => m,
+            Err(e) => {
+                refused.push((rel.clone(), e.to_string()));
+                continue;
+            }
+        };
+        // `symlink_metadata`, so a link is deleted rather than followed: removing through it would
+        // delete the target, which is the file this command promised not to touch.
+        if meta.is_dir() {
+            refused.push((rel.clone(), "a directory".to_string()));
+            continue;
+        }
+        bytes_freed += meta.len();
+        match std::fs::remove_file(&full) {
+            Ok(()) => removed += 1,
+            Err(e) => refused.push((rel.clone(), e.to_string())),
+        }
+    }
+
+    // Directories a removal emptied are noise, not data. Only parents of what was removed, so a
+    // directory that was already empty and untracked is left for a person to decide about.
+    for rel in &doomed {
+        let mut dir = std::path::Path::new(rel).parent();
+        while let Some(d) = dir {
+            let full = root.join(d);
+            if !crate::support::paths::is_repo_relative(&d.to_string_lossy()) {
+                break;
+            }
+            if std::fs::remove_dir(&full).is_err() {
+                break;
+            }
+            dir = d.parent();
+        }
+    }
+
+    println!("removed {} file(s), {} byte(s) freed", removed, bytes_freed);
+    if !refused.is_empty() {
+        println!("left {} path(s) alone:", refused.len());
+        for (p, why) in &refused {
+            println!("  {} ({})", p, why);
+        }
+    }
+    Ok(())
+}
+
+/// The same list and the same deletions as `cmd_clean`, as one document.
+///
+/// `deleted` is what was actually removed and `would_delete` is what a dry run found. Both are
+/// present in every run so a caller can read one shape instead of branching on `force`.
+pub fn cmd_clean_json(ignored: bool, force: bool, path: Option<&str>) -> YResultAlias {
+    let (root, conn) = open_repo()?;
+    let branch = current_branch(&conn)?;
+    let mut doomed: Vec<String> = if ignored {
+        let only_repo_dir = crate::store::walk::IgnoreRules::new(vec!["/.gesta/".to_string()]);
+        let attrs = crate::support::attributes::Rules::load(&root);
+        let scanned = crate::store::cache::scan_with_cache(&conn, &root, &only_repo_dir, &attrs)?;
+        let committed = repo::committed_tree(&conn, &branch)?;
+        scanned
+            .files
+            .into_iter()
+            .filter(|f| !committed.contains_key(&f.rel))
+            .map(|f| f.rel)
+            .collect()
+    } else {
+        repo::diff_worktree(&conn, &root, &branch)?.added
+    };
+    if let Some(only) = path {
+        let prefix = normalise(only);
+        let prefix = prefix.trim_end_matches('/').to_string();
+        doomed.retain(|p| p == &prefix || p.starts_with(&(prefix.clone() + "/")));
+    }
+    doomed.sort();
+
+    let mut deleted: Vec<String> = Vec::new();
+    let mut refused: Vec<(String, String)> = Vec::new();
+    let mut bytes_freed: u64 = 0;
+    if force {
+        for rel in &doomed {
+            if !crate::support::paths::is_repo_relative(rel) {
+                refused.push((rel.clone(), "outside the repository".to_string()));
+                continue;
+            }
+            let full = root.join(rel);
+            match std::fs::symlink_metadata(&full) {
+                Ok(meta) if !meta.is_dir() => {
+                    bytes_freed += meta.len();
+                    match std::fs::remove_file(&full) {
+                        Ok(()) => deleted.push(rel.clone()),
+                        Err(e) => refused.push((rel.clone(), e.to_string())),
+                    }
+                }
+                Ok(_) => refused.push((rel.clone(), "a directory".to_string())),
+                Err(e) => refused.push((rel.clone(), e.to_string())),
+            }
+        }
+        for rel in &doomed {
+            let mut dir = std::path::Path::new(rel).parent();
+            while let Some(d) = dir {
+                if std::fs::remove_dir(root.join(d)).is_err() {
+                    break;
+                }
+                dir = d.parent();
+            }
+        }
+    }
+
+    emit(crate::support::json::Json::obj(vec![
+        ("dry_run", crate::support::json::Json::Bool(!force)),
+        (
+            "would_delete",
+            crate::support::json::Json::arr(
+                doomed
+                    .iter()
+                    .cloned()
+                    .map(crate::support::json::Json::str)
+                    .collect(),
+            ),
+        ),
+        (
+            "deleted",
+            crate::support::json::Json::arr(
+                deleted
+                    .iter()
+                    .cloned()
+                    .map(crate::support::json::Json::str)
+                    .collect(),
+            ),
+        ),
+        (
+            "bytes_freed",
+            crate::support::json::Json::int(bytes_freed as i64),
+        ),
+        (
+            "refused",
+            crate::support::json::Json::arr(
+                refused
+                    .into_iter()
+                    .map(|(p, why)| {
+                        crate::support::json::Json::obj(vec![
+                            ("path", crate::support::json::Json::str(p)),
+                            ("why", crate::support::json::Json::str(why)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ]));
+    Ok(())
+}
+
 pub fn cmd_status_json() -> ZResult<()> {
     let (root, conn) = open_repo()?;
     let branch = current_branch(&conn)?;
