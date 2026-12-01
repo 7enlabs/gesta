@@ -60,8 +60,9 @@ in the harness rather than at the defect.
 One change per commit, with a message that says what was wrong and why the fix is the right one. A
 message that only names the file does not help the person reading the history in a year.
 
-Do not create a release or a tag. Commits and pushes are fine; a release is a claim that the
-software is ready for other people, and that claim is not true yet.
+Do not create a release or a tag. That is the maintainer's call, and `.github/workflows/release.yml`
+builds the binaries when one is made. A pull request that needs a version number changed should say so
+in its description instead of editing one.
 
 ## Secrets
 
@@ -74,10 +75,47 @@ scanner, because the project then believes it is being checked.
 
 ## Licence of a contribution
 
-The project is MIT, held by 7EN Labs. By sending a change you agree it is licensed under the same
-terms, and that you have the right to license it.
+The project is MIT, held by 7EN Labs. That holds for forks too: you may take this code and ship it
+under your own name, provided you keep the copyright notice and the permission notice.
+
+There is **no contributor licence agreement to sign**, and no copyright assignment. By sending a pull
+request you agree that your change is licensed under MIT, which is what inbound-equals-outbound means
+in practice. You keep the copyright on what you wrote.
+
+If your employer owns your work, check that before sending a patch rather than after.
 
 ## Reporting a problem
 
 Open an issue with the command you ran, what you expected and what happened. For anything that looks
 like a security defect, read `SECURITY.md` first and do not open a public issue.
+
+## Sending the change
+
+1. Fork the repository and branch from `main`. One change per branch: `fix/<what is wrong>` or
+   `feat/<what is added>`.
+2. Get the checks green locally. `cargo fmt --all --check`, `cargo clippy --release --all-targets --
+   -D warnings`, `cargo test --release`. `bench/gate.py` is the full run and it needs `cargo-audit`,
+   `cargo-llvm-cov` and `sqlite3` installed; CI runs it on Linux and on Windows, so a red gate there
+   is the answer even if the step cannot run on your machine.
+3. Open the pull request against `main` and say in the description **which check fails without your
+   change**. A reviewer will ask for it before anything else.
+4. Keep the branch current with `main` while the checks run, since a green run on an old base does not
+   describe the merge.
+
+The review is done by a person and by an automated reviewer that comments on the diff. Automated
+comments are treated as a first pass: a comment that is wrong gets answered, not silently applied.
+
+## What makes a pull request easy to accept
+
+- Small. A change that touches one thing is read in full; a change that touches six is skimmed.
+- A commit message that a stranger can follow a year later: what was wrong, why this fix.
+- No reformatting of files the change does not otherwise touch. `cargo fmt` covers the style rules.
+- No new dependency without saying, in the description, what it costs and what it replaces.
+
+## What will be refused
+
+- A feature that claims to work without a check that fails without it.
+- A change to `bench/thresholds.py` that raises a budget without a measurement showing the old one was
+  wrong, rather than the code being too slow.
+- A test that depends on wall-clock time or on two threads meeting at the right moment. Those fail on
+  a loaded machine and teach everyone to re-run instead of read.

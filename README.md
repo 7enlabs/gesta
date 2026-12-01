@@ -722,8 +722,26 @@ Usable for one developer or a set of agents, on one machine, on a private networ
 
 `CHANGELOG.md` says what changed at each version. `docs/upgrade-plan.md` holds the measurements behind each decision and the list of what is still missing.
 
+## Contributing
+
+The project is MIT and takes patches from anyone. `CONTRIBUTING.md` has the build commands, what a
+change needs before it is read, and what gets refused. The short version: a test that fails without
+your change, and a commit message that explains the defect rather than the file.
+
+- **Bug or feature**: open an issue, or a pull request directly if the change is small.
+- **Question, or an idea you are not sure about**: Discussions, so it does not become a permanent
+  issue that nobody closes.
+- **A vulnerability**: do not open an issue. Use the Security tab, "Report a vulnerability". See
+  `SECURITY.md` for what is in scope and what is deliberately out of it.
+- **Behaviour in this file that a contributor may not share**: `CODE_OF_CONDUCT.md`.
+
 ## License
 
 MIT. See `LICENSE`.
 
-Bug reports and changes: `CONTRIBUTING.md`. Security reports: `SECURITY.md`.
+The copyright notice names 7EN Labs. That does not limit what you may do with the code: MIT lets you
+fork it, modify it, ship it commercially, and publish it under your own name, provided the copyright
+and permission notices travel with it.
+
+Contributions are accepted under the same MIT terms, with no contributor licence agreement and no
+copyright assignment. Your patch stays yours; the licence is what lets it go into this repository.
