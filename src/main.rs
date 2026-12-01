@@ -680,6 +680,7 @@ fn run() -> ZResult<()> {
             ChangesetCmd::Commit { id } => cli::cmd_changeset_commit(id.as_deref()),
             ChangesetCmd::Apply { id } => cli::cmd_changeset_apply(&id),
             ChangesetCmd::CommitAll => cli::cmd_changeset_commit_all(),
+            ChangesetCmd::Diff { id } if json => cli::cmd_changeset_diff_json(&id),
             ChangesetCmd::Diff { id } => cli::cmd_changeset_diff(&id),
             ChangesetCmd::List => cli::cmd_changeset_list(),
         },
