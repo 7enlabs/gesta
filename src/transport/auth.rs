@@ -526,6 +526,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn loopback_is_recognised_and_everything_reachable_is_not() {
+        // This predicate is the whole of the "no token means loopback only" policy: `serve` refuses
+        // `0.0.0.0` without tokens by asking it. A false positive here opens a repository to the
+        // network, so the cases that must be FALSE matter more than the ones that must be true.
+        //
+        // Measured on the binary: `serve --bind 0.0.0.0` with no `.gesta/auth` exits 1 with
+        // "refusing to serve 0.0.0.0 without tokens", while `--bind 127.0.0.1` serves.
+        for yes in ["127.0.0.1", "localhost", "::1", "[::1]"] {
+            assert!(
+                is_loopback(yes),
+                "{yes} is a loopback address and must be allowed"
+            );
+        }
+        // Everything a machine can be reached on. `0.0.0.0` and `::` are the wildcards; a specific
+        // LAN address is reachable too; a hostname is resolved at bind time and cannot be checked
+        // here, so it is refused rather than assumed local.
+        for no in [
+            "0.0.0.0",
+            "::",
+            "[::]",
+            "192.168.1.10",
+            "10.0.0.1",
+            "example.com",
+            "127.0.0.2", // loopback range, but not an address this policy names
+            "",
+            " 127.0.0.1", // leading space: refused rather than trimmed, so a typo cannot widen access
+        ] {
+            assert!(!is_loopback(no), "{no:?} must NOT be treated as loopback");
+        }
+    }
+
+    #[test]
     fn a_double_star_segment_still_crosses_directories() {
         assert!(glob_match("**/a.md", "a.md"));
         assert!(glob_match("**/a.md", "x/y/a.md"));

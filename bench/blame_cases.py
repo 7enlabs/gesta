@@ -1,8 +1,11 @@
-import subprocess, re, sys, os, tempfile
+"""Blame cases: which changeset a line belongs to, across renames and edits.
 
-# Build the binary and a scratch repository here instead of pointing at a fixed path under /tmp:
-# a cleaned-up scratch directory made every case report FAIL with an empty answer, which looked
-# like a blame defect and was a missing file.
+Builds the binary and a scratch repository here instead of pointing at a fixed path under /tmp: a
+cleaned-up scratch directory made every case report FAIL with an empty answer, which looked like a
+blame defect and was a missing file.
+"""
+
+import subprocess, re, sys, os, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZF = os.path.join(ROOT, "target", "release", "gesta")
 WORK = tempfile.mkdtemp(prefix="gesta-blame-")

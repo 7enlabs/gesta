@@ -1,3 +1,4 @@
+"""Store size for the same 500-line workload in gesta and in git, so the two can be compared."""
 
 import subprocess, os, shutil, re
 
