@@ -1869,7 +1869,7 @@ mod tests {
         );
 
         // The count this change added, on the store this test builds: the changeset is on `main`, so
-        // every object IS reachable and the answer must be zero. Asserting zero is the useful half —
+        // every object IS reachable and the answer must be zero. Asserting zero is the useful half  -
         // it pins that the walk from a branch head actually finds the tree, so a broken query cannot
         // pass by counting everything. The non-zero direction is proven end to end on a branch that
         // is deleted (see the commit message): "gc: 1 object(s), 4194304 byte(s) can no longer be
