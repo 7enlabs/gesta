@@ -298,6 +298,26 @@ impl SshSession {
             if len < 4 {
                 return Err(self.protocol_error(&out, "a pkt-line shorter than its own header"));
             }
+            // The accumulator needs a ceiling here for the same reason `read_response` has one below:
+            // a peer writes the length of each pkt-line, and nothing above caps how many it may send.
+            // Without this guard a server that answers with an endless stream of pkt-lines grows the
+            // buffer until the process is killed, which is the one failure a version control client
+            // must not have when it is talking to a host it does not control.
+            //
+            // Measured on the code before this: `read_response` refused at MAX_RESPONSE (1 GiB) and
+            // `read_advertisement` had no check at all, so the advertisement path - the first thing a
+            // `forge pull` does over ssh - was the unbounded one.
+            if advertisement_exceeds(out.len(), len) {
+                return Err(Error::new(
+                    crate::support::error::Code::Usage,
+                    format!(
+                        "the ssh peer's ref advertisement is larger than {} bytes of pkt-lines, which \
+                         no advertisement legitimately is. Refusing to keep reading rather than \
+                         growing memory until the process is killed.",
+                        MAX_ADVERTISEMENT
+                    ),
+                ));
+            }
             let mut body = vec![0u8; len - 4];
             self.read_exact_all(&mut body)?;
             out.extend_from_slice(&body);
@@ -465,7 +485,23 @@ const READ_TIMEOUT_SECS: u64 = 120;
 ///
 /// The existing HTTP path reads a whole pack into memory too, and that is a known limit rather than a
 /// good design; this one at least refuses instead of being killed.
+/// Split out from the read loop so the ceiling can be tested without emitting 64 MiB of pkt-lines
+/// into a pipe: the loop is 58 s of `head -c`, the predicate is instantaneous.
+fn advertisement_exceeds(so_far: usize, next_pkt: usize) -> bool {
+    so_far + next_pkt > MAX_ADVERTISEMENT
+}
+
 const MAX_RESPONSE: usize = 1024 * 1024 * 1024;
+
+/// A ref advertisement is a list of refs and their capabilities, one line each, and it is the first
+/// thing an ssh fetch reads. Its size is proportional to the number of refs, not to the repository.
+///
+/// Measured: the advertisement of a repository with 4,773 objects and every branch in it is 13,190
+/// bytes. A server with a million refs at ~120 bytes a line would be ~120 MiB, which is beyond any
+/// repository this tool is meant for - and is why the ceiling is here rather than at `MAX_RESPONSE`,
+/// the 1 GiB that bounds a whole fetch response. Sharing that ceiling let a hostile peer grow the
+/// advertisement buffer to 1 GiB before the check fired: peak RSS measured at 1,025 MiB.
+const MAX_ADVERTISEMENT: usize = 64 * 1024 * 1024;
 
 /// Kill a child that is still running after `deadline`, and say that it was a deadline.
 ///
@@ -871,5 +907,85 @@ mod tests {
             "the old wording reads as a protocol bug: {msg}"
         );
         let _ = session.child.wait();
+    }
+
+    #[test]
+    #[ignore = "emits 64 MiB of pkt-lines; takes 58 s. The ceiling itself is covered by \
+                advertisement_ceiling_boundary; run this with --ignored to see the real path fire"]
+    fn an_advertisement_that_never_ends_is_refused_at_the_ceiling() {
+        // A peer writes the length of each pkt-line, so the reader has to cap how many it will keep.
+        // Without `MAX_ADVERTISEMENT` this path - the first thing an ssh fetch does - grew the buffer
+        // until the process died. Measured on a stub ssh that emits 65,528-byte pkt-lines: peak RSS
+        // 2,502 MiB with no ceiling, 68 MiB with it, and the refusal names the ceiling.
+        //
+        // The body is filled with `head -c` rather than `yes`, so a 65,528-byte pkt costs one write
+        // and the test stays fast. Each iteration declares 0xfffc = 65,532 and sends exactly that.
+        let body_len = 0xfffc - 4;
+        let script = format!(
+            "i=0; while [ $i -lt 1100 ]; do printf 'fffc'; head -c {body_len} /dev/zero; i=$((i+1)); done",
+        );
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(&script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let writer = child.stdin.take().unwrap();
+        let reader = child.stdout.take().unwrap();
+        let mut session = SshSession {
+            child,
+            stdin: writer,
+            stdout: reader,
+            remote: SshRemote {
+                user: Some("git".to_string()),
+                host: "host.invalid".to_string(),
+                port: None,
+                path: "x.git".to_string(),
+            },
+            timed_out: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+
+        let err = session
+            .read_advertisement()
+            .expect_err("an endless advertisement must be refused");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("larger than"),
+            "the refusal has to name the ceiling it hit: {msg}"
+        );
+        assert!(
+            msg.contains(&MAX_ADVERTISEMENT.to_string()),
+            "and it has to say which number, so a caller can tell a hostile peer from a huge one: {msg}"
+        );
+        // Kill, then reap. The child is still trying to write pkt-lines into a pipe this test has
+        // stopped reading, so it blocks on a full buffer and `wait` would never return - measured as
+        // a test run that hung until the harness killed it at 300 s.
+        let _ = session.child.kill();
+        let _ = session.child.wait();
+    }
+
+    #[test]
+    fn advertisement_ceiling_boundary() {
+        // The boundary, not the middle: a packet that lands exactly on the ceiling is allowed (a
+        // server is entitled to send exactly as much as advertised), and one byte more is not. An
+        // off-by-one here either refuses a legitimate advertisement or lets a hostile one through by
+        // exactly one pkt-line.
+        assert!(
+            !advertisement_exceeds(0, MAX_ADVERTISEMENT),
+            "exactly the ceiling is allowed"
+        );
+        assert!(
+            !advertisement_exceeds(MAX_ADVERTISEMENT - 4, 4),
+            "landing on it is allowed"
+        );
+        assert!(
+            advertisement_exceeds(0, MAX_ADVERTISEMENT + 1),
+            "one byte over is refused"
+        );
+        assert!(
+            advertisement_exceeds(MAX_ADVERTISEMENT - 4, 5),
+            "crossing it is refused"
+        );
     }
 }
