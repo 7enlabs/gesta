@@ -4539,6 +4539,14 @@ def main():
         record("the in-flight body budget bounds memory and gives the bytes back", rc == 0,
                out[-500:] if rc != 0 else "6 checks")
 
+    if want("archive"):
+        # A hand-written ustar writer is easy to get subtly wrong, so the result is checked with `tar`
+        # rather than with its own reader: a bad checksum or a truncated name is a file that unpacks
+        # under the wrong name, and nothing else would complain.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/archive.py'")
+        record("a revision archived as tar unpacks identically", rc == 0,
+               out[-500:] if rc != 0 else "13 checks")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces

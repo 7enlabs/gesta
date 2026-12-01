@@ -282,6 +282,7 @@ fn cmd_has_json_form(cmd: &Cmd) -> bool {
             | Cmd::Redo
             | Cmd::Gc
             | Cmd::Fsck { .. }
+            | Cmd::Archive { .. }
             | Cmd::Stats
     )
 }
@@ -721,6 +722,9 @@ fn run() -> ZResult<()> {
         }
         Cmd::Ls { rev, path, long: _ } if json => cli::cmd_ls_json(rev.as_deref(), path.as_deref()),
         Cmd::Ls { rev, path, long } => cli::cmd_ls(rev.as_deref(), path.as_deref(), long),
+        Cmd::Archive { rev, output } => {
+            cli::archive::cmd_archive(rev.as_deref(), output.as_deref())
+        }
         Cmd::Git { sub } => match sub {
             GitCmd::Import { path, path_prefix } => {
                 cli::cmd_git_import(&path, path_prefix.as_deref())
