@@ -92,6 +92,40 @@ def call_model(key: str, model: str, messages: list, timeout: int = 120):
     )
 
 
+# A free provider rate-limits per minute and says so with a status code, not with a wrong answer.
+# Measured on particle-ai/particle-1:free, six of eight tasks ended in 429 and the report counted all
+# six as unsolved, which is a statement about the provider's queue and not about the model or the tool.
+TRANSIENT_STATUS = (408, 425, 429, 500, 502, 503, 504)
+
+
+def is_transient(exc: BaseException) -> bool:
+    """Whether the failure says nothing about the model's answer."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in TRANSIENT_STATUS
+    # A dropped connection or a read timeout is the network, not a wrong answer.
+    return isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError))
+
+
+def call_model_retrying(key: str, model: str, messages: list, attempts: int = 4, timeout: int = 120):
+    """`call_model`, retrying only the failures that are not an answer.
+
+    Backs off 2, 4, 8 seconds. A 429 that persists past four attempts is still reported, because a
+    provider that never answers is a fact about the run, not something to hide.
+    """
+    delay = 2.0
+    last = None
+    for n in range(attempts):
+        try:
+            return call_model(key, model, messages, timeout=timeout)
+        except BaseException as exc:  # noqa: BLE001 - classified below
+            last = exc
+            if not is_transient(exc) or n == attempts - 1:
+                raise
+            time.sleep(delay)
+            delay *= 2
+    raise last  # pragma: no cover - the loop either returns or raises
+
+
 def commands_from(reply: str) -> list:
     """The shell lines in a reply, with fences and narration stripped."""
     out = []
@@ -151,7 +185,7 @@ def attempt(task, key: str, model: str, gesta_bin: str, verbose: bool) -> dict:
         for _ in range(MAX_TURNS):
             turns += 1
             try:
-                reply, pt, ct = call_model(key, model, messages)
+                reply, pt, ct = call_model_retrying(key, model, messages)
             except Exception as exc:  # noqa: BLE001 - unreachable provider is a result
                 detail = ""
                 if isinstance(exc, urllib.error.HTTPError):
@@ -159,6 +193,9 @@ def attempt(task, key: str, model: str, gesta_bin: str, verbose: bool) -> dict:
                 return {
                     "task": task.name,
                     "solved": False,
+                    # `provider` means the run says nothing about the model: keep it out of the pass
+                    # rate so a rate-limited queue is not read as an incapable model.
+                    "error_kind": "provider" if is_transient(exc) else "request",
                     "error": (detail or (type(exc).__name__ + ": " + str(exc)))[:240],
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
@@ -263,15 +300,30 @@ def main(argv: list) -> int:
         )
     )
     print("seconds: %.1f" % seconds)
-    if errors:
-        print("errors:  %d" % len(errors))
-        for e in errors:
+    provider = [e for e in errors if e.get("error_kind") == "provider"]
+    broken = [e for e in errors if e.get("error_kind") != "provider"]
+    if provider:
+        # Named apart from a wrong answer: the provider refused the request, so this run says
+        # nothing about whether the model can do the task.
+        print("provider refused %d of %d task(s); not counted as unsolved" % (len(provider), len(results)))
+        for e in provider:
+            print("  - %s: %s" % (e["task"], e["error"][:120]))
+    if broken:
+        print("errors:  %d" % len(broken))
+        for e in broken:
             print("  - %s: %s" % (e["task"], e["error"][:140]))
 
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:
             json.dump(
-                {"model": args.model, "solved": solved, "tokens": tokens, "results": results},
+                {
+                    "model": args.model,
+                    "solved": solved,
+                    "tasks": len(results),
+                    "tokens": tokens,
+                    "provider_refused": len(provider),
+                    "results": results,
+                },
                 fh,
                 indent=2,
             )

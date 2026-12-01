@@ -137,16 +137,41 @@ concatenated output as if it belonged to the JSON command inside it, and two mut
 defect never reached the code path they claimed to test. Without mutation those four would have
 looked like a clean bill.
 
+## Driving a real model
+
+`bench/harness/model.py` runs each task's goal through a model, executes the commands it asks for,
+and grades the result with the task's own checks. Token counts come from the provider's `usage`
+field, not from bytes divided by four, because the provider bills tokens and does not bill a guess.
+
+```
+OPENROUTER_API_KEY=... python3 bench/harness/model.py --model <model> [--tasks a,b] [--out f.json]
+```
+
+The first measured run, on a free model:
+
+| | |
+|---|---|
+| model | `particle-ai/particle-1:free` |
+| solved | **2 of 8** |
+| tokens | 41,000 (20,188 prompt, 20,812 completion) |
+| seconds | 202.6 |
+
+A free provider rate-limits per minute and says so with a status code rather than with a wrong
+answer. The first run had **six of eight tasks end in 429** and the report counted all six as
+unsolved, which is a statement about the provider's queue and not about the model or the tool. It now
+retries 408, 425, 429 and the 5xx family with a backoff of 2, 4 then 8 seconds, and labels a refusal
+that survives the budget as `provider` rather than as a wrong answer. The same run then finished with
+**no provider failures** and eight real attempts. A 400 or a 403 is not retried: repeating a
+malformed request only makes the mistake slower.
+
 ## Known limits
 
 The task set is eight. A day of version control has more gestures, and a set this size finds a tool
 that cannot do the common ones, not one that cannot do the rare ones. The intervals say so rather
 than hiding it.
 
-No task drives a language model. The harness scores a fixed reference answer and mutants of it, so
-`pass^k` over attempts measures the nondeterminism of the tool and the filesystem, not of a model.
-Measuring a model through the same interface is possible and is not what the runs in `runs/`
-contain.
+`pass^k` on a model run mixes two sources of nondeterminism, the tool and the model, and the report
+does not separate them. A single model at temperature 0 is one sample, not a measurement of "agents".
 
 ## What a task costs, beyond whether it passed
 
