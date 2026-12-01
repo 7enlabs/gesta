@@ -43,6 +43,13 @@ use crate::{bad, repo_dir, ZResult};
 ///
 /// A hook that is not installed is not an error: `run` returns immediately. That is what lets a
 /// repository grow hooks one at a time instead of installing six no-ops on the first day.
+/// How long a hook may run before it is stopped.
+///
+/// Generous on purpose: a hook is the user's own program, and the point is to bound a hang rather
+/// than to time-limit real work. Longer than any pre-commit check that belongs on a commit path,
+/// short enough that a person sees the refusal instead of pressing Ctrl-C.
+pub const HOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 pub const HOOKS: &[&str] = &[
     "pre-changeset",
     "pre-commit",
@@ -357,6 +364,53 @@ pub fn status(root: &Path) -> ZResult<Vec<HookState>> {
     Ok(out)
 }
 
+#[cfg(unix)]
+extern "C" {
+    /// `setpgid` from libc. Declared here rather than pulling in the `libc` crate for one symbol:
+    /// the signature is stable across every Unix this builds on.
+    #[link_name = "setpgid"]
+    fn libc_setpgid(pid: i32, pgid: i32) -> i32;
+    /// `kill` from libc, used with a negative pid to signal a whole process group.
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
+}
+
+const SIGKILL: i32 = 9;
+
+/// Stop a hook and everything it started.
+///
+/// `Child::kill` sends the signal to one process. A shell hook that ran `sleep` leaves that child
+/// alive holding the inherited pipe, so the reader threads never see EOF and the caller waits on a
+/// process that is already dead. Signalling the group fixes both: the group was created for this
+/// hook alone, so nothing outside it can be hit.
+fn stop_hook_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        // SAFETY: `kill` with a negative pid signals the process group whose id is `pid`, which is
+        // the group `setpgid(0,0)` created in the child. A failure is ignored: the direct kill below
+        // still runs, and there is nothing better to do with an error at this point.
+        unsafe {
+            libc_kill(-pid, SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    {
+        // `taskkill /T` walks the child tree. It is present on every supported Windows; if it is not,
+        // the direct kill is still attempted.
+        let _ = std::process::Command::new("taskkill")
+            .arg("/F")
+            .arg("/T")
+            .arg("/PID")
+            .arg(child.id().to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Run a hook if it exists.
 ///
 /// Returns `Ok(())` when the hook is absent or exits zero, and an error carrying
@@ -364,6 +418,16 @@ pub fn status(root: &Path) -> ZResult<Vec<HookState>> {
 /// is passed through so a hook can explain itself in the terminal the user is
 /// already looking at.
 pub fn run(root: &Path, name: &str, args: &[&str]) -> ZResult<()> {
+    run_with_bound(root, name, args, HOOK_TIMEOUT)
+}
+
+/// `run` with the deadline passed in, so a test can exercise the kill path without waiting 120 s.
+fn run_with_bound(
+    root: &Path,
+    name: &str,
+    args: &[&str],
+    bound: std::time::Duration,
+) -> ZResult<()> {
     let path = path_of(root, name);
     // A hook installed here takes precedence. When there is none, a git hook at the matching point
     // runs: an author who already wrote that guard should not find it silently ignored just because
@@ -421,11 +485,108 @@ pub fn run(root: &Path, name: &str, args: &[&str]) -> ZResult<()> {
     #[cfg(not(windows))]
     let mut cmd = Command::new(&path);
 
-    let out = cmd
+    // A hook runs with the user's rights and nothing else on this machine bounds it. `.output()`
+    // waits forever, so one hook that hangs - a network script, a prompt, an accidental `read` - stops
+    // every command that runs it, and a repository cloned from somewhere else can carry that hook.
+    //
+    // Measured before this: a `pre-changeset` of `#!/bin/sh\nsleep 3600` left
+    // `gesta changeset create blocked --commit` still running after 28 s, with no output and no way
+    // to tell the user what it was waiting on.
+    //
+    // The limit is generous on purpose. A hook is the user's own program, and the point is to bound
+    // a hang, not to time-limit real work: 120 s is longer than any pre-commit check that belongs on
+    // a commit path, and short enough that a person sees the refusal instead of pressing Ctrl-C.
+    use std::io::Read as _;
+    // A hook is a program and it may start children. Killing the program on timeout is not enough:
+    // a `#!/bin/sh` hook with `sleep 3600` in it leaves `sleep` holding the inherited stdout pipe, so
+    // the reader thread below never sees EOF and the wait still hangs. Measured: with the bound at 3 s
+    // the child was already `<defunct>` at 4 s and the command was still running.
+    //
+    // So the hook gets its own process group, and the timeout kills the group. On Unix that is
+    // `setpgid(0,0)` in the child via `pre_exec`, then `kill(-pid)`. Windows has no process group to
+    // signal in the same way, so there the direct child is killed and `taskkill /T` is used when it
+    // is present - the same shape, a different mechanism.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: `setpgid` is async-signal-safe and takes no locks, which is the contract `pre_exec`
+        // requires. It runs in the child between fork and exec, and its failure is reported as the
+        // exec failure rather than ignored.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc_setpgid(0, 0) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+    }
+    let mut child = cmd
         .args(args)
         .current_dir(root)
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| bad(format!("hook {} could not run: {}", name, e)))?;
+
+    // Both pipes are drained on their own threads: a hook that writes more than a pipe buffer holds
+    // would block forever in `wait`, and the timeout would fire on a process that was working fine.
+    let mut out_pipe = child.stdout.take().expect("stdout was piped above");
+    let mut err_pipe = child.stderr.take().expect("stderr was piped above");
+    let out_reader = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = out_pipe.read_to_end(&mut b);
+        b
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = err_pipe.read_to_end(&mut b);
+        b
+    });
+
+    let deadline = std::time::Instant::now() + bound;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    stop_hook_tree(&mut child);
+                    // Join the readers so the pipes close and no thread is left holding the hook's
+                    // output after the function returns.
+                    let _ = out_reader.join();
+                    let _ = err_reader.join();
+                    return Err(bad(format!(
+                        "hook {} did not finish within {} seconds and was stopped. A hook that hangs \
+                         stops every command that runs it, so it is bounded here rather than left to \
+                         block a commit",
+                        name,
+                        bound.as_secs()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => {
+                stop_hook_tree(&mut child);
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                return Err(bad(format!("hook {} could not be waited on: {}", name, e)));
+            }
+        }
+    };
+    let out_stdout = out_reader.join().unwrap_or_default();
+    let out_stderr = err_reader.join().unwrap_or_default();
+    struct Out {
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        status: std::process::ExitStatus,
+    }
+    let out = Out {
+        stdout: out_stdout,
+        stderr: out_stderr,
+        status,
+    };
 
     // A hook's own output is the useful part of a failure, so it goes through rather than being
     // swallowed into an error string. It goes to stderr, which is where a hook's chatter belongs:
@@ -856,6 +1017,61 @@ mod tests {
                 text
             );
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod timeout_tests {
+    use super::*;
+
+    /// A hook that never returns must be stopped, and the error must name it.
+    ///
+    /// The test does not wait for the 120 s production bound: it calls the same wait loop through
+    /// `run_with_bound`, which is the production function with the deadline passed in. That keeps the
+    /// assertion honest - it exercises the real kill path - without a test that costs two minutes.
+    #[test]
+    fn a_hook_that_hangs_is_stopped_and_named() {
+        // Own temp dir: the sibling module's `tmp` is private, and reaching into it from here would
+        // couple two test modules for one path.
+        let d = std::env::temp_dir().join(format!(
+            "zf_hookhang_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(repo_dir(&d)).unwrap();
+        let hook = path_of(&d, "pre-changeset");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nsleep 300\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let err = run_with_bound(
+            &d,
+            "pre-changeset",
+            &[],
+            std::time::Duration::from_millis(300),
+        )
+        .expect_err("a hook that never returns must not be waited on forever");
+        let took = started.elapsed();
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("did not finish within"),
+            "the error must say the hook was stopped for running too long: {msg}"
+        );
+        assert!(
+            msg.contains("pre-changeset"),
+            "and it must name the hook: {msg}"
+        );
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "the bound must actually bound: took {took:?}"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }
