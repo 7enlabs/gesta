@@ -4472,6 +4472,15 @@ def main():
         record("gesta -> git -> gesta keeps the history and the content", rc == 0,
                out[-500:] if rc != 0 else "6 checks")
 
+    if want("two-servers"):
+        # WAL plus a busy timeout is supposed to let two processes write one store. This checks the
+        # whole path: both servers answer, every acknowledged write is recorded, and the tree holds
+        # them after commit. It reads the tree only after `changeset commit`, because `ls` shows the
+        # committed head and pending changesets look exactly like lost writes there.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/two_servers_one_store.py'")
+        record("two servers write one store without loss", rc == 0,
+               out[-500:] if rc != 0 else "7 checks")
+
     if want("undo-reports"):
         # `materialise` returned one number - the tree size - printed as "file(s) written". An undo
         # that deleted every tracked file therefore said "0 file(s) written", which reads as a no-op.
