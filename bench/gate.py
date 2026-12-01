@@ -39,9 +39,33 @@ results = []
 skipped = []
 
 
+_STEP_STARTED = []  # a stack, so a step can record itself without threading a timer through it
+
+
+def begin(name):
+    """Start timing a step. `record` stops it.
+
+    Without this the gate reports pass/fail and a total, so "which step takes the 8 minutes" was
+    unanswerable - the roadmap said the whole run costs ~13 minutes and nothing more. A step that
+    raises instead of calling `record` leaves its start on the stack; `finish` reports the steps that
+    never recorded, so a silent step is visible rather than missing from the totals.
+    """
+    _STEP_STARTED.append((name, time.perf_counter(), False))
+
+
 def record(name, ok, detail=""):
-    results.append((name, ok, detail))
-    print(f"  [{'PASS' if ok else 'FAIL'}] {name}")
+    # Claim the newest unclaimed start. `want(step)` opens it and the step's `record(...)` closes it;
+    # the step name in `want` and the sentence in `record` are deliberately different ("test" vs
+    # "unit tests"), so matching by name would leave every clock running.
+    took = None
+    for i in range(len(_STEP_STARTED) - 1, -1, -1):
+        if not _STEP_STARTED[i][2]:
+            took = time.perf_counter() - _STEP_STARTED[i][1]
+            _STEP_STARTED[i] = (_STEP_STARTED[i][0], _STEP_STARTED[i][1], True)
+            break
+    results.append((name, ok, detail, took))
+    stamp = f" {took:6.1f}s" if took is not None else ""
+    print(f"  [{'PASS' if ok else 'FAIL'}] {name}{stamp}")
     if not ok and detail:
         for line in str(detail).split("\n")[:8]:
             print(f"         {line}")
@@ -193,6 +217,10 @@ def main():
             if wanted is not None:
                 selected_any[0] = True
                 hit_steps.add(step)
+            # Every selected step starts its clock here, one place instead of 124. `record` takes the
+            # most recent start that has not been claimed, which is the step it belongs to: the calls
+            # are nested, so the newest unclaimed start is the innermost.
+            begin(f"want:{step}")
             return True
         return False
 
@@ -5593,7 +5621,7 @@ def main():
             (r[1] or "")[-500:],
         )
 
-    passed = sum(1 for _, ok, _ in results if ok)
+    passed = sum(1 for r in results if r[1])
     total = len(results)
 
     # A selector that matches nothing must not read as a clean run.
@@ -5626,6 +5654,22 @@ def main():
             return 2
 
 
+    # Which step costs the minutes. Sorted, with the total, so "the gate takes 13 minutes" becomes a
+    # list a person can act on. Steps that never called `record` are named: they are not slow, they are
+    # silent, and the difference matters.
+    timed = [(r[3], r[0]) for r in results if r[3] is not None]
+    if timed:
+        timed.sort(reverse=True)
+        print(f"\nslowest steps ({sum(t for t, _ in timed):.0f}s timed):")
+        for took, name in timed[:8]:
+            print(f"  {took:7.1f}s  {name}")
+    unclaimed = [n for n, _, claimed in _STEP_STARTED if not claimed]
+    if unclaimed:
+        print("\nsteps that opened a clock and never recorded (a step that raised, or one that records"
+              " under a different flow):")
+        for name in unclaimed:
+            print(f"  ? {name}")
+
     print(f"\n{passed}/{total} gate steps pass")
 
     # Name what did not run, and make the final sentence depend on it. "Releasable" over a run with
@@ -5638,9 +5682,9 @@ def main():
 
     if passed < total:
         print("\nfailing:")
-        for n, ok, _ in results:
-            if not ok:
-                print(f"  - {n}")
+        for r in results:
+            if not r[1]:
+                print(f"  - {r[0]}")
         return 1
 
     if skipped:
