@@ -4451,6 +4451,15 @@ def main():
             except Exception:
                 server.kill()
 
+    if want("request-body-memory"):
+        # A request body is held whole in memory, and the two ceilings multiply: nothing caps the
+        # product of MAX_BODY and MAX_CONNECTIONS. Recorded rather than fixed here, because the fix
+        # is a design choice (stream to disk, or a total budget) and this step exists so the number
+        # cannot drift unnoticed in the meantime.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/request_body_memory.py'")
+        record("a request body costs its size in RSS, and the ceilings multiply", rc == 0,
+               out[-400:] if rc != 0 else "6 checks")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces
