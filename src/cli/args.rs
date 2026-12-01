@@ -210,6 +210,14 @@ pub enum Cmd {
         #[arg(long)]
         long: bool,
     },
+    /// Write a revision out as a tar archive, the way `git archive` does
+    Archive {
+        /// A branch, a tag or a changeset; the working branch when omitted
+        rev: Option<String>,
+        /// Where to write it; stdout when omitted, so `| tar xf -` works
+        #[arg(long, short)]
+        output: Option<String>,
+    },
     /// Import from or export to a git repository, without calling git
     Git {
         #[command(subcommand)]

@@ -10,6 +10,7 @@
 // The command surface. Declarations only: `main.rs` parses them, and the handler modules take
 // plain values. Splitting them out of `main.rs` is #379 - that file was 2,081 lines and the most
 // edited in the repository, and adding a flag should not mean editing the dispatcher too.
+pub mod archive;
 pub mod args;
 pub mod backup;
 pub mod branch;
