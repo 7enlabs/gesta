@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security report
+    url: https://github.com/zencli/gesta/security/advisories/new
+    about: Do not open a public issue for a vulnerability. Use private reporting.
+  - name: Question or idea
+    url: https://github.com/zencli/gesta/discussions
+    about: For "how do I" and "would this be a good idea", a discussion reads better than an issue.
