@@ -28,6 +28,22 @@ ZF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "
 # and whether the gate can re-measure it.
 THRESHOLDS = [
     {
+        "id": "serve.concurrent",
+        "what": "concurrent requests a server answers, and how the expensive route scales",
+        "budget_ms": 500,
+        "measured_ms": 437,
+        "fixture": "5 commits x 200 files; /v1/branches is 124 KB of bundle work per call",
+        "where": "box hermes-work, loopback, 4 vCPU",
+        "when": "2026-12-01",
+        "checkable": False,
+        "note": "TWO NUMBERS, because they answer different questions. /v1/branches: 64 concurrent, "
+        "0 errors, wall 22.3 ms, p95 3.6 ms, so the cheap route is fine. /v1/bundle: 1 request "
+        "31 ms, 32 concurrent 437 ms wall, which is exactly linear and therefore fully serial "
+        "behind one lock, so a second client cannot start until the first finishes. Correct and "
+        "unscalable; the budget is set to what it does today so a regression is visible, not "
+        "because 437 ms is acceptable",
+    },
+    {
         "id": "remote.clone.max_repo",
         "what": "the largest repository a clone can take, and the size that is refused",
         "budget_ms": 512,
