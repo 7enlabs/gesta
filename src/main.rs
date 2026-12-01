@@ -830,12 +830,21 @@ fn run() -> ZResult<()> {
                 token,
                 pin,
             } => {
+                // No `--token` means "no token", so the environment variable is consulted directly.
+                // The warning `secret_not_in_argv` prints tells the user to put the value in
+                // `GESTA_REMOTE_TOKEN`, and before this the variable was only read when the flag was
+                // also present - so the advice named a route that did nothing on its own.
+                //
+                // Measured: `GESTA_REMOTE_TOKEN=<read token> gesta remote clone <url> <dir>` with no
+                // `--token` answered 401 "missing or invalid token".
                 let token = match token {
                     Some(_) => Some(
                         cli::secret_not_in_argv(token, "GESTA_REMOTE_TOKEN", "token: ", true)
                             .map_err(|e| e.to_string())?,
                     ),
-                    None => None,
+                    None => std::env::var("GESTA_REMOTE_TOKEN")
+                        .ok()
+                        .filter(|v| !v.is_empty()),
                 };
                 cli_remote::cmd_remote_add(&name, &url, token.as_deref(), pin.as_deref())
             }
@@ -890,12 +899,21 @@ fn run() -> ZResult<()> {
                 branch,
                 depth,
             } => {
+                // No `--token` means "no token", so the environment variable is consulted directly.
+                // The warning `secret_not_in_argv` prints tells the user to put the value in
+                // `GESTA_REMOTE_TOKEN`, and before this the variable was only read when the flag was
+                // also present - so the advice named a route that did nothing on its own.
+                //
+                // Measured: `GESTA_REMOTE_TOKEN=<read token> gesta remote clone <url> <dir>` with no
+                // `--token` answered 401 "missing or invalid token".
                 let token = match token {
                     Some(_) => Some(
                         cli::secret_not_in_argv(token, "GESTA_REMOTE_TOKEN", "token: ", true)
                             .map_err(|e| e.to_string())?,
                     ),
-                    None => None,
+                    None => std::env::var("GESTA_REMOTE_TOKEN")
+                        .ok()
+                        .filter(|v| !v.is_empty()),
                 };
                 cli::cmd_clone(
                     &url,
