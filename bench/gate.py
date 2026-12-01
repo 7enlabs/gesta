@@ -4547,6 +4547,13 @@ def main():
         record("a revision archived as tar unpacks identically", rc == 0,
                out[-500:] if rc != 0 else "13 checks")
 
+    if want("describe"):
+        # git's answer to "what release is this, and how much since". The roadmap asked what it does
+        # with no tag; in this build the command did not exist, so the question had no answer.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/describe.py'")
+        record("describe names a changeset after the nearest tag", rc == 0,
+               out[-500:] if rc != 0 else "11 checks")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces

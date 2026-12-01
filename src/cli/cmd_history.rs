@@ -800,6 +800,121 @@ fn nearest_branch(conn: &rusqlite::Connection, target: &str) -> ZResult<Option<(
     Ok(best)
 }
 
+/// The tag a changeset is, or the nearest one it descends from and how far away that is.
+///
+/// git's `describe` answers "what release is this, plus how much since": `v1.0-3-gabc1234`. It is the
+/// question a bug report asks, and without it a caller has to walk `log` by hand and guess.
+///
+/// The walk is level-order from the changeset **backwards** through its parents, so the first tagged
+/// ancestor found is the nearest one. At equal distance the tag name that sorts first wins, because
+/// two tags on one changeset give no reason to prefer either and a stable answer beats a fast one.
+fn describe_target(conn: &rusqlite::Connection, target: &str) -> ZResult<Option<(String, usize)>> {
+    let mut stmt = conn.prepare("SELECT name, changeset_id FROM tags")?;
+    let tags: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if tags.is_empty() {
+        return Ok(None);
+    }
+    // A tag pointing straight at the changeset describes it exactly, with nothing in between.
+    let mut exact: Vec<&str> = tags
+        .iter()
+        .filter(|(_, cs)| cs == target)
+        .map(|(n, _)| n.as_str())
+        .collect();
+    exact.sort_unstable();
+    if let Some(name) = exact.first() {
+        return Ok(Some(((*name).to_string(), 0)));
+    }
+
+    let by_changeset: std::collections::HashMap<&str, Vec<&str>> = {
+        let mut m: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+        for (name, cs) in &tags {
+            m.entry(cs.as_str()).or_default().push(name.as_str());
+        }
+        for names in m.values_mut() {
+            names.sort_unstable();
+        }
+        m
+    };
+
+    let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    queue.push_back((target.to_string(), 0));
+    while let Some((cur, d)) = queue.pop_front() {
+        if !seen.insert(cur.clone()) {
+            continue;
+        }
+        if let Some(names) = by_changeset.get(cur.as_str()) {
+            if d > 0 {
+                return Ok(Some((names[0].to_string(), d)));
+            }
+        }
+        let (p1, p2) = crate::store::parents_of_public(conn, &cur)?;
+        for p in [p1, p2].into_iter().flatten() {
+            queue.push_back((p, d + 1));
+        }
+    }
+    Ok(None)
+}
+
+pub fn cmd_describe(rev: Option<&str>) -> ZResult<()> {
+    let (_root, conn) = open_repo()?;
+    let want = rev.unwrap_or("HEAD");
+    let target = crate::store::resolve_rev(&conn, want)?
+        .ok_or_else(|| bad(format!("no changeset, branch or tag named {}", want)))?;
+    match describe_target(&conn, &target)? {
+        Some((tag, 0)) => println!("{}", tag),
+        Some((tag, distance)) => {
+            println!("{}-{}-g{}", tag, distance, &target[..12.min(target.len())])
+        }
+        None => {
+            return Err(bad(format!(
+            "no tag can describe {}: it is not a tag, and no changeset it descends from is one. \
+                 A release is named by tagging it: `gesta tag v1.0 --changeset {}`",
+            target, target
+            )))
+        }
+    }
+    Ok(())
+}
+
+pub fn cmd_describe_json(rev: Option<&str>) -> YResultAlias {
+    let (_root, conn) = open_repo()?;
+    let want = rev.unwrap_or("HEAD");
+    let target = crate::store::resolve_rev(&conn, want)?
+        .ok_or_else(|| bad(format!("no changeset, branch or tag named {}", want)))?;
+    let found = describe_target(&conn, &target)?;
+    let short = &target[..12.min(target.len())];
+    emit(Json::obj(vec![
+        ("schema", Json::str("gesta@1".to_string())),
+        ("changeset", Json::str(target.clone())),
+        (
+            "tag",
+            found
+                .as_ref()
+                .map(|(t, _)| Json::str(t.clone()))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "distance",
+            found
+                .as_ref()
+                .map(|(_, d)| Json::int(*d as i64))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "name",
+            match &found {
+                Some((tag, 0)) => Json::str(tag.clone()),
+                Some((tag, distance)) => Json::str(format!("{}-{}-g{}", tag, distance, short)),
+                None => Json::Null,
+            },
+        ),
+    ]));
+    Ok(())
+}
+
 #[cfg(test)]
 mod log_filter_tests {
     use super::*;
