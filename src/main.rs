@@ -95,8 +95,20 @@ pub const LEGACY_DB: &str = "zenforge.db";
 
 pub type ZResult<T> = std::result::Result<T, Box<dyn Error>>;
 
+/// A failure caused by what the caller asked for, not by the store.
+///
+/// It carried no `Code` at all: `msg.into().into()` produced a bare `String` inside
+/// `Box<dyn Error>`, so `code_of` answered `Other` for all 494 uses and every one of them reached an
+/// HTTP caller as **500 Internal Server Error**:
+///
+///     POST /v1/changeset {"branch":"main","files":[...]}  ->  500 "nothing changed: every file
+///                                                             matches the branch head"
+///
+/// That sentence is the caller's request being a no-op, not the server failing. `Code::Usage` is what
+/// it always meant: the command was understood and the arguments are wrong. The message is unchanged,
+/// so nothing a person reads on a terminal moves.
 pub fn bad(msg: impl Into<String>) -> Box<dyn Error> {
-    msg.into().into()
+    Box::new(error::Error::new(error::Code::Usage, msg))
 }
 
 pub fn now() -> i64 {
