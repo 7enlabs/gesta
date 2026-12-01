@@ -28,6 +28,22 @@ ZF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "
 # and whether the gate can re-measure it.
 THRESHOLDS = [
     {
+        "id": "mcp.vs.cli",
+        "what": "the same status call through a live MCP server and through the CLI",
+        "budget_ms": 5,
+        "measured_ms": 1,
+        "fixture": "50 files, 1 commit; 20 calls each, one MCP process reused",
+        "where": "box hermes-work, 4 vCPU",
+        "when": "2026-12-01",
+        "checkable": False,
+        "note": "MCP 0.4 ms median against CLI 171.4 ms median on the same store and the same work, "
+        "which is 428x. The CLI pays process start plus open plus scan on every call; the MCP server "
+        "holds the connection open, so a call after the first is a function call. This is the "
+        "measurement behind 'gesta is for agents': an agent that issues twenty calls a minute saves "
+        "roughly 57 seconds of wall time per minute through MCP. The budget covers one call on a "
+        "live server, not the process start, because starting the server is once per session",
+    },
+    {
         "id": "backup.restore.93mb",
         "what": "sealed backup of a store, and restoring it",
         "budget_ms": 5000,
