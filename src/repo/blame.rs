@@ -34,7 +34,26 @@ use super::*;
 /// Walking from the oldest version forwards fixes that: each step inherits from a chain that has
 /// already been computed. The per-step comparison is the same one `recompute_blame` uses, so there is
 /// one implementation of how blame propagates and this only decides the order.
+/// Rebuild one path's blame.
+///
+/// Kept as the single-path entry point: a commit touches one file and has no second path to share a
+/// deletion answer with, so a fresh map is the right one. `rebuild_all_blame` calls the `_with` form
+/// because it has thousands of paths and one answer per changeset.
+// Only the tests call this today: `recompute_blame` rebuilds through the `_with` form, and so does a
+// full rebuild. It stays because it is the shape the tests exercise (one path, one map) and because a
+// caller rebuilding one path is a real case that would otherwise have to build a map to ask.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn rebuild_blame_chain(conn: &Connection, path: &str) -> ZResult<()> {
+    let mut deleted_by_changeset = std::collections::HashMap::new();
+    rebuild_blame_chain_with(conn, path, &mut deleted_by_changeset)
+}
+
+/// Rebuild one path's blame, sharing the per-changeset deletion answers with the caller.
+fn rebuild_blame_chain_with(
+    conn: &Connection,
+    path: &str,
+    deleted_by_changeset: &mut std::collections::HashMap<String, bool>,
+) -> ZResult<()> {
     let versions: Vec<(i64, String)> = {
         let mut stmt = conn.prepare(
             "SELECT version, hash FROM file_versions WHERE path = ?1 ORDER BY version ASC",
@@ -53,7 +72,7 @@ pub fn rebuild_blame_chain(conn: &Connection, path: &str) -> ZResult<()> {
     // had, because `blame` then had nothing to answer with and nothing said so. A savepoint nests
     // inside a caller's transaction, which `BEGIN` cannot do (#96).
     conn.execute_batch("SAVEPOINT rebuild_blame_chain")?;
-    let outcome = rebuild_blame_chain_inner(conn, path, &versions);
+    let outcome = rebuild_blame_chain_inner(conn, path, &versions, deleted_by_changeset);
     match outcome {
         Ok(()) => {
             conn.execute_batch("RELEASE rebuild_blame_chain")?;
@@ -72,6 +91,7 @@ fn rebuild_blame_chain_inner(
     conn: &Connection,
     path: &str,
     versions: &[(i64, String)],
+    deleted_by_changeset: &mut std::collections::HashMap<String, bool>,
 ) -> ZResult<()> {
     // Clear first: a chain built on top of half-written rows attributes lines to whatever was there.
     conn.execute("DELETE FROM blame_ranges WHERE path = ?1", params![path])?;
@@ -80,7 +100,7 @@ fn rebuild_blame_chain_inner(
         // One step: this version against the rows the previous step wrote. `recompute_blame` reads
         // the newest `file_versions` row, so the chain is walked by asking it at each position and
         // letting it inherit from what is already stored.
-        recompute_blame_at(conn, path, hash)?;
+        recompute_blame_at(conn, path, hash, deleted_by_changeset)?;
     }
     Ok(())
 }
@@ -89,7 +109,12 @@ fn rebuild_blame_chain_inner(
 ///
 /// This is the body of the per-path step in `recompute_blame`, split out so a chain walk can call it
 /// with whichever version it is on rather than always the newest.
-fn recompute_blame_at(conn: &Connection, path: &str, hash: &str) -> ZResult<()> {
+fn recompute_blame_at(
+    conn: &Connection,
+    path: &str,
+    hash: &str,
+    deleted_by_changeset: &mut std::collections::HashMap<String, bool>,
+) -> ZResult<()> {
     let current = match get_object(conn, hash) {
         Ok(text) => text,
         Err(_) => {
@@ -145,18 +170,29 @@ fn recompute_blame_at(conn: &Connection, path: &str, hash: &str) -> ZResult<()> 
             // the changeset and scoring content against every file in it.
             //
             // Measured on an import of 20,000 files in one commit: the unconditional call cost **323
-            // seconds of a 337 second rebuild**, 20,000 calls with 20,000 "no" answers. A fresh
-            // import of a tree that only adds files has no deletion at all, so this test is one
-            // indexed lookup and the loop skips the expensive question entirely.
-            let deleted_in_this_changeset: bool = conn
-                .query_row(
-                    "SELECT 1 FROM changeset_files
-                      WHERE changeset_id = ?1 AND new_hash IS NULL LIMIT 1",
-                    params![this_id],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
+            // seconds of a 337 second rebuild**, 20,000 calls with 20,000 "no" answers.
+            //
+            // Answered from a map rather than by querying, because the answer belongs to the
+            // changeset and not to the path. An import that brings a whole tree in one commit puts
+            // every path in one changeset, so asking per path runs the same query 20,000 times and
+            // each run scans that changeset's whole row set: measured 21,092 ms of a 28,850 ms
+            // rebuild at 20,000 files, for one distinct answer.
+            let deleted_in_this_changeset: bool = match deleted_by_changeset.get(&this_id) {
+                Some(v) => *v,
+                None => {
+                    let v = conn
+                        .query_row(
+                            "SELECT 1 FROM changeset_files
+                              WHERE changeset_id = ?1 AND new_hash IS NULL LIMIT 1",
+                            params![this_id],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some();
+                    deleted_by_changeset.insert(this_id.clone(), v);
+                    v
+                }
+            };
             if !deleted_in_this_changeset {
                 // No deletion here, so no rename here. The name the lines came from is this path.
                 path.to_string()
@@ -323,8 +359,12 @@ pub fn rebuild_all_blame(conn: &Connection) -> ZResult<usize> {
             );
         }
     }
+    // One answer per changeset, not one per path. The map lives for the whole rebuild because a
+    // path's changeset is asked about once for every path that changeset touched.
+    let mut deleted_by_changeset: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
     for p in &paths {
-        rebuild_blame_chain(conn, p)?;
+        rebuild_blame_chain_with(conn, p, &mut deleted_by_changeset)?;
     }
     Ok(paths.len())
 }
