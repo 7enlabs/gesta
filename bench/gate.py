@@ -1280,6 +1280,8 @@ def main():
 
         # A subcommand with no JSON form must answer with an error document, not prose: the
         # shape stays parseable so a caller learns the code instead of failing to parse.
+
+
         # `changeset diff` used to be the example here, and #561 gave it a JSON form, so this step
         # began failing on a command that now succeeds - the check itself went stale, not the code.
         # `undo` is a command that still has no JSON form, and it is refused before it runs.
@@ -4454,6 +4456,15 @@ def main():
             except Exception:
                 server.kill()
 
+    if want("request-body-memory"):
+        # A request body is held whole in memory, and the two ceilings multiply: nothing caps the
+        # product of MAX_BODY and MAX_CONNECTIONS. Recorded rather than fixed here, because the fix
+        # is a design choice (stream to disk, or a total budget) and this step exists so the number
+        # cannot drift unnoticed in the meantime.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/request_body_memory.py'")
+        record("a request body costs its size in RSS, and the ceilings multiply", rc == 0,
+               out[-400:] if rc != 0 else "6 checks")
+
     if want("git-roundtrip"):
         # export -> git fsck -> import back, and compare the content rather than the ids: ids are local,
         # so a round trip that recreates every byte can still number its changesets differently.
@@ -4468,6 +4479,15 @@ def main():
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/concurrent_bundles.py'")
         record("bundles fetched at the same time are not serialised", rc == 0,
                out[-500:] if rc != 0 else "4 sizes")
+
+    if want("two-servers"):
+        # WAL plus a busy timeout is supposed to let two processes write one store. This checks the
+        # whole path: both servers answer, every acknowledged write is recorded, and the tree holds
+        # them after commit. It reads the tree only after `changeset commit`, because `ls` shows the
+        # committed head and pending changesets look exactly like lost writes there.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/two_servers_one_store.py'")
+        record("two servers write one store without loss", rc == 0,
+               out[-500:] if rc != 0 else "7 checks")
 
     if want("undo-reports"):
         # `materialise` returned one number - the tree size - printed as "file(s) written". An undo
