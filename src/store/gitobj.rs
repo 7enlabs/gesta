@@ -537,6 +537,51 @@ impl Repo {
         collect_refs(&heads, &heads, &mut out)?;
         Ok(out)
     }
+
+    /// Tags, mapped to the commit they name.
+    ///
+    /// `branches()` reads `packed-refs` and loose refs and then keeps only `refs/heads/`, so an import
+    /// written against it could not see a tag at all: a repository with three branches and two tags
+    /// imported as three branches and "no tags", reported as success. Measured before this existed:
+    /// source `refs/tags/v1.0`, `refs/tags/v2.0`; destination `gesta tag --list` -> "no tags".
+    ///
+    /// An annotated tag has two lines in `packed-refs`: the tag object, then `^<commit>` peeled. The
+    /// commit is what a changeset stands for, so the peeled line wins when it is there; a lightweight
+    /// tag has no tag object and its only line already names the commit.
+    pub fn tags(&self) -> ZResult<BTreeMap<String, String>> {
+        let mut out = BTreeMap::new();
+        let packed = self.git_dir.join("packed-refs");
+        if let Ok(text) = std::fs::read_to_string(&packed) {
+            let mut pending: Option<String> = None;
+            for line in text.lines() {
+                if line.starts_with('#') || line.trim().is_empty() {
+                    continue;
+                }
+                if let Some(peeled) = line.strip_prefix('^') {
+                    if let Some(name) = pending.take() {
+                        out.insert(name, peeled.trim().to_string());
+                    }
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                let (Some(sha), Some(name)) = (parts.next(), parts.next()) else {
+                    continue;
+                };
+                match name.strip_prefix("refs/tags/") {
+                    Some(short) => {
+                        // Recorded now and replaced by the peeled commit if one follows.
+                        out.insert(short.to_string(), sha.to_string());
+                        pending = Some(short.to_string());
+                    }
+                    None => pending = None,
+                }
+            }
+        }
+        // Loose refs win, same rule as branches.
+        let tag_dir = self.git_dir.join("refs").join("tags");
+        collect_refs(&tag_dir, &tag_dir, &mut out)?;
+        Ok(out)
+    }
 }
 
 fn collect_refs(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> ZResult<()> {
@@ -793,6 +838,41 @@ fn kind_code(k: &Kind) -> u8 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn tags_reads_packed_refs_and_takes_the_peeled_commit() {
+        // `branches()` kept only refs/heads and an import built on it dropped every tag while
+        // reporting success. Two shapes have to work: a lightweight tag whose only line names the
+        // commit, and an annotated tag whose packed-refs entry is the tag OBJECT followed by a `^`
+        // line naming the commit it points at. Taking the tag object's own sha names something that is
+        // not a commit, so the changeset lookup would miss and the tag would silently vanish again.
+        let dir = std::env::temp_dir().join(format!("zf_tagrefs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(
+            dir.join(".git").join("packed-refs"),
+            "# pack-refs with: peeled fully-peeled sorted\n\
+             1111111111111111111111111111111111111111 refs/heads/main\n\
+             2222222222222222222222222222222222222222 refs/tags/annotated\n\
+             ^3333333333333333333333333333333333333333\n\
+             4444444444444444444444444444444444444444 refs/tags/light\n",
+        )
+        .unwrap();
+        let repo = crate::store::gitobj::Repo::open(&dir).unwrap();
+        let tags = repo.tags().unwrap();
+        assert_eq!(
+            tags.get("annotated").map(|s| s.as_str()),
+            Some("3333333333333333333333333333333333333333"),
+            "an annotated tag must resolve to the commit it peels to, not to its tag object"
+        );
+        assert_eq!(
+            tags.get("light").map(|s| s.as_str()),
+            Some("4444444444444444444444444444444444444444"),
+            "a lightweight tag's own line already names the commit"
+        );
+        assert_eq!(tags.len(), 2, "branches must not leak into the tag list");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::*;
 
     #[test]

@@ -46,6 +46,14 @@ pub fn cmd_git_import(path: &str, prefix: Option<&str>) -> ZResult<()> {
     for line in &got.kept_branches {
         println!("kept: {line}");
     }
+    // Named, because a tag that vanished used to be part of a report that said nothing about tags at
+    // all, which reads as "there were none".
+    if !got.tags.is_empty() {
+        println!("tags: {}", got.tags.join(", "));
+    }
+    for line in &got.skipped_tags {
+        println!("skipped tag: {line}");
+    }
     Ok(())
 }
 

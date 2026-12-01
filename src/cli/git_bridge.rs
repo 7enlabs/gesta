@@ -27,6 +27,11 @@ pub struct Imported {
     /// not a branch an import may move: the imported head exists in the store but nothing points at
     /// it, which is reported rather than done silently.
     pub kept_branches: Vec<String>,
+    /// Tags written, in name order. Before this existed an import of a repository with two tags
+    /// reported success and left `tag --list` answering "no tags".
+    pub tags: Vec<String>,
+    /// Tags the source has that no imported changeset covers, with the reason.
+    pub skipped_tags: Vec<String>,
 }
 
 /// Read a git repository into the store, oldest commit first, one changeset per commit.
@@ -393,6 +398,39 @@ fn import_with(
         store::refresh_branch_tree(conn, branch)?;
         out.branches.push(branch.clone());
     }
+    // Tags. `import` read `repo.branches()` and nothing else, so every tag in the source was dropped
+    // without a word: measured on a repository with branches `feat/x`, `hotfix`, `main` and tags
+    // `v1.0`, `v2.0`, the import printed "imported 3 commit(s)" and `tag --list` then answered
+    // "no tags". A tag is a ref like a branch, and losing it silently is the kind of gap that makes a
+    // migration unusable rather than inconvenient.
+    let tag_refs = repo.tags()?;
+    for (name, git_sha) in &tag_refs {
+        // The changeset is found by the git commit it became, which `import` already recorded.
+        let cs: Option<String> = conn
+            .query_row(
+                "SELECT id FROM changesets WHERE git_commit = ?1",
+                rusqlite::params![git_sha],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        match cs {
+            Some(id) => {
+                conn.execute(
+                    "INSERT INTO tags(name, changeset_id, message, created_at) VALUES(?1,?2,NULL,?3)
+                     ON CONFLICT(name) DO UPDATE SET changeset_id = excluded.changeset_id",
+                    rusqlite::params![name, id, crate::now()],
+                )?;
+                out.tags.push(name.clone());
+            }
+            // A tag on a commit no branch reaches. `import` walked the branches, so that commit was
+            // never read; naming it beats writing a ref that points at nothing.
+            None => out.skipped_tags.push(format!(
+                "{} names {} which no imported branch reaches",
+                name, git_sha
+            )),
+        }
+    }
+
     // The checked-out branch only moves when nothing was checked out before (#484).
     //
     // This used to prefer a branch called `main` and otherwise take the first imported one, without
