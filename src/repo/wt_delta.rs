@@ -20,6 +20,10 @@ pub struct WorktreeDelta {
     /// Files served from the stat cache, and files that had to be re-hashed.
     pub cached: usize,
     pub rehashed: usize,
+    /// Convention directories the scan stepped over (`build/`, `target/`, `node_modules/`, ...).
+    /// Carried so `status` can name them: a tree reported clean while a populated `build/` sits on
+    /// disk is accurate about the walk and misleading about the tree.
+    pub skipped_dirs: Vec<String>,
 }
 
 /// Refuse a tree rewrite that would destroy uncommitted work (#270).
@@ -93,6 +97,7 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
         unchanged: 0,
         cached: 0,
         rehashed: 0,
+        skipped_dirs: Vec::new(),
     };
     // Paths seen on disk, borrowed from the scan result. Cloning each one was 100,000 allocations
     // for a set that is read once, right here.
@@ -116,6 +121,7 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
     // disk and re-hashed on every `status`.
     let attrs = crate::support::attributes::Rules::load(root);
     let scanned = crate::store::cache::scan_with_cache(conn, root, &rules, &attrs)?;
+    d.skipped_dirs = scanned.skipped_dirs.clone();
     for f in &scanned.files {
         // A sparse checkout leaves out-of-scope files on disk. Counting them
         // would report the rest of the repository as new.
