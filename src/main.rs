@@ -503,6 +503,9 @@ fn run() -> ZResult<()> {
             force,
         } if json => cli::cmd_tag_json(name.as_deref(), changeset.as_deref(), list, force),
         Cmd::Ops { limit } if json => cli::cmd_ops_json(limit),
+        Cmd::Shortlog { grep, range } if json => {
+            cli::cmd_shortlog_json(grep.as_deref(), range.as_deref())
+        }
         Cmd::Reflog { limit, ref_name } if json => cli::cmd_reflog_json(limit, ref_name.as_deref()),
         // The specific arms come before the general one: a catch-all
         // `Cmd::Branch { sub } if json` would swallow them, and a match arm
@@ -744,6 +747,7 @@ fn run() -> ZResult<()> {
             cli::cmd_revert(&id, reason.as_deref(), &author)
         }
         Cmd::Ops { limit } => cli::cmd_ops(limit),
+        Cmd::Shortlog { grep, range } => cli::cmd_shortlog(grep.as_deref(), range.as_deref()),
         Cmd::Reflog { limit, ref_name } => cli::cmd_reflog(limit, ref_name.as_deref()),
         Cmd::Tag {
             name,
