@@ -29,7 +29,7 @@ THRESHOLDS = [
     {"id": "mcp.vs.cli", "what": "the same status call through a live MCP server and through the CLI", "budget_ms": 5, "measured_ms": 1, "samples": 20, "spread": 1.2, "fixture": "50 files, 1 commit; 20 calls each, one MCP process reused", "where": "box hermes-work, 4 vCPU", "when": "2026-12-01", "checkable": False, "note": "MCP 0.4 ms vs CLI 171.4 ms = 428x. Budget covers one call on live server."},
     {"id": "backup.restore.93mb", "what": "sealed backup of a store, and restoring it", "budget_ms": 5000, "measured_ms": 3240, "samples": 1, "spread": None, "fixture": "62 MB store, 20 changesets, 30,000 objects, 7,500 files at head", "where": "box hermes-work, 4 vCPU", "when": "2026-12-01", "checkable": False, "note": "backup 1.02 s, restore 3.24 s, fsck consistent."},
     {"id": "serve.concurrent", "what": "concurrent requests a server answers, and how the expensive route scales", "budget_ms": 500, "measured_ms": 437, "samples": 1, "spread": None, "fixture": "5 commits x 200 files; /v1/branches 124 KB/call", "where": "box hermes-work, loopback, 4 vCPU", "when": "2026-12-01", "checkable": False, "note": "/v1/branches 64 concurrent OK; /v1/bundle serial 31->437 ms. Budget at current level."},
-    {"id": "remote.clone.max_repo", "what": "the largest repository a clone can take", "budget_ms": 512, "measured_ms": 400, "samples": 1, "spread": None, "fixture": "400 MiB and 700 MiB binaries", "where": "box hermes-work, loopback HTTP, 4 vCPU, 7.9 GB RAM", "when": "2026-12-01", "checkable": False, "note": "budget is SIZE in MB. 400 MB clones in 20.0 s; 700 MB refused."},
+    {"id": "remote.clone.max_repo", "what": "the largest repository a clone can take", "budget_mb": 512, "measured_mb": 400, "samples": 1, "spread": None, "fixture": "400 MiB and 700 MiB binaries", "where": "box hermes-work, loopback HTTP, 4 vCPU, 7.9 GB RAM", "when": "2026-12-01", "checkable": False, "unit": "MiB", "note": "MAX_BODY is 512 MiB because every response is held whole. 400 MB clones in 20.0 s; 700 MB refused after 26 s. Raising this means changing the bundle format, not a constant."},
     {"id": "mount.attach", "what": "gesta mount from invocation to mounted filesystem", "budget_ms": 500, "measured_ms": 58, "samples": 1, "spread": None, "fixture": "206 files in 23 directories, one 1 MiB binary", "where": "box hermes-work, Debian 13, kernel 6.18, 4 vCPU", "when": "2026-11-30", "checkable": False, "note": "dominated by tree query."},
     {"id": "backup.large_store", "what": "backup of store with external bodies", "budget_ms": 5000, "measured_ms": 706, "samples": 1, "spread": None, "fixture": "94.6 MB store, nine 10 MiB blobs", "where": "container hermes-workspace", "when": "2026-11-30", "checkable": False, "note": "copy is 1.00x store; sealed backup cannot compress."},
     {"id": "restore.large_store", "what": "restore-repo then checkout, all bodies verified", "budget_ms": 5000, "measured_ms": 947, "samples": 1, "spread": None, "fixture": "same 94.6 MB store", "where": "container hermes-workspace", "when": "2026-11-30", "checkable": False, "note": "restore alone; checkout not counted."},
@@ -54,10 +54,14 @@ THRESHOLDS = [
 
 def load():
     for t in THRESHOLDS:
-        for field in ("id", "what", "budget_ms", "where", "when"):
+        for field in ("id", "what", "where", "when"):
             if not t.get(field):
                 raise SystemExit(f"threshold {t.get('id', '?')} is missing {field}")
-        if t.get("measured_ms") is None and "DID NOT FINISH" not in t.get("note", ""):
+        # Accept either budget_ms or budget_mb (for size thresholds)
+        if "budget_ms" not in t and "budget_mb" not in t:
+            raise SystemExit(f"threshold {t.get('id', '?')} is missing budget_ms or budget_mb")
+        # Accept either measured_ms or measured_mb
+        if t.get("measured_ms") is None and t.get("measured_mb") is None and "DID NOT FINISH" not in t.get("note", ""):
             raise SystemExit(f"threshold {t['id']} states a budget with no measurement behind it, so the budget is a guess. Measure it, or drop the row.")
     ids = [t["id"] for t in THRESHOLDS]
     if len(ids) != len(set(ids)):
@@ -71,16 +75,18 @@ def table():
     print("-" * (width + 32))
     over = 0
     for t in rows:
-        m = t.get("measured_ms")
-        if m is None:
+        budget = t.get("budget_mb") if "budget_mb" in t else t.get("budget_ms")
+        measured = t.get("measured_mb") if "measured_mb" in t else t.get("measured_ms")
+        unit = t.get("unit", "ms")
+        if measured is None:
             verdict = "NOT MEASURED"
-        elif m <= t["budget_ms"]:
+        elif measured <= budget:
             verdict = "within"
         else:
             verdict = "OVER"
             over += 1
-        shown = "-" if m is None else f"{m:g}"
-        print(f"{t['id']:<{width}}{t['budget_ms']:>10}{shown:>10}  {verdict}")
+        shown = "-" if measured is None else f"{measured:g} {unit}"
+        print(f"{t['id']:<{width}}{str(budget)+' '+unit:>10}{shown:>10}  {verdict}")
     print()
     print(f"{len(rows)} thresholds, {over} over budget")
     return rows
