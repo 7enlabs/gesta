@@ -305,6 +305,50 @@ pub fn cmd_changeset_diff(id: &str) -> ZResult<()> {
     Ok(())
 }
 
+/// `changeset diff --json`: the same diff a caller can read as a document.
+///
+/// `changeset diff` had no JSON form while `--help` advertised `--json`, so an agent asking for it got
+/// an error document with `code: usage` and no diff - the one shape a caller cannot act on. The text
+/// form stays the default; this is the same data, one object per file.
+pub fn cmd_changeset_diff_json(id: &str) -> YResultAlias {
+    let (_root, conn) = open_repo()?;
+    let msg: Option<String> = conn
+        .query_row(
+            "SELECT message FROM changesets WHERE id = ?1",
+            rusqlite::params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let message = msg.ok_or_else(|| {
+        crate::support::error::Error::not_found(format!("no such changeset: {}", id))
+    })?;
+    let files: Vec<Json> = repo::changeset_diff(&conn, id)?
+        .into_iter()
+        .map(|(path, removed, added)| {
+            Json::obj(vec![
+                ("path", Json::str(path)),
+                (
+                    "removed",
+                    Json::arr(removed.into_iter().map(Json::str).collect()),
+                ),
+                (
+                    "added",
+                    Json::arr(added.into_iter().map(Json::str).collect()),
+                ),
+            ])
+        })
+        .collect();
+    let count = files.len();
+    emit(Json::obj(vec![
+        ("schema", Json::str("gesta@1".to_string())),
+        ("changeset", Json::str(id.to_string())),
+        ("message", Json::str(message)),
+        ("files", Json::arr(files)),
+        ("changed", Json::int(count as i64)),
+    ]));
+    Ok(())
+}
+
 pub fn cmd_changeset_list() -> ZResult<()> {
     let (_root, conn) = open_repo()?;
     let all: Vec<(String, String, String, i64)> = {
@@ -429,6 +473,7 @@ pub fn cmd_changeset_json(sub: crate::ChangesetCmd) -> YResultAlias {
             }
         }
         crate::ChangesetCmd::Commit { id } => cmd_changeset_commit_json(id.as_deref()),
+        crate::ChangesetCmd::Diff { id } => cmd_changeset_diff_json(&id),
         // A caller that asked for JSON and got text has a silent failure: it parses nothing and
         // branches on nothing, and the run looks successful. Refuse rather than print prose.
         _other => Err(Box::new(crate::support::error::Error::new(
