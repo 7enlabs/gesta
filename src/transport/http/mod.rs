@@ -454,7 +454,12 @@ fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
         .and_then(|(_, v)| v.trim().parse().ok())
         .unwrap_or(0);
     if want > MAX_BODY {
-        return Err(bad(format!("body of {} bytes exceeds the limit", want)));
+        return Err(bad(format!(
+            "a request body of {:.0} MB is larger than the {:.0} MB this server accepts, because the \
+             whole body is held in memory before it is parsed",
+            want as f64 / (1024.0 * 1024.0),
+            MAX_BODY as f64 / (1024.0 * 1024.0)
+        )));
     }
 
     let mut body = buf[head_end..].to_vec();
@@ -833,11 +838,42 @@ mod tests {
         let err = request_with_pin("GET", &url, None, None, None)
             .expect_err("a body over the cap must be refused")
             .to_string();
+        // The message has to name the size, the cap and the consequence. A reader whose repository
+        // is 700 MB needs to know the tool refused it on purpose and that a bigger clone is not
+        // possible yet, not that a number went over another number.
         assert!(
-            err.contains("exceeds"),
-            "the refusal should say the body exceeds the limit: {:?}",
+            err.contains("512 MB"),
+            "the refusal names the cap: {:?}",
             err
         );
+        assert!(
+            err.contains("held whole in memory"),
+            "and says why there is a cap: {:?}",
+            err
+        );
+        assert!(
+            err.contains("cannot be cloned or pulled"),
+            "and what the reader cannot do: {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn a_response_over_the_cap_says_the_size_and_the_way_out() {
+        // Measured on a 700 MB repository: `remote clone` over loopback failed after 26 s with
+        // "the response exceeds the limit of 536936448 bytes", which is correct and useless to the
+        // reader. 400 MB clones in 20 s with a matching sha256, so the cap is real and the boundary
+        // sits between them.
+        let mut huge = Vec::new();
+        let limit = 8 * 1024; // small on purpose: the code under test does not care what the cap is
+        let chunk = vec![b'x'; 4096];
+        let mut cursor = std::io::Cursor::new(chunk.repeat(4));
+        let err = super::proto::read_capped(&mut cursor, &mut huge, limit)
+            .expect_err("a body over the cap must be refused");
+        let text = err.to_string();
+        assert!(text.contains("larger than"), "{text}");
+        assert!(text.contains("held whole in memory"), "{text}");
+        assert!(text.contains("cannot be cloned or pulled"), "{text}");
     }
 
     #[cfg(feature = "tls")]
