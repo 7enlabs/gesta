@@ -52,7 +52,7 @@ pub fn cmd_sparse(sub: crate::SparseCmd) -> ZResult<()> {
             let (root, conn) = open_repo()?;
             crate::store::sparse::SparseScope::clear(&conn)?;
             let branch = current_branch(&conn)?;
-            let n = repo::materialise(&conn, &root, &branch)?;
+            let n = repo::materialise(&conn, &root, &branch)?.0;
             println!("working set: everything. {} file(s) restored.", n);
             Ok(())
         }

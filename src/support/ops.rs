@@ -556,8 +556,8 @@ pub fn undo(conn: &Connection, root: &std::path::Path) -> ZResult<String> {
         None => kind.clone(),
     };
     Ok(format!(
-        "undid {} (operation {}, {} file(s) written)",
-        what, id, written
+        "undid {} (operation {}, {} file(s) written, {} removed)",
+        what, id, written.0, written.1
     ))
 }
 
@@ -632,8 +632,8 @@ pub fn redo(conn: &Connection, root: &std::path::Path) -> ZResult<String> {
         None => kind.clone(),
     };
     Ok(format!(
-        "redid {} (operation {}, {} file(s) written)",
-        what, id, written
+        "redid {} (operation {}, {} file(s) written, {} removed)",
+        what, id, written.0, written.1
     ))
 }
 
