@@ -155,7 +155,11 @@ pub fn route(
         ("GET", "/v1/health") => Response::ok_text("ok"),
         ("GET", "/v1/branches") => match list_branches(root) {
             Ok(s) => Response::ok_text(s),
-            Err(e) => Response::error(500, "Internal Server Error", e.to_string()),
+            Err(e) => Response::error(
+                status_of(e.as_ref()).0,
+                status_of(e.as_ref()).1,
+                e.to_string(),
+            ),
         },
         // Two read routes hand back a whole repository - the branch bundle and the git smart-HTTP
         // advertisement - and neither can be filtered by path: a bundle's identity is its history, and
@@ -209,7 +213,11 @@ pub fn route(
                     Response::ok_binary(bytes)
                 }
                 Ok(None) => Response::error(404, "Not Found", format!("no branch {}", branch)),
-                Err(e) => Response::error(500, "Internal Server Error", e.to_string()),
+                Err(e) => Response::error(
+                    status_of(e.as_ref()).0,
+                    status_of(e.as_ref()).1,
+                    e.to_string(),
+                ),
             }
         }
         // ---- git-lfs ----
@@ -231,7 +239,13 @@ pub fn route(
         ("GET", p) if p.ends_with("/info/lfs/locks") => {
             let conn = match open_db(root) {
                 Ok(c) => c,
-                Err(e) => return Response::error(500, "Internal Server Error", e.to_string()),
+                Err(e) => {
+                    return Response::error(
+                        status_of(e.as_ref()).0,
+                        status_of(e.as_ref()).1,
+                        e.to_string(),
+                    )
+                }
             };
             // `path` and `id` are the two filters the spec defines for this call, and they are
             // different columns. Passing the path filter as an owner is how this returned every lock
@@ -264,7 +278,13 @@ pub fn route(
         ("POST", p) if p.ends_with("/info/lfs/locks") => {
             let conn = match open_db(root) {
                 Ok(c) => c,
-                Err(e) => return Response::error(500, "Internal Server Error", e.to_string()),
+                Err(e) => {
+                    return Response::error(
+                        status_of(e.as_ref()).0,
+                        status_of(e.as_ref()).1,
+                        e.to_string(),
+                    )
+                }
             };
             let (path, refname) = match crate::transport::lfs::parse_lock_request(&req.body) {
                 Some(v) => v,
@@ -308,7 +328,13 @@ pub fn route(
         ("POST", p) if p.ends_with("/info/lfs/locks/verify") => {
             let conn = match open_db(root) {
                 Ok(c) => c,
-                Err(e) => return Response::error(500, "Internal Server Error", e.to_string()),
+                Err(e) => {
+                    return Response::error(
+                        status_of(e.as_ref()).0,
+                        status_of(e.as_ref()).1,
+                        e.to_string(),
+                    )
+                }
             };
             // `verify` answers "which of these paths can I lock", and git-lfs calls it before a push
             // so it can refuse early. Our answer is the locks that exist, split the same way the spec
@@ -321,7 +347,13 @@ pub fn route(
         ("POST", p) if p.ends_with("/info/lfs/locks/unlock") || p.contains("/locks/unlock") => {
             let conn = match open_db(root) {
                 Ok(c) => c,
-                Err(e) => return Response::error(500, "Internal Server Error", e.to_string()),
+                Err(e) => {
+                    return Response::error(
+                        status_of(e.as_ref()).0,
+                        status_of(e.as_ref()).1,
+                        e.to_string(),
+                    )
+                }
             };
             let (id, force) = match crate::transport::lfs::parse_unlock(&req.body) {
                 Some(v) => v,
@@ -527,7 +559,11 @@ pub fn route(
                                 "application/x-git-upload-pack-advertisement",
                             )
                         }
-                        Err(e) => Response::error(500, "Internal Server Error", e.to_string()),
+                        Err(e) => Response::error(
+                            status_of(e.as_ref()).0,
+                            status_of(e.as_ref()).1,
+                            e.to_string(),
+                        ),
                     }
                 }
                 "git-receive-pack" => match crate::transport::gitserver::advertise_receive(root) {
@@ -544,7 +580,11 @@ pub fn route(
                             "application/x-git-receive-pack-advertisement",
                         )
                     }
-                    Err(e) => Response::error(500, "Internal Server Error", e.to_string()),
+                    Err(e) => Response::error(
+                        status_of(e.as_ref()).0,
+                        status_of(e.as_ref()).1,
+                        e.to_string(),
+                    ),
                 },
                 other => Response::error(
                     403,
@@ -604,7 +644,11 @@ pub fn route(
                     let served = match crate::transport::http::open_repo_for_serve(root) {
                         Ok(s) => s,
                         Err(e) => {
-                            return Response::error(500, "Internal Server Error", e.to_string())
+                            return Response::error(
+                                status_of(e.as_ref()).0,
+                                status_of(e.as_ref()).1,
+                                e.to_string(),
+                            )
                         }
                     };
                     let head = if served.refs.iter().any(|(n, _)| n == "main") {
@@ -623,7 +667,11 @@ pub fn route(
                             );
                             Response::ok_with_type(bytes, "application/x-git-upload-pack-result")
                         }
-                        Err(e) => Response::error(500, "Internal Server Error", e.to_string()),
+                        Err(e) => Response::error(
+                            status_of(e.as_ref()).0,
+                            status_of(e.as_ref()).1,
+                            e.to_string(),
+                        ),
                     }
                 } else if command.as_deref() == Some("fetch") {
                     // The v2 arguments are read here and handed to the same code that answers v0. A
@@ -685,7 +733,11 @@ pub fn route(
                             );
                             Response::ok_with_type(bytes, "application/x-git-upload-pack-result")
                         }
-                        Err(e) => Response::error(500, "Internal Server Error", e.to_string()),
+                        Err(e) => Response::error(
+                            status_of(e.as_ref()).0,
+                            status_of(e.as_ref()).1,
+                            e.to_string(),
+                        ),
                     }
                 } else {
                     Response::error(
@@ -706,7 +758,11 @@ pub fn route(
                         );
                         Response::ok_with_type(body, "application/x-git-upload-pack-result")
                     }
-                    Err(e) => Response::error(500, "Internal Server Error", e.to_string()),
+                    Err(e) => Response::error(
+                        status_of(e.as_ref()).0,
+                        status_of(e.as_ref()).1,
+                        e.to_string(),
+                    ),
                 }
             }
         }
@@ -740,6 +796,7 @@ pub fn route(
                 }
                 Err(ChangeErr::Bad(msg)) => Response::error(400, "Bad Request", msg),
                 Err(ChangeErr::Denied(msg)) => Response::error(403, "Forbidden", msg),
+                Err(ChangeErr::NotFound(msg)) => Response::error(404, "Not Found", msg),
                 Err(ChangeErr::Internal(msg)) => Response::error(500, "Internal Server Error", msg),
             }
         }

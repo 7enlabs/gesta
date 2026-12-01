@@ -4469,6 +4469,13 @@ def main():
         record("bundles fetched at the same time are not serialised", rc == 0,
                out[-500:] if rc != 0 else "4 sizes")
 
+    if want("undo-reports"):
+        # `materialise` returned one number - the tree size - printed as "file(s) written". An undo
+        # that deleted every tracked file therefore said "0 file(s) written", which reads as a no-op.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/undo_reports_deletions.py'")
+        record("undo reports the files it deletes, not only the ones it writes", rc == 0,
+               out[-500:] if rc != 0 else "10 checks")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces
