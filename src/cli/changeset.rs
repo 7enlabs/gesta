@@ -414,7 +414,7 @@ pub fn cmd_changeset_json(sub: crate::ChangesetCmd) -> YResultAlias {
                     session.as_deref(),
                     intent.as_deref(),
                     &paths,
-                    true,
+                    Emit::Later,
                 )?;
                 cmd_changeset_commit_json(None)
             } else {
@@ -424,7 +424,7 @@ pub fn cmd_changeset_json(sub: crate::ChangesetCmd) -> YResultAlias {
                     session.as_deref(),
                     intent.as_deref(),
                     &paths,
-                    false,
+                    Emit::Now,
                 )
             }
         }
@@ -438,6 +438,20 @@ pub fn cmd_changeset_json(sub: crate::ChangesetCmd) -> YResultAlias {
     }
 }
 
+/// Whether `cmd_changeset_create_json` writes the document itself, or stays quiet.
+///
+/// A `bool` was the whole of this before, and at the call site both spellings read as noise: one
+/// caller passed `true` and the other `false`, and nothing in either line said what the value meant.
+/// `--commit` runs the create and then the commit emitter, and only the second may write, because a
+/// program that parsed stdout got "Extra data" from two documents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Emit {
+    /// This call writes the single document for the command.
+    Now,
+    /// A later call writes it; say nothing here.
+    Later,
+}
+
 /// `changeset create --json`: the id and what it took, so a caller can act without parsing text.
 fn cmd_changeset_create_json(
     message: &str,
@@ -445,7 +459,7 @@ fn cmd_changeset_create_json(
     session: Option<&str>,
     intent: Option<&str>,
     paths: &[String],
-    commit: bool,
+    emit_now: Emit,
 ) -> YResultAlias {
     let (root, conn) = open_repo()?;
     let branch = current_branch(&conn)?;
@@ -487,7 +501,7 @@ fn cmd_changeset_create_json(
     };
     // With `--commit` the caller emits one document for the whole command, and it is the commit's.
     // Two JSON objects on one stdout is not a document, it is a parse error.
-    if !commit {
+    if emit_now == Emit::Now {
         emit(Json::obj(vec![
             ("changed", Json::Bool(true)),
             ("changeset", Json::str(cs.id.clone())),
