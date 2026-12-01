@@ -28,6 +28,20 @@ ZF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "
 # and whether the gate can re-measure it.
 THRESHOLDS = [
     {
+        "id": "remote.clone.max_repo",
+        "what": "the largest repository a clone can take, and the size that is refused",
+        "budget_ms": 512,
+        "measured_ms": 400,
+        "fixture": "one 400 MiB random binary and one 700 MiB binary, one commit each",
+        "where": "box hermes-work, loopback HTTP, 4 vCPU, 7.9 GB RAM",
+        "when": "2026-12-01",
+        "checkable": False,
+        "note": "the budget is a SIZE IN MB, not a duration: MAX_BODY is 512 MiB because every "
+        "response is held whole and a bundle is one document. 400 MB clones in 20.0 s with a "
+        "matching sha256; 700 MB is refused after 26 s. Raising this means changing the bundle "
+        "format, not a constant",
+    },
+    {
         "id": "mount.attach",
         "what": "gesta mount from invocation to a mounted filesystem",
         "budget_ms": 500,
