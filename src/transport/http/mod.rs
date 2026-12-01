@@ -852,8 +852,8 @@ mod tests {
             err
         );
         assert!(
-            err.contains("cannot be cloned or pulled"),
-            "and what the reader cannot do: {:?}",
+            err.contains("--depth N"),
+            "and the way in for a repository this large: {:?}",
             err
         );
     }
@@ -873,7 +873,7 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("larger than"), "{text}");
         assert!(text.contains("held whole in memory"), "{text}");
-        assert!(text.contains("cannot be cloned or pulled"), "{text}");
+        assert!(text.contains("--depth N"), "{text}");
     }
 
     #[cfg(feature = "tls")]
