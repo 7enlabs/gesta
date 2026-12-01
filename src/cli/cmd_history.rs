@@ -626,8 +626,161 @@ fn rows_len(
     Ok(shortlog_counts(conn, grep, range)?.len())
 }
 
+/// `name-rev`: the nearest branch that reaches a changeset, and the distance in changesets.
+///
+/// Git prints `main~3` for a commit three behind `main`, `main` for the tip, and `undefined` for one
+/// no branch reaches. This answers the same shape, and the distance comes from a breadth-first walk
+/// over parents so the nearest branch wins rather than the first one examined.
+pub fn cmd_name_rev(rev: Option<&str>) -> ZResult<()> {
+    let (_root, conn) = open_repo()?;
+    let target = {
+        let want = rev.unwrap_or("HEAD");
+        crate::store::resolve_rev(&conn, want)?
+            .ok_or_else(|| bad(format!("no changeset, branch or tag named {}", want)))?
+    };
+    match nearest_branch(&conn, &target)? {
+        Some((branch, 0)) => println!("{}", branch),
+        Some((branch, n)) => println!("{}~{}", branch, n),
+        None => {
+            // `undefined` is git's word for it, and saying something else would make a script that
+            // parses both tools disagree on the one case that matters: a change no ref reaches.
+            println!("undefined");
+        }
+    }
+    Ok(())
+}
+
+pub fn cmd_name_rev_json(rev: Option<&str>) -> YResultAlias {
+    let (_root, conn) = open_repo()?;
+    let want = rev.unwrap_or("HEAD");
+    let target = crate::store::resolve_rev(&conn, want)?
+        .ok_or_else(|| bad(format!("no changeset, branch or tag named {}", want)))?;
+    let found = nearest_branch(&conn, &target)?;
+    emit(Json::obj(vec![
+        ("changeset", Json::str(target.clone())),
+        (
+            "branch",
+            found
+                .as_ref()
+                .map(|(b, _)| Json::str(b.clone()))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "distance",
+            found
+                .as_ref()
+                .map(|(_, n)| Json::int(*n as i64))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "name",
+            Json::str(match &found {
+                Some((b, 0)) => b.clone(),
+                Some((b, n)) => format!("{}~{}", b, n),
+                None => "undefined".to_string(),
+            }),
+        ),
+    ]));
+    Ok(())
+}
+
+/// The nearest branch that reaches `target`, with how many changesets back it is.
+///
+/// Breadth-first from every branch head at once, so the first time a branch sees `target` is the
+/// shortest path from that branch, and the global minimum wins. A depth-first walk per branch would
+/// return whichever branch was listed first, which is the wrong answer whenever two branches both
+/// reach the change.
+fn nearest_branch(conn: &rusqlite::Connection, target: &str) -> ZResult<Option<(String, usize)>> {
+    let mut stmt = conn.prepare("SELECT name FROM branches ORDER BY name")?;
+    let names: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut best: Option<(String, usize)> = None;
+    for name in names {
+        let head = match crate::store::branch_head(conn, &name) {
+            Ok(Some(h)) => h,
+            _ => continue,
+        };
+        // Level-order walk from this head, counting changesets between it and the target.
+        let mut queue: std::collections::VecDeque<(String, usize)> =
+            std::collections::VecDeque::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        queue.push_back((head.clone(), 0));
+        let mut distance: Option<usize> = None;
+        while let Some((cur, d)) = queue.pop_front() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            if cur == target {
+                distance = Some(d);
+                break;
+            }
+            let (p1, p2) = crate::store::parents_of_public(conn, &cur)?;
+            if let Some(p) = p1 {
+                queue.push_back((p, d + 1));
+            }
+            if let Some(p) = p2 {
+                queue.push_back((p, d + 1));
+            }
+        }
+        if let Some(d) = distance {
+            let better = match &best {
+                Some((_, bd)) => d < *bd,
+                None => true,
+            };
+            if better {
+                best = Some((name, d));
+            }
+        }
+    }
+    Ok(best)
+}
+
 #[cfg(test)]
 mod ignore_rev_tests {
+
+    #[test]
+    fn name_rev_picks_the_nearest_branch_not_the_first_one() {
+        // A changeset reachable from two branches has one right answer: the branch it is closest to.
+        // Returning `main~2` when a branch sits exactly on it is not a cosmetic difference, it is the
+        // command answering a different question than the one asked.
+        //
+        // The walk is breadth-first from each head so the first sighting of the target is the shortest
+        // path from that branch; taking whichever branch the query listed first would pass a
+        // single-branch test and fail here.
+        let conn = crate::store::tests::mem_db();
+        let dir = crate::support::scratch::scratch("name-rev-nearest").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ids: Vec<String> = Vec::new();
+        for (i, name) in ["one", "two", "three"].iter().enumerate() {
+            std::fs::write(dir.join(format!("f{i}.txt")), format!("{name}\n")).unwrap();
+            let cs = crate::repo::create_changeset(&conn, &dir, name, "agent")
+                .unwrap()
+                .unwrap();
+            crate::repo::commit_one(&conn, &cs.id).unwrap();
+            ids.push(cs.id);
+        }
+        let first = &ids[0];
+        // main is now three deep, so the old commit is `main~2`.
+        assert_eq!(
+            nearest_branch(&conn, first).unwrap(),
+            Some(("main".to_string(), 2)),
+            "with one branch, the distance is the count of changesets between"
+        );
+        // A second branch whose head IS that changeset: distance 0 must beat main's 2.
+        conn.execute(
+            "INSERT INTO branches(name, head, from_branch, created_at) VALUES('zz-exact', ?1, 'main', 1)",
+            rusqlite::params![first],
+        )
+        .unwrap();
+        assert_eq!(
+            nearest_branch(&conn, first).unwrap(),
+            Some(("zz-exact".to_string(), 0)),
+            "a branch sitting on the changeset is nearer than one two changesets ahead, and it sorts \
+             AFTER main, so a walk that took the first branch it found would answer main~2"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::*;
 
     /// A connection with two changesets a second apart (or in the same second) and a one-line range
