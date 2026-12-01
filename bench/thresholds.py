@@ -28,6 +28,24 @@ ZF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "
 # and whether the gate can re-measure it.
 THRESHOLDS = [
     {
+        "id": "agent.tool_ab",
+        "what": "the same three tasks through gesta and through git, one model, both scored",
+        "budget_ms": 1200,
+        "measured_ms": 7060,
+        "fixture": "3 tasks (initial commit, branch and merge, find the author) x 2 tools x 1 attempt",
+        "where": "box hermes-work; particle-ai/particle-1:free and nvidia/nemotron-3.5-lightning:free",
+        "when": "2026-12-01",
+        "checkable": False,
+        "note": "OVER BUDGET, and this is the largest number in the file. Same model, same tasks, "
+        "written in end-state terms so both tools can do them: gesta solved 2 of 3 for 14,120 "
+        "tokens (7,060 per solve) and git solved 3 of 3 for 2,709 (903 per solve), so gesta costs "
+        "7.82x the tokens. A second model reproduced it at 8.57x. The cause is turns, not verbosity: "
+        "git finishes the first task in 1 turn, gesta needed 5, and input tokens are resent every "
+        "turn. The first gesta turn spends one command on `gesta --help`, which git does not need, "
+        "because a model has seen git in pretraining and has not seen gesta. The budget is git's "
+        "number so the gap is visible on every run rather than discovered once",
+    },
+    {
         "id": "mcp.vs.cli",
         "what": "the same status call through a live MCP server and through the CLI",
         "budget_ms": 5,
