@@ -4464,12 +4464,30 @@ def main():
         record("brief describes every state an agent can arrive in", rc == 0,
                out[-500:] if rc != 0 else "14 checks")
 
+    if want("request-body-memory"):
+        # A request body is held whole in memory, and the two ceilings multiply: nothing caps the
+        # product of MAX_BODY and MAX_CONNECTIONS. Recorded rather than fixed here, because the fix
+        # is a design choice (stream to disk, or a total budget) and this step exists so the number
+        # cannot drift unnoticed in the meantime.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/request_body_memory.py'")
+        record("a request body costs its size in RSS, and the ceilings multiply", rc == 0,
+               out[-400:] if rc != 0 else "6 checks")
+
     if want("git-roundtrip"):
         # export -> git fsck -> import back, and compare the content rather than the ids: ids are local,
         # so a round trip that recreates every byte can still number its changesets differently.
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/git_roundtrip.py'")
         record("gesta -> git -> gesta keeps the history and the content", rc == 0,
                out[-500:] if rc != 0 else "6 checks")
+
+    if want("two-servers"):
+        # WAL plus a busy timeout is supposed to let two processes write one store. This checks the
+        # whole path: both servers answer, every acknowledged write is recorded, and the tree holds
+        # them after commit. It reads the tree only after `changeset commit`, because `ls` shows the
+        # committed head and pending changesets look exactly like lost writes there.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/two_servers_one_store.py'")
+        record("two servers write one store without loss", rc == 0,
+               out[-500:] if rc != 0 else "7 checks")
 
     if want("undo-reports"):
         # `materialise` returned one number - the tree size - printed as "file(s) written". An undo
