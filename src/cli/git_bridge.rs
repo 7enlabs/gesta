@@ -23,6 +23,10 @@ pub struct Imported {
     pub files: usize,
     /// Commits already present, which a second import of the same repository reports.
     pub skipped: usize,
+    /// Branches left where they were, with the reason. A branch that already pointed at a commit is
+    /// not a branch an import may move: the imported head exists in the store but nothing points at
+    /// it, which is reported rather than done silently.
+    pub kept_branches: Vec<String>,
 }
 
 /// Read a git repository into the store, oldest commit first, one changeset per commit.
@@ -320,13 +324,44 @@ pub fn import(conn: &Connection, git_root: &Path, prefix: Option<&str>) -> ZResu
         .filter(|b| crate::store::branch_head(conn, b).ok().flatten().is_some());
 
     // Branch heads, as they are in git.
+    //
+    // An import adds history, it does not rewrite a branch that already has some. The upsert used to
+    // assign `excluded.head` unconditionally, so importing a repository whose branch happened to share
+    // a name with one here moved that branch to the imported commit: the user's own head stayed in the
+    // store but nothing pointed at it, and the working tree picked up the imported files. Measured on
+    // a store with one commit on `main` and a `git init -b main` repository beside it: `main` went
+    // from `csad232474` to `cse8cf6a0f` and the status grew a file from the other repository.
+    //
+    // A branch with no head is a branch with nothing to lose, so that one takes the imported commit.
     for (branch, head) in &branches {
         let Some(id) = mapped.get(head) else { continue };
-        conn.execute(
-            "INSERT INTO branches(name, head, created_at, from_branch) VALUES(?1,?2,?3,NULL)
-             ON CONFLICT(name) DO UPDATE SET head = excluded.head",
-            rusqlite::params![branch, id, crate::now()],
-        )?;
+        // A branch that does not exist is not an error here: it is the ordinary case of an import
+        // bringing a branch this store has never had, and it takes the imported commit.
+        // `branch_head` reports a missing name as `Err(NotFound)`, which is the right answer for a
+        // reader that asked about a branch and the wrong one for a loop walking the source's refs.
+        let existing = match store::branch_head(conn, branch) {
+            Ok(h) => h,
+            Err(e) if e.to_string().contains("no such branch") => None,
+            Err(e) => return Err(e),
+        };
+        match existing {
+            Some(old) if !old.is_empty() => {
+                if &old != id {
+                    out.kept_branches.push(format!(
+                        "{branch} already points at {old}; imported {id} is left unreachable \
+                         rather than moving it"
+                    ));
+                    continue;
+                }
+            }
+            _ => {
+                conn.execute(
+                    "INSERT INTO branches(name, head, created_at, from_branch) VALUES(?1,?2,?3,NULL)
+                     ON CONFLICT(name) DO UPDATE SET head = excluded.head",
+                    rusqlite::params![branch, id, crate::now()],
+                )?;
+            }
+        }
         store::refresh_branch_tree(conn, branch)?;
         out.branches.push(branch.clone());
     }
@@ -2314,6 +2349,80 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&store);
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn an_import_never_moves_a_branch_that_already_has_a_commit() {
+        // The #484 fix guarded `current_branch`, which is what HEAD says. It did not guard
+        // `branches.head`, and the upsert assigned `excluded.head` unconditionally. So an import
+        // whose branch happened to share a name with one here moved that branch: the user's commit
+        // stayed in the store but nothing pointed at it, and the working tree filled with the
+        // imported files. Reproduced by hand on a store with one commit on `main` and a
+        // `git init -b main` repository beside it: `main` went from `csab88dc8` to `cs2356ba4c`.
+        //
+        // The #484 test above cannot catch this, because its fixture takes whatever branch name this
+        // machine's git defaults to. When that is not `main` there is no name to collide on, and the
+        // test passes while the bug is present. This one names the branch, so the collision happens
+        // on every machine.
+        let store = crate::support::scratch::scratch("gesta-import-keeps-head").unwrap();
+        std::fs::create_dir_all(store.join(".gesta")).unwrap();
+        let conn = crate::store::open_db(&store).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        std::fs::write(store.join("mine.txt"), "mine\n").unwrap();
+        let mine = crate::repo::create_changeset(&conn, &store, "mine", "agent")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &mine.id).unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+        let before = crate::store::branch_head(&conn, "main").unwrap().unwrap();
+
+        // A git repository whose branch is named `main`, so the import has a name to collide with.
+        let src = crate::support::scratch::scratch("gesta-import-main-src").unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "t@t"],
+            vec!["config", "user.name", "t"],
+        ] {
+            std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&src)
+                .output()
+                .unwrap();
+        }
+        std::fs::write(src.join("theirs.txt"), "theirs\n").unwrap();
+        for args in [vec!["add", "-A"], vec!["commit", "-m", "theirs"]] {
+            std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&src)
+                .output()
+                .unwrap();
+        }
+
+        let out = import(&conn, &src, None).unwrap();
+
+        assert_eq!(
+            crate::store::branch_head(&conn, "main").unwrap().unwrap(),
+            before,
+            "the import moved a branch that already had a commit; committed work is now unreachable"
+        );
+        assert!(
+            !out.kept_branches.is_empty(),
+            "a branch left where it was has to be reported, not done silently"
+        );
+        assert!(
+            out.kept_branches[0].contains("already points at"),
+            "the report says what happened: {:?}",
+            out.kept_branches
+        );
+
+        let _ = std::fs::remove_dir_all(&store);
+        let _ = std::fs::remove_dir_all(&src);
     }
 
     #[test]

@@ -43,6 +43,9 @@ pub fn cmd_git_import(path: &str, prefix: Option<&str>) -> ZResult<()> {
     if !got.branches.is_empty() {
         println!("branches: {}", got.branches.join(", "));
     }
+    for line in &got.kept_branches {
+        println!("kept: {line}");
+    }
     Ok(())
 }
 
