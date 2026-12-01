@@ -142,12 +142,18 @@ THRESHOLDS = [
         "id": "status.100k",
         "what": "status on 100,000 files",
         "budget_ms": 150,
-        "measured_ms": 310,
+        "measured_ms": 314,
         "fixture": "100 directories of 1,000 files, two lines each",
         "where": "container hermes-workspace",
-        "when": "2026-11-30",
+        "when": "2026-12-01",
         "checkable": False,
-        "note": "OVER BUDGET and recorded as such: no single phase is above 40 percent, so this needs several changes rather than one",
+        "note": "OVER BUDGET and recorded as such. Measured breakdown, taken with timers in the "
+        "binary: scan 142 (walk 63 = readdir 29 + parallel stat 34, load_cache 23, path map 31, "
+        "prune 8), tree_at 81, committed_tree 33, subrepo 9, compare loop 7, open_repo 9 to 64. "
+        "No phase is above half. One candidate was built and rejected by a paired 30-run bench: an "
+        "enum that skipped tree_at when the checkout head is the branch head measured 76.4 ms "
+        "against 53.9 ms on the 20k tree, losing 30 of 30, so tree_at is not the waste it looks "
+        "like and the phase is not where the cost lives",
     },
     {
         "id": "git.export.100k",
