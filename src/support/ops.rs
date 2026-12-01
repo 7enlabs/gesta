@@ -352,6 +352,114 @@ pub fn list(conn: &Connection, limit: usize) -> ZResult<Vec<Operation>> {
     Ok(rows)
 }
 
+/// One ref's position at one operation, for `reflog`.
+#[derive(Clone)]
+pub struct ReflogEntry {
+    pub op_id: i64,
+    pub kind: String,
+    pub created_at: i64,
+    /// Ref name, e.g. `main` for a branch or `v1.0` for a tag.
+    pub ref_name: String,
+    /// New position: a changeset id, or empty for a branch with no head yet.
+    pub position: Option<String>,
+    /// The previous position of this ref in the chain, which is what `git reflog` calls the old value.
+    pub previous: Option<String>,
+}
+
+/// Every operation with the position of every ref at that moment, newest first.
+///
+/// The snapshot column has held this answer since undo was written; `ops` shows the operation and
+/// throws the snapshot away, so a branch head that moved could only be recovered by opening the
+/// database. This reads the same rows and decodes them.
+pub fn reflog(conn: &Connection, limit: usize) -> ZResult<Vec<ReflogEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, snapshot, created_at FROM operations ORDER BY id DESC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit as i64], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    })?;
+
+    // A snapshot is the state AFTER its operation, so the position a ref moved *from* is its value in
+    // the next OLDER snapshot. Both passes walk the rows in the order SQL returned them - newest
+    // first - carrying what this row saw forward to the row below it.
+    //
+    // The first attempt here had the direction right and the label wrong: it carried the newer value
+    // forward, so `commit lost` printed `csb50a1 -> csb50a1` - a commit that reports its own result as
+    // its previous value, which is a reflog that says nothing moved.
+    let mut seen_newer: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    let mut rows_newest_first: Vec<Vec<ReflogEntry>> = Vec::new();
+    for row in rows {
+        let (id, kind, snap_text, created_at) = row?;
+        let snap = RepoSnapshot::decode(&snap_text)?;
+        let mut here: Vec<ReflogEntry> = Vec::new();
+        let mut tag_positions: Vec<(String, Option<String>)> = Vec::new();
+        for (name, head, _from) in &snap.branches {
+            here.push(ReflogEntry {
+                op_id: id,
+                kind: kind.clone(),
+                created_at,
+                ref_name: name.clone(),
+                position: head.clone(),
+                previous: None,
+            });
+        }
+        // Tags keep their message in the snapshot; a tag's position is the changeset it names.
+        for (name, cs, _msg) in &snap.tags {
+            let full = format!("refs/tags/{name}");
+            here.push(ReflogEntry {
+                op_id: id,
+                kind: kind.clone(),
+                created_at,
+                ref_name: full.clone(),
+                position: Some(cs.clone()),
+                previous: None,
+            });
+            tag_positions.push((full, Some(cs.clone())));
+        }
+        // `previous` is what the row below (older) will report as this ref's position, so it is filled
+        // when that row is read. Anything the newer row saw is kept for the refs that vanish from a
+        // snapshot entirely (a deleted branch is absent from every older snapshot).
+        let mut carried: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        for e in &here {
+            carried.insert(e.ref_name.clone(), e.position.clone());
+        }
+        for (name, pos) in tag_positions {
+            carried.insert(name, pos);
+        }
+        rows_newest_first.push(here);
+        let mut merged = std::mem::take(&mut seen_newer);
+        for (k, v) in carried {
+            merged.insert(k, v);
+        }
+        seen_newer = merged;
+    }
+    // Second pass: the older row is the one that knows what the newer row moved away from.
+    for i in 0..rows_newest_first.len() {
+        if i + 1 >= rows_newest_first.len() {
+            continue;
+        }
+        let older = rows_newest_first[i + 1].clone();
+        let older_positions: std::collections::HashMap<String, Option<String>> = older
+            .iter()
+            .map(|e| (e.ref_name.clone(), e.position.clone()))
+            .collect();
+        for e in rows_newest_first[i].iter_mut() {
+            e.previous = older_positions.get(&e.ref_name).cloned().flatten();
+        }
+    }
+    // The rows arrived newest-first and `previous` was resolved in that pass, so the order is already
+    // what a reflog shows. Reversing it here would put the oldest operation first while `old`/`new`
+    // still described the newest, which reads as a ref that moved backwards.
+    Ok(rows_newest_first.into_iter().flatten().collect())
+}
+
 /// Undo the most recent operation. Returns a description of what was undone.
 ///
 /// The snapshot of the *previous* operation is what gets restored, so a chain of
@@ -1130,6 +1238,70 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reflog_reports_what_a_ref_moved_from() {
+        // The first version of this printed the new value in both columns, so a commit read as
+        // "csA -> csA": a reflog claiming nothing moved, which is the one thing it exists to deny.
+        //
+        // The snapshot is the state AFTER its operation, so "old" is the position the NEXT OLDER
+        // snapshot records. This test pins that subtraction, because getting it backwards still
+        // produces plausible-looking hex and no error.
+        let db = mem_db();
+        let snap = |branches: &[(&str, Option<&str>)]| {
+            let mut s = RepoSnapshot {
+                branches: branches
+                    .iter()
+                    .map(|(n, h)| (n.to_string(), h.map(|x| x.to_string()), None))
+                    .collect(),
+                current_branch: "main".to_string(),
+                tags: Vec::new(),
+            };
+            s.branches.sort();
+            s.encode()
+        };
+        // Two operations: base sets main to csA, then a commit moves it to csB.
+        db.execute(
+            "INSERT INTO operations(parent_op, kind, target, detail, snapshot, created_at)
+             VALUES(NULL, 'commit', 'csA', NULL, ?1, 1)",
+            params![snap(&[("main", Some("csA"))])],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO operations(parent_op, kind, target, detail, snapshot, created_at)
+             VALUES(NULL, 'commit', 'csB', NULL, ?1, 2)",
+            params![snap(&[("main", Some("csB"))])],
+        )
+        .unwrap();
+
+        let entries = reflog(&db, 10).unwrap();
+        let main: Vec<&ReflogEntry> = entries.iter().filter(|e| e.ref_name == "main").collect();
+        assert_eq!(
+            main.len(),
+            2,
+            "one entry per operation for the ref it touched"
+        );
+        // Newest first.
+        assert_eq!(
+            main[0].position.as_deref(),
+            Some("csB"),
+            "newest row is the latest head"
+        );
+        assert_eq!(
+            main[0].previous.as_deref(),
+            Some("csA"),
+            "a commit must report the head it moved from, not itself"
+        );
+        assert_eq!(
+            main[1].position.as_deref(),
+            Some("csA"),
+            "the oldest row is where the branch started"
+        );
+        assert_eq!(
+            main[1].previous, None,
+            "there is nothing before the first operation"
+        );
     }
 
     #[test]
