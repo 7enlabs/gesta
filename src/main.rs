@@ -486,8 +486,12 @@ fn run() -> ZResult<()> {
             path,
         } if json => cli::cmd_clean_json(ignored, force, path.as_deref()),
         Cmd::Log {
-            limit, envelope, ..
-        } if json => cli::cmd_log_json(limit, envelope),
+            limit,
+            envelope,
+            author,
+            grep,
+            ..
+        } if json => cli::cmd_log_json(limit, envelope, author.as_deref(), grep.as_deref()),
         Cmd::Blame { file, ignore_rev } if json => {
             let file = file
                 .ok_or_else(|| bad("blame needs a file: `gesta blame src/main.rs`".to_string()))?;
@@ -602,7 +606,13 @@ fn run() -> ZResult<()> {
                 cli::cmd_diff(changeset.as_deref(), name_only)
             }
         }
-        Cmd::Log { limit, oneline, .. } => cli::cmd_log(limit, oneline),
+        Cmd::Log {
+            limit,
+            oneline,
+            author,
+            grep,
+            ..
+        } => cli::cmd_log(limit, oneline, author.as_deref(), grep.as_deref()),
         Cmd::Changeset { sub } => match sub {
             ChangesetCmd::Sign { id, key } => cli::cmd_sign(&id, key.as_deref()),
             ChangesetCmd::Approve { id, by } => cli::cmd_approve(&id, &by),
