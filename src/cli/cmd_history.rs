@@ -2,7 +2,38 @@
 
 use super::*;
 
-pub fn cmd_log(limit: usize, oneline: bool) -> ZResult<()> {
+/// Build the `WHERE` clause the two log forms share.
+///
+/// `--author` and `--grep` are the two questions a log is asked that `--limit` cannot answer: which
+/// agent wrote this, and when did we change that. Both are substring matches, case-insensitive,
+/// because a person types `--author alice` and not `--author ALICE` or a regex.
+///
+/// The values go in as bound parameters: an author named `x' OR 1=1 --` is a name, not a query.
+fn log_filters(author: Option<&str>, grep: Option<&str>) -> (String, Vec<String>) {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut args: Vec<String> = Vec::new();
+    if let Some(a) = author.filter(|a| !a.is_empty()) {
+        clauses.push("instr(lower(author), lower(?)) > 0".to_string());
+        args.push(a.to_string());
+    }
+    if let Some(g) = grep.filter(|g| !g.is_empty()) {
+        clauses.push("instr(lower(message), lower(?)) > 0".to_string());
+        args.push(g.to_string());
+    }
+    let where_clause = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    (where_clause, args)
+}
+
+pub fn cmd_log(
+    limit: usize,
+    oneline: bool,
+    author: Option<&str>,
+    grep: Option<&str>,
+) -> ZResult<()> {
     let (_root, conn) = open_repo()?;
     // One row of the log: id, message, author, time, status, parent, session, intent.
     type LogRow = (
@@ -16,11 +47,21 @@ pub fn cmd_log(limit: usize, oneline: bool) -> ZResult<()> {
         Option<String>,
     );
     let all: Vec<LogRow> = {
-        let mut stmt = conn.prepare(
+        let (filter, fargs) = log_filters(author, grep);
+        let sql = format!(
             "SELECT id, message, author, created_at, status, parent, session, intent
-             FROM changesets ORDER BY created_at DESC, rowid DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![limit as i64], |row| {
+             FROM changesets{} ORDER BY created_at DESC, rowid DESC LIMIT ?{}",
+            filter,
+            fargs.len() + 1
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut bound: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        for a in &fargs {
+            bound.push(Box::new(a.clone()));
+        }
+        bound.push(Box::new(limit as i64));
+        let refs: Vec<&dyn rusqlite::ToSql> = bound.iter().map(|b| b.as_ref()).collect();
+        let rows = stmt.query_map(refs.as_slice(), |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -81,7 +122,15 @@ pub fn cmd_log(limit: usize, oneline: bool) -> ZResult<()> {
         n += 1;
     }
     if n == 0 {
-        println!("no changesets yet");
+        // Two different empty answers, and the sentence has to say which. `--grep zzzz` on a
+        // repository with four changesets answering "no changesets yet" tells the reader their
+        // history is gone, when the filter simply matched nothing.
+        let filtered = author.is_some_and(|a| !a.is_empty()) || grep.is_some_and(|g| !g.is_empty());
+        if filtered {
+            println!("no changeset matches that filter");
+        } else {
+            println!("no changesets yet");
+        }
     }
     Ok(())
 }
@@ -339,13 +388,28 @@ pub fn cmd_history(file: &str) -> ZResult<()> {
     Ok(())
 }
 
-pub fn cmd_log_json(limit: usize, envelope: bool) -> ZResult<()> {
+pub fn cmd_log_json(
+    limit: usize,
+    envelope: bool,
+    author: Option<&str>,
+    grep: Option<&str>,
+) -> ZResult<()> {
     let (_root, conn) = open_repo()?;
-    let mut stmt = conn.prepare(
-        "SELECT id, message, author, created_at, status, parent, session, intent FROM changesets
-         ORDER BY created_at DESC, rowid DESC LIMIT ?1",
-    )?;
-    let rows = stmt.query_map(rusqlite::params![limit as i64], |r| {
+    let (filter, fargs) = log_filters(author, grep);
+    let sql = format!(
+        "SELECT id, message, author, created_at, status, parent, session, intent FROM changesets{} \
+         ORDER BY created_at DESC, rowid DESC LIMIT ?{}",
+        filter,
+        fargs.len() + 1
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut bound: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    for a in &fargs {
+        bound.push(Box::new(a.clone()));
+    }
+    bound.push(Box::new(limit as i64));
+    let refs: Vec<&dyn rusqlite::ToSql> = bound.iter().map(|b| b.as_ref()).collect();
+    let rows = stmt.query_map(refs.as_slice(), |r| {
         Ok(Json::obj(vec![
             ("id", Json::str(r.get::<_, String>(0)?)),
             ("message", Json::str(r.get::<_, String>(1)?)),
@@ -734,6 +798,49 @@ fn nearest_branch(conn: &rusqlite::Connection, target: &str) -> ZResult<Option<(
         }
     }
     Ok(best)
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    use super::*;
+
+    /// A filter builds a WHERE clause and passes its values as bound parameters.
+    ///
+    /// Three properties, each of which a naive implementation loses:
+    ///  - no filter produces no clause, so `--limit` alone keeps the query it always had;
+    ///  - the values are parameters, so an author named `x' OR 1=1 --` is a name;
+    ///  - both filters together are ANDed, which is what asking two questions means.
+    #[test]
+    fn log_filters_build_clauses_and_bind_their_values() {
+        assert_eq!(log_filters(None, None), (String::new(), vec![]));
+        assert_eq!(log_filters(Some(""), None), (String::new(), vec![]));
+
+        let (clause, args) = log_filters(Some("alice"), None);
+        assert!(
+            clause.contains("instr(lower(author), lower(?))"),
+            "{clause}"
+        );
+        assert_eq!(args, vec!["alice".to_string()]);
+        // Nothing from the value appears in the clause: a bound parameter cannot change the shape of
+        // the query, which is the whole point.
+        assert!(
+            !clause.contains("alice"),
+            "the value must not be inlined: {clause}"
+        );
+
+        let (clause, args) = log_filters(Some("alice"), Some("login"));
+        assert_eq!(args, vec!["alice".to_string(), "login".to_string()]);
+        assert!(clause.contains(" AND "), "two filters are ANDed: {clause}");
+        assert!(clause.starts_with(" WHERE "), "{clause}");
+
+        // The injection shape stays a value.
+        let (clause, args) = log_filters(Some("x' OR 1=1 --"), None);
+        assert!(
+            !clause.contains("OR 1=1"),
+            "the value leaked into SQL: {clause}"
+        );
+        assert_eq!(args, vec!["x' OR 1=1 --".to_string()]);
+    }
 }
 
 #[cfg(test)]
