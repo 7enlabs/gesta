@@ -479,8 +479,8 @@ pub(crate) fn complete_body(head_text: &str, payload: Vec<u8>) -> ZResult<Vec<u8
         return Err(bad(format!(
             "this response is larger than {:.0} MB (the server declared {:.0} MB), and every \
              response is held whole in memory, so a bigger one is refused rather than allowed to \
-             exhaust the machine. A repository above that size cannot be cloned or pulled in one \
-             response yet",
+             exhaust the machine. `remote clone --depth N` asks for a bounded amount of history \
+             and is the way in for a repository this large",
             MAX_BODY as f64 / (1024.0 * 1024.0),
             want as f64 / (1024.0 * 1024.0)
         )));

@@ -38,8 +38,8 @@ pub(super) fn read_capped(
                 format!(
                     "this response is larger than {cap_mb:.0} MB (read {have_mb:.0} MB of it), and \
                      every response is held whole in memory, so a bigger one is refused rather \
-                     than allowed to exhaust the machine. A repository above that size cannot be \
-                     cloned or pulled in one response yet"
+                     than allowed to exhaust the machine. `remote clone --depth N` asks for a \
+                     bounded amount of history and is the way in for a repository this large"
                 ),
             ));
         }
