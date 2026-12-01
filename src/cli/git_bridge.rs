@@ -33,7 +33,31 @@ pub struct Imported {
 ///
 /// The order matters: a changeset's parent has to exist before the child names it, and a git
 /// commit graph is not topologically sorted in the way a branch walk returns it.
+/// Whether an import may move a branch that already points at a commit.
+///
+/// These are two different requests that happen to share the code. `git import <path>` reads a
+/// repository beside this one and the user's branches are not its business: it adds history, and a
+/// name collision must not take a branch away from them. `git pull <remote>` names the branch the
+/// remote moved, and leaving the local branch behind would make the pull a no-op that reports
+/// success, which is how the round-trip test caught the first version of this guard.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MoveBranches {
+    /// A branch already at a commit stays there; the imported head is reported as unreachable.
+    Never,
+    /// The remote is the authority for its own branches, so the head follows it.
+    FollowRemote,
+}
+
 pub fn import(conn: &Connection, git_root: &Path, prefix: Option<&str>) -> ZResult<Imported> {
+    import_with(conn, git_root, prefix, MoveBranches::Never)
+}
+
+fn import_with(
+    conn: &Connection,
+    git_root: &Path,
+    prefix: Option<&str>,
+    move_branches: MoveBranches,
+) -> ZResult<Imported> {
     let repo = Repo::open(git_root)?;
     // Remember the format the objects are being read in. Every name written from here on is that
     // length, and the store has to be able to say which length it used when it serves the repository
@@ -339,10 +363,14 @@ pub fn import(conn: &Connection, git_root: &Path, prefix: Option<&str>) -> ZResu
         // bringing a branch this store has never had, and it takes the imported commit.
         // `branch_head` reports a missing name as `Err(NotFound)`, which is the right answer for a
         // reader that asked about a branch and the wrong one for a loop walking the source's refs.
-        let existing = match store::branch_head(conn, branch) {
-            Ok(h) => h,
-            Err(e) if e.to_string().contains("no such branch") => None,
-            Err(e) => return Err(e),
+        let existing = if move_branches == MoveBranches::FollowRemote {
+            None
+        } else {
+            match store::branch_head(conn, branch) {
+                Ok(h) => h,
+                Err(e) if e.to_string().contains("no such branch") => None,
+                Err(e) => return Err(e),
+            }
         };
         match existing {
             Some(old) if !old.is_empty() => {
@@ -1148,7 +1176,7 @@ pub fn pull_from_git_remote(
         return Err(e);
     }
 
-    let got = import(conn, &staging, prefix);
+    let got = import_with(conn, &staging, prefix, MoveBranches::FollowRemote);
     let _ = std::fs::remove_dir_all(&staging);
     got
 }
@@ -2349,6 +2377,76 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&store);
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn a_pull_follows_the_remote_where_an_import_does_not() {
+        // The first version of the guard above applied to both callers and broke the round trip the
+        // gate measures: push a commit, a teammate pushes another, pull. The pull imported the new
+        // commit and left `main` on the old one, so `show main:a.txt` answered the old body. The gate
+        // caught it (`the pulled content is what the teammate wrote`), not the unit tests, which is
+        // why this one names the difference explicitly.
+        //
+        // `git import <path>` reads a repository beside this one and must not take a branch away from
+        // the user. `git pull <remote>` names the branch the remote moved and has to follow it.
+        assert_ne!(MoveBranches::Never, MoveBranches::FollowRemote);
+
+        // `mem_db` already ships an empty `main`, which is what `gesta init` leaves behind.
+        let conn = crate::store::tests::mem_db();
+        let src = crate::support::scratch::scratch("gesta-pull-follows").unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "t@t"],
+            vec!["config", "user.name", "t"],
+        ] {
+            std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&src)
+                .output()
+                .unwrap();
+        }
+        std::fs::write(src.join("a.txt"), "v1\n").unwrap();
+        for args in [vec!["add", "-A"], vec!["commit", "-m", "one"]] {
+            std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&src)
+                .output()
+                .unwrap();
+        }
+        let first = import(&conn, &src, None).unwrap();
+        assert_eq!(first.branches, vec!["main".to_string()]);
+        let at_v1 = crate::store::branch_head(&conn, "main").unwrap().unwrap();
+
+        // The remote moves on, which is what a teammate's commit looks like from here.
+        std::fs::write(src.join("a.txt"), "v2\n").unwrap();
+        for args in [vec!["add", "-A"], vec!["commit", "-m", "two"]] {
+            std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&src)
+                .output()
+                .unwrap();
+        }
+
+        // An import leaves the branch alone and says so.
+        let kept = import(&conn, &src, None).unwrap();
+        assert_eq!(
+            crate::store::branch_head(&conn, "main").unwrap().unwrap(),
+            at_v1,
+            "an import must not move a branch that already has a commit"
+        );
+        assert!(!kept.kept_branches.is_empty(), "and it must say so");
+
+        // A pull follows, because the remote is the authority for its own branch.
+        let followed = import_with(&conn, &src, None, MoveBranches::FollowRemote).unwrap();
+        assert_ne!(
+            crate::store::branch_head(&conn, "main").unwrap().unwrap(),
+            at_v1,
+            "a pull has to move the branch, or it reports success and does nothing"
+        );
+        assert!(followed.kept_branches.is_empty(), "nothing was kept");
+
+        let _ = std::fs::remove_dir_all(&src);
     }
 
     #[test]
