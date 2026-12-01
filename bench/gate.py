@@ -1280,7 +1280,7 @@ def main():
 
         # A subcommand with no JSON form must answer with an error document, not prose: the
         # shape stays parseable so a caller learns the code instead of failing to parse.
-        refused = sh_out(f"{ZF} --json changeset diff {cid}", cwd=d)
+        refused = sh_out(f"{ZF} undo --json", cwd=d)
         try:
             err = _json.loads(refused[1])
             ok_ref = refused[0] != 0 and err.get("error", {}).get("code") == "usage"
