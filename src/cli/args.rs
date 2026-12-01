@@ -165,6 +165,12 @@ pub enum Cmd {
         /// One line per changeset
         #[arg(long)]
         oneline: bool,
+        /// Only changesets whose author contains this text
+        #[arg(long)]
+        author: Option<String>,
+        /// Only changesets whose message contains this text
+        #[arg(long)]
+        grep: Option<String>,
         /// With --json, wrap the list in an object that names its schema
         #[arg(long)]
         envelope: bool,
