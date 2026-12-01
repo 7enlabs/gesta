@@ -472,9 +472,17 @@ pub(crate) fn complete_body(head_text: &str, payload: Vec<u8>) -> ZResult<Vec<u8
         return Ok(payload);
     };
     if want > MAX_BODY {
+        // Same wording as `proto::read_capped`, because the reader gets whichever path their
+        // server's framing reaches, and two different sentences for one limit is how a message
+        // rots: this copy was still saying "exceeds the limit of 536870912" while the other two
+        // had been fixed.
         return Err(bad(format!(
-            "body of {} bytes exceeds the limit of {}",
-            want, MAX_BODY
+            "this response is larger than {:.0} MB (the server declared {:.0} MB), and every \
+             response is held whole in memory, so a bigger one is refused rather than allowed to \
+             exhaust the machine. A repository above that size cannot be cloned or pulled in one \
+             response yet",
+            MAX_BODY as f64 / (1024.0 * 1024.0),
+            want as f64 / (1024.0 * 1024.0)
         )));
     }
     if payload.len() < want {

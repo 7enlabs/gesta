@@ -24,9 +24,23 @@ pub(super) fn read_capped(
         }
         raw.extend_from_slice(&chunk[..n]);
         if raw.len() > limit {
+            // Name the size, the cap, and the way out. A bare "exceeds the limit" leaves the reader
+            // with a repository they cannot clone and no idea whether the tool is broken or the
+            // repository is simply too big.
+            //
+            // Measured on a 700 MB repository: `remote clone` over loopback failed with this message
+            // after 26 s. Nothing was corrupted and nothing ran out of memory, so the refusal is
+            // correct; the message was the part that did not help.
+            let have_mb = raw.len() as f64 / (1024.0 * 1024.0);
+            let cap_mb = limit as f64 / (1024.0 * 1024.0);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("the response exceeds the limit of {} bytes", limit),
+                format!(
+                    "this response is larger than {cap_mb:.0} MB (read {have_mb:.0} MB of it), and \
+                     every response is held whole in memory, so a bigger one is refused rather \
+                     than allowed to exhaust the machine. A repository above that size cannot be \
+                     cloned or pulled in one response yet"
+                ),
             ));
         }
     }
