@@ -31,19 +31,21 @@ THRESHOLDS = [
         "id": "agent.tool_ab",
         "what": "the same three tasks through gesta and through git, one model, both scored",
         "budget_ms": 1200,
-        "measured_ms": 7060,
+        "measured_ms": 3410,
         "fixture": "3 tasks (initial commit, branch and merge, find the author) x 2 tools x 1 attempt",
         "where": "box hermes-work; particle-ai/particle-1:free and nvidia/nemotron-3.5-lightning:free",
         "when": "2026-12-01",
         "checkable": False,
-        "note": "OVER BUDGET, and this is the largest number in the file. Same model, same tasks, "
-        "written in end-state terms so both tools can do them: gesta solved 2 of 3 for 14,120 "
-        "tokens (7,060 per solve) and git solved 3 of 3 for 2,709 (903 per solve), so gesta costs "
-        "7.82x the tokens. A second model reproduced it at 8.57x. The cause is turns, not verbosity: "
-        "git finishes the first task in 1 turn, gesta needed 5, and input tokens are resent every "
-        "turn. The first gesta turn spends one command on `gesta --help`, which git does not need, "
-        "because a model has seen git in pretraining and has not seen gesta. The budget is git's "
-        "number so the gap is visible on every run rather than discovered once",
+        "note": "OVER BUDGET, and the gap came down from 7.82x to 3.41x by three changes, each one "
+        "aimed at a cause the first run identified. Before: gesta 2 of 3 solved, 7,060 tokens per "
+        "solve, against git 3 of 3 at 903. After: both 3 of 3, gesta 4,090 against git 1,198. "
+        "(1) `changeset create --commit` records and commits in one call, which is what the model "
+        "needed two commands and an extra turn to do. (2) `gesta switch` exists: the model wrote it "
+        "because git has it, got 'unrecognized subcommand', and burned turns; every other command "
+        "here already used git's word. (3) an empty reply is retried instead of scored, because a "
+        "reasoning model spent its whole completion budget thinking and returned nothing, and that "
+        "is the provider's accounting rather than the tool. Both runs are in the commit history; "
+        "the budget is still git's number so the remaining gap stays visible",
     },
     {
         "id": "mcp.vs.cli",

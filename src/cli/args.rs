@@ -91,6 +91,19 @@ pub enum GitCmd {
 
 #[derive(Subcommand)]
 pub enum Cmd {
+    /// Switch to a branch, the way git spells it
+    ///
+    /// `branch switch` is where the code lives; this is the name a git user types and the name a model
+    /// reaches for. Measured on an agent A/B: the model wrote `gesta switch tidy`, got
+    /// "unrecognized subcommand 'switch'" with a tip pointing at `stash`, and spent four of six turns
+    /// on it. Every other command here follows git's word (`diff`, `restore`, `rebase`,
+    /// `cherry-pick`, `bisect`, `revert`), so the missing one was an inconsistency rather than a
+    /// design choice.
+    Switch {
+        /// Branch to check out. Defaults to a list of what is there, so a bare `switch` teaches instead
+        /// of guessing.
+        name: Option<String>,
+    },
     /// Create a repository in the current directory
     Init {
         /// Create a bare repository with no working tree
@@ -512,6 +525,13 @@ pub enum ChangesetCmd {
         /// Why the change was made, in one line
         #[arg(long)]
         intent: Option<String>,
+        /// Commit the changeset as soon as it is made, so a caller that has nothing to review does
+        /// not need a second command. Two commands is what a person wants (make, look, then commit);
+        /// one command is what a program wants, and an agent pays for the second turn in tokens.
+        /// Measured: `git` finished a first-commit task in 1 turn while gesta needed 5, and the
+        /// difference showed up as 7.8x the tokens per solve.
+        #[arg(long)]
+        commit: bool,
     },
     /// Commit a pending changeset onto the current branch
     /// Commit a pending changeset onto the current branch. With no id, commits the only pending
