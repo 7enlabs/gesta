@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// The ids a revset names, as a set the log forms filter with.
+///
+/// One helper so the text and JSON forms cannot disagree about what a revset means: a set that
+/// printed differently in `--oneline` and in `--json` would be two features with one name.
+fn revset_ids(
+    conn: &rusqlite::Connection,
+    revset: &str,
+) -> ZResult<std::collections::HashSet<String>> {
+    let chosen = crate::repo::revset::select(conn, revset).map_err(bad)?;
+    // An empty result is an answer, not an error: a range that is empty means the branch has
+    // nothing the other one lacks.
+    Ok(chosen.into_iter().map(|n| n.id).collect())
+}
+
 /// Build the `WHERE` clause the two log forms share.
 ///
 /// `--author` and `--grep` are the two questions a log is asked that `--limit` cannot answer: which
@@ -33,6 +47,7 @@ pub fn cmd_log(
     oneline: bool,
     author: Option<&str>,
     grep: Option<&str>,
+    revset: Option<&str>,
 ) -> ZResult<()> {
     let (_root, conn) = open_repo()?;
     // One row of the log: id, message, author, time, status, parent, session, intent.
@@ -59,7 +74,13 @@ pub fn cmd_log(
         for a in &fargs {
             bound.push(Box::new(a.clone()));
         }
-        bound.push(Box::new(limit as i64));
+        // A revset filters after the query, so the query must not truncate first: a limit of 20
+        // rows would hide every match past the twentieth.
+        bound.push(Box::new(if revset.is_some() {
+            i64::MAX
+        } else {
+            limit as i64
+        }));
         let refs: Vec<&dyn rusqlite::ToSql> = bound.iter().map(|b| b.as_ref()).collect();
         let rows = stmt.query_map(refs.as_slice(), |row| {
             Ok((
@@ -74,6 +95,17 @@ pub fn cmd_log(
             ))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    // The set the revset names, applied to what the query returned.
+    let all = match revset {
+        Some(r) => {
+            let keep = revset_ids(&conn, r)?;
+            all.into_iter()
+                .filter(|row| keep.contains(&row.0))
+                .take(limit)
+                .collect()
+        }
+        None => all,
     };
     let mut n = 0;
     for (id, msg, author, ts, status, parent, session, intent) in all {
@@ -393,6 +425,7 @@ pub fn cmd_log_json(
     envelope: bool,
     author: Option<&str>,
     grep: Option<&str>,
+    revset: Option<&str>,
 ) -> ZResult<()> {
     let (_root, conn) = open_repo()?;
     let (filter, fargs) = log_filters(author, grep);
@@ -407,7 +440,11 @@ pub fn cmd_log_json(
     for a in &fargs {
         bound.push(Box::new(a.clone()));
     }
-    bound.push(Box::new(limit as i64));
+    bound.push(Box::new(if revset.is_some() {
+        i64::MAX
+    } else {
+        limit as i64
+    }));
     let refs: Vec<&dyn rusqlite::ToSql> = bound.iter().map(|b| b.as_ref()).collect();
     let rows = stmt.query_map(refs.as_slice(), |r| {
         Ok(Json::obj(vec![
@@ -436,7 +473,16 @@ pub fn cmd_log_json(
             ),
         ]))
     })?;
-    let items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    if let Some(r) = revset {
+        // The id is the first field of every document, so the filter needs no second query.
+        let keep = revset_ids(&conn, r)?;
+        items.retain(|doc| match crate::support::json::field(doc, "id") {
+            Some(crate::support::json::Json::Str(id)) => keep.contains(id),
+            _ => false,
+        });
+        items.truncate(limit);
+    }
     if envelope {
         emit(self::envelope("changesets", items));
     } else {

@@ -13,6 +13,7 @@ pub mod unified;
 
 pub mod notes;
 pub mod rebase;
+pub mod revset;
 pub mod stash;
 pub mod submodule;
 pub mod subrepo;
