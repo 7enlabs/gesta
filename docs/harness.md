@@ -185,10 +185,18 @@ over the tasks that passed, which is the only figure two harnesses can be compar
 
 ```
 cost
-  6/6 passed
-  cost per pass   23 estimated tokens (94 bytes)
-  turns per pass  1.0
+  8/8 passed
+  cost per pass   25 estimated tokens (100 bytes)
+  turns per pass  2.5
 ```
+
+**The harness used to charge one turn of its own to every task.** A solve phase runs as one shell that
+ends with `set > vars.sh` so a check can source the variables; that line was counted as a command the
+solver chose. On the eight-task suite it read 3.5 turns per pass where the solver ran 2.5 - 28 turns
+counted, 20 run. The line is now introduced by `# harness: capture` and counting stops there.
+
+Turns are worth getting right because they are the half of the cost a caller controls: bytes come back
+whether the answer was efficient or not, but a turn is a round trip the caller paid to wait for.
 
 Three exclusions keep the figure honest, and each one is a way to get it wrong:
 
