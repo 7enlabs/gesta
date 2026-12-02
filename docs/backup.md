@@ -88,6 +88,9 @@ problem it was meant to fix.
 
 ## Related
 
+- `docs/backup-remote.md`: the same snapshot, sealed and sent to an S3 bucket, with what the transfer
+  measured.
+
 - `gesta fsck` checks the live repository, and `fsck --prune` removes unreachable objects.
 - `gesta git export` writes a git repository with matching commit ids, which is a different kind of
   portability: it is for moving work into git, not for keeping a copy of this store.
