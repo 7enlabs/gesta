@@ -548,6 +548,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             }
             other => cli::cmd_secret(other),
         },
+        Cmd::Queue { sub } => cli::cmd_queue(sub, json),
         Cmd::Land {
             source,
             onto,

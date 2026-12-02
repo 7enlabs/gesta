@@ -411,6 +411,26 @@ def main():
 ,          r[0] == 0 and "PASS:" in r[1], (r[1] or "")[-300:],
         )
 
+    if want("land-queue"):
+        # `land` refuses a target that moved; nothing protected a series until the queue.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'land_queue.py')}"
+,          cwd=ZF_DIR,
+        )
+        record(
+            "the queue lands in order, refuses a moved branch, and stops at a conflict"
+,          r[0] == 0 and "PASS:" in r[1], (r[1] or "")[-300:],
+        )
+
+    if want("commands-doc"):
+        # The page said every handler's file and said "(not found)" for all 63 of them after the
+        # match arms moved into dispatch.rs. A generated page nobody diffs rots silently.
+        r = sh("python3 bench/commands.py --check", cwd=ZF_DIR)
+        record(
+            "the commands page names the file each handler lives in, and is current"
+,          r[0] == 0, (r[1] or "")[-300:],
+        )
+
     if want("pre-push"):
         # The hook that refuses a stale bench index. Nobody runs a hook on purpose, so it is tested
         # here against a scratch repository instead of being trusted because it looks right.
