@@ -4605,6 +4605,13 @@ def main():
         record("clean never deletes into a convention directory it was not asked about", rc == 0,
                out[-400:] if rc != 0 else "8 checks")
 
+    if want("connection-ceiling"):
+        # The ceiling is 128 slots. Past it a request is refused with 503 rather than hung, and the
+        # server recovers when those connections go.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/connection_ceiling.py'")
+        record("a full connection ceiling refuses, recovers, and keeps the process", rc == 0,
+               out[-400:] if rc != 0 else "4 checks")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces
