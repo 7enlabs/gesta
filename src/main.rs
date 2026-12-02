@@ -952,7 +952,7 @@ fn run() -> ZResult<()> {
                 json_inspect,
                 check_identity,
             } => cli_remote::cmd_inspect(&remote, &branch, json_inspect || json, check_identity),
-            RemoteCmd::Push { remote, branch } => cli::cmd_push(&remote, &branch),
+            RemoteCmd::Push { remote, branch } => cli::cmd_push(&remote, branch.as_deref()),
             RemoteCmd::Pull {
                 remote,
                 branch,

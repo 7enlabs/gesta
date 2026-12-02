@@ -4612,6 +4612,13 @@ def main():
         record("a full connection ceiling refuses, recovers, and keeps the process", rc == 0,
                out[-400:] if rc != 0 else "4 checks")
 
+    if want("push-branch"):
+        # `--branch` defaulted to "main", so the first push of an imported repository sent the empty
+        # branch `init` creates and reported success.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/push_sends_current_branch.py'")
+        record("a push with no --branch sends the branch you are on", rc == 0,
+               out[-400:] if rc != 0 else "6 checks")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces
