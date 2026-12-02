@@ -1,0 +1,38 @@
+name: macos-probe
+
+# One question: can a GitHub macOS runner mount a userspace filesystem at all?
+#
+# Three backends are tried because they fail for different reasons. macFUSE and FUSE-T need a
+# kernel extension or a system extension approved by a human at the keyboard; an NFS loopback mount
+# needs only root, which the runner has. The answer decides how `gesta mount` is implemented on this
+# platform: a driver that cannot be exercised in CI is a driver nobody has ever run.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: macos-latest
+    steps:
+      - name: What is this runner
+        run: |
+          sw_vers
+          echo "sip: $(csrutil status || true)"
+          id
+
+      - name: macFUSE: install and try to load the kernel extension
+        run: |
+          brew install --cask macfuse 2>&1 | tail -20 || echo "INSTALL FAILED"
+          ls -l /usr/local/lib/libfuse* 2>/dev/null || true
+          kextstat 2>/dev/null | grep -i fuse || echo "NO FUSE KEXT LOADED"
+
+      - name: FUSE-T: install and inspect what it provides
+        run: |
+          brew install --cask fuse-t 2>&1 | tail -15 || echo "FUSE-T INSTALL FAILED"
+          ls -l /usr/local/lib/libfuse* /usr/local/lib/*fuse* 2>/dev/null || true
+          which mount_fuse_t 2>/dev/null || echo "no mount_fuse_t"
+
+      - name: NFS loopback: can root mount something served on localhost
+        run: |
+          sudo mkdir -p /tmp/nfsx && sudo mount -t nfs -o vers=3,tcp,port=2049,mountport=2049,soft,timeo=5 127.0.0.1:/tmp /tmp/nfsx 2>&1 || echo "NFS MOUNT REFUSED (expected without a server)"
+          mount | grep nfsx || true
