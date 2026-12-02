@@ -6,17 +6,35 @@ copy between machines, and what is safe to delete.
 Measured on a fresh repository with one changeset, then after `remote token add` and `hook install`:
 
 ```
-.gesta/gesta.db      244 KB   the repository
+.gesta/gesta.db      244 KB   the repository's index: objects, changesets, branches, tags
+.gesta/objects/              objects of 4 MiB or more, one file each
 .gesta/audit.log       4 KB   what the tool was asked to do
 .gesta/auth          0600     tokens for remotes, once one is added
 .gesta/hooks/                hook scripts, once one is installed
 ```
 
-## `gesta.db` is the repository
+## `gesta.db` holds the index, and objects below 4 MiB
 
-Objects, changesets, branches, tags, the working-tree cache and the blame index are all in this one
-SQLite file - 25 tables, and no `objects/` directory beside it. A store is copied or backed up as a
-single file, and `gesta fsck` reads it the way a reader would.
+Changesets, branches, tags, the working-tree cache and the blame index are in this SQLite file - 25
+tables. Small objects are in it too, as rows; anything at or above **4 MiB** is written beside it in
+`.gesta/objects/`, one file per object, with the row keeping the name and size. That limit is
+`INLINE_LIMIT` in `src/store/sidecar.rs`.
+
+Measured, one store per size:
+
+```
+1 KB, 64 KB, 100 KB, 1 MB, 4 MB    db only; .gesta/objects/ holds no files
+5 MB, 8 MB, 16 MB                  .gesta/objects/ holds one file each; db stays about 0.2 MB
+20 objects of 5 MB                 .gesta/objects/ 95 MB; db 0.2 MB
+```
+
+An attribute rule overrides the threshold in both directions: `large` sends a small body out, `-large`
+keeps a big one in. So `.gesta/objects/` is not "the big store" and `gesta.db` is not "the small one";
+the rule decides, and the default is 4 MiB.
+
+**A backup of the store is the directory, not the file.** An earlier version of this page said
+`gesta.db` alone was the whole repository. That was measured on a fixture whose files were all small,
+and it is wrong for any repository holding a file of 4 MiB or more.
 
 The tables that matter most:
 
@@ -52,7 +70,8 @@ directory, then a rename - so a reader sees the old program or the new one, neve
 
 ## What to back up
 
-- **The repository**: `gesta.db`. That is the whole of it.
+- **The repository**: the whole `.gesta/` directory. `gesta.db` alone loses every object of 4 MiB or
+  more, which in a repository of images or archives is all of its content.
 - **What a reader needs to reproduce it**: `audit.log` adds the sequence of operations.
 - **Never into a shared backup**: `auth`.
 
@@ -61,6 +80,5 @@ directory, then a rename - so a reader sees the old program or the new one, neve
 
 ## What there is not
 
-No `objects/` directory: content lives in the database. No `index`: a changeset is a snapshot, not
-something staged - see `docs/model.md`. No lock file in the store directory: concurrency is SQLite's
+No `index`: a changeset is a snapshot, not something staged - see `docs/model.md`. No lock file in the store directory: concurrency is SQLite's
 job, described in `docs/concurrency.md`.
