@@ -106,6 +106,7 @@ Every script under `bench/`, with the first line of its own docstring. Generated
 | `bench/protocol_v2.py` | Does a real git client speak v2 to this server, that is, does it clone and fetch over version 2? |
 | `bench/push_sends_current_branch.py` | A push with no `--branch` sends the branch you are on, not a branch called `main`. |
 | `bench/rebuild_cost.py` | How much does rebuilding the branch tree cost, at each repository size? |
+| `bench/ref_counts.py` | How many refs a real repository has, and how many of them are `refs/pull/*`. |
 | `bench/refusals.py` | A refusal has to name the thing the caller actually got wrong. |
 | `bench/remote_blame.py` | Every way a repository arrives must leave `blame` able to answer. |
 | `bench/renames.py` | Does a rename survive where it should, and stay absent where git also says no? |

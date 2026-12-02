@@ -14,9 +14,19 @@ repository, and serves the smart HTTP protocol, but it is not a drop-in replacem
 counts what exists; 24 of its commands have no git namesake, and several git commands have no gesta
 namesake either.
 
-**You need `refs/pull/*`.** They are skipped on purpose: 177 of 245 refs in a real repository were
-`refs/pull/*`, and listing them produced 89 KB of output. Fetching a PR for review without pushing is
-not a workflow gesta supports today.
+**You need `refs/pull/*`.** They are the majority of the refs a hosting provider writes, and listing
+them is the reason `git import` skips them. Measured on 03/12 by `bench/ref_counts.py`:
+
+```
+zencli/gesta      370 of   510 refs are refs/pull/*  (73%)   32 KB of ls-remote output
+jquery/jquery   5,286 of 5,465 refs are refs/pull/*  (97%)  325 KB
+```
+
+The numbers in this paragraph used to read "177 of 245 refs, 89 KB", which matched neither repository
+when it was checked. A count in prose rots when the next pull request opens, so the shape is what is
+claimed here and the exact figures are dated. `git import --pulls N` takes N pull refs as branches when
+a caller asks for them; fetching a PR for review without pushing is still not a workflow gesta
+supports.
 
 **Your repository lives under `build/`, `dist/`, `target/`, `node_modules/`, `.venv/`, `venv/` or
 `__pycache__/` and you need those files versioned.** The walk steps over those directories as
