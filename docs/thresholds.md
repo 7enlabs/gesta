@@ -23,12 +23,24 @@ shows up as a red step. `checkable: False` means the number is real, dated, and 
 the gate does not have: a 100,000 file tree, a 94 MB store, or a Linux box with a FUSE mount. Writing
 which one a row is stops "we measured this once" from reading as "this is checked".
 
-## Two rows are not passing, and say so
+## The rows that are not passing, and the one that only looks like it
 
-- `status.100k` measures **310 ms** against a **150 ms** budget. It is over, the row says `OVER`, and
-  the note records why one change cannot fix it: no single phase is above 40 percent of the time.
-- `git.import.100k` has **no measurement**: the import did not finish in 30 minutes while writing
-  100,102 objects. The row is `NOT MEASURED`, which is the honest form of "we do not know yet".
+Read `python3 bench/thresholds.py` for the whole table; these are the rows a reader should not miss.
 
-A thresholds file that only lists the numbers that pass is a marketing page. These two rows are the
-reason this one is not.
+- `agent.tool_ab` measures **3,410 ms** against a **1,200 ms** budget. It is the only row currently
+  `OVER`. It is the cost of one agent tool call over the harness, which is what the project exists to
+  make cheap, so it stays at the top of the list rather than being renamed into passing.
+- `status.100k` reads **47 ms** against a **150 ms** budget and is `within` - but only on the column it
+  is compared against. The row's own note says the median is **211 ms** and the budget is compared with
+  the minimum, because the spread on this machine is the machine rather than the command. A reader who
+  takes "47 ms" as the typical cost has been misled by a budget that compares a best case.
+- `grep.history` is `NOT MEASURED`: 400 ms budget, no number behind it. The row exists so the
+  absence is visible rather than absent from the table.
+- `git.import.100k` is **55.4 s** against a **120 s** budget, `within`. It carried no number for two
+  days: the import did not finish in thirty minutes while writing 100,102 objects. Three fixes later it
+  does, at 0.55 ms per file against 0.36 at 20,000, which is the number to watch.
+
+A thresholds file that only lists the numbers that pass is a marketing page. A thresholds file that
+keeps saying a row fails after it started passing is the same lie in the other direction, which is why
+the three bullets above are checked by `bench/thresholds_doc.py`: the document and the table must agree
+about which rows are `OVER`, and about which rows have no measurement at all.
