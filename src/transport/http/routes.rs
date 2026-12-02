@@ -184,6 +184,24 @@ pub fn route(
             // unscoped case and `Role::Write` already implies the whole tree.
             if let Some(denial) = whole_repo_read_denial(grant.as_ref()) {
                 log_access(root, &who, "bundle", "refused", denial);
+                // The token check already recorded "allowed" for this request, because the token is
+                // real. Without this line `token audit` shows the request as allowed while the reply
+                // was 403, which is the one thing an audit log must never do:
+                //
+                //     HTTP 403 Forbidden "this token is scoped to particular paths"
+                //     token audit:  scoped  allowed  /v1/bundle  (no reason)
+                crate::support::audit::record_with(
+                    root,
+                    &crate::support::audit::Event {
+                        who: &who,
+                        decision: crate::support::audit::Decision::PathRefused,
+                        action: req.method.as_str(),
+                        target: path,
+                        reason: denial,
+                        remote: None,
+                    },
+                    forward,
+                );
                 return Response::error(403, "Forbidden", PATH_SCOPED_WHOLE_REPO_MESSAGE);
             }
             let branch = req.param("branch").unwrap_or("main");
@@ -519,6 +537,18 @@ pub fn route(
                     // beats ignoring the scope.
                     if let Some(denial) = whole_repo_read_denial(grant.as_ref()) {
                         log_access(root, &who, "git-info-refs", p, denial);
+                        crate::support::audit::record_with(
+                            root,
+                            &crate::support::audit::Event {
+                                who: &who,
+                                decision: crate::support::audit::Decision::PathRefused,
+                                action: req.method.as_str(),
+                                target: p,
+                                reason: denial,
+                                remote: None,
+                            },
+                            forward,
+                        );
                         return Response::error(403, "Forbidden", PATH_SCOPED_WHOLE_REPO_MESSAGE);
                     }
                     // A v2 client says so on every request, including this one. Answering with the v0
