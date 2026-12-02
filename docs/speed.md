@@ -204,3 +204,33 @@ that fits on one machine; `bench/rebuild_cost.py` measures the slope of the expe
 - Rebuilding blame for a whole imported history: `bench/rebuild_cost.py` measures the slope and the
   numbers are printed rather than asserted, because the cost depends on how many versions a path has
   and there is no single threshold that would be true for every repository.
+
+## The same day's work in a monorepo, in both tools
+
+The question the roadmap ended with was whether this can replace git for a monorepo. `bench/monorepo.py`
+answers it with one table: 20 packages, 1,000 files, the same tree and the same change for each tool,
+median of three runs after a warm-up.
+
+```
+step                                     git     gesta  gesta/git
+status, nothing changed                 2.2ms     34.9ms     16.07x
+log, 20 entries                         1.0ms     27.6ms     27.90x
+status, one file changed                4.8ms    105.4ms     21.81x
+commit one changed file                 3.9ms     65.6ms     17.00x
+create a branch and switch back         4.9ms    127.6ms     26.09x
+```
+
+Every one of these is a process start plus opening a SQLite store plus a check of the tree; git is a
+process start plus a stat per file and a read of one packed index. On a thousand files that difference is
+9 to 29 times, and no amount of care inside the commands changes it: the constant cost is in starting.
+
+What that means for the question, without rounding it up:
+
+- **Per operation, git is much cheaper**, and a person on a fast laptop will feel 100 ms against 5 ms on
+  a `status` they run between keystrokes.
+- **The operations here are not the whole day.** A day is a hundred commands, not a thousand, and it is
+  dominated by reading code. Whether 100 ms per command is acceptable is a judgement about the work
+  rather than a property of the tool, and the number above is what that judgement should be made on.
+- **The gap is a fence, not a floor.** `bench/monorepo.py` fails if the worst ratio drifts past 45x, so a
+  regression is caught; it also insists the gap stays above 3x, so the day someone closes it the bench
+  says so instead of quietly passing.
