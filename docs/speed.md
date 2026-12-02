@@ -256,3 +256,63 @@ candidates before finding the base it needed.
 carry every object the head tree names, because a depth does not delete files from a tree - it deletes
 history. On a fixture of 40 commits that each add a 5 MB file, a depth-5 clone produced the same 382 MB
 working tree as a full one. Depth bounds history, not content.
+
+## A real tree, and a number that does not match the fixture
+
+Every measurement on this page comes from fixtures this repository builds. A fixture is a tree somebody
+chose the shape of, so the last thing worth adding is a tree nobody chose: a shallow clone of the Linux
+kernel, 97,284 files in 6,337 directories, 2.1 GB.
+
+```
+gesta status, one file changed   7,700 - 7,904 ms   four runs
+git status, same tree              102 ms           two runs
+floor: walk + stat of 97,378 files in Python   245 ms
+gesta log --limit 1                 20 ms
+```
+
+The floor is what any tool pays to look at the tree, and `status` is 32 times it and 77 times git. That is
+the number a monorepo user would meet, and it is not in the fixture table above.
+
+### What it is not
+
+The same command, on trees built to test each explanation:
+
+```
+20,000 files, 1 directory                       13 ms
+20,000 files, 2,000 directories                 20 ms
+20,000 files, 2,000 directories, 201 .gitignore 121-132 ms
+5,000 real files copied from the kernel, 76 MB   43 ms
+97,284 real files (the kernel)                7,900 ms
+```
+
+If the cost were per file, 20,000 files would take about a quarter of the 97,000-file time. If it were per
+directory, 2,000 directories would be slower than one. If it were file size, the 76 MB copy would be slow.
+If it were ignore rules, the 201 `.gitignore` files would move the number. None of them do.
+
+So the cause is somewhere this page cannot show: the cache-miss path of a store holding 97,000 rows in
+`worktree_cache` and 761 MB of objects, or a property of that particular tree. It has not been profiled,
+which means the honest status is "reproducible, cause unknown", and the fix cannot be chosen yet.
+
+### Why that changes the obvious fix
+
+The obvious fix for a slow `status` is a directory-mtime cache: stat 6,337 directories instead of 97,284
+files. It would not help here, because the cost does not follow file count or directory count. Building it
+first would be a change with a plausible story and no measured effect, which is the thing this file exists
+to prevent.
+
+### The first commit of a large tree, and the wall it hits
+
+`changeset create base --commit` on the kernel tree took **114 s** and then refused, because the secret
+scanner found four places that are fixtures rather than credentials:
+
+```
+drivers/platform/x86/lenovo/think-lmi.c            generic-secret-assignment
+tools/testing/ktest/ktest.pl                       url-with-password
+tools/testing/selftests/net/tcp_ao/lib/kconfig.c   generic-secret-assignment
+tools/testing/selftests/sgx/sign_key.pem           private-key
+```
+
+The refusal is right, the message says what to add to `.gesta/secret-allowlist`, and with those four
+lines in place the same commit finished in **41.4 s**. A monorepo user meets this on the first commit, so
+it belongs here rather than in a troubleshooting note: 41 s for 97,000 files, and a stop at the scanner
+that is a feature until the day it is your own test fixture.
