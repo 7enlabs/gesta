@@ -736,6 +736,34 @@ fn read_file_at(
     // that sentence was false: a token scoped to `docs/**` could read any file. Checked before the
     // store is opened, so a refused read does not report whether the repository exists.
     if let Some(g) = grant {
+        // The branch check, for reads (#159 covered the path; the branch was left to writes). A
+        // token scoped to `agent/*` could read `main` through this handler until now, so the scope
+        // named a namespace it could not actually confine anyone to.
+        let over = rev.unwrap_or("main");
+        if !g.permits_branch(over) {
+            audit_scope_refusal(
+                root,
+                &g.name,
+                false,
+                "GET",
+                over,
+                "branch outside the scope",
+            );
+            return Response::error(
+                403,
+                "Forbidden",
+                format!(
+                    "token {} may not read branch {}; its scope is {}",
+                    g.name,
+                    over,
+                    if g.branches.is_empty() {
+                        "unrestricted".to_string()
+                    } else {
+                        g.branches.join(", ")
+                    }
+                ),
+            );
+        }
         if !g.permits(&path) {
             audit_scope_refusal(root, &g.name, false, "GET", &path, "path outside the scope");
             return Response::error(

@@ -513,6 +513,58 @@ fn a_read_outside_the_path_scope_is_refused() {
 }
 
 #[test]
+fn a_read_outside_the_branch_scope_is_refused() {
+    // The mirror of #159 for the other axis: `permits_branch` returned `true` for every read token,
+    // so a scope naming `agent/*` confined nothing and `main` stayed readable. Checked in the
+    // handler for the same reason the path check is: asserting `!g.permits_branch(..)` passes
+    // whether or not any handler ever asks.
+    let dir = std::env::temp_dir().join(format!("gesta-branch-read-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    {
+        let conn = crate::store::open_db(&dir).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        for b in ["main", "agent/x"] {
+            conn.execute(
+                "INSERT INTO branches(name, head, created_at, from_branch) VALUES(?1, NULL, 0, NULL)",
+                [b],
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.join("secret.rs"), "key = 1\n").unwrap();
+        let cs = crate::repo::create_changeset(&conn, &dir, "seed", "t")
+            .unwrap()
+            .expect("one file is a changeset");
+        crate::repo::commit_one(&conn, &cs.id).unwrap();
+        // The same commit on both branches, so the branch named in the request is the only
+        // difference between the two reads.
+        let head = crate::store::branch_head(&conn, "main").unwrap();
+        conn.execute(
+            "UPDATE branches SET head = ?1 WHERE name = 'agent/x'",
+            [head],
+        )
+        .unwrap();
+    }
+
+    let mut g = grant_to(&[]);
+    g.role = crate::transport::auth::Role::Read;
+    g.branches = vec!["agent/*".to_string()];
+    let denied = read_file_at(&dir, "secret.rs", Some("main"), "t", Some(&g));
+    assert_eq!(
+        denied.status, 403,
+        "a token scoped to agent/* read main; the handler returned {}",
+        denied.status
+    );
+    let allowed = read_file_at(&dir, "secret.rs", Some("agent/x"), "t", Some(&g));
+    assert_eq!(
+        allowed.status, 200,
+        "a branch inside the scope must still be readable, got {}",
+        allowed.status
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_bundle_push_to_an_unlisted_branch_is_refused_before_anything_is_written() {
     // #149: this route checked the role and nothing else, so a token scoped to one branch could
     // push to any other. The refusal has to come before `Bundle::decode`, or a refused push has
