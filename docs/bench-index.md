@@ -120,6 +120,7 @@ Every script under `bench/`, with the first line of its own docstring. Generated
 | `bench/stash_path.py` | Can part of the working tree be set aside without touching the rest? |
 | `bench/status_breakdown.py` | Where `status` spends its time on a large tree, measured by removing one cost at a time. |
 | `bench/status_vs_git.py` | How long does it take to find out what changed, here and in the tool this replaces? |
+| `bench/step_names.py` | One step name selects one block, and the gate refuses to run when a name is used twice. |
 | `bench/storage_real.py` | Storage against git, on trees whose files are actually different from each other. |
 | `bench/submodule.py` | Do submodules clone at their pin, report their state, and leave the parent clean? |
 | `bench/submodule_own.py` | Can a submodule point at another repository of THIS kind, and not only at a git one? |
