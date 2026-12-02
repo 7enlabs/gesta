@@ -74,7 +74,7 @@ pub fn cmd_mcp() -> ZResult<()> {
 /// current at mount time, and the mount keeps showing that branch even if the repository moves to
 /// another one, because a view that changed its contents under a reader mid-read would be worse than
 /// a stale view.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn cmd_mount(target: Option<String>, branch: Option<&str>) -> ZResult<()> {
     // clap's message for a missing argument says only that a token is absent. A refusal that names
     // the shape is what a caller can act on, and a mount is the command where the shape is least
@@ -99,6 +99,10 @@ pub fn cmd_mount(target: Option<String>, branch: Option<&str>) -> ZResult<()> {
     return crate::store::vfs::mount(&root, &branch, target);
     #[cfg(target_os = "linux")]
     return crate::store::fuse_mount::mount(&root, &branch, target);
+    // macOS has no FUSE without a kernel extension and a human to approve it, so the branch is served
+    // as NFSv3 on the loopback and the kernel mounts that. Same lookups, different wire.
+    #[cfg(target_os = "macos")]
+    return crate::store::nfs::mount(&root, &branch, target);
 }
 
 /// Scan the content a changeset is about to store, and refuse if it looks like a credential.

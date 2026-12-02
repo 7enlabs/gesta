@@ -8,7 +8,11 @@ pub mod delta_pack;
 /// The same view on Linux, with the driver that platform has.
 #[cfg(target_os = "linux")]
 pub mod fuse_mount;
+// Only macOS calls into the NFS server, so every item here is dead code elsewhere; the tests still
+// run on every platform, which is the point of keeping it unconditional.
 pub mod gitobj;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub mod nfs;
 pub mod pack;
 pub mod packfile;
 pub mod sidecar;

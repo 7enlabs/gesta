@@ -45,3 +45,42 @@ jobs:
 
       - name: Lint
         run: cargo clippy --release --all-targets -- -D warnings
+
+      # The mount is the part no other leg can test: macOS has no FUSE without a kernel extension a
+      # runner cannot approve, so `gesta mount` serves the branch as NFSv3 on the loopback and the
+      # kernel mounts that. Everything below is the real command a user runs, with sudo because
+      # mount_nfs needs root.
+      - name: Mount
+        run: |
+          set -eux
+          work=$(mktemp -d)
+          mkdir -p "$work/repo" "$work/mnt"
+          GESTA="$GITHUB_WORKSPACE/target/release/gesta"
+          cd "$work/repo"
+          "$GESTA" init
+          printf 'hello from a branch\n' > hello.txt
+          mkdir -p src
+          printf 'fn main() { println!("hi"); }\n' > src/main.rs
+          "$GESTA" commit -m "one commit"
+
+          sudo "$GESTA" mount "$work/mnt" --branch main > "$work/mount.log" 2>&1 &
+          pid=$!
+          for _ in $(seq 1 90); do
+            if mount | grep -q "$work/mnt"; then break; fi
+            sleep 1
+          done
+          mount | grep "$work/mnt"
+          cat "$work/mount.log"
+
+          ls -la "$work/mnt"
+          test -f "$work/mnt/hello.txt"
+          grep -q "hello from a branch" "$work/mnt/hello.txt"
+          grep -q "println" "$work/mnt/src/main.rs"
+          # A read-only view has to refuse a write, not accept and discard it.
+          if echo nope > "$work/mnt/hello.txt"; then
+            echo "a write to a read-only mount succeeded" >&2
+            exit 1
+          fi
+
+          sudo umount "$work/mnt"
+          wait $pid || true
