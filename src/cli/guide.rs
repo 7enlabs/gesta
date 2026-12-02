@@ -1,4 +1,4 @@
-//! The twelve commands a caller needs, on one screen.
+//! The commands a caller needs, on one screen.
 //!
 //! Measured need, not taste: on six everyday tasks a free model solved 6/6 through git and 2/6
 //! through this tool, and a verbose transcript showed why. When a command did not answer, the model
@@ -22,11 +22,12 @@ gesta log --limit 5                     changesets, newest first
 gesta switch <branch>                   change branch
 gesta branch create <name>              make a branch
 gesta merge <branch>                    merge into the current branch
-gesta stash [save|list|pop]             set work aside; pop brings it back
-gesta checkout [<file>]                 write files back from the branch
+gesta stash [save|list|pop]             set work aside, pop restores
+gesta checkout [<file>]                 restore files from the branch
 gesta undo [--keep]                     reverse the last operation, files follow unless --keep
 gesta show <branch>:<path>              a file at a revision
-gesta remote clone <url|path> <dir>     copy a repository elsewhere
+gesta remote clone <url> <dir>           copy a repo elsewhere
+gesta queue add|land                    land a series
 gesta <command> --help                  every flag for one command
 ";
 

@@ -500,6 +500,14 @@ pub enum Cmd {
         #[command(subcommand)]
         sub: SecretCmd,
     },
+    /// Land branches in the order they were queued
+    ///
+    /// `land` protects one landing from another; the queue protects a series. Entries land from
+    /// the front, and the first one that cannot land stops the rest instead of being skipped.
+    Queue {
+        #[command(subcommand)]
+        sub: QueueCmd,
+    },
     /// Land a branch onto a target, refusing if the target moved since it was read
     Land {
         /// Branch whose changes are being landed
@@ -1226,4 +1234,25 @@ pub enum IgnoreCmd {
         #[arg(long)]
         json_why: bool,
     },
+}
+
+#[derive(Subcommand)]
+pub enum QueueCmd {
+    /// Put a branch at the end of the queue, recording its head now
+    Add {
+        /// Branch to land
+        branch: Option<String>,
+        /// Branch it lands onto
+        #[arg(long, default_value = "main")]
+        onto: String,
+    },
+    /// Show what is waiting, and whether each branch still is what was queued
+    List,
+    /// Land from the front, stopping at the first entry that cannot land
+    Land {
+        #[arg(long, default_value = "agent")]
+        author: String,
+    },
+    /// Throw the queue away
+    Clear,
 }
