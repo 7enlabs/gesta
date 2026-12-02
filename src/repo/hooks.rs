@@ -787,16 +787,23 @@ mod tests {
                 // `ZResult` is not `Send`, so the thread answers with a bool and the message is
                 // rebuilt here rather than carried across.
                 std::thread::spawn(move || {
-                    record_installed(&root, &n, "#!/bin/sh\nexit 0\n").is_ok()
+                    match record_installed(&root, &n, "#!/bin/sh\nexit 0\n") {
+                        Ok(()) => None,
+                        // The message, not a bool: a platform-specific race is only debuggable from the
+                        // step that failed, and `is_ok()` threw that away on the one platform it fires on.
+                        Err(e) => Some(e.to_string()),
+                    }
                 })
             })
             .collect();
         for (i, h) in handles.into_iter().enumerate() {
-            assert!(
-                h.join().unwrap(),
-                "install of {} failed",
-                names.get(i).map(|s| s.as_str()).unwrap_or("?")
-            );
+            if let Some(why) = h.join().unwrap() {
+                panic!(
+                    "install of {} failed: {}",
+                    names.get(i).map(|s| s.as_str()).unwrap_or("?"),
+                    why
+                );
+            }
         }
 
         let text = std::fs::read_to_string(repo_dir(&d).join("hooks.installed")).unwrap();
@@ -1015,12 +1022,19 @@ mod tests {
             .map(|n| {
                 let root = d.clone();
                 std::thread::spawn(move || {
-                    record_installed(&root, &n, "#!/bin/sh\nexit 0\n").is_ok()
+                    match record_installed(&root, &n, "#!/bin/sh\nexit 0\n") {
+                        Ok(()) => None,
+                        // The message, not a bool: a platform-specific race is only debuggable from the
+                        // step that failed, and `is_ok()` threw that away on the one platform it fires on.
+                        Err(e) => Some(e.to_string()),
+                    }
                 })
             })
             .collect();
         for (i, h) in hs.into_iter().enumerate() {
-            assert!(h.join().unwrap(), "install of {} failed", names[i]);
+            if let Some(why) = h.join().unwrap() {
+                panic!("install of {} failed: {}", names[i], why);
+            }
         }
         let text = std::fs::read_to_string(repo_dir(&d).join("hooks.installed")).unwrap();
         for n in &names {
