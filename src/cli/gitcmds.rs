@@ -28,20 +28,31 @@ pub fn cmd_git_pull(remote: &str, prefix: Option<&str>) -> ZResult<()> {
 }
 
 /// Read a git repository into this one.
-pub fn cmd_git_import(path: &str, prefix: Option<&str>) -> ZResult<()> {
+pub fn cmd_git_import(path: &str, prefix: Option<&str>, pulls: usize) -> ZResult<()> {
     // The source is checked first. Opening the destination first meant a mistyped source path
     // reported "not a repository: / and no directory above it holds one", which names the directory
     // the tool was run from rather than the argument the person got wrong.
     let git_root = Path::new(path);
     crate::store::gitobj::Repo::open(git_root)?;
     let (_root, conn) = open_repo()?;
-    let got = crate::cli::git_bridge::import(&conn, git_root, prefix)?;
+    let got = crate::cli::git_bridge::import_with_pulls(&conn, git_root, prefix, pulls)?;
     println!(
         "imported {} commit(s) as changesets, {} path change(s), {} already present",
         got.commits, got.files, got.skipped
     );
     if !got.branches.is_empty() {
         println!("branches: {}", got.branches.join(", "));
+    }
+    // Named apart from branches, because a pull ref is somebody's unmerged work and a reader should
+    // see that it came in as one rather than as a branch of this repository's own.
+    let pull_branches: Vec<&String> = got
+        .branches
+        .iter()
+        .filter(|b| b.starts_with("pull/"))
+        .collect();
+    if !pull_branches.is_empty() {
+        let names: Vec<&str> = pull_branches.iter().map(|s| s.as_str()).collect();
+        println!("pull refs: {}", names.join(", "));
     }
     for line in &got.kept_branches {
         println!("kept: {line}");

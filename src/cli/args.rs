@@ -63,6 +63,9 @@ pub enum GitCmd {
         /// Only paths under this prefix
         #[arg(long)]
         path_prefix: Option<String>,
+        /// Take the newest N `refs/pull/*` refs as branches named `pull/<n>`
+        #[arg(long, default_value_t = 0)]
+        pulls: usize,
     },
     /// Write this repository out as a git repository git can read
     Export {

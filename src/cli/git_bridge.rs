@@ -54,7 +54,17 @@ pub enum MoveBranches {
 }
 
 pub fn import(conn: &Connection, git_root: &Path, prefix: Option<&str>) -> ZResult<Imported> {
-    import_with(conn, git_root, prefix, MoveBranches::Never)
+    import_with(conn, git_root, prefix, MoveBranches::Never, 0)
+}
+
+/// The same import, also taking the newest `pulls` pull refs as branches named `pull/<n>`.
+pub fn import_with_pulls(
+    conn: &Connection,
+    git_root: &Path,
+    prefix: Option<&str>,
+    pulls: usize,
+) -> ZResult<Imported> {
+    import_with(conn, git_root, prefix, MoveBranches::Never, pulls)
 }
 
 fn import_with(
@@ -62,6 +72,7 @@ fn import_with(
     git_root: &Path,
     prefix: Option<&str>,
     move_branches: MoveBranches,
+    pulls: usize,
 ) -> ZResult<Imported> {
     let repo = Repo::open(git_root)?;
     // Remember the format the objects are being read in. Every name written from here on is that
@@ -70,7 +81,15 @@ fn import_with(
     crate::store::set_hash_kind(conn, repo.hash)?;
     let mut out = Imported::default();
 
-    let branches = repo.branches()?;
+    let mut branches = repo.branches()?;
+    if pulls > 0 {
+        // Added before the walk, so a pull-only commit gets imported with its history like any
+        // branch head. A pull ref whose number is already a branch name would be a repository that
+        // names a branch `pull/12`; the branch wins, because it is the one a person made.
+        for (name, sha) in repo.pull_refs(pulls)? {
+            branches.entry(name).or_insert(sha);
+        }
+    }
     if branches.is_empty() {
         return Err(bad(format!(
             "no branches under {}. A repository with commits but no branch (a bare clone that has only tags, for example) is not imported",
@@ -1239,7 +1258,7 @@ pub fn pull_from_git_remote(
         return Err(e);
     }
 
-    let got = import_with(conn, &staging, prefix, MoveBranches::FollowRemote);
+    let got = import_with(conn, &staging, prefix, MoveBranches::FollowRemote, 0);
     let _ = std::fs::remove_dir_all(&staging);
     got
 }

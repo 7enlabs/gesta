@@ -4626,6 +4626,13 @@ def main():
         record("a scoped token cannot pull what it is scoped inside", rc == 0,
                out[-400:] if rc != 0 else "8 checks")
 
+    if want("git-pulls"):
+        # `refs/pull/*` is skipped by default because it is not history. `--pulls N` takes the newest
+        # N as branches named pull/<n>, which is how a change is reviewed without push access.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/git_pulls.py'")
+        record("a pull ref comes in only when it is asked for", rc == 0,
+               out[-400:] if rc != 0 else "8 checks")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces
