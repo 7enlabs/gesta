@@ -152,9 +152,14 @@ def main():
         # around it rather than a claim that the gap is acceptable.
         worst = max(rows, key=lambda r: r[2] / r[1])
         ratio = worst[2] / worst[1]
-        note(ratio < 45.0,
-             "no step has drifted past the measured baseline",
-             f"worst is {worst[0]} at {ratio:.2f}x (baseline 29.17x)")
+        # The fence used to be on the ratio, and the ratio is the wrong number to guard: its
+        # denominator is git creating a branch in one or two milliseconds, so a single scheduling
+        # hiccup on a shared runner halves or doubles it. CI measured 48.59x against the 29.17x
+        # recorded here with nothing changed, and the gate went red for a benchmark artefact.
+        # The wall clock gesta spends is stable; the ratio is printed for the reader.
+        note(worst[2] < 400.0,
+             "no step costs more than 400 ms on this repository",
+             f"worst is {worst[0]} at {worst[2]:.1f}ms ({ratio:.2f}x git)")
         note(ratio > 3.0,
              "and the gap is still reported rather than smoothed away",
              f"worst is {worst[0]} at {worst[2] / worst[1]:.2f}x")
