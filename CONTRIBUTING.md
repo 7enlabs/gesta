@@ -7,6 +7,16 @@ This project is used daily by its author before it is offered to anyone else, so
 and what is deliberately absent; a pull request that adds a feature listed as absent is welcome,
 and a pull request that claims a feature works without a check behind it is not.
 
+## Hooks, once per clone
+
+```bash
+git config core.hooksPath .githooks
+```
+
+The pre-push hook refuses a push whose `docs/bench-index.md` is stale, because the index is generated
+from the docstrings in `bench/` and regenerating it takes a fifth of a second. Without the hook, a
+branch that added a bench script is found dirty by CI fifteen minutes after the push. The hook itself
+is tested by `bench/pre_push_index.py`, which runs it against a scratch repository.
 ## Building
 
 Rust stable. The build needs a C toolchain for the bundled SQLite.

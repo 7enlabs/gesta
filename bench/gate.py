@@ -354,6 +354,19 @@ def main():
             (r[1] or "")[-500:],
         )
 
+    if want("pre-push"):
+        # The hook that refuses a stale bench index. Nobody runs a hook on purpose, so it is tested
+        # here against a scratch repository instead of being trusted because it looks right.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pre_push_index.py')}",
+            cwd=ZF_DIR,
+        )
+        record(
+            "the pre-push hook refuses a stale index",
+            r[0] == 0 and "PASS: stale index refused" in r[1],
+            (r[1] or "")[-400:],
+        )
+
     if want("json-refusal"):
         # A refusal is a document too. Six commands printed prose and then the refusal object on the
         # same stdout, so a parser could read neither.
