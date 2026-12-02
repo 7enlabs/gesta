@@ -91,3 +91,51 @@ separate store exist for large content; see `docs/lfs.md`.
 
 If a limitation stops being true, the number beside it gets re-measured and the sentence goes. A limits
 page that is out of date is worse than none, because it teaches a reader to skip the true parts too.
+
+## A repository the size of the Linux kernel, measured end to end
+
+The largest repository available here is a shallow clone of the Linux kernel: 97,390 files, 2.1 GB of
+working tree, 301 MB of `.git`, one commit.
+
+```
+git clone --depth 1 https://github.com/torvalds/linux   65.8 s   301 MB .git
+gesta git import into a new store                       77.8 s   761 MB store, 96,719 objects
+gesta fsck                                               0.5 s   consistency, 0 orphan(s)
+gesta status                                             0.1 s
+```
+
+`git import` reads the whole tree once and writes one changeset with 97,390 path changes. The store is
+761 MB, of which 329 MB is in `.gesta/objects/` - most files are small enough to stay in the database,
+which is why the sidecar directory is smaller than the tree it holds.
+
+### The wall, and its two names
+
+Cloning that store back out does not work with the built-in ceilings:
+
+```
+remote clone, defaults            fails  a compressed object inflates past 1073741824 bytes
+GESTA_MAX_INFLATED_BYTES=4GiB     fails  decompressing this object would hold more than 2147483648 bytes
+both raised (4 GiB / 6 GiB)     141.2 s  2,302 MB destination, 97,391 files, 1 changeset
+```
+
+Neither refusal is about corruption, and both are worded as though it were: the first is the 1 GiB
+per-object ceiling, the second the 2 GiB budget shared by every inflation in flight. A bundle carrying a
+large repository's whole history is one compression stream, so a legitimate clone trips both.
+
+Both are now readable from the environment and named in the message:
+
+```
+GESTA_MAX_INFLATED_BYTES         default 1 GiB
+GESTA_MAX_INFLATED_TOTAL_BYTES   default 2 GiB
+```
+
+They are a defence against a decompression bomb: 128 connections times 1 GiB is 128 GiB from 128 small
+uploads. Do not raise them on a server other people can reach; raise them on the client that is cloning
+its own store, which is the case measured above.
+
+### What is still not done
+
+Ten gigabytes was not measured. The wall is now a number that can be moved rather than an unexplained
+refusal, but a clone of that size still arrives as one bundle in one response, and the honest fix is to
+send it in parts. Until then, a repository much past two gigabytes will need the ceilings raised to
+match its size, and enough memory to hold the decompressed bundle.

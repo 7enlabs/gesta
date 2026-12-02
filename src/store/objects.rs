@@ -212,6 +212,28 @@ pub fn compress_bytes(data: &[u8]) -> ZResult<Vec<u8>> {
 /// meant to hold and far below what a bomb needs to be useful.
 pub const MAX_INFLATED: usize = 1024 * 1024 * 1024;
 
+/// The ceiling one object may inflate to, unless the operator raised it.
+///
+/// One gigabyte per object is a defence against a decompression bomb, and it is also a wall: a
+/// bundle carrying a large repository's whole history inflates past it, and the clone fails with a
+/// message about corruption when nothing is corrupt. Measured on a 761 MB store built from a shallow
+/// clone of the Linux kernel, `remote clone` stopped at this number. So it can be named and raised
+/// for a store the operator trusts, and the message says how.
+pub fn max_inflated() -> usize {
+    parse_ceiling(std::env::var("GESTA_MAX_INFLATED_BYTES").ok(), MAX_INFLATED)
+}
+
+/// A ceiling from an environment variable, or the built-in one when it is absent or unusable.
+///
+/// A value of zero is refused rather than read as "no limit": a zero ceiling would refuse every
+/// object, and an unlimited one is the bomb this exists to stop.
+fn parse_ceiling(value: Option<String>, default: usize) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(default)
+}
+
 /// Inflate with a ceiling, appending at most `cap` bytes.
 ///
 /// `read_to_end` has no limit by design: it grows until the decoder says it is done, which for a bomb
@@ -228,6 +250,15 @@ pub const MAX_INFLATED: usize = 1024 * 1024 * 1024;
 ///
 /// 128 connections times 1 GiB is 128 GiB, from 128 x 1.5 MB of traffic. This bounds the sum.
 const MAX_INFLATED_TOTAL: usize = 2 * 1024 * 1024 * 1024;
+
+/// The same budget, raisable for the same reason: a bundle of a large repository needs more than two
+/// gigabytes decompressed at once, and the refusal reads as corruption. Measured on a 761 MB store.
+fn max_inflated_total() -> usize {
+    parse_ceiling(
+        std::env::var("GESTA_MAX_INFLATED_TOTAL_BYTES").ok(),
+        MAX_INFLATED_TOTAL,
+    )
+}
 
 static INFLATED_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -246,7 +277,7 @@ impl InflateBudget {
         use std::sync::atomic::Ordering;
         let mut current = INFLATED_IN_FLIGHT.load(Ordering::Relaxed);
         loop {
-            if current + n > MAX_INFLATED_TOTAL {
+            if current + n > max_inflated_total() {
                 return false;
             }
             match INFLATED_IN_FLIGHT.compare_exchange_weak(
@@ -295,7 +326,7 @@ pub fn inflate_capped<R: std::io::Read>(src: R, cap: usize) -> ZResult<Vec<u8>> 
         if !budget.claim(n) {
             return Err(bad(format!(
                 "decompressing this object would hold more than {} bytes of decompressed data at                  once, which this server does not do; retry when another download finishes",
-                MAX_INFLATED_TOTAL
+                max_inflated_total()
             )));
         }
         out.extend_from_slice(&chunk[..n]);
@@ -303,7 +334,7 @@ pub fn inflate_capped<R: std::io::Read>(src: R, cap: usize) -> ZResult<Vec<u8>> 
     if out.len() > cap {
         return Err(bad(format!(
             "a compressed object inflates past {} bytes and was refused; it is either corrupt or a \
-             decompression bomb",
+             decompression bomb; raise GESTA_MAX_INFLATED_BYTES to permit a larger one",
             cap
         )));
     }
@@ -989,4 +1020,46 @@ pub(super) fn read_whole(conn: &Connection, hash: &str) -> ZResult<String> {
     // twice. A reader that acts on object bytes has to know the bytes are the ones named.
     let bytes = get_object_bytes(conn, hash)?;
     String::from_utf8(bytes).map_err(|e| bad(format!("object {} is not valid UTF-8: {}", hash, e)))
+}
+
+#[cfg(test)]
+mod ceiling_tests {
+    use super::*;
+
+    #[test]
+    fn an_absent_variable_leaves_the_built_in_ceiling() {
+        assert_eq!(parse_ceiling(None, 10), 10);
+    }
+
+    #[test]
+    fn a_number_is_read() {
+        assert_eq!(parse_ceiling(Some(" 2048 ".to_string()), 10), 2048);
+    }
+
+    #[test]
+    fn zero_is_refused_rather_than_read_as_no_limit() {
+        assert_eq!(parse_ceiling(Some("0".to_string()), 10), 10);
+    }
+
+    #[test]
+    fn junk_is_refused() {
+        assert_eq!(parse_ceiling(Some("1GB".to_string()), 10), 10);
+        assert_eq!(parse_ceiling(Some("".to_string()), 10), 10);
+    }
+
+    #[test]
+    fn the_ceiling_a_bundle_is_held_to_can_be_raised_by_name() {
+        // Measured on a 761 MB store built from a shallow clone of the Linux kernel: the default
+        // stopped `remote clone` with "a compressed object inflates past 1073741824 bytes", which
+        // reads as corruption and is not.
+        std::env::set_var("GESTA_MAX_INFLATED_BYTES", "4294967296");
+        let raised = max_inflated();
+        std::env::remove_var("GESTA_MAX_INFLATED_BYTES");
+        assert_eq!(raised, 4 * 1024 * 1024 * 1024, "the variable is read");
+        assert_eq!(
+            max_inflated(),
+            MAX_INFLATED,
+            "and unsetting it restores the default"
+        );
+    }
 }
