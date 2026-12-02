@@ -4660,6 +4660,12 @@ def main():
         record("a scoped token cannot pull what it is scoped inside", rc == 0,
                out[-400:] if rc != 0 else "8 checks")
 
+    if want("git-pulls"):
+        # `refs/pull/*` is skipped by default because it is not history. `--pulls N` takes the newest
+        # N as branches named pull/<n>, which is how a change is reviewed without push access.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/git_pulls.py'")
+        record("a pull ref comes in only when it is asked for", rc == 0,
+               out[-400:] if rc != 0 else "8 checks")
     if want("fuzz-input"):
         # Malformed pkt-line, deep JSON, invalid UTF-8: answered, not crashed on, and never a 500.
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/fuzz_input.py'")
