@@ -34,8 +34,6 @@ Read `python3 bench/thresholds.py` for the whole table; these are the rows a rea
   is compared against. The row's own note says the median is **211 ms** and the budget is compared with
   the minimum, because the spread on this machine is the machine rather than the command. A reader who
   takes "47 ms" as the typical cost has been misled by a budget that compares a best case.
-- `grep.history` is `NOT MEASURED`: 400 ms budget, no number behind it. The row exists so the
-  absence is visible rather than absent from the table.
 - `git.import.100k` is **55.4 s** against a **120 s** budget, `within`. It carried no number for two
   days: the import did not finish in thirty minutes while writing 100,102 objects. Three fixes later it
   does, at 0.55 ms per file against 0.36 at 20,000, which is the number to watch.

@@ -38,6 +38,13 @@ $ mkdir -p build && echo '# a real source file' > build/Makefile
 $ gesta status                      # working tree clean (1 files tracked)
 $ gesta changeset create x --commit # 1 file(s): only the files outside build/
 ```
+The escape hatch is a file in the store: `.gesta/track-conventions` present means the walk descends into
+every convention directory, `status` lists what is there, and `commit` stores it. It is a file rather than
+a flag because the answer belongs to the repository: a service whose Dockerfile is generated into
+`build/` wants it tracked, and a Rust project that regenerates `target/` does not.
+`bench/track_conventions.py` checks both halves - invisible without the file, committed and readable
+with it - because a switch that only works in one direction is worse than none.
+
 
 Since this was found, `clean --ignored` refuses to delete into a convention directory unless you name a
 path inside it - but the commit side still skips them, and naming a path does not help there.

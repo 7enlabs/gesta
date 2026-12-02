@@ -132,6 +132,12 @@ pub fn scan_with_cache_opts(
     // A submodule checkout holds another repository's files and must never be recorded as
     // this repository's own. Both kinds of pointer are excluded here so the walk has one list.
     let excluded = crate::store::walk::excluded_paths(conn, root);
+    // A repository may keep source inside a directory this tool treats as a convention (`build/`,
+    // `dist/`, `target/`). Git has no such list: it tracks whatever is not ignored. The escape hatch
+    // is a file rather than a flag, because the answer belongs to the repository and not to the
+    // command: `.gesta/track-conventions` present means the walk descends into all of them.
+    let descend_conventions =
+        descend_conventions || crate::repo_dir(root).join("track-conventions").exists();
     let (walked, skipped_dirs) = if descend_conventions {
         crate::store::walk::scan_files_all(root, rules, &excluded)?
     } else {
