@@ -283,14 +283,27 @@ fn replace_atomically_named(path: &Path, bytes: &[u8], tmp: &Path) -> ZResult<()
     // same two-step, written here rather than shared because the two files have no other reason to
     // depend on each other. Removing the destination first loses atomicity and keeps the finished
     // write, which is the better of the two outcomes.
-    if std::fs::rename(tmp, path).is_err() {
-        let _ = std::fs::remove_file(path);
-        if let Err(e) = std::fs::rename(tmp, path) {
-            let _ = std::fs::remove_file(tmp);
-            return Err(e.into());
+    //
+    // One remove-then-rename is not enough when two writers target the same path: the second can find
+    // the destination recreated between its own `remove_file` and its `rename`. Measured on
+    // `build (windows)`: `two_writers_never_share_the_temp_file` failed with "install of hook-3 failed"
+    // for a store that was not damaged. A bounded retry converges, because every attempt either lands
+    // the rename or leaves the destination absent for the next one.
+    let mut last: Option<std::io::Error> = None;
+    for attempt in 0..32u32 {
+        if attempt > 0 {
+            let _ = std::fs::remove_file(path);
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(attempt) * 2));
+        }
+        match std::fs::rename(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = Some(e),
         }
     }
-    Ok(())
+    let _ = std::fs::remove_file(tmp);
+    Err(last
+        .unwrap_or_else(|| std::io::Error::other("the rename never ran"))
+        .into())
 }
 
 /// One hook's state: installed, what it hashed to when installed, and what it hashes to now.
