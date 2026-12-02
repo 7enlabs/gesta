@@ -2697,7 +2697,7 @@ def main():
     if want("gate"):
         # A gate that cannot tell "checked and passed" from "did not check" is the failure it
         # exists to prevent. These are the three outcomes, and they must be distinguishable.
-        rc, out = sh("GESTA_GATE_NESTED=1 python3 bench/gate.py tagz", timeout=120)
+        rc, out = sh("GESTA_GATE_NESTED=1 python3 bench/gate.py status-breakdowm", timeout=120)
         record(
             "a mistyped step name refuses instead of passing",
             rc == 2 and "nothing was checked" in out,
