@@ -340,6 +340,20 @@ def main():
             (r[1] or "")[-400:],
         )
 
+    if want("monorepo"):
+        # The roadmap's last question: can this replace git for a monorepo? The answer is a table of
+        # ratios on the same 1,000-file tree, and the guard is a fence around the measured baseline.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'monorepo.py')}",
+            cwd=ZF_DIR,
+            timeout=400,
+        )
+        record(
+            "a monorepo day is measured in both tools",
+            r[0] == 0 and "the gap is in the table" in r[1],
+            (r[1] or "")[-500:],
+        )
+
     if want("bench-index"):
         # A generated index nobody regenerates is a paragraph that lies. `--check` compares the file
         # on disk with what the generator would write, so adding a script without running
@@ -4660,6 +4674,12 @@ def main():
         record("a scoped token cannot pull what it is scoped inside", rc == 0,
                out[-400:] if rc != 0 else "8 checks")
 
+    if want("git-pulls"):
+        # `refs/pull/*` is skipped by default because it is not history. `--pulls N` takes the newest
+        # N as branches named pull/<n>, which is how a change is reviewed without push access.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/git_pulls.py'")
+        record("a pull ref comes in only when it is asked for", rc == 0,
+               out[-400:] if rc != 0 else "8 checks")
     if want("fuzz-input"):
         # Malformed pkt-line, deep JSON, invalid UTF-8: answered, not crashed on, and never a 500.
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/fuzz_input.py'")
