@@ -290,6 +290,10 @@ pub fn materialise(conn: &Connection, root: &Path, branch: &str) -> ZResult<(usi
     // tree with LF endings the editor then rewrites, so the next commit touches every line.
     record_checkout(conn, branch)?;
 
+    // How many files actually had to be written. A checkout of a tree that is already on disk writes
+    // nothing, which is what makes a `pull` with no new changes cheap; the count is what the callers
+    // print, so it has to mean writes rather than tree size.
+    let mut written = 0usize;
     let attrs = crate::support::attributes::Rules::load(root);
     for (path, hash) in &files {
         // Bytes, not text: a binary file is stored raw and is not valid UTF-8, and asking for
@@ -298,10 +302,24 @@ pub fn materialise(conn: &Connection, root: &Path, branch: &str) -> ZResult<(usi
         // The line ending the working tree wants, which is not always the one the object holds.
         let plan = crate::support::attributes::plan_for(&attrs, path);
         let content = plan.checked_out(&content);
-        let _target = target_inside(root, path)?;
+        let target = target_inside(root, path)?;
+        // A file that already holds these exact bytes does not need writing again. The size check is
+        // a cheap way to skip the read for the common case of a file that changed, and the bytes
+        // themselves decide the rest: an attribute rule can turn stored LF into CRLF, so comparing
+        // the object hash against the file on disk would refuse to skip a file that is already right.
+        if let Ok(meta) = fs::metadata(&target) {
+            if meta.len() == content.len() as u64 {
+                if let Ok(on_disk) = fs::read(&target) {
+                    if on_disk == content {
+                        continue;
+                    }
+                }
+            }
+        }
         safe_write::write_safe(root, path, &content)?;
+        written += 1;
     }
-    Ok((files.len(), removed))
+    Ok((written, removed))
 }
 
 #[cfg(test)]

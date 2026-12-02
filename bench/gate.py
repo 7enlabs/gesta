@@ -4561,6 +4561,14 @@ def main():
         record("describe names a changeset after the nearest tag", rc == 0,
                out[-500:] if rc != 0 else "11 checks")
 
+    if want("materialise-skips"):
+        # A checkout that rewrites a tree it already has turns every pull into a full disk write. This
+        # checks the no-op case, which is the one that can be proven here; the merge path has its own
+        # writer and is not covered.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/materialise_skips_identical.py'")
+        record("a checkout of a tree already on disk writes nothing", rc == 0,
+               out[-500:] if rc != 0 else "6 checks")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces
