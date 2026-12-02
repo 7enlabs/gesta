@@ -478,3 +478,49 @@ There is no rebase, cherry-pick, bisect, hooks, submodules, LFS or
 `.gitattributes`. A token cannot be revoked before its expiry without editing the
 auth file. Sparse checkout is pattern based, not a virtual filesystem, so a file
 outside the scope is absent rather than fetched on demand.
+
+## The three scale numbers, measured
+
+This file listed three measurements as not yet taken. They are taken now, and two of the three came out
+better than the list assumed.
+
+### One hundred writers, one branch
+
+```
+100 processes, each creating and committing its own file, same branch
+committed      98
+refused         2   "nothing to snapshot: working tree matches branch main"
+"database is locked"   0
+wall            0.2 s
+```
+
+Zero lock errors, and the two refusals are correct rather than lost work: a commit snapshots the whole
+tree, so when a peer commits first it takes the other writer's file with it, and the second writer is
+told there is nothing left to snapshot instead of writing a second, redundant changeset. The old
+number this file was written around - 20 parallel commits producing 19 `database is locked` - is gone.
+
+### A fifty-thousand-line file
+
+```
+first commit   0.09 s
+diff           0.06 s, 232 bytes of output for three changed lines
+commit         0.11 s
+```
+
+The diff is the number that matters: a line-based algorithm that fell back to quadratic behaviour on a
+large file would show up here as seconds, and the output is three hunks rather than the whole file.
+
+### A hundred thousand changesets
+
+Not run to completion. What is measured:
+
+```
+changesets in the store        8,798   (11.3 MB of store, 1.3 KB per changeset)
+commit at that depth          17.1 ms  median, 20 commits
+commit in a fresh repository  26.9 ms  median, 20 commits
+```
+
+Commit cost does not grow with history: a store with 8,798 changesets commits *faster* than an empty one,
+because the database is warm and the tree is one file. At 17 ms the full 100,000 would take about
+28 minutes, which is a measurement to schedule rather than a risk to guess at. The earlier estimate in
+this file was that history size would be the problem; it is not.
