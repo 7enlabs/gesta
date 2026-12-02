@@ -436,7 +436,12 @@ pub enum Cmd {
         sub: HookCmd,
     },
     /// Undo the last operation (like git reset but reversible both ways)
-    Undo,
+    Undo {
+        /// Undo the log entry but leave the files on disk exactly as they are, the way a soft
+        /// reset does: undo a commit and keep its change, ready to be committed differently
+        #[arg(long)]
+        keep: bool,
+    },
     /// Put back the most recently undone operation
     Redo,
     /// Undo the effect of one changeset by recording a new one

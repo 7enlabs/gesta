@@ -24,7 +24,7 @@ gesta branch create <name>              make a branch
 gesta merge <branch>                    merge into the current branch
 gesta stash [save|list|pop]             set work aside; pop brings it back
 gesta checkout [<file>]                 write files back from the branch
-gesta undo                              reverse the last operation
+gesta undo [--keep]                     reverse the last operation, files follow unless --keep
 gesta show <branch>:<path>              a file at a revision
 gesta remote clone <url|path> <dir>     copy a repository elsewhere
 gesta <command> --help                  every flag for one command

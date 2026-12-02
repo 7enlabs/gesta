@@ -40,7 +40,7 @@ pub fn has_json_form(cmd: &Cmd) -> bool {
             Cmd::Init { .. }
                 | Cmd::Anonymise { .. }
                 | Cmd::Checkout { .. }
-                | Cmd::Undo
+                | Cmd::Undo { .. }
                 | Cmd::Redo
                 | Cmd::Gc
                 | Cmd::Fsck { .. }
@@ -368,7 +368,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             })?;
             cli::cmd_restore_repo(&file, yes)
         }
-        Cmd::Undo => cli::cmd_undo(),
+        Cmd::Undo { keep } => cli::cmd_undo(keep),
         Cmd::Redo => cli::cmd_redo(),
         Cmd::Revert { id, reason, author } => {
             let id = id.ok_or_else(|| {
