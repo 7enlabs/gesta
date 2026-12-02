@@ -354,6 +354,19 @@ def main():
             (r[1] or "")[-500:],
         )
 
+    if want("json-refusal"):
+        # A refusal is a document too. Six commands printed prose and then the refusal object on the
+        # same stdout, so a parser could read neither.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'json_refusal.py')}",
+            cwd=ZF_DIR,
+        )
+        record(
+            "one document, whatever the command decided",
+            r[0] == 0 and "one document, whatever the command decided" in r[1],
+            (r[1] or "")[-400:],
+        )
+
     if want("bench-index"):
         # A generated index nobody regenerates is a paragraph that lies. `--check` compares the file
         # on disk with what the generator would write, so adding a script without running

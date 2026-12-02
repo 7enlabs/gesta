@@ -68,7 +68,11 @@
     "schema": null
   },
   "remote_list": {
-    "<not json>": null
+    "<array>": [
+      "name",
+      "pin",
+      "url"
+    ]
   },
   "show": {
     "binary": null,

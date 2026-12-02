@@ -459,6 +459,23 @@ fn run() -> ZResult<()> {
             let text = e.to_string();
             if text.contains("required arguments were not provided") {
                 if let Some(hint) = example_for(&std::env::args().collect::<Vec<_>>()) {
+                    // Same document as every other refusal when `--json` was asked for: measured on
+                    // `changeset diff --json` and `notes show --json`, which printed clap's English
+                    // on stderr and left stdout empty, so a caller could not tell a usage mistake
+                    // from a command that had nothing to say.
+                    if std::env::args().any(|a| a == "--json") {
+                        let message =
+                            format!("{}\n{}", text.trim_start_matches("error: ").trim(), hint);
+                        let code = error::Code::Usage;
+                        println!(
+                            "{{\"schema\":\"{}\",\"error\":{{\"code\":\"{}\",\"message\":\"{}\",\"advice\":\"{}\"}}}}",
+                            cli::SCHEMA_VERSION,
+                            code.name(),
+                            escape_json(&message),
+                            escape_json(code.advice())
+                        );
+                        std::process::exit(2);
+                    }
                     eprint!("{}", text);
                     eprintln!("\n{}", hint);
                     std::process::exit(2);
@@ -481,6 +498,56 @@ fn run() -> ZResult<()> {
             }
             // Every other parse outcome, including --help and --version, is clap's to print and clap
             // prints it: `e.exit()` writes to the right stream and uses the right status.
+            // A group command with no subcommand did nothing, so exiting 0 says it did. Measured:
+            // `gesta changeset` printed its help to stdout and returned 0, while the same mistake with
+            // `--json` returned 2 - the same error with two answers depending on a flag. The help goes
+            // to stderr so a caller reading stdout does not mistake a usage line for a result.
+            if e.kind() == clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+                if std::env::args().any(|a| a == "--json") {
+                    let message = e.to_string();
+                    let message = message.trim_start_matches("error: ").trim();
+                    let code = error::Code::Usage;
+                    println!(
+                        "{{\"schema\":\"{}\",\"error\":{{\"code\":\"{}\",\"message\":\"{}\",\"advice\":\"{}\"}}}}",
+                        cli::SCHEMA_VERSION,
+                        code.name(),
+                        escape_json(message),
+                        escape_json(code.advice())
+                    );
+                    std::process::exit(2);
+                }
+                eprint!("{}", e);
+                std::process::exit(2);
+            }
+            // Everything else clap would print is a refusal. A caller that asked for JSON gets the
+            // document every other refusal uses, instead of English on stderr with nothing on stdout.
+            //
+            // Measured on the sixty top-level commands, each run with `--json`: the ones that require
+            // a subcommand - `changeset`, `git`, `backup-remote`, `bisect`, `sub`, `stash`, `hook` -
+            // printed `error: 'gesta changeset' requires a subcommand but one was not provided` and no
+            // object, while every leaf command printed `{"schema":"gesta@1","error":...}`. An agent
+            // that parses stdout could not tell "the command failed" from "the command is silent",
+            // which is the case this whole path exists to make impossible.
+            //
+            // `--help` and `--version` are clap's to print and they are not refusals, so they keep
+            // going to `e.exit()` unchanged.
+            if !matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) && std::env::args().any(|a| a == "--json")
+            {
+                let message = e.to_string();
+                let message = message.trim_start_matches("error: ").trim();
+                let code = error::Code::Usage;
+                println!(
+                    "{{\"schema\":\"{}\",\"error\":{{\"code\":\"{}\",\"message\":\"{}\",\"advice\":\"{}\"}}}}",
+                    cli::SCHEMA_VERSION,
+                    code.name(),
+                    escape_json(message),
+                    escape_json(code.advice())
+                );
+                std::process::exit(2);
+            }
             e.exit()
         }
     };
