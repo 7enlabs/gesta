@@ -23,26 +23,28 @@ if [ "${1:-}" = "--self-test" ]; then
     cp "$here/safe_reset.sh" "$tmp/safe_reset.sh"
     export GESTA_SAFE_RESET_ROOT="$tmp"
     git -C "$tmp" init -q .
-    git -C "$tmp" -c user.name=t -c user.email=t@t commit -q --allow-empty -m one
-    echo work > "$tmp/dirty.txt"
+    printf 'one\n' > "$tmp/dirty.txt"
+    git -C "$tmp" add -A >/dev/null 2>&1
+    git -C "$tmp" -c user.name=t -c user.email=t@t commit -q -m "one" >/dev/null 2>&1
 
+    # A *tracked* file that changed, not a new one: a machine whose global excludes hide `dirty.txt`
+    # would report a clean tree for an untracked file and the first check would pass for the wrong
+    # reason. This is how the self-test failed on CI while passing here.
+    printf 'two\n' > "$tmp/dirty.txt"
     if "$tmp/safe_reset.sh" --to HEAD >/dev/null 2>&1; then
-        echo "self-test FAILED: it reset a tree holding an uncommitted file" >&2
+        echo "self-test FAILED: it reset a tree holding a modified file" >&2
         exit 1
     fi
-    echo "  [ok] refuses while the tree holds work"
+    echo "  [ok] refuses while a tracked file is modified"
 
-    # Committed, not stashed: `stash -u` would take the script itself away with the other untracked
-    # files, and the next call would be "command not found" rather than "a clean tree was refused".
-    git -C "$tmp" add -A >/dev/null 2>&1
-    git -C "$tmp" -c user.name=t -c user.email=t@t commit -q -m "work" >/dev/null 2>&1
+    git -C "$tmp" -c user.name=t -c user.email=t@t commit -qam "two" >/dev/null 2>&1
     if ! "$tmp/safe_reset.sh" --to HEAD >/dev/null 2>&1; then
         echo "self-test FAILED: a clean tree was refused" >&2
         exit 1
     fi
     echo "  [ok] a clean tree goes through"
 
-    echo work > "$tmp/dirty.txt"
+    printf 'three\n' > "$tmp/dirty.txt"
     if ! "$tmp/safe_reset.sh" --force --to HEAD >/dev/null 2>&1; then
         echo "self-test FAILED: --force did not go through" >&2
         exit 1
