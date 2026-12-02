@@ -316,3 +316,29 @@ The refusal is right, the message says what to add to `.gesta/secret-allowlist`,
 lines in place the same commit finished in **41.4 s**. A monorepo user meets this on the first commit, so
 it belongs here rather than in a troubleshooting note: 41 s for 97,000 files, and a stop at the scanner
 that is a feature until the day it is your own test fixture.
+
+## Which number belongs to which tree
+
+This page now carries five different `status` times, and each one is the answer to a different question.
+A number copied out of this page without its tree is not a measurement, so they are listed together:
+
+```
+   7,900 ms   Linux kernel worktree, 97,284 files, 6,337 dirs, 2.1 GB      this host, 02/12
+     340 ms   synthetic, 100,000 files, 10,000 dirs, 100 MB               this host, 02/12
+      20 ms   synthetic, 20,000 files, 2,000 dirs                         this host, 02/12
+      13 ms   synthetic, 20,000 files, one dir                            this host, 02/12
+      43 ms   5,000 real files copied from the kernel, 76 MB              this host, 02/12
+     171 ms   5,000 files of 400 KB, 2 GB of content                      this host, 02/12
+      12 ms   100 files of 10 MB, 1 GB, warm cache                        this host, 02/12
+    38.7 ms   clean tree, Docker Desktop on Windows (WSL2 backend)        second machine
+     7.3 ms   clean tree, Linux, same binary                              second machine
+    34.9 ms   monorepo fixture, 1,000 files in 20 packages                monorepo page
+```
+
+Two rules follow from the table, and both have already cost time here:
+
+- **The tree is part of the number.** 340 ms at 100,000 files and 7,900 ms at 97,000 files are both
+  correct, and neither is the other's error bar.
+- **The host is part of the number.** On a clean tree, the same binary reports 38.7 ms under Docker
+  Desktop and 7.3 ms on Linux, while git reports 1.6 and 3.7 ms. The ratio between the tools moves by a
+  factor of four between two machines that run the same code.
