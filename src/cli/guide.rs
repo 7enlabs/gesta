@@ -82,6 +82,10 @@ mod tests {
             "the guide is {} characters; a first screen is not a manual",
             GUIDE.len()
         );
-        assert!(GUIDE.lines().count() <= 16, "{} lines", GUIDE.lines().count());
+        assert!(
+            GUIDE.lines().count() <= 16,
+            "{} lines",
+            GUIDE.lines().count()
+        );
     }
 }
