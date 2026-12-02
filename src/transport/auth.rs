@@ -89,7 +89,11 @@ impl Grant {
     /// `docs/**` was still allowed to rewrite `main`, `release` and every other branch, and the
     /// branch is the part a mistake costs the most to undo.
     pub fn permits_branch(&self, branch: &str) -> bool {
-        if self.branches.is_empty() || self.role == Role::Read {
+        // The `role == Read` exemption that used to be here made a branch scope useless on exactly
+        // the tokens most likely to carry one: a read token scoped to `agent/*` could read `main`,
+        // because every read path asked this function and every read got `true`. A scope that only
+        // restricts the role that already cannot read is not a scope.
+        if self.branches.is_empty() {
             return true;
         }
         self.branches
@@ -945,15 +949,25 @@ mod tests {
     }
 
     #[test]
-    fn a_read_token_is_never_limited_by_branch() {
-        // Reading is covered by the path scope, and refusing a read because a branch is not listed
-        // would make a branch field on a read token silently hide history.
+    fn a_read_token_is_limited_by_branch_too() {
+        // This test used to assert the opposite, with the reasoning that "reading is covered by the
+        // path scope". It was not: the path scope says which file, never which line of history, and
+        // the exemption made a branch list on a read token a decoration. A reviewer holding a token
+        // for `agent/*` could read `main` - and every other branch - while the auth file said
+        // otherwise.
         let a = Auth::from_entries(&["t:read:agent:::main".to_string()]);
         let g = a.authenticate("t").unwrap();
+        assert!(g.permits_branch("main"), "the listed branch must read");
         assert!(
-            g.permits_branch("anything"),
-            "a read grant is not branch limited"
+            !g.permits_branch("release"),
+            "a read token scoped to main must not read release"
         );
+
+        // An entry with no branch field still grants every branch, so existing auth files keep
+        // working without an edit.
+        let b = Auth::from_entries(&["t:read:agent".to_string()]);
+        let g = b.authenticate("t").unwrap();
+        assert!(g.permits_branch("anything"));
     }
 
     #[test]

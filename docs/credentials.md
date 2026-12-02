@@ -168,8 +168,12 @@ is why the key belongs wherever the other deployment secrets already live.
 
 Two rules that are not obvious:
 
-- **A read token is never limited by branch.** Refusing a read because a branch is not listed would
-  make the field silently hide history, and reading is already covered by the path scope.
+- **A read token is limited by branch too.** This page used to say the opposite, on the reasoning
+  that "reading is already covered by the path scope". It is not: the path scope says which file,
+  never which line of history, and `permits_branch` returned `true` for every read token, so a
+  reviewer holding `agent/*` could read `main` and every other branch while the auth file said
+  otherwise. The exemption is gone, and the entry with no branch field still grants every branch, so
+  an existing auth file needs no edit.
 - **A refused push leaves no branch behind.** The pack is unpacked, the permitted refs move, the
   refused ref reports `ng`, and any branch the refused ref would have created is removed. Creating it
   and then reporting a refusal would put history in the repository that the caller was not allowed to
