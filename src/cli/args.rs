@@ -1095,8 +1095,9 @@ pub enum RemoteCmd {
     Push {
         #[arg(default_value = "origin")]
         remote: String,
-        #[arg(long, default_value = "main")]
-        branch: String,
+        /// The branch to send; the one you are on when omitted
+        #[arg(long)]
+        branch: Option<String>,
     },
     /// Fetch a remote branch and merge it into the current branch
     Pull {

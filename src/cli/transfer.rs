@@ -15,12 +15,25 @@ use crate::{bad, now, open_repo, repo_dir, ZResult};
 use crate::cli::cli_remote::{
     clone_http, merge_fetched, pull_http, push_http, remote_url, restore_from_snapshot,
 };
-pub fn cmd_push(remote_name: &str, branch: &str) -> ZResult<()> {
+pub fn cmd_push(remote_name: &str, branch: Option<&str>) -> ZResult<()> {
+    let (root, conn) = open_repo()?;
+    // `--branch` used to default to the literal "main", so a repository whose work was on any other
+    // branch pushed the empty `main` that `init` creates, answered "already up to date", and exited 0.
+    // Measured on a repository imported from git, whose branch is `master`:
+    //
+    //     remote push origin           -> "pushed 0 changeset(s) of main (already up to date)", rc 0
+    //     remote push origin --branch master -> "pushed 3 changeset(s) of master", rc 0
+    //
+    // git pushes the branch you are on; so does this now.
+    let named = match branch {
+        Some(b) => b.to_string(),
+        None => current_branch(&conn)?,
+    };
+    let branch = named.as_str();
     // Before anything leaves the machine. A pre-push hook is the last place a repository can refuse
     // to publish, and unlike a server-side check it can look at the whole local history.
     let push_root = crate::repo_root()?;
     crate::repo::hooks::run(&push_root, "pre-push", &[remote_name, branch])?;
-    let (root, conn) = open_repo()?;
     let url = remote_url(&conn, remote_name)?;
 
     if url.starts_with("s3://") {
