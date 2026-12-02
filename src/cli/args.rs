@@ -507,10 +507,10 @@ pub enum Cmd {
     /// bytes at all.
     FetchObject {
         /// The 64-hex id of the object, which is the hash of its contents
-        id: String,
+        id: Option<String>,
         /// Base URL of the remote, for example http://127.0.0.1:8787
         #[arg(long)]
-        remote: String,
+        remote: Option<String>,
         /// Bearer token, when the remote requires one
         #[arg(long)]
         token: Option<String>,

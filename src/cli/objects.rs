@@ -19,7 +19,20 @@ fn cache_path(root: &Path, id: &str) -> PathBuf {
 }
 
 /// Fetch `id` from `remote`, from the cache when it is there.
-pub fn cmd_fetch_object(id: &str, remote: &str, token: Option<&str>) -> ZResult<()> {
+///
+/// Both arguments are optional at the parser so a caller that leaves one out gets a sentence naming
+/// the shape (`bench/refusals.py` insists on it), rather than clap's list of missing tokens.
+pub fn cmd_fetch_object(
+    id: Option<&str>,
+    remote: Option<&str>,
+    token: Option<&str>,
+) -> ZResult<()> {
+    let (Some(id), Some(remote)) = (id, remote) else {
+        return Err(bad(
+            "fetch-object needs an object id and a remote; for example `gesta fetch-object <id> --remote http://127.0.0.1:8787`"
+                .to_string(),
+        ));
+    };
     if id.len() != 64 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(bad(
             "an object id is 64 hex characters; the id of a file is the hash of its contents"

@@ -550,7 +550,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
         },
         Cmd::Queue { sub } => cli::cmd_queue(sub, json),
         Cmd::FetchObject { id, remote, token } => {
-            cli::cmd_fetch_object(&id, &remote, token.as_deref())
+            cli::cmd_fetch_object(id.as_deref(), remote.as_deref(), token.as_deref())
         }
         Cmd::Land {
             source,
