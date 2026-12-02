@@ -340,6 +340,20 @@ def main():
             (r[1] or "")[-400:],
         )
 
+    if want("monorepo"):
+        # The roadmap's last question: can this replace git for a monorepo? The answer is a table of
+        # ratios on the same 1,000-file tree, and the guard is a fence around the measured baseline.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'monorepo.py')}",
+            cwd=ZF_DIR,
+            timeout=400,
+        )
+        record(
+            "a monorepo day is measured in both tools",
+            r[0] == 0 and "the gap is in the table" in r[1],
+            (r[1] or "")[-500:],
+        )
+
     if want("bench-index"):
         # A generated index nobody regenerates is a paragraph that lies. `--check` compares the file
         # on disk with what the generator would write, so adding a script without running
