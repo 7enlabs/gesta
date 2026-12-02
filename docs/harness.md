@@ -240,4 +240,58 @@ it. Both tools failed, the job was scored as unanswered for both, and the ratio 
 job neither side had done. A job both tools fail is two errors rather than a comparison, and the
 shape now supplies the file name and the search word.
 
+## The same six tasks through git, and what the gap is made of
 
+A number with nothing beside it cannot say whether the tool helped: a model that has seen git in its
+training data could be carrying the CLI rather than the CLI carrying the model. `bench/harness/model_git.py`
+runs the six tasks whose goals survive translation through git, with the same model, the same six turns
+and the same grading style.
+
+```
+                    git                        gesta
+solved              6/6                        2/6
+tokens              10,645                     56,907
+seconds             238.3                      261.1
+```
+
+```
+task                      git                 gesta
+first-commit              ok     590 tok      ok      861 tok
+branch-and-land           ok   3,191 tok      FAIL  4,661 tok
+review-before-landing     ok     861 tok      ok   32,315 tok
+undo-and-redo             ok     582 tok      FAIL  3,605 tok
+stash-a-deletion          ok   2,116 tok      FAIL  3,284 tok
+binary-survives-a-clone   ok   3,305 tok      FAIL 12,181 tok
+```
+
+### The gap is discovery, not reasoning
+
+A verbose run of one task shows what the model does when a command does not answer:
+
+```
+turn 1: ['gesta --help', 'gesta review --help', 'gesta review risky', 'gesta diff risky',
+         'gesta show risky -p', 'gesta review risky --format=json',
+         'gesta review risky --check=stale-refs', 'gesta review risky --check=dead-code',
+         'gesta review risky --check=unused', 'gesta review risky --check=call',
+         'gesta review risky --check=imports', 'gesta review risky --detailed',
+         'gesta review risky --comprehensive', 'gesta review risky --pedantic', ...]
+```
+
+That is 70-odd invented flags in one turn. The model is not reasoning badly; it is guessing an interface
+it was never shown, and every guess is a full round trip. `review-before-landing` "succeeded" at 32,315
+tokens, thirty-seven times the cost of the same task through git, and it succeeded despite the guessing.
+
+### What this changes
+
+Three of the four failures are one-line verbs the model knows in git and cannot find here: `stash`,
+`undo`, `clone` a binary tree. The work those failures point at is not a smarter model or a cheaper
+store. It is a command surface a model can learn in one screen: a `gesta guide` that lists the twelve
+verbs with their arguments, error messages that name the nearest real flag instead of rejecting an
+invented one, and help output measured in tokens because it is paid for by the caller.
+
+### The honest limit of the comparison
+
+The baseline is not neutral: git is in this model's training data and gesta is not, so part of the gap is
+familiarity rather than quality. What the number does measure is the thing this project claims to care
+about - what an agent pays to use the tool for the first time - and on that question 2/6 at 5.3 times the
+token cost is the answer today.
