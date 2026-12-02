@@ -494,3 +494,28 @@ pub(crate) fn complete_body(head_text: &str, payload: Vec<u8>) -> ZResult<Vec<u8
     }
     Ok(payload[..want].to_vec())
 }
+/// Fetch one object by id from a remote that serves `/v1/object`.
+///
+/// The alternative is a bundle: a repository with a 1 GB of binaries hands over 2 GB for a reader
+/// that wanted one file (docs/speed.md measures the clone). Objects are content addressed and
+/// immutable, so one of them is a safe thing to ask for on its own and a safe thing to cache forever.
+pub fn fetch_object(base: &str, id: &str, token: Option<&str>) -> ZResult<Vec<u8>> {
+    let url = format!("{}/v1/object?id={}", base.trim_end_matches('/'), id);
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if let Some(t) = token {
+        headers.push(("Authorization".to_string(), format!("Bearer {}", t)));
+    }
+    let (status, body) = request_with_headers("GET", &url, &headers, None)?;
+    match status {
+        200 => Ok(body),
+        403 => Err(crate::bad(format!(
+            "the remote refused this token for object {}",
+            id
+        ))),
+        404 => Err(crate::bad(format!("the remote has no object {}", id))),
+        other => Err(crate::bad(format!(
+            "the remote answered {} for object {}",
+            other, id
+        ))),
+    }
+}
