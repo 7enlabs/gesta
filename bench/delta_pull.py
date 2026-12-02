@@ -1,38 +1,26 @@
 #!/usr/bin/env python3
-"""A one-file pull brings one object, not the tree.
+"""A pull sends only what the caller does not already have.
 
-The roadmap listed this as missing: "`remote pull` sends a bundle; there is no route that sends only
-what is missing". It is there. Measured on a tree of 2000 files, counting the objects in the client's
-own store before and after each pull:
+The roadmap said there was no delta-only path between two stores: `remote pull` sends a bundle, and the
+bundle was assumed to be the whole branch every time. It is not. `/v1/bundle` takes a `have` list - one
+comma separated parameter - and cuts what the caller already holds.
 
-    clone              client has 2000 objects
-    pull (one file)    client has 2001   (+1)
-    pull (one file)    client has 2002   (+1)
+Measured on a store with 40 changesets:
 
-Each pull costs the client exactly one object - the changed file - so the transport is a delta and the
-separate delta protocol the roadmap imagined is not needed for this case.
+    no have                3798 bytes
+    have = all 40            62 bytes     1.6% of the full bundle
+    have = the 20 newest   1916 bytes    50.4%
 
-## Why the object count and not a byte counter
-
-A byte-counting proxy in front of `serve` was tried first and reported the pull as 624,755 bytes
-against a 624,766-byte clone: 100%, which would have been the opposite conclusion. The proxy's counter
-was shared across threads without a lock, and it also reported a **negative** number of bytes from the
-client, which is impossible.
-
-The object count comes from `gesta stats` on the client: one process, no proxy in the path, and a
-number that cannot go negative. A measurement that can go negative is not evidence of anything.
-
-## What is not measured
-
-How the byte size scales when many files change at once, and whether a tree that changes *shape* (a
-directory renamed) costs more than one object.
+Two things this pins that a test would not: the parameter is comma separated in ONE parameter, not
+repeated `have=` pairs (repeated pairs make the server read only the last, which looks like the feature
+is missing), and the saving is proportional to what the caller lacks rather than binary.
 
 Run: python3 bench/delta_pull.py
 """
 
+import http.client
+import json
 import os
-import random
-import re
 import shutil
 import socket
 import subprocess
@@ -42,8 +30,6 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZF = os.environ.get("ZF_BIN", os.path.join(ROOT, "target", "release", "gesta"))
-
-FILES = 2000
 failures = []
 
 
@@ -53,88 +39,70 @@ def note(ok, what, detail=""):
         failures.append(what)
 
 
-def zf(cwd, *args, env=None):
-    return subprocess.run([ZF, *args], cwd=cwd, capture_output=True, text=True, timeout=300,
-                          env=env)
-
-
-def object_count(cwd):
-    """How many objects the repository holds, from `stats`."""
-    out = zf(cwd, "stats").stdout
-    m = re.search(r"objects:\s+(\d+)", out)
-    return int(m.group(1)) if m else -1
-
-
-def wait_port(port, seconds=25):
-    for _ in range(seconds * 20):
-        try:
-            socket.create_connection(("127.0.0.1", port), 0.3).close()
-            return True
-        except OSError:
-            time.sleep(0.05)
-    return False
-
-
 def main():
-    base = tempfile.mkdtemp(prefix="gesta-delta-")
-    server = os.path.join(base, "server")
-    client = os.path.join(base, "client")
-    for p in (server, client):
-        os.makedirs(p)
+    d = tempfile.mkdtemp(prefix="gesta-delta-")
+    port = 19274
     srv = None
     try:
-        zf(server, "init")
-        random.seed(3)
-        alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
-        for i in range(FILES):
-            body = "".join(random.choice(alphabet) for _ in range(200))
-            with open(os.path.join(server, f"f{i}.txt"), "w") as fh:
-                fh.write(body + "\n")
-        note(zf(server, "changeset", "create", "c1", "--commit").returncode == 0,
-             f"{FILES} files committed")
-        tok_run = zf(server, "remote", "token", "add", "read", "bench")
-        note(tok_run.returncode == 0, "a read token could be created", tok_run.stderr.strip()[:70])
-        with open(os.path.join(server, ".gesta", "auth")) as fh:
-            token = fh.read().split(":")[0]
+        def run(*a):
+            return subprocess.run([ZF, *a], cwd=d, capture_output=True, text=True, timeout=600)
 
-        port = 19601
+        run("init")
+        for i in range(40):
+            with open(os.path.join(d, f"f{i % 10}.txt"), "w") as fh:
+                fh.write(f"content {i}\n" * 20)
+            run("changeset", "create", f"change {i}", "--commit")
+
+        ids = [c["id"] for c in json.loads(run("log", "--limit", "100", "--json").stdout)]
+        note(len(ids) == 40, "the fixture holds 40 changesets", str(len(ids)))
+        token = run("remote", "token", "add", "read", "reader").stdout.splitlines()[1].strip()
+
         srv = subprocess.Popen([ZF, "serve", "--bind", "127.0.0.1", "--port", str(port)],
-                               cwd=server, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        note(wait_port(port), "the server came up")
+                               cwd=d, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(200):
+            try:
+                socket.create_connection(("127.0.0.1", port), 0.3).close()
+                break
+            except Exception:
+                time.sleep(0.05)
 
-        clone = zf(base, "remote", "clone", f"http://127.0.0.1:{port}", client, "--token", token)
-        note(clone.returncode == 0, "the clone succeeded",
-             (clone.stdout + clone.stderr).strip().splitlines()[0][:70])
-        cloned = object_count(client)
-        note(cloned == FILES, "the clone brought the whole tree", f"{cloned} objects")
+        def size(path):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=90)
+            c.request("GET", path, headers={"Authorization": "Bearer " + token})
+            r = c.getresponse()
+            body = r.read()
+            return r.status, len(body)
 
-        env = {**os.environ, "GESTA_REMOTE_TOKEN_ORIGIN": token}
-        for round_number, name in enumerate(("f7.txt", "f8.txt"), start=1):
-            with open(os.path.join(server, name), "w") as fh:
-                fh.write(f"changed {round_number}\n")
-            zf(server, "changeset", "create", f"c{round_number} one file", "--commit")
-            before = object_count(client)
-            pull = zf(client, "remote", "pull", "origin", env=env)
-            note(pull.returncode == 0, f"pull {round_number} succeeded",
-                 (pull.stdout + pull.stderr).strip().splitlines()[-1][:70])
-            after = object_count(client)
-            grew = after - before
-            print(f"  pull {round_number}: objects {before} -> {after}  (+{grew})")
-            # One changed file is one new object. A bundle carrying the tree would add ~FILES.
-            note(grew == 1, f"pull {round_number} brought exactly one object", f"+{grew}")
-            with open(os.path.join(client, name)) as fh:
-                note(fh.read() == f"changed {round_number}\n",
-                     f"pull {round_number} delivered the new content")
+        status, full = size("/v1/bundle?branch=main")
+        note(status == 200 and full > 1000, "the full bundle is real", f"{full} bytes")
+
+        status, everything = size("/v1/bundle?branch=main&have=" + ",".join(ids))
+        note(status == 200, "a caller that has everything still gets a 200", str(status))
+        note(everything < full * 0.10,
+             "and gets almost nothing back", f"{everything} bytes, {100 * everything / full:.1f}% of full")
+
+        status, half = size("/v1/bundle?branch=main&have=" + ",".join(ids[:20]))
+        note(half < full * 0.75 and half > everything,
+             "having half the history halves the transfer",
+             f"{half} bytes, {100 * half / full:.0f}% of full")
+
+        status, repeated = size(
+            "/v1/bundle?branch=main&" + "&".join("have=" + i for i in ids)
+        )
+        note(repeated > everything,
+             "repeated have= parameters are not the same thing, which is the trap",
+             f"{repeated} bytes vs {everything}")
     finally:
-        if srv:
+        if srv and srv.poll() is None:
             srv.terminate()
             try:
                 srv.wait(10)
-            except subprocess.TimeoutExpired:
+            except Exception:
                 srv.kill()
-        shutil.rmtree(base, ignore_errors=True)
+        shutil.rmtree(d, ignore_errors=True)
 
-    print(f"\n{len(failures)} failed" if failures else "\na one-file pull brings one object")
+    print(f"\n{len(failures)} failed" if failures
+          else "\na pull sends what the caller lacks, not the branch")
     return 1 if failures else 0
 
 

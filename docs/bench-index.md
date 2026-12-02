@@ -34,7 +34,7 @@ Every script under `bench/`, with the first line of its own docstring. Generated
 | `bench/conflicts.py` | Check structured conflict reports on a real repository. |
 | `bench/connection_ceiling.py` | The connection ceiling answers 503, recovers, and does not grow with what it holds. |
 | `bench/dangling.py` | A rebase must say when it leaves a reference pointing at nothing. |
-| `bench/delta_pull.py` | A one-file pull brings one object, not the tree. |
+| `bench/delta_pull.py` | A pull sends only what the caller does not already have. |
 | `bench/delta_share.py` | Would delta-ing a new file against a neighbour of the same shape pay? |
 | `bench/describe.py` | `gesta describe`: name a changeset after the nearest tag, the way `git describe` does. |
 | `bench/differential.py` | Differential test: gesta and git given the same work, compared by git's own reader. |
