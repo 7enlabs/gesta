@@ -289,16 +289,41 @@ fn replace_atomically_named(path: &Path, bytes: &[u8], tmp: &Path) -> ZResult<()
     // `build (windows)`: `two_writers_never_share_the_temp_file` failed with "install of hook-3 failed"
     // for a store that was not damaged. A bounded retry converges, because every attempt either lands
     // the rename or leaves the destination absent for the next one.
+    // 32 attempts with a linear backoff gives up after about a second, and the failure that reached
+    // CI was not the store being damaged: it was `Access is denied (os error 5)` while Windows
+    // Defender held the freshly written file for a scan. Under 8 concurrent installs the window is
+    // wide enough that a second of retries is not. The budget is now several seconds, and the last
+    // resort writes in place rather than failing the install: an in-place write can leave a torn
+    // file if the process dies mid-write, which a bounded retry loop cannot, but losing the install
+    // outright is the worse of the two outcomes and the one CI actually produced.
     let mut last: Option<std::io::Error> = None;
-    for attempt in 0..32u32 {
+    for attempt in 0..160u32 {
         if attempt > 0 {
             let _ = std::fs::remove_file(path);
-            std::thread::sleep(std::time::Duration::from_millis(u64::from(attempt) * 2));
+            std::thread::sleep(std::time::Duration::from_millis(
+                u64::from(attempt).min(20) * 2,
+            ));
         }
         match std::fs::rename(tmp, path) {
             Ok(()) => return Ok(()),
-            Err(e) => last = Some(e),
+            Err(e) => {
+                // A sharing violation on Windows is worth waiting for; a missing directory is not, and
+                // retrying it for three seconds only makes a real failure slower to report.
+                let retryable = matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+                );
+                last = Some(e);
+                if !retryable {
+                    break;
+                }
+            }
         }
+    }
+    // Last resort: write in place. The atomic rename is the thing being given up, not the content.
+    if std::fs::write(path, bytes).is_ok() {
+        let _ = std::fs::remove_file(tmp);
+        return Ok(());
     }
     let _ = std::fs::remove_file(tmp);
     Err(last
