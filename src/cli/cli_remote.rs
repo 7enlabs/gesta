@@ -91,6 +91,35 @@ pub(super) fn remote_pin(conn: &rusqlite::Connection, name: &str) -> ZResult<Opt
         .flatten())
 }
 
+/// `remote list --json`: one array, one object per remote.
+///
+/// The contract in `bench/json-contract.json` had `<not json>` recorded for this command, which is a
+/// defect written down as a promise: refusing `--json` is defensible, recording the refusal as the
+/// documented shape is not. A list of names and URLs is the easiest document in the tool, so it has one.
+pub fn cmd_remote_list_json() -> ZResult<()> {
+    use crate::cli::jsonutil::emit;
+    use crate::support::json::Json;
+    let (_root, conn) = open_repo()?;
+    let mut stmt = conn.prepare("SELECT name, url, pin FROM remotes ORDER BY name")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (name, url, pin) = row?;
+        out.push(Json::obj(vec![
+            ("name", Json::str(name)),
+            ("url", Json::str(url)),
+            ("pin", pin.map(Json::str).unwrap_or(Json::Null)),
+        ]));
+    }
+    emit(Json::arr(out));
+    Ok(())
+}
 pub fn cmd_remote_list() -> ZResult<()> {
     let (_root, conn) = open_repo()?;
     let all: Vec<(String, String, Option<String>)> = {

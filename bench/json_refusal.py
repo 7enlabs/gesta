@@ -50,7 +50,6 @@ def main():
         run(["changeset", "create", "c1", "--commit"], d)
 
         cases = [
-            ("remote list", ["remote", "list"]),
             ("hook list", ["hook", "list"]),
             ("bisect status", ["bisect", "status"]),
             ("key list", ["key", "list"]),
@@ -76,6 +75,12 @@ def main():
             t = run(args, d)
             note(t.stdout.strip() != "" or t.stderr.strip() != "",
                  f"{name} without --json still says something", f"rc {t.returncode}")
+
+        # `remote list` used to be in the list above. It has a document of its own now - the contract
+        # file had `<not json>` recorded for it, which is a defect written down as a promise.
+        r = run(["remote", "list", "--json"], d)
+        note(r.returncode == 0, "remote list answers with a document", f"rc {r.returncode}")
+        note(r.stdout.strip().startswith("["), "and it is an array", r.stdout.strip()[:30])
 
         # `--help` is not a refusal and keeps clap's text, on stdout, with a zero status.
         h = run(["--json", "--help"], d)
