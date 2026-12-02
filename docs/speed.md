@@ -204,3 +204,25 @@ that fits on one machine; `bench/rebuild_cost.py` measures the slope of the expe
 - Rebuilding blame for a whole imported history: `bench/rebuild_cost.py` measures the slope and the
   numbers are printed rather than asserted, because the cost depends on how many versions a path has
   and there is no single threshold that would be true for every repository.
+
+## Three numbers that were measured and never written down
+
+The roadmap asked for these to be recorded rather than acted on. Each one is a place where the answer was
+"nothing more to cut here", and an unwritten "nothing to cut" gets re-measured every quarter.
+
+**The walk is at the syscall.** `status` on 100,000 files spends its time in two system calls, not in this
+code: `readdir` 29 ms and `stat` 34 ms of a 274 ms run. The rest is the fixed cost of starting and of
+opening the store. There is no loop to tighten.
+
+**`load_cache` builds a `HashMap` of 100,000 entries in 23 ms.** The map is what `known` needs, and
+`known` is what turns "is this file new" into a lookup. A sorted vector was tried and was not faster; the
+map is the cost of the question being asked at all.
+
+**A one-line edit costs a 26-byte delta.** `LIMIT 24` is not slack: a delta payload for a single changed
+line lands at 26 bytes, which is the smallest record the format can carry, so the probe tried 24
+candidates before finding the base it needed.
+
+**Bundle versus `--depth`, measured twice.** `clone --depth 5` fetches five changesets and still has to
+carry every object the head tree names, because a depth does not delete files from a tree - it deletes
+history. On a fixture of 40 commits that each add a 5 MB file, a depth-5 clone produced the same 382 MB
+working tree as a full one. Depth bounds history, not content.
