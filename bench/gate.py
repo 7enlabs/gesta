@@ -378,6 +378,18 @@ def main():
 ,          r[0] == 0 and "PASS:" in r[1], (r[1] or "")[-300:],
         )
 
+    if want("markers"):
+        # Two conflict markers sat in docs/harness.md through a merge and a release because nothing
+        # looked at the file they were resolved into.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'conflict_markers.py')}"
+,          cwd=ZF_DIR,
+        )
+        record(
+            "no tracked file carries a merge conflict marker"
+,          r[0] == 0 and "PASS:" in r[1], (r[1] or "")[-300:],
+        )
+
     if want("pre-push"):
         # The hook that refuses a stale bench index. Nobody runs a hook on purpose, so it is tested
         # here against a scratch repository instead of being trusted because it looks right.
