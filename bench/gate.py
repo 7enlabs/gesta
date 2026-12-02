@@ -4626,6 +4626,12 @@ def main():
         record("a scoped token cannot pull what it is scoped inside", rc == 0,
                out[-400:] if rc != 0 else "8 checks")
 
+    if want("fuzz-input"):
+        # Malformed pkt-line, deep JSON, invalid UTF-8: answered, not crashed on, and never a 500.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/fuzz_input.py'")
+        record("malformed input is answered and the server is still there", rc == 0,
+               out[-400:] if rc != 0 else "26 checks")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces
