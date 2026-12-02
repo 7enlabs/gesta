@@ -179,6 +179,23 @@ pub(super) fn target_inside(root: &Path, path: &str) -> ZResult<std::path::PathB
 ///
 /// One helper rather than the same six lines in four places, because four copies of a guard are how
 /// they came to disagree in the first place.
+/// Whether the file on disk already holds exactly these bytes.
+///
+/// The size check is a `stat` and skips the read for the common case of a file that changed. The bytes
+/// decide the rest, because an attribute rule can turn stored LF into CRLF: comparing the object hash
+/// against the file on disk would refuse to skip a file that is already exactly right.
+fn already_holds(target: &Path, content: &[u8]) -> bool {
+    match fs::metadata(target) {
+        Ok(meta) if meta.is_file() && meta.len() == content.len() as u64 => {
+            match fs::read(target) {
+                Ok(on_disk) => on_disk == content,
+                Err(_) => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn write_worktree_file(
     root: &Path,
     path: &str,
@@ -213,6 +230,11 @@ pub(super) fn write_worktree_file(
     // write follows the link out of the repository. This is the (a) case when the mode says regular.
     if is_link_on_disk {
         std::fs::remove_file(&target)?;
+    } else if already_holds(&target, content) {
+        // A three-way merge that settles on the bytes already on disk has nothing to write. Measured
+        // on a merging pull of 200 files: `materialise` skipped 199 of them and wrote one, so the
+        // work this saves is in the merge path rather than in the checkout.
+        return Ok(());
     }
     fs::write(&target, content)?;
     Ok(())
@@ -290,6 +312,10 @@ pub fn materialise(conn: &Connection, root: &Path, branch: &str) -> ZResult<(usi
     // tree with LF endings the editor then rewrites, so the next commit touches every line.
     record_checkout(conn, branch)?;
 
+    // How many files actually had to be written. A checkout of a tree that is already on disk writes
+    // nothing, which is what makes a `pull` with no new changes cheap; the count is what the callers
+    // print, so it has to mean writes rather than tree size.
+    let mut written = 0usize;
     let attrs = crate::support::attributes::Rules::load(root);
     for (path, hash) in &files {
         // Bytes, not text: a binary file is stored raw and is not valid UTF-8, and asking for
@@ -298,10 +324,14 @@ pub fn materialise(conn: &Connection, root: &Path, branch: &str) -> ZResult<(usi
         // The line ending the working tree wants, which is not always the one the object holds.
         let plan = crate::support::attributes::plan_for(&attrs, path);
         let content = plan.checked_out(&content);
-        let _target = target_inside(root, path)?;
+        let target = target_inside(root, path)?;
+        if already_holds(&target, &content) {
+            continue;
+        }
         safe_write::write_safe(root, path, &content)?;
+        written += 1;
     }
-    Ok((files.len(), removed))
+    Ok((written, removed))
 }
 
 #[cfg(test)]

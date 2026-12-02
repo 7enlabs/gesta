@@ -1,0 +1,110 @@
+{
+  "branch_list": {
+    "branches": [
+      "created_at",
+      "head",
+      "name"
+    ],
+    "current": null,
+    "schema": null
+  },
+  "brief": {
+    "advice": null,
+    "branch": null,
+    "changed": null,
+    "conflicts": null,
+    "head": null,
+    "next": null,
+    "pending": null,
+    "rebase_pending": null,
+    "schema": null,
+    "stale": null,
+    "stashes": null
+  },
+  "changeset_diff": {
+    "error": null,
+    "schema": null
+  },
+  "changeset_list": {
+    "<array>": [
+      "author",
+      "created_at",
+      "id",
+      "message"
+    ]
+  },
+  "describe": {
+    "changeset": null,
+    "distance": null,
+    "name": null,
+    "schema": null,
+    "tag": null
+  },
+  "log": {
+    "<array>": [
+      "author",
+      "created_at",
+      "id",
+      "intent",
+      "message",
+      "parent",
+      "session",
+      "status"
+    ]
+  },
+  "ls": {
+    "count": null,
+    "files": [
+      "hash",
+      "path"
+    ],
+    "schema": null
+  },
+  "name_rev": {
+    "branch": null,
+    "changeset": null,
+    "distance": null,
+    "name": null,
+    "schema": null
+  },
+  "remote_list": {
+    "<not json>": null
+  },
+  "show": {
+    "binary": null,
+    "changeset": null,
+    "content": null,
+    "hash": null,
+    "path": null,
+    "rev": null,
+    "schema": null,
+    "size": null
+  },
+  "stats": {
+    "error": null,
+    "schema": null
+  },
+  "status": {
+    "added": null,
+    "branch": null,
+    "deleted": null,
+    "head": null,
+    "modified": null,
+    "pending_changesets": [
+      "author",
+      "created_at",
+      "id",
+      "message"
+    ],
+    "schema": null,
+    "stale_pending": null,
+    "unchanged": null
+  },
+  "tag_list": {
+    "<array>": [
+      "changeset",
+      "created_at",
+      "name"
+    ]
+  }
+}

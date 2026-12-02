@@ -4561,6 +4561,36 @@ def main():
         record("describe names a changeset after the nearest tag", rc == 0,
                out[-500:] if rc != 0 else "11 checks")
 
+    if want("materialise-skips"):
+        # A checkout that rewrites a tree it already has turns every pull into a full disk write. This
+        # checks the no-op case, which is the one that can be proven here; the merge path has its own
+        # writer and is not covered.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/materialise_skips_identical.py'")
+        record("a checkout of a tree already on disk writes nothing", rc == 0,
+               out[-500:] if rc != 0 else "6 checks")
+
+    if want("json-contract"):
+        # Every document carries "schema": "gesta@1". Nothing enforced that promise: a field could be
+        # renamed or dropped and the only warning would be somebody else's script breaking.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/json_contract.py'")
+        record("the --json documents keep the shape gesta@1 promises", rc == 0,
+               out[-500:] if rc != 0 else "13 documents")
+
+    if want("parity"):
+        # `docs/git-parity.md` had never been checked against the command table. This asks both
+        # binaries and fails if the counts the document quotes have drifted from the truth.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/parity.py --check'")
+        record("the parity document quotes the counts that are true now", rc == 0,
+               out[-400:] if rc != 0 else "59 commands, 35 shared")
+
+    if want("clean-conventions"):
+        # `clean --ignored --force` deleted a hand-written `build/Makefile`, because the walk steps
+        # into build/, dist/, target/ as convention directories and dropping the ignore rules made
+        # those files look like build output. Git deletes only what a rule names.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/clean_keeps_conventions.py'")
+        record("clean never deletes into a convention directory it was not asked about", rc == 0,
+               out[-400:] if rc != 0 else "8 checks")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces
