@@ -356,3 +356,29 @@ A row per line repeats the changeset, the author and the timestamp for every lin
 The author and the timestamp are not columns here. They have one home on `changesets`, and a reader joins for them. Duplicating a value that has one home is how a database ends up mostly repetition, and making the duplicate smaller does not compete with not writing it.
 
 Measured: 9,236,480 bytes to 901,120 on this project, and 550,338,560 to 73,469,952 on a 10,669-file vault. Against git, 10.16x became 1.36x.
+
+## macOS is built, not tested, and a manual dispatch says why
+
+`macos.yml` has never run a step. It exists, it is correct on paper, and every attempt to give it a
+machine has ended the same way. The last attempt was a manual `workflow_dispatch` on 02/12, which rules
+out the queuing behaviour of pull-request runs:
+
+```
+created    2026-12-02T12:06:05Z
+job        test (macos), runs-on macos-latest
+started    2026-12-02T12:06:07Z
+ended      2026-12-02T12:21:09Z   cancelled
+runner     ''        steps executed  0
+```
+
+Fifteen minutes in the queue, no runner assigned, cancelled by GitHub. So the platform is:
+
+- **built**: `release.yml` cross-checks the two darwin targets on a tag, and that build is green;
+- **untested**: no job of this workflow has ever executed a step, so nothing on macOS has ever been
+  asserted.
+
+The decision this leaves open is not technical. A macOS runner costs money on a private repository, and
+the alternative is to keep the workflow as a correct file that never runs, which is what it has been for
+months. Writing "supported on macOS" next to "built, never executed" is the kind of claim this project
+does not want, so the status is stated plainly instead: a darwin binary is produced and nobody has run
+it.
