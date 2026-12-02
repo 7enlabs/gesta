@@ -382,3 +382,32 @@ the alternative is to keep the workflow as a correct file that never runs, which
 months. Writing "supported on macOS" next to "built, never executed" is the kind of claim this project
 does not want, so the status is stated plainly instead: a darwin binary is produced and nobody has run
 it.
+## Correction: macOS has a runner, and the job now says so
+
+The earlier entry in this file said no macOS runner was available: a manual `workflow_dispatch` on
+02/12 sat queued for fifteen minutes with an empty `runner_name` and was cancelled. That reading was
+wrong. The repository is public, so macOS runners are free and available; the job was waiting in a
+queue, not missing a label.
+
+A later dispatch on the same day got one:
+
+```
+job      test (macos)   runner: GitHub Actions 1000002317   labels ['macos-latest']
+result   failure at step 'Lint'
+```
+
+And the failure was a real platform bug, which is the point of testing the third platform:
+
+```
+error: constant `MAX_NAME` is never used            src/store/treeindex.rs:18
+error: struct `Entry` is never constructed          src/store/treeindex.rs:25
+error: enum `Node` is never used                    src/store/treeindex.rs:32
+```
+
+`treeindex` is the lookup structure shared by the two mount drivers, one Windows and one Linux. On
+macOS neither driver compiles, every item in it is dead, and `clippy -D warnings` refuses the build.
+Linux and Windows both consume it, so neither leg could see this.
+
+The module stays compiled on every platform because its tests are meant to run everywhere; it now
+carries `#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]`, which says exactly
+that: the code is not dead, this platform has no driver for it.
