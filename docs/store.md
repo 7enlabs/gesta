@@ -82,3 +82,17 @@ directory, then a rename - so a reader sees the old program or the new one, neve
 
 No `index`: a changeset is a snapshot, not something staged - see `docs/model.md`. No lock file in the store directory: concurrency is SQLite's
 job, described in `docs/concurrency.md`.
+
+## What a full check costs
+
+`fsck` on the kernel store, the largest one this project has built: 583 MB database, 96,507 objects,
+97,172 tracked files.
+
+```
+fsck   1.4 s   "repository is consistent (96507 object(s), 0 orphan(s))"
+```
+
+`[1.4 s]` is the number that decides when a repository can afford to run it. The upgrade plan carried a
+worry that verification at this size would take minutes and need splitting into "exists" and "hash
+again" phases; at 1.4 s for 96,507 objects it does not, and the worry was about a cost that is not
+there. A check cheap enough to run before every push is a different design from one that runs nightly.
