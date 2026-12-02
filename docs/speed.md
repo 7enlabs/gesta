@@ -165,6 +165,38 @@ number git, Jujutsu, Sapling and Wren all keep. It is written at commit time and
 for a repository that predates the column. Nothing reads it yet: pruning a walk by generation is the
 next step, and recording the number without using it is a schema change, not an optimisation.
 
+## A real repository, not a fixture
+
+Every number above comes from trees the benches build, because a fixture can be re-run. One measurement
+on a published repository shows what those trees are hiding: jquery, cloned shallow.
+
+```
+git clone --depth 50 https://github.com/jquery/jquery    2.4 s, 4.9 MB, 50 commits
+gesta init && gesta git import <that clone>              0.7 s, 499 objects, consistent
+
+gesta fsck     0.03 s
+gesta log      0.03 s
+gesta status   0.04 s
+store          4.0 MB
+```
+
+Importing 50 commits of real content costs less than a second, and the store is smaller than the git
+clone it came from. The interesting part is what happened to the tags: the shallow clone's history stops
+50 commits back, tags point at commits older than that, and the import says so rather than inventing
+them.
+
+```
+skipped tag: 4.1.0 names e333e80382f2..., which this clone does not have
+```
+
+That is the line a migration reads to know a tag did not come across, and it is why the migration guide
+asks for `fsck` and `tag --list` rather than trusting the import's exit code. A depth is a promise about
+history, and a tag older than the cut is outside it.
+
+What this does **not** say: how the numbers scale to a depth of 50,000. A shallow import is the case
+that fits on one machine; `bench/rebuild_cost.py` measures the slope of the expensive part, and
+`docs/limits.md` records what is not reclaimed.
+
 ## What is not measured here
 
 - Concurrent writers: `bench/many_writers.py` covers the shape, not the absolute cost.
