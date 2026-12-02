@@ -4583,6 +4583,14 @@ def main():
         record("the parity document quotes the counts that are true now", rc == 0,
                out[-400:] if rc != 0 else "59 commands, 35 shared")
 
+    if want("clean-conventions"):
+        # `clean --ignored --force` deleted a hand-written `build/Makefile`, because the walk steps
+        # into build/, dist/, target/ as convention directories and dropping the ignore rules made
+        # those files look like build output. Git deletes only what a rule names.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/clean_keeps_conventions.py'")
+        record("clean never deletes into a convention directory it was not asked about", rc == 0,
+               out[-400:] if rc != 0 else "8 checks")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces
