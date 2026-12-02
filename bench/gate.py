@@ -4579,7 +4579,7 @@ def main():
     if want("parity"):
         # `docs/git-parity.md` had never been checked against the command table. This asks both
         # binaries and fails if the counts the document quotes have drifted from the truth.
-        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/parity.py --check'")
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/command_table.py --check'")
         record("the parity document quotes the counts that are true now", rc == 0,
                out[-400:] if rc != 0 else "59 commands, 35 shared")
 
