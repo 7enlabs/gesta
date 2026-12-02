@@ -4569,6 +4569,13 @@ def main():
         record("a checkout of a tree already on disk writes nothing", rc == 0,
                out[-500:] if rc != 0 else "6 checks")
 
+    if want("json-contract"):
+        # Every document carries "schema": "gesta@1". Nothing enforced that promise: a field could be
+        # renamed or dropped and the only warning would be somebody else's script breaking.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/json_contract.py'")
+        record("the --json documents keep the shape gesta@1 promises", rc == 0,
+               out[-500:] if rc != 0 else "13 documents")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces
