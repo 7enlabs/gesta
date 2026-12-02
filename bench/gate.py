@@ -4626,6 +4626,11 @@ def main():
         record("a scoped token cannot pull what it is scoped inside", rc == 0,
                out[-400:] if rc != 0 else "8 checks")
 
+    if want("fuzz-input"):
+        # Malformed pkt-line, deep JSON, invalid UTF-8: answered, not crashed on, and never a 500.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/fuzz_input.py'")
+        record("malformed input is answered and the server is still there", rc == 0,
+               out[-400:] if rc != 0 else "26 checks")
     if want("path-traversal"):
         # `normalise` strips `..` instead of resolving; this tries it against a real file one directory
         # above the repository, on the command line and over HTTP.
