@@ -4605,12 +4605,26 @@ def main():
         record("clean never deletes into a convention directory it was not asked about", rc == 0,
                out[-400:] if rc != 0 else "8 checks")
 
+    if want("connection-ceiling"):
+        # The ceiling is 128 slots. Past it a request is refused with 503 rather than hung, and the
+        # server recovers when those connections go.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/connection_ceiling.py'")
+        record("a full connection ceiling refuses, recovers, and keeps the process", rc == 0,
+               out[-400:] if rc != 0 else "4 checks")
+
     if want("push-branch"):
         # `--branch` defaulted to "main", so the first push of an imported repository sent the empty
         # branch `init` creates and reported success.
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/push_sends_current_branch.py'")
         record("a push with no --branch sends the branch you are on", rc == 0,
                out[-400:] if rc != 0 else "6 checks")
+
+    if want("token-scope"):
+        # `--scope` says "paths this token may write"; nothing measured whether the server enforces it.
+        # It does, on the whole-repository read as well, and the 403 names the scope as the reason.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/token_scope.py'")
+        record("a scoped token cannot pull what it is scoped inside", rc == 0,
+               out[-400:] if rc != 0 else "8 checks")
 
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
