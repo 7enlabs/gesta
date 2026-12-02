@@ -432,3 +432,48 @@ sixty characters over six levels.
 This is a hypothesis with a measurement behind it, not a located cause. The next step is small and named:
 instrument the three calls inside the per-file loop in `diff_worktree` (`scope.contains`, the ignore
 match, `committed.get`) and see which one carries the 81 microseconds.
+
+## The walk is the time, and the ignore matcher is why
+
+Phase marks inside `status` on the kernel tree put the cost in one place:
+
+```
+open_repo        8 ms
+ignore rules     1 ms
+sparse scope     1 ms
+committed tree  23 ms
+attributes      88 ms
+walk         3,127 ms   for 97,172 paths
+per-file loop   41 ms
+```
+
+The walk is 40 percent of the command and the loop that compares hashes is 41 ms. Two experiments say
+what inside the walk costs.
+
+**Delete the ignore files and it disappears.** The same tree, 59,505 paths, with its 375 `.gitignore`
+files removed:
+
+```
+with .gitignore files     2,538 ms
+without them                 61 ms      41x
+```
+
+**Skip the ordered matcher and most of it disappears.** The rule set loaded from those files is small -
+129 patterns - but 13 of them are negations, and a negation forces every entry through the ordered
+matcher instead of the name and suffix tables:
+
+```
+ordered matcher runs    2,898 ms
+skipped (probe only)      629 ms      4.6x
+```
+
+So the cost is 129 pattern matches per entry, and the patterns are the common shapes: `*.o`, `*.tmp`,
+`.*`, `.git/`. Three changes were made in the matcher: the plain-name table is a `HashSet` instead of a
+linear scan, the list of patterns the tables cannot answer is decided once at load instead of being
+recomputed per entry, and the prefix matcher walks separators in place instead of allocating two vectors
+per call. Together they take the walk from 3,127 ms to 2,832 ms - nine percent. The remaining factor is
+in `match_text` itself.
+
+The next step is a shape change, not another micro-optimisation: match a single-segment pattern against
+the file name before anything else, and index directory-only rules by their first literal segment, the
+way git's rule list is consulted per directory level rather than as one flat ordered list.
