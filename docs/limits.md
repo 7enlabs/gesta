@@ -139,3 +139,27 @@ Ten gigabytes was not measured. The wall is now a number that can be moved rathe
 refusal, but a clone of that size still arrives as one bundle in one response, and the honest fix is to
 send it in parts. Until then, a repository much past two gigabytes will need the ceilings raised to
 match its size, and enough memory to hold the decompressed bundle.
+
+## A gigabyte of binaries
+
+Every size on this page is text. Binaries behave differently in both directions, so the same three
+commands were run on 100 files of 10 MB each, 1 GB of distinct random bytes:
+
+```
+commit           2.82 s
+status            12 ms   (warm; 531 ms on the first run)
+store     1,048,912,009 bytes   for 1,048,576,000 bytes of content
+gc                0.09 s
+clone             5.04 s, 2,097,451,008 bytes on disk
+```
+
+Three things worth knowing before pointing this at a media repository:
+
+- **Incompressible content is stored at its own size.** 1.0 GB in, 1.0 GB out. The text pages of this
+  document show 7x compression; a video file gets none, and a store sized by "text compresses well"
+  will be wrong by that factor.
+- **A clone costs the store plus the worktree.** 1 GB of content became 2.1 GB on disk, because the
+  clone copies the objects and then materialises the files. There is no hardlink or shared-object
+  path in `remote clone` yet.
+- **Identical files are stored once.** A separate run of 100 files holding *the same* 10 MB blob stored
+  10.8 MB, not 1 GB: the object store deduplicates by content hash, and the saving is exact.
