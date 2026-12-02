@@ -204,6 +204,12 @@ pub struct Repo {
     packs: std::sync::OnceLock<Vec<crate::store::packfile::Pack>>,
 }
 
+/// The number in `refs/pull/<n>/head`, and nothing for any other ref.
+fn pull_number(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("refs/pull/")?;
+    rest.strip_suffix("/head")?.parse::<u64>().ok()
+}
+
 /// Refuse a repository whose objects are named by something other than SHA-1.
 ///
 /// git has supported `--object-format=sha256` since 2.29, and a repository made that way is not a
@@ -535,6 +541,49 @@ impl Repo {
         // Loose refs win: a branch written after the last pack is the current one.
         let heads = self.git_dir.join("refs").join("heads");
         collect_refs(&heads, &heads, &mut out)?;
+        Ok(out)
+    }
+
+    /// `refs/pull/<n>/head`, as `pull/<n>`, most recent numbering first, up to `limit`.
+    ///
+    /// A forge writes one ref per pull request and they are not history: a pull ref names a commit on
+    /// somebody's unmerged branch. Importing them all would put work into the store that no branch
+    /// owns, which is why the ref listing skips them. Asking for a number of them is the useful middle
+    /// ground - reviewing a pull request without giving its author push access.
+    ///
+    /// The same two sources as `branches()`: `packed-refs`, then loose files, with loose winning.
+    pub fn pull_refs(&self, limit: usize) -> ZResult<BTreeMap<String, String>> {
+        let mut found: BTreeMap<u64, String> = BTreeMap::new();
+        let packed = self.git_dir.join("packed-refs");
+        if let Ok(text) = std::fs::read_to_string(&packed) {
+            for line in text.lines() {
+                if line.starts_with('#') || line.starts_with('^') || line.trim().is_empty() {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                let (Some(sha), Some(name)) = (parts.next(), parts.next()) else {
+                    continue;
+                };
+                if let Some(n) = pull_number(name) {
+                    found.insert(n, sha.to_string());
+                }
+            }
+        }
+        let dir = self.git_dir.join("refs").join("pull");
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let Ok(n) = entry.file_name().to_string_lossy().parse::<u64>() else {
+                    continue;
+                };
+                if let Ok(sha) = std::fs::read_to_string(entry.path().join("head")) {
+                    found.insert(n, sha.trim().to_string());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        for (n, sha) in found.into_iter().rev().take(limit) {
+            out.insert(format!("pull/{}", n), sha);
+        }
         Ok(out)
     }
 

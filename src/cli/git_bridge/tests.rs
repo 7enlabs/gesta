@@ -1223,7 +1223,7 @@ fn a_pull_follows_the_remote_where_an_import_does_not() {
     assert!(!kept.kept_branches.is_empty(), "and it must say so");
 
     // A pull follows, because the remote is the authority for its own branch.
-    let followed = import_with(&conn, &src, None, MoveBranches::FollowRemote).unwrap();
+    let followed = import_with(&conn, &src, None, MoveBranches::FollowRemote, 0).unwrap();
     assert_ne!(
         crate::store::branch_head(&conn, "main").unwrap().unwrap(),
         at_v1,
