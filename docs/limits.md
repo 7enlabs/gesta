@@ -43,6 +43,19 @@ that today.
 
 ## Costs, measured
 
+**Connections.** `serve` holds 128 connections at once. Past that a request is answered `503` rather
+than queued, and the socket is reaped if the client never sends a request:
+
+```
+0 idle sockets     200
+126 idle sockets   200
+130 idle sockets   503
+closing them       200 again
+```
+
+A thousand idle connections cost about 9 MB of resident memory and turn every request into `503` until
+they are reaped, which is the trade a fixed ceiling makes - see `bench/connection_ceiling.py`.
+
 **Memory.** The server accepts bodies up to 512 MB per object and decompresses with a global ceiling of
 1 GiB across every object in flight. One 1.5 MB zlib stream that expands to 1536 MB is refused, and three
 at once peak at about 2 GB RSS rather than 3 GB:

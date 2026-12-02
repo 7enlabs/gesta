@@ -4605,6 +4605,13 @@ def main():
         record("clean never deletes into a convention directory it was not asked about", rc == 0,
                out[-400:] if rc != 0 else "8 checks")
 
+    if want("connection-ceiling"):
+        # The ceiling is 128 slots. Past it a request is refused with 503 rather than hung, and the
+        # server recovers when those connections go.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/connection_ceiling.py'")
+        record("a full connection ceiling refuses, recovers, and keeps the process", rc == 0,
+               out[-400:] if rc != 0 else "4 checks")
+
     if want("push-branch"):
         # `--branch` defaulted to "main", so the first push of an imported repository sent the empty
         # branch `init` creates and reported success.
