@@ -210,6 +210,11 @@ pub enum Cmd {
         #[arg(long)]
         long: bool,
     },
+    /// Name a changeset after the nearest tag, the way `git describe` does
+    Describe {
+        /// A branch, a tag or a changeset; the working branch when omitted
+        rev: Option<String>,
+    },
     /// Write a revision out as a tar archive, the way `git archive` does
     Archive {
         /// A branch, a tag or a changeset; the working branch when omitted
