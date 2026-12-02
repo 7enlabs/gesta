@@ -122,6 +122,11 @@ def price_attempt(task_name: str, outcome: str, steps: list) -> Price:
     for s in solver_steps:
         for line in s.command.splitlines():
             line = line.strip()
+            # Everything after this marker is the harness writing down the shell's variables so its
+            # checks can source them. It was counted as a turn, which added one turn to every task and
+            # made the published figure 3.5 where the solver ran 2.5.
+            if line.startswith("# harness: capture"):
+                break
             if not line or line.startswith("#") or line == "set -e":
                 continue
             turns += 1

@@ -244,6 +244,15 @@ def _take_lock():
     return fh
 
 
+def step_names_used_twice(path):
+    """Step names used more than once, with the line numbers where they appear."""
+    by_name = {}
+    for n, line in enumerate(open(path, encoding="utf-8"), 1):
+        m = re.search(r'want\("([^"]+)"\)', line)
+        if m:
+            by_name.setdefault(m.group(1), []).append(n)
+    return {k: v for k, v in by_name.items() if len(v) > 1}
+
 def main():
     _lock = _take_lock()  # noqa: F841 - held for the life of the process
     # Every argument is a step to run, not just the first.
@@ -261,6 +270,17 @@ def main():
             print(f"  group:{g}")
         print("\nA step joins a group by its name prefix; see _GROUP_PREFIXES in this file.")
         sys.exit(0)
+
+    # A step name is a selector, and two blocks with one name means asking for it runs both while
+    # the listing reports fewer names than there is work. It is read from this file rather than from
+    # the run: the mistake is in the source, and a guard that waits for the second block to execute
+    # has already spent the first block's minutes.
+    _twice = step_names_used_twice(os.path.abspath(__file__))
+    if _twice:
+        for _k, _v in sorted(_twice.items()):
+            print(f"step name {_k!r} is used {len(_v)} times, at lines {', '.join(map(str, _v))}")
+        print("one name selects one block: give each block its own name, or delete the one that repeats work")
+        return 2
 
     wanted = sys.argv[1:] or None
 
@@ -305,6 +325,20 @@ def main():
         rc, out = sh("bash -lc 'source $HOME/.cargo/env && cargo clippy --release --all-targets'")
         warns = len(re.findall(r"^warning: [a-z]", out, re.M))
         record("clippy clean", rc == 0 and warns == 0, f"{warns} warning(s)\n{out[-400:]}")
+
+    if want("step-names"):
+        # One name, one block. Three names were used twice: `tags`, `lfs`, and `forge-push`, the last
+        # of which ran the same 400-second bench twice for an assertion the second block already made.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'step_names.py')}",
+            cwd=ZF_DIR,
+            timeout=200,
+        )
+        record(
+            "one step name selects one block",
+            r[0] == 0 and "one name, one block" in r[1],
+            (r[1] or "")[-400:],
+        )
 
     if want("bench-index"):
         # A generated index nobody regenerates is a paragraph that lies. `--check` compares the file
@@ -1725,7 +1759,7 @@ def main():
             (after_v[1] or "")[:200],
         )
 
-    if want("tags"):
+    if want("tag-points-at-a-changeset"):
         # A tag has to store a changeset id, not the name it was given. Storing the name produces a
         # tag that exists, resolves to nothing, and fails only when somebody reads through it.
         import tempfile as _tf
@@ -2663,7 +2697,7 @@ def main():
     if want("gate"):
         # A gate that cannot tell "checked and passed" from "did not check" is the failure it
         # exists to prevent. These are the three outcomes, and they must be distinguishable.
-        rc, out = sh("GESTA_GATE_NESTED=1 python3 bench/gate.py tagz", timeout=120)
+        rc, out = sh("GESTA_GATE_NESTED=1 python3 bench/gate.py status-breakdowm", timeout=120)
         record(
             "a mistyped step name refuses instead of passing",
             rc == 2 and "nothing was checked" in out,
@@ -4632,6 +4666,11 @@ def main():
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/git_pulls.py'")
         record("a pull ref comes in only when it is asked for", rc == 0,
                out[-400:] if rc != 0 else "8 checks")
+    if want("fuzz-input"):
+        # Malformed pkt-line, deep JSON, invalid UTF-8: answered, not crashed on, and never a 500.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/fuzz_input.py'")
+        record("malformed input is answered and the server is still there", rc == 0,
+               out[-400:] if rc != 0 else "26 checks")
     if want("path-traversal"):
         # `normalise` strips `..` instead of resolving; this tries it against a real file one directory
         # above the repository, on the command line and over HTTP.
@@ -5343,7 +5382,7 @@ def main():
             (r[1] or "")[-600:],
         )
 
-    if want("lfs"):
+    if want("lfs-locks"):
         # The lock calls are the part of git-lfs a server keeps state for, and each of the three has a
         # way to answer 200 while doing nothing: a filter that reads the wrong column, an owner that is
         # always `anonymous`, a release by a non-holder that succeeds. Every one of those was present
@@ -5406,22 +5445,6 @@ def main():
             (r[1] or "")[-700:],
         )
 
-    if want("forge-push"):
-        # The forge client is the one thing here that replaced a call to the git binary. The step runs
-        # the whole cycle - store, serve, push with the forge client, clone with real git - because a
-        # push that moves a ref without delivering the objects looks successful from every angle except
-        # reading the file back.
-        r = sh(
-            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'forge_push.py')}",
-            cwd=ZF_DIR,
-            timeout=400,
-        )
-        record(
-            "a push with the forge client is readable by git",
-            r[0] == 0 and "readable by git" in r[1],
-            (r[1] or "")[-500:],
-        )
-
     if want("still-flat"):
         # Two benches that already decided right from wrong and returned 1 on a bad answer, but were
         # never run by anything. `many_writers` was worse than that: it printed the failure and
@@ -5474,7 +5497,7 @@ def main():
             (r[1] or "")[-500:],
         )
 
-    if want("tags"):
+    if want("tag-cannot-move"):
         # A tag name that moves silently is worse than a missing feature: the build script that read
         # it yesterday read something else today and nothing reported a difference. The bench pins
         # all four behaviours, including the one that was missing - a second tag at a different point
@@ -5813,7 +5836,7 @@ def main():
             (r[1] or "")[-400:],
         )
 
-    if want("lfs"):
+    if want("lfs-pointers"):
         # The pointer and the batch endpoint are two halves of one promise: a pointer nobody can
         # resolve is a file the client never gets, and an endpoint with no pointer moves the bytes
         # anyway. The check drives both against real HTTP and a real 5 MB payload.
