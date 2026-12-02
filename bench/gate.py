@@ -4539,6 +4539,13 @@ def main():
         record("the in-flight body budget bounds memory and gives the bytes back", rc == 0,
                out[-500:] if rc != 0 else "6 checks")
 
+    if want("signature-covers-content"):
+        # A signature that covers the message but not the files is decoration: the content can be
+        # swapped and `verify` still says the key checks out. This is the regression that would let
+        # that back in, so it runs in the gate rather than in a document.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/signature_covers_content.py'")
+        record("a signature covers the files a changeset names", rc == 0,
+               out[-500:] if rc != 0 else "12 checks")
     if want("archive"):
         # A hand-written ustar writer is easy to get subtly wrong, so the result is checked with `tar`
         # rather than with its own reader: a bad checksum or a truncated name is a file that unpacks
