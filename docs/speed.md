@@ -392,3 +392,43 @@ Two rules follow from the table, and both have already cost time here:
 - **The host is part of the number.** On a clean tree, the same binary reports 38.7 ms under Docker
   Desktop and 7.3 ms on Linux, while git reports 1.6 and 3.7 ms. The ratio between the tools moves by a
   factor of four between two machines that run the same code.
+
+## The curve, and what the shape of it rules out
+
+Four more trees, each a prefix of the kernel worktree copied whole, same machine, fresh store each:
+
+```
+files    bytes     status
+10,000     90 MB    400 ms
+40,000    350 MB  1,390 ms
+60,000    539 MB  2,000 ms
+80,000    893 MB  2,780 ms
+97,284   2,100 MB  7,900 ms
+```
+
+Two readings of that table are wrong and the fixtures say so.
+
+**It is not the bytes.** 2,000 files of 100 KB of text, 231 MB, `status` 33 ms. 5,000 files of 400 KB of
+binary, 2 GB, 99 ms. A tree that reads its content cannot spend 33 ms on 231 MB and 7,900 ms on 2.1 GB.
+
+**It is not the file count either.** 100,000 synthetic files of one line, 100 MB, `status` 340 ms, which is
+3.4 microseconds per file. The kernel tree spends 81 microseconds per file, twenty-four times more, and the
+difference is not the content because nothing reads it.
+
+What is left, and what the fixtures separate:
+
+```
+5,000 files in 100 directories, short paths     112 ms   22 us/file
+2,000 files in  40 directories, short paths      33 ms   16 us/file
+60,000 files in ~4,000 directories, deep paths  2,000 ms  33 us/file
+97,284 files in 6,337 directories, deep paths   7,900 ms  81 us/file
+```
+
+Per-file cost grows with the tree's depth and with its path lengths, not with what the files hold. That is
+the signature of work done per path component: the sparse-scope check, the ignore-rule walk down the
+directories, and the committed-tree lookup each take the path string, and the kernel's paths average
+sixty characters over six levels.
+
+This is a hypothesis with a measurement behind it, not a located cause. The next step is small and named:
+instrument the three calls inside the per-file loop in `diff_worktree` (`scope.contains`, the ignore
+match, `committed.get`) and see which one carries the 81 microseconds.
