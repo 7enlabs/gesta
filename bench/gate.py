@@ -4569,6 +4569,13 @@ def main():
         record("a checkout of a tree already on disk writes nothing", rc == 0,
                out[-500:] if rc != 0 else "6 checks")
 
+    if want("safe-reset"):
+        # `git reset --hard` threw away uncommitted work three times in three sessions, twice in the
+        # same command as the edit it erased. The rule is a program now, and this checks it answers.
+        rc, out = sh("bash -lc 'cd $(pwd) && bench/safe_reset.sh --self-test'")
+        record("the reset guard refuses uncommitted work and goes through without it", rc == 0,
+               out[-400:] if rc != 0 else "4 checks")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces
