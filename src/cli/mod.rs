@@ -22,6 +22,7 @@ pub mod cmd_ops;
 pub mod cmd_repo;
 pub mod git_bridge;
 pub mod gitcmds;
+pub mod guide;
 pub mod ignore;
 pub mod jsonutil;
 pub mod keys;
