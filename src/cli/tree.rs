@@ -181,6 +181,13 @@ pub fn cmd_status() -> ZResult<()> {
 
     let d = repo::diff_worktree(&conn, &root, &branch)?;
 
+    if std::env::var_os("GESTA_PROFILE").is_some() {
+        eprintln!(
+            "[p] hash_file calls {}",
+            crate::store::HASH_FILE_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+
     if d.added.is_empty() && d.modified.is_empty() && d.deleted.is_empty() && d.absent.is_empty() {
         println!("working tree clean ({} files tracked)", d.unchanged);
     } else {

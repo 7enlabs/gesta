@@ -94,6 +94,18 @@ pub enum GitCmd {
 
 #[derive(Subcommand)]
 pub enum Cmd {
+    /// Snapshot the working tree and commit it in one step, the way git spells it
+    ///
+    /// `changeset create` then `changeset commit` is two commands and an id to carry between them.
+    /// Measured with an agent A/B: on `branch-and-land` the model typed `gesta commit -m` and spent
+    /// its remaining turns finding out the verb is absent. The two-step form stays for a caller that
+    /// wants to look at the snapshot before storing it.
+    Commit {
+        #[arg(short, long)]
+        message: String,
+        #[arg(long, default_value = "agent")]
+        author: String,
+    },
     /// Merge a branch into another, the way git spells it
     ///
     /// `branch merge` is where the code lives and it takes `--target main` as a default; this is the
@@ -411,8 +423,9 @@ pub enum Cmd {
     },
     /// Save the working tree aside and reset it to the head
     Stash {
+        /// A subcommand; with none, `save`, as `git stash` itself does
         #[command(subcommand)]
-        sub: StashCmd,
+        sub: Option<StashCmd>,
     },
     /// Manage hooks that run before and after a commit
     Hook {
