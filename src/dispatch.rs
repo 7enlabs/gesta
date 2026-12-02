@@ -53,6 +53,10 @@ pub fn has_json_form(cmd: &Cmd) -> bool {
 /// Run one command. `json` selects the machine-readable form where one exists.
 pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
     match cmd {
+        Cmd::Guide => {
+            cli::guide::print_guide();
+            Ok(())
+        }
         Cmd::Status if json => cli::cmd_status_json(),
         Cmd::Clean {
             ignored,

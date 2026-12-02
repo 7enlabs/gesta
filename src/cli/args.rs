@@ -238,6 +238,8 @@ pub enum Cmd {
         sub: GitCmd,
     },
     /// Everything a session needs before its first edit, in one call
+    /// The everyday commands on one screen, for a caller that pays for every token it reads
+    Guide,
     Brief {
         /// Print the object instead of a short summary
         #[arg(long)]
