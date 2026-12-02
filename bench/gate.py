@@ -4583,6 +4583,12 @@ def main():
         record("the parity document quotes the counts that are true now", rc == 0,
                out[-400:] if rc != 0 else "59 commands, 35 shared")
 
+    if want("format-patch"):
+        # A patch nobody else can apply is a printout. The proof is that git applies it.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/format_patch.py'")
+        record("format-patch writes a patch git applies", rc == 0,
+               out[-400:] if rc != 0 else "10 checks")
+
     if want("clean-conventions"):
         # `clean --ignored --force` deleted a hand-written `build/Makefile`, because the walk steps
         # into build/, dist/, target/ as convention directories and dropping the ignore rules made

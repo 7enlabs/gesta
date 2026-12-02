@@ -1,6 +1,6 @@
 # What still separates this from git
 
-<!-- parity: 59 gesta commands -->
+<!-- parity: 60 gesta commands -->
 
 This line is checked by `python3 bench/command_table.py --check`: the counts come from asking the two
 binaries, so the sentence cannot drift from the command table it describes.

@@ -210,6 +210,12 @@ pub enum Cmd {
         #[arg(long)]
         long: bool,
     },
+    /// Write a changeset as a patch a mail client can carry and `git apply` can read
+    #[command(name = "format-patch")]
+    FormatPatch {
+        /// The changeset to write out
+        changeset: Option<String>,
+    },
     /// Name a changeset after the nearest tag, the way `git describe` does
     Describe {
         /// A branch, a tag or a changeset; the working branch when omitted
