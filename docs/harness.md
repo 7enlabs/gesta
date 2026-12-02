@@ -71,7 +71,7 @@ not reach the task, and another requires that no explicitly kept name looks like
 The tasks are eight. A day of version control has more gestures than eight, and a task set this
 size finds a tool that cannot do the common ones, not one that cannot do the rare ones.
 
-No task drives an agent. The harness scores a fixed reference answer and whatever a caller provides
+No task drives an agent by default. The harness scores a fixed reference answer and whatever a caller provides
 through the same interface, so measuring a model's behaviour is possible but is not what the runs in
 `runs/` contain.
 
@@ -240,4 +240,47 @@ it. Both tools failed, the job was scored as unanswered for both, and the ratio 
 job neither side had done. A job both tools fail is two errors rather than a comparison, and the
 shape now supplies the file name and the search word.
 
+## A model ran the tasks
 
+For two years of this document the sentence above said no task drives a language model, and a project that
+claims to be for agents with no agent measurement has a claim rather than evidence. `bench/harness/model.py`
+closes that. Run on 2026-12-02 against a free model, with token counts from the provider's usage field
+rather than bytes divided by four:
+
+```
+model    nvidia/nemotron-3-ultra-550b-a55b:free
+solved   5/8
+tokens   48,601  (prompt 40,955, completion 7,646)
+seconds  262.3
+```
+
+```
+task                        result      tokens   seconds  turns
+first-commit                ok             862      7.4      2
+undo-and-redo               ok             244      2.5      1
+review-before-landing       ok           3,140     22.6      4
+branch-and-land             ok           4,603     31.6      6
+refuse-a-stale-landing      ok           7,189     47.6      4
+recover-with-brief          failed       3,012     20.6      6
+stash-a-deletion            failed       7,933     74.0      6
+binary-survives-a-clone     failed      21,618     56.0      6
+```
+
+What the transcripts say, which the totals do not:
+
+- **The first task begins with the wrong verbs.** `first-commit` opened with `gesta add notes.txt` and
+  `gesta commit -m`, neither of which exists here, then recovered through `gesta changeset create` and
+  `changeset commit` on turn two for 862 tokens. A git-trained model pays for that recovery on every task.
+- **Reading a refusal is not the hard part.** `refuse-a-stale-landing` passed in four turns: the tool's
+  message about a moved target was enough to act on.
+- **The expensive failure is the one that looks simplest.** `binary-survives-a-clone` burned 21,618 tokens
+  and six turns - half the run's budget - against 862 for `first-commit`. Turn count alone would have
+  called it an ordinary task.
+- **`stash-a-deletion` failed slowly**: six turns, 74 seconds, 7,933 tokens.
+
+A second free model, `google/gemma-4-31b-it:free`, could not be measured: six of eight tasks came back
+`429 temporarily rate limited`. That is a fact about the free tier, not about the tool, and it is recorded
+so the next person does not read it as a harness failure.
+
+One model, one run, and a free one. This is evidence where there was none, not a benchmark: it supports
+"a model can complete five of eight everyday tasks through this CLI" and says nothing about git.

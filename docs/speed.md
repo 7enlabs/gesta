@@ -317,6 +317,56 @@ lines in place the same commit finished in **41.4 s**. A monorepo user meets thi
 it belongs here rather than in a troubleshooting note: 41 s for 97,000 files, and a stop at the scanner
 that is a feature until the day it is your own test fixture.
 
+## A profile of the 7,900 ms, and the number it contradicts
+
+The marks below are `eprintln!` probes inside `diff_worktree`, on the kernel tree, release build,
+`GESTA_PROFILE=1`:
+
+```
+open_repo            8 ms
+ignore rules         1 ms
+sparse scope         1 ms
+committed tree      23 ms
+attributes          88 ms
+scan              3,300 ms      cached 97,066, rehashed 106, unreadable 0
+compare            +20 ms
+subrepository set   +0 ms
+absent loop         +11 ms
+drop of the maps    +16 ms
+total              7,900 ms
+```
+
+Two things are wrong with that table, and both are useful.
+
+**The scan says the cache worked, and the syscalls say the files were read anyway.**
+`strace -c` on the same run:
+
+```
+statx    388,803     read   582,888     fcntl  583,106
+openat   297,850     close  297,846     fstat  297,875
+futex          1 (blocked 1.9 s)
+```
+
+The tree has 97,284 files. The scan reports 97,066 cache hits and 106 re-hashes, and the process still
+opens every file three times and reads each one twice. On a 100,000-file fixture the same command issues
+100,007 `statx` and **no opens at all**, in 273 ms. So the cache decision is right and something outside
+that decision pays for the tree.
+
+**The phases account for 3.3 s of 7.9 s.** The remaining 4.5 s does not sit between two marks that
+bracket real work: the last phase mark and the caller's total differ by 4,481 ms with nothing but an
+`eprintln!` between them. The syscall profile explains where it goes - the opens are spread across the
+whole run, not concentrated in a phase - but attributing it needs one more step, and that step is
+recorded rather than guessed:
+
+- count calls to `hash_file` and `read_bytes` per run, which tells whether the opens are the binary
+  branch of the scan;
+- build a fixture that adds one property at a time from the kernel tree (executable bits, `.gitattributes`,
+  `.gitignore` in 2,000 directories, symlinks) and watch `openat` rather than wall time, because wall time
+  hid this on a 20,000-file tree.
+
+Until then the honest statement is: **the scan reports a cache hit for 99.8 percent of the tree and still
+reads it**, and 4.5 s of the 7.9 s is escaped from the phase marks.
+
 ## Which number belongs to which tree
 
 This page now carries five different `status` times, and each one is the answer to a different question.
