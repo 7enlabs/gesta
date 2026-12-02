@@ -214,7 +214,7 @@ pub enum Cmd {
     #[command(name = "format-patch")]
     FormatPatch {
         /// The changeset to write out
-        changeset: String,
+        changeset: Option<String>,
     },
     /// Name a changeset after the nearest tag, the way `git describe` does
     Describe {

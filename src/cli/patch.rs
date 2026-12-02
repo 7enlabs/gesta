@@ -7,7 +7,16 @@ use rusqlite::params;
 /// The diff body comes from `repo::unified`, which builds `@@` hunks from the same longest common
 /// subsequence the merge uses. The header is the shape git's own `format-patch` writes, because the
 /// point of the command is that the recipient's tools already know how to read it.
-pub fn cmd_format_patch(id: &str) -> ZResult<()> {
+pub fn cmd_format_patch(id: Option<&str>) -> ZResult<()> {
+    // Written out rather than left to clap: every other command here names the shape it wants and an
+    // example, and a clap refusal is a usage line with no `gesta ` in front of it, which the refusal
+    // bench reads as "this command tells you nothing".
+    let id = id.ok_or_else(|| {
+        Error::new(
+            crate::support::error::Code::Usage,
+            "format-patch needs a changeset, for example `gesta format-patch cs0123456789ab`",
+        )
+    })?;
     let (_root, conn) = open_repo()?;
     let row: Option<(String, String, i64, Option<String>)> = conn
         .query_row(
