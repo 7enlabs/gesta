@@ -293,7 +293,12 @@ def run_task(task: Task, gesta_bin: str, tries: int, budget: int, mutant=None) -
             script = "set -e\n" + "\n".join(work_lines)
             if phase == "solve":
                 # `set` after the work lists every variable and its value; a check can source it.
-                script += f"\nset > {os.path.join(root, 'vars.sh')}\n"
+                # The marker says where the solver's commands end, because this line is the harness
+                # writing down its own state - a caller paid for the solver's turns, not for ours.
+                script += (
+                    f"\n# harness: capture (not a solver command)\n"
+                    f"set > {os.path.join(root, 'vars.sh')}\n"
+                )
             step = sh(script, work, env, budget, phase=phase)
             attempt.steps.append(step)
 
