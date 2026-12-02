@@ -1,0 +1,15 @@
+#!/bin/sh
+# Refuse a push whose docs/bench-index.md is stale.
+#
+# The index is generated from the docstrings in bench/, so it can only go stale, never wrong in a
+# way nobody can fix: regenerating it takes a fifth of a second. Without this, a branch that added a
+# bench script is discovered dirty by CI fifteen minutes after the push, which is the price of
+# checking it in the wrong place.
+root=$(git rev-parse --show-toplevel) || exit 0
+cd "$root" || exit 0
+[ -f bench/index.py ] || exit 0
+if ! python3 bench/index.py --check >/dev/null 2>&1; then
+    echo "pre-push: docs/bench-index.md is stale. Run 'python3 bench/index.py' and commit it." >&2
+    exit 1
+fi
+exit 0
