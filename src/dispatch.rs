@@ -239,9 +239,11 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             cli::archive::cmd_archive(rev.as_deref(), output.as_deref())
         }
         Cmd::Git { sub } => match sub {
-            GitCmd::Import { path, path_prefix } => {
-                cli::cmd_git_import(&path, path_prefix.as_deref())
-            }
+            GitCmd::Import {
+                path,
+                path_prefix,
+                pulls,
+            } => cli::cmd_git_import(&path, path_prefix.as_deref(), pulls),
             GitCmd::Export { path, branch } => cli::cmd_git_export(&path, branch.as_deref()),
             GitCmd::Push { remote, branch } => cli::cmd_git_push(&remote, branch.as_deref()),
             GitCmd::Pull {
