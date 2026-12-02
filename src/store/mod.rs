@@ -13,6 +13,9 @@ pub mod pack;
 pub mod packfile;
 pub mod sidecar;
 pub mod sparse;
+// Compiled on every platform so its tests run everywhere, but only the two mount drivers use it:
+// on a platform with neither, every item is dead and clippy is right to say so.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub mod treeindex;
 #[cfg(windows)]
 pub mod vfs;
