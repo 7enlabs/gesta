@@ -22,18 +22,32 @@ use crate::ZResult;
 /// A command that cannot answer in JSON is not a reason to do the work first and complain after: the
 /// caller asked for a document and got an exit code, while the branch had already moved.
 pub fn has_json_form(cmd: &Cmd) -> bool {
-    !matches!(
-        cmd,
-        Cmd::Init { .. }
-            | Cmd::Anonymise { .. }
-            | Cmd::Checkout { .. }
-            | Cmd::Undo
-            | Cmd::Redo
-            | Cmd::Gc
-            | Cmd::Fsck { .. }
-            | Cmd::Archive { .. }
-            | Cmd::Stats
-    )
+    // The check reaches the leaf. A group can answer in JSON on some subcommands and not on others,
+    // and a check that stops at the group lets the refusal happen after the command has printed.
+    //
+    // Measured on `--json`: `remote list` wrote "no remotes configured", `hook list` wrote six lines
+    // of `absent <hook>`, `bisect status` wrote "no bisect running" and `key list` wrote two
+    // sentences - each followed by the refusal object on the same stdout. The stream held prose and
+    // then JSON, so no parser could read it, and the exit code said failure after the prose looked
+    // like a result.
+    match cmd {
+        Cmd::Remote { sub } => !matches!(sub, RemoteCmd::List),
+        Cmd::Hook { sub } => !matches!(sub, HookCmd::List),
+        Cmd::Bisect { sub } => !matches!(sub, BisectCmd::Status),
+        Cmd::Key { sub } => !matches!(sub, KeyCmd::List),
+        other => !matches!(
+            other,
+            Cmd::Init { .. }
+                | Cmd::Anonymise { .. }
+                | Cmd::Checkout { .. }
+                | Cmd::Undo
+                | Cmd::Redo
+                | Cmd::Gc
+                | Cmd::Fsck { .. }
+                | Cmd::Archive { .. }
+                | Cmd::Stats
+        ),
+    }
 }
 
 /// Run one command. `json` selects the machine-readable form where one exists.
