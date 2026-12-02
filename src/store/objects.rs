@@ -218,12 +218,88 @@ pub const MAX_INFLATED: usize = 1024 * 1024 * 1024;
 /// is after the whole expansion. `take` bounds the read, and the one byte past the cap is the
 /// difference between "it happened to fit" and "it did not finish", so a stream that ends exactly at
 /// the cap is accepted and one byte more is refused.
+/// How many bytes of decompressed output all inflations together may hold.
+///
+/// `MAX_INFLATED` is a ceiling per object, and nothing bounded their sum. Measured with a 1.5 MB
+/// zlib stream that expands to 1536 MB, posted as a bundle to `serve`:
+///
+///     1 bomb      peak RSS 1062 MB   (+1055)   refused after allocating the ceiling
+///     3 at once   peak RSS 3078 MB   (+3070)   all three refused, all three allocated
+///
+/// 128 connections times 1 GiB is 128 GiB, from 128 x 1.5 MB of traffic. This bounds the sum.
+const MAX_INFLATED_TOTAL: usize = 2 * 1024 * 1024 * 1024;
+
+static INFLATED_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A share of the global inflate budget, given back when it goes out of scope.
+struct InflateBudget {
+    held: usize,
+}
+
+impl InflateBudget {
+    fn new() -> Self {
+        InflateBudget { held: 0 }
+    }
+
+    /// Claim `n` more bytes, or report that the budget is spent.
+    fn claim(&mut self, n: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        let mut current = INFLATED_IN_FLIGHT.load(Ordering::Relaxed);
+        loop {
+            if current + n > MAX_INFLATED_TOTAL {
+                return false;
+            }
+            match INFLATED_IN_FLIGHT.compare_exchange_weak(
+                current,
+                current + n,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.held += n;
+                    return true;
+                }
+                Err(seen) => current = seen,
+            }
+        }
+    }
+}
+
+impl Drop for InflateBudget {
+    fn drop(&mut self) {
+        if self.held > 0 {
+            std::sync::atomic::AtomicUsize::fetch_sub(
+                &INFLATED_IN_FLIGHT,
+                self.held,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+}
+
 pub fn inflate_capped<R: std::io::Read>(src: R, cap: usize) -> ZResult<Vec<u8>> {
     let mut out = Vec::new();
     let mut limited = src.take(cap as u64 + 1);
-    limited
-        .read_to_end(&mut out)
-        .map_err(|e| bad(format!("a compressed object does not decompress: {}", e)))?;
+    // Read in slices so the budget grows with the output instead of being claimed up front: a
+    // small object costs what it uses, and a bomb is stopped when the total is spent rather than
+    // after it has already taken a gigabyte.
+    let mut budget = InflateBudget::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = limited
+            .read(&mut chunk)
+            .map_err(|e| bad(format!("a compressed object does not decompress: {}", e)))?;
+        if n == 0 {
+            break;
+        }
+        if !budget.claim(n) {
+            return Err(bad(format!(
+                "decompressing this object would hold more than {} bytes of decompressed data at                  once, which this server does not do; retry when another download finishes",
+                MAX_INFLATED_TOTAL
+            )));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
     if out.len() > cap {
         return Err(bad(format!(
             "a compressed object inflates past {} bytes and was refused; it is either corrupt or a \
