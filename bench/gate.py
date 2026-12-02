@@ -4569,12 +4569,21 @@ def main():
         record("a checkout of a tree already on disk writes nothing", rc == 0,
                out[-500:] if rc != 0 else "6 checks")
 
+<<<<<<< HEAD
     if want("safe-reset"):
         # `git reset --hard` threw away uncommitted work three times in three sessions, twice in the
         # same command as the edit it erased. The rule is a program now, and this checks it answers.
         rc, out = sh("bash -lc 'cd $(pwd) && bench/safe_reset.sh --self-test'")
         record("the reset guard refuses uncommitted work and goes through without it", rc == 0,
                out[-400:] if rc != 0 else "4 checks")
+=======
+    if want("json-contract"):
+        # Every document carries "schema": "gesta@1". Nothing enforced that promise: a field could be
+        # renamed or dropped and the only warning would be somebody else's script breaking.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/json_contract.py'")
+        record("the --json documents keep the shape gesta@1 promises", rc == 0,
+               out[-500:] if rc != 0 else "13 documents")
+>>>>>>> origin/main
 
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
