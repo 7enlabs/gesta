@@ -31,7 +31,7 @@ pub fn has_json_form(cmd: &Cmd) -> bool {
     // then JSON, so no parser could read it, and the exit code said failure after the prose looked
     // like a result.
     match cmd {
-        Cmd::Remote { sub } => !matches!(sub, RemoteCmd::List),
+        Cmd::Remote { .. } => true,
         Cmd::Hook { sub } => !matches!(sub, HookCmd::List),
         Cmd::Bisect { sub } => !matches!(sub, BisectCmd::Status),
         Cmd::Key { sub } => !matches!(sub, KeyCmd::List),
@@ -441,6 +441,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
                 };
                 cli_remote::cmd_remote_add(&name, &url, token.as_deref(), pin.as_deref())
             }
+            RemoteCmd::List if json => cli_remote::cmd_remote_list_json(),
             RemoteCmd::List => cli_remote::cmd_remote_list(),
             RemoteCmd::Token { sub } => match sub {
                 TokenCmd::Add {

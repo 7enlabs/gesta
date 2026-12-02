@@ -74,6 +74,8 @@ def fixture(d):
     with open(os.path.join(d, "a.txt"), "w") as fh:
         fh.write("one changed\n")
     run(d, "changeset", "create", "second change", "--commit")
+    # A remote, so `remote list` has a row to shape: an empty array documents nothing.
+    run(d, "remote", "add", "origin", "https://example.invalid/repo")
     run(d, "branch", "create", "side")
     with open(os.path.join(d, "a.txt"), "w") as fh:
         fh.write("pending edit\n")
