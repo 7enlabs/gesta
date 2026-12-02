@@ -1,5 +1,11 @@
 # What still separates this from git
 
+<!-- parity: 59 gesta commands, 35 with a same-named git command -->
+
+This line is checked by `python3 bench/parity.py --check`: the counts come from asking the two
+binaries, so the sentence cannot drift from the command table it describes.
+
+
 Written after replacing git in daily work on this machine, with each claim checked by running
 something rather than by reading the code. The order is by what blocks the most.
 
