@@ -150,7 +150,7 @@ def run_line(line: str, workdir: str, gesta_bin: str, budget: int):
     try:
         p = subprocess.run(
             line, shell=True, cwd=workdir, env=_env(gesta_bin),
-            capture_output=True, text=True, timeout=budget,
+            capture_output=True, text=True, errors="replace", timeout=budget,
         )
         return p.returncode, (p.stdout or "") + (p.stderr or "")
     except subprocess.TimeoutExpired:
@@ -162,7 +162,7 @@ def grade(task, workdir: str, gesta_bin: str):
     for check in task.checks:
         p = subprocess.run(
             check, shell=True, cwd=workdir, env=_env(gesta_bin),
-            capture_output=True, text=True, timeout=120,
+            capture_output=True, text=True, errors="replace", timeout=120,
         )
         if p.returncode != 0:
             return False, check
