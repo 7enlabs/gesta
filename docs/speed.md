@@ -204,3 +204,42 @@ that fits on one machine; `bench/rebuild_cost.py` measures the slope of the expe
 - Rebuilding blame for a whole imported history: `bench/rebuild_cost.py` measures the slope and the
   numbers are printed rather than asserted, because the cost depends on how many versions a path has
   and there is no single threshold that would be true for every repository.
+
+## The same binary on a second machine, and what it says about every ratio here
+
+Every number on this page was taken on one host: Docker Desktop, a bind mount from Windows, 4 vCPU. A
+single host cannot tell "the code is slow" from "this filesystem is slow", so the same 9.9 MB binary -
+checked by `sha256sum` on both sides - ran the same fixture on an instabox Linux host with the same 4
+vCPU.
+
+```
+step                            Docker Desktop / WSL2   instabox Linux
+python startup                                     7.1 ms          9.1 ms
+stat 1,000 files                                   2.3 ms          1.4 ms
+write 1,000 files                                 17.8 ms         13.1 ms
+gesta status, clean                               38.7 ms          7.3 ms
+gesta status, one file changed                   106.9 ms         43.2 ms
+gesta log, 20 entries                             22.9 ms          1.3 ms
+gesta first commit                               189.7 ms        129.0 ms
+git status, clean                                  1.6 ms          3.7 ms
+git status, one file changed                       4.4 ms          9.2 ms
+git log, 20 entries                                0.7 ms          0.7 ms
+git first commit                                  12.7 ms         12.9 ms
+```
+
+Two readings matter, and they point in opposite directions:
+
+- **The machines are comparable.** Python startup, 1,000 writes and 1,000 stats are within 1.6x, so
+  neither host is starved and the fixture is the same work.
+- **gesta is 5x faster here and 17x faster at `log` on the second host**, while git is *slower* there
+  (1.6 to 3.7 ms on a clean `status`). The ratio between the two tools therefore moves by an order of
+  magnitude between hosts, and none of it is about algorithms.
+
+The cause is what each tool does to the filesystem. A store opened across a bind mount from another
+operating system pays for every small write and for every page of SQLite it touches; git reads one packed
+index and stats the tree. On a native filesystem that penalty disappears and the gap collapses from
+16x-28x to about 2x-5x.
+
+So `bench/monorepo.py` reports the ratio for **this** host and says so. `bench/second_machine.py` is the
+fixture that makes the comparison possible: it prints JSON, has no opinions, and can be run anywhere the
+binary runs.
