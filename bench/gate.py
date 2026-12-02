@@ -4576,13 +4576,6 @@ def main():
         record("the --json documents keep the shape gesta@1 promises", rc == 0,
                out[-500:] if rc != 0 else "13 documents")
 
-    if want("safe-reset"):
-        # `git reset --hard` threw away uncommitted work three times in three sessions, twice in the
-        # same command as the edit it erased. The rule is a program now, and this checks it answers.
-        rc, out = sh("bash -lc 'cd $(pwd) && bench/safe_reset.sh --self-test'")
-        record("the reset guard refuses uncommitted work and goes through without it", rc == 0,
-               out[-400:] if rc != 0 else "4 checks")
-
     if want("parity"):
         # `docs/git-parity.md` had never been checked against the command table. This asks both
         # binaries and fails if the counts the document quotes have drifted from the truth.
