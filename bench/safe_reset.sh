@@ -20,7 +20,11 @@ root="${GESTA_SAFE_RESET_ROOT:-$here/..}"
 if [ "${1:-}" = "--self-test" ]; then
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
+    # `cp` does not carry the execute bit, and on Linux the copy then cannot run at all: the guard
+    # "refused" everything because the shell could not execute it, which reads as a passing refusal.
+    # This is why the self-test failed on CI while passing on a host whose filesystem hands out 755.
     cp "$here/safe_reset.sh" "$tmp/safe_reset.sh"
+    chmod +x "$tmp/safe_reset.sh"
     export GESTA_SAFE_RESET_ROOT="$tmp"
     git -C "$tmp" init -q .
     printf 'one\n' > "$tmp/dirty.txt"
