@@ -4579,7 +4579,7 @@ def main():
     if want("parity"):
         # `docs/git-parity.md` had never been checked against the command table. This asks both
         # binaries and fails if the counts the document quotes have drifted from the truth.
-        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/parity.py --check'")
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/command_table.py --check'")
         record("the parity document quotes the counts that are true now", rc == 0,
                out[-400:] if rc != 0 else "59 commands, 35 shared")
 
@@ -4588,6 +4588,14 @@ def main():
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/format_patch.py'")
         record("format-patch writes a patch git applies", rc == 0,
                out[-400:] if rc != 0 else "10 checks")
+
+    if want("clean-conventions"):
+        # `clean --ignored --force` deleted a hand-written `build/Makefile`, because the walk steps
+        # into build/, dist/, target/ as convention directories and dropping the ignore rules made
+        # those files look like build output. Git deletes only what a rule names.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/clean_keeps_conventions.py'")
+        record("clean never deletes into a convention directory it was not asked about", rc == 0,
+               out[-400:] if rc != 0 else "8 checks")
 
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
