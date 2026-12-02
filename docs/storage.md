@@ -222,3 +222,26 @@ The rows are the problem, not the bytes in them. Two candidates, neither impleme
 
 Both are schema changes and both lose a capability. A storage figure that is smaller because a feature
 disappeared is not an improvement, and neither was done.
+
+## A second changeset over the same files costs as much as the first
+
+The tiny-file comparison on this page compares gesta against git, which does not say what happens on
+the day after: a repository where every file changes a little, every commit. That is the monorepo case
+and the one a delta would win.
+
+Measured on 1,000 files, 10.7 MB of content, 200 lines of identical prologue in every file:
+
+```
+                                      store after changeset 1   after changeset 2
+shared prologue, all 1,000 tails edited    +1,486,986 bytes        +1,409,162 bytes
+random bodies, same edit pattern           +1,187,978 bytes        +1,097,866 bytes
+```
+
+The second changeset edits fourteen characters in every file and stores almost a megabyte and a half
+again: 95 percent of the first. There is no cross-file delta, so a repository that touches everything
+once a day pays the full content every day. Thirty times what the change would need, on this fixture.
+
+The shared prologue did not help either: it stored *more* than the random control, because a delta
+would need a base chosen across files and none was. Both cases land on "store the file, compress it",
+which is what git does too, so this is not a regression against git. It is the size of the prize the
+roadmap's item 5 was asking about, written down so nobody assumes the prize is already collected.
