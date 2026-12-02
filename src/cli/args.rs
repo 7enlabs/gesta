@@ -101,8 +101,11 @@ pub enum Cmd {
     /// its remaining turns finding out the verb is absent. The two-step form stays for a caller that
     /// wants to look at the snapshot before storing it.
     Commit {
+        /// The message. Required, but optional in the parser so the refusal can carry an
+        /// example: clap prints `Usage: gesta commit --message <MESSAGE>`, which is a shape and not
+        /// a line a caller can copy.
         #[arg(short, long)]
-        message: String,
+        message: Option<String>,
         #[arg(long, default_value = "agent")]
         author: String,
     },

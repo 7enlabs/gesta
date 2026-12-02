@@ -58,6 +58,9 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             Ok(())
         }
         Cmd::Commit { message, author } => {
+            let message = message.ok_or_else(|| {
+                bad("commit needs a message: `gesta commit -m \"what changed\"`".to_string())
+            })?;
             let id = cli::cmd_changeset_create_paths(&message, &author, None, None, &[], false)?;
             cli::cmd_changeset_commit(Some(&id))
         }
