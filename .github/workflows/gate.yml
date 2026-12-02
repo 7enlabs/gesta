@@ -85,3 +85,29 @@ jobs:
 
       - name: Lint
         run: cargo clippy --release --all-targets -- -D warnings
+
+  test-macos:
+    name: test (macos)
+    # `release.yml` builds two darwin targets on a tag. Without this job the first time macOS compiles a
+    # change is the release itself, and a broken build there blocks the tag rather than the pull request
+    # that caused it. No gate benches run here: they need the Linux tools the gate installs, and half of
+    # them drive `serve` over a loopback port the macOS runner does not need to prove.
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Lint
+        run: cargo clippy --release --all-targets -- -D warnings
