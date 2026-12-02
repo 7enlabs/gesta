@@ -191,8 +191,9 @@ impl Bundle {
     pub fn decode(bytes: &[u8]) -> ZResult<Bundle> {
         // A bundle arrives from a remote. `read_to_string` had no ceiling, so a 4 MiB body could
         // inflate to gigabytes before the header was even looked at (#156).
-        let raw = crate::store::inflate_capped(ZlibDecoder::new(bytes), crate::store::MAX_INFLATED)
-            .map_err(|e| bad(format!("bundle is not valid repository data: {}", e)))?;
+        let raw =
+            crate::store::inflate_capped(ZlibDecoder::new(bytes), crate::store::max_inflated())
+                .map_err(|e| bad(format!("bundle is not valid repository data: {}", e)))?;
         let text = String::from_utf8(raw)
             .map_err(|_| bad("bundle is not valid repository data: it is not text".to_string()))?;
 
