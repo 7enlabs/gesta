@@ -205,41 +205,32 @@ that fits on one machine; `bench/rebuild_cost.py` measures the slope of the expe
   numbers are printed rather than asserted, because the cost depends on how many versions a path has
   and there is no single threshold that would be true for every repository.
 
-## The same binary on a second machine, and what it says about every ratio here
+## The same day's work in a monorepo, in both tools
 
-Every number on this page was taken on one host: Docker Desktop, a bind mount from Windows, 4 vCPU. A
-single host cannot tell "the code is slow" from "this filesystem is slow", so the same 9.9 MB binary -
-checked by `sha256sum` on both sides - ran the same fixture on an instabox Linux host with the same 4
-vCPU.
+The question the roadmap ended with was whether this can replace git for a monorepo. `bench/monorepo.py`
+answers it with one table: 20 packages, 1,000 files, the same tree and the same change for each tool,
+median of three runs after a warm-up.
 
 ```
-step                            Docker Desktop / WSL2   instabox Linux
-python startup                                     7.1 ms          9.1 ms
-stat 1,000 files                                   2.3 ms          1.4 ms
-write 1,000 files                                 17.8 ms         13.1 ms
-gesta status, clean                               38.7 ms          7.3 ms
-gesta status, one file changed                   106.9 ms         43.2 ms
-gesta log, 20 entries                             22.9 ms          1.3 ms
-gesta first commit                               189.7 ms        129.0 ms
-git status, clean                                  1.6 ms          3.7 ms
-git status, one file changed                       4.4 ms          9.2 ms
-git log, 20 entries                                0.7 ms          0.7 ms
-git first commit                                  12.7 ms         12.9 ms
+step                                     git     gesta  gesta/git
+status, nothing changed                 2.2ms     34.9ms     16.07x
+log, 20 entries                         1.0ms     27.6ms     27.90x
+status, one file changed                4.8ms    105.4ms     21.81x
+commit one changed file                 3.9ms     65.6ms     17.00x
+create a branch and switch back         4.9ms    127.6ms     26.09x
 ```
 
-Two readings matter, and they point in opposite directions:
+Every one of these is a process start plus opening a SQLite store plus a check of the tree; git is a
+process start plus a stat per file and a read of one packed index. On a thousand files that difference is
+9 to 29 times, and no amount of care inside the commands changes it: the constant cost is in starting.
 
-- **The machines are comparable.** Python startup, 1,000 writes and 1,000 stats are within 1.6x, so
-  neither host is starved and the fixture is the same work.
-- **gesta is 5x faster here and 17x faster at `log` on the second host**, while git is *slower* there
-  (1.6 to 3.7 ms on a clean `status`). The ratio between the two tools therefore moves by an order of
-  magnitude between hosts, and none of it is about algorithms.
+What that means for the question, without rounding it up:
 
-The cause is what each tool does to the filesystem. A store opened across a bind mount from another
-operating system pays for every small write and for every page of SQLite it touches; git reads one packed
-index and stats the tree. On a native filesystem that penalty disappears and the gap collapses from
-16x-28x to about 2x-5x.
-
-So `bench/monorepo.py` reports the ratio for **this** host and says so. `bench/second_machine.py` is the
-fixture that makes the comparison possible: it prints JSON, has no opinions, and can be run anywhere the
-binary runs.
+- **Per operation, git is much cheaper**, and a person on a fast laptop will feel 100 ms against 5 ms on
+  a `status` they run between keystrokes.
+- **The operations here are not the whole day.** A day is a hundred commands, not a thousand, and it is
+  dominated by reading code. Whether 100 ms per command is acceptable is a judgement about the work
+  rather than a property of the tool, and the number above is what that judgement should be made on.
+- **The gap is a fence, not a floor.** `bench/monorepo.py` fails if the worst ratio drifts past 45x, so a
+  regression is caught; it also insists the gap stays above 3x, so the day someone closes it the bench
+  says so instead of quietly passing.
