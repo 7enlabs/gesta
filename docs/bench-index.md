@@ -98,6 +98,7 @@ Every script under `bench/`, with the first line of its own docstring. Generated
 | `bench/noise.py` | How much of a timing figure is the machine, and how much is the work. |
 | `bench/notes.py` | Attach a note to a changeset without changing the changeset. |
 | `bench/object_format.py` | Does a SHA-256 git repository get refused by name, or read as if it were SHA-1? |
+| `bench/one_object.py` | One object costs one object, and the second ask costs nothing. |
 | `bench/pack_quality.py` | Pack quality, measured on both axes: bytes on the wire, and how deep a chain a client must resolve. |
 | `bench/pack_size.py` | How much bigger is a pack of independently compressed objects than git's own? |
 | `bench/parity.py` | Check the behaviours a daily source control user relies on. |

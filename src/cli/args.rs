@@ -500,6 +500,21 @@ pub enum Cmd {
         #[command(subcommand)]
         sub: SecretCmd,
     },
+    /// Fetch one object by its hash, through a cache, instead of the whole bundle
+    ///
+    /// An object is the unit a lazy reader needs: immutable, content addressed, and safe to
+    /// keep. The second call for the same id answers from `.gesta/cache/objects` and moves no
+    /// bytes at all.
+    FetchObject {
+        /// The 64-hex id of the object, which is the hash of its contents
+        id: String,
+        /// Base URL of the remote, for example http://127.0.0.1:8787
+        #[arg(long)]
+        remote: String,
+        /// Bearer token, when the remote requires one
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Land branches in the order they were queued
     ///
     /// `land` protects one landing from another; the queue protects a series. Entries land from

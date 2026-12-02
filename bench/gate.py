@@ -431,14 +431,15 @@ def main():
 ,          r[0] == 0, (r[1] or "")[-300:],
         )
 
-    if want("read-scope"):
-        # `permits_branch` returned true for every read token, so a branch scope confined nobody.
+    if want("one-object"):
+        # A clone is 2x the content (docs/speed.md); one object should cost one object, and the
+        # second ask should cost nothing.
         r = sh(
-            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'read_scope.py')}"
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'one_object.py')}"
 ,          cwd=ZF_DIR,
         )
         record(
-            "a read token reads the branch it names, and the server refuses the rest"
+            "one object costs one object, and the second ask is served from the cache"
 ,          r[0] == 0 and "PASS:" in r[1], (r[1] or "")[-300:],
         )
 

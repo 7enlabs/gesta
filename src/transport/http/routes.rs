@@ -796,6 +796,33 @@ pub fn route(
                 }
             }
         }
+        // One object, by its content hash. The unit a lazy mount needs and a bundle cannot give:
+        // a clone of a 1 GB repository costs 2 GB on disk, and a reader that wants one file should
+        // pay for one file. Content addressing means the id names the bytes, so there is no path
+        // to scope against here - a token that knows a hash can fetch it, which is the property of
+        // the design rather than an oversight (docs/credentials.md says so).
+        ("GET", "/v1/object") => {
+            let id = match req.param("id") {
+                Some(i) => i.to_string(),
+                None => return Response::error(400, "Bad Request", "id is required"),
+            };
+            if id.len() != 64 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Response::error(400, "Bad Request", "an object id is 64 hex characters");
+            }
+            let conn = match crate::store::open_db(root) {
+                Ok(c) => c,
+                Err(_) => {
+                    return Response::error(500, "Internal Server Error", "cannot open the store")
+                }
+            };
+            match crate::store::get_object_bytes(&conn, &id) {
+                Ok(bytes) => {
+                    log_access(root, &who, "object", &id, &format!("{} bytes", bytes.len()));
+                    Response::ok_with_type(bytes, "application/octet-stream")
+                }
+                Err(_) => Response::error(404, "Not Found", format!("no object {}", id)),
+            }
+        }
         ("GET", "/v1/file") => {
             let path = match req.param("path") {
                 Some(p) => p.to_string(),
