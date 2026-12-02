@@ -1,0 +1,73 @@
+# The model: three states, and one of them is not git's
+
+gesta looks like git at the command line and does not think like it. The difference is a state git does
+not have, and knowing which state a file is in answers most questions about this tool.
+
+## The three states
+
+| state | git's nearest word | what holds it |
+|---|---|---|
+| the disk | the working tree | files |
+| a pending changeset | nothing | a row in `changesets`, with `status = 'pending'` |
+| history | a commit | a changeset on a branch, reachable from its head |
+
+A **changeset** is a snapshot of what the disk looked like when it was written, with a message, an
+author and a list of files. Whether it is pending or in history is a property of the same row, not a
+different kind of object.
+
+That is the whole difference. git's index sits between the disk and a commit and is the thing you build
+a commit from. gesta has no index: a changeset is created from the disk and committed as it stands.
+
+## What that buys
+
+**Work is recorded before it is history.** A changeset created by an agent is a row you can read, list
+and commit later. Nothing is lost if the agent's turn ends badly, because the snapshot is already stored.
+
+**Several pending changesets can wait at once.** Measured:
+
+```
+$ gesta changeset create first       -> cs25f2608a0b70 (1 file(s), branch main)
+$ echo two > b.txt
+$ gesta changeset create second      -> csc5029431fc07 (2 file(s), branch main)
+$ gesta changeset list
+  cs25f2608a0b70  ... first
+  csc5029431fc07  ... second
+```
+
+**You can commit a prefix of the queue.** `gesta changeset apply <id>` commits every pending changeset
+up to and including that one, and `gesta changeset commit <id>` commits exactly one - measured: after
+committing the second of two, the first was still pending.
+
+## What that costs
+
+**There is no partial staging.** git's `add -p` builds a commit out of hunks from one file. gesta's
+changeset is the file as it was on disk, so splitting one file's changes into two commits means editing
+the file twice and creating a changeset each time.
+
+**A pending changeset is a claim about a disk that can drift.** It says "this is what the disk held",
+and the disk moves on. `gesta brief` reports the difference:
+
+```
+branch:   main
+head:     (empty branch)
+next:     commit-work
+changed:  3 file(s) differ from the head
+pending:  cs25f2608a0b70, csc5029431fc07
+```
+
+A changeset created before the most recent edit does not describe the file any more. `status` and
+`brief` show `stale_pending` for exactly that case, so a pending changeset that no longer matches the
+disk is visible rather than silently committed as if it did.
+
+**A commit takes the changeset as recorded, not the disk as it is now.** Committing a stale pending
+changeset is a way to commit an older version of a file, on purpose or by accident.
+
+## What stays the same as git
+
+Objects, trees, branches as pointers to a changeset, a head per branch, fast-forwards, three-way merge,
+and the on-disk object format, which is why `git import`, `git export` and the smart HTTP transport all
+work. The model differs in one place: what sits between the disk and history.
+
+## The one-sentence version
+
+git stages changes; gesta snapshots them.
