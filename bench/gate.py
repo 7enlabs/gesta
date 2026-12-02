@@ -4632,6 +4632,12 @@ def main():
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/git_pulls.py'")
         record("a pull ref comes in only when it is asked for", rc == 0,
                out[-400:] if rc != 0 else "8 checks")
+    if want("path-traversal"):
+        # `normalise` strips `..` instead of resolving; this tries it against a real file one directory
+        # above the repository, on the command line and over HTTP.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/path_traversal.py'")
+        record("a path that climbs out of the repository is refused", rc == 0,
+               out[-400:] if rc != 0 else "17 checks")
 
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line

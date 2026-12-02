@@ -92,6 +92,23 @@ def main():
         st, _ = get("/v1/bundle?branch=main")
         note(st == 401, "no token is refused with 401, not 403", str(st))
 
+        # The audit has to agree with the reply. It used to say "allowed" for this request, because the
+        # token check records the token's verdict before the route decides about scope - so the one
+        # record an operator reads to find out what happened said the opposite of the status code.
+        import json as _json
+
+        audit = run("remote", "token", "audit", "--json").stdout
+        try:
+            doc = _json.loads(audit)
+        except _json.JSONDecodeError:
+            doc = {}
+        events = doc if isinstance(doc, list) else doc.get("events", [])
+        refused = [e for e in events if str(e.get("decision")) == "path-refused"]
+        note(bool(refused), "the audit records the refusal as path-refused", str(len(refused)))
+        note(any("path-scoped" in str(e.get("reason", "")) for e in refused),
+             "the audit names the scope as the reason",
+             (refused[0].get("reason", "")[:50] if refused else ""))
+
         listing = run("remote", "token", "list").stdout
         note("scoped" in listing and "clear" in listing,
              "the list shows the scope name and that the secret is stored in clear",
