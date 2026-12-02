@@ -722,6 +722,7 @@ fn run() -> ZResult<()> {
         }
         Cmd::Ls { rev, path, long: _ } if json => cli::cmd_ls_json(rev.as_deref(), path.as_deref()),
         Cmd::Ls { rev, path, long } => cli::cmd_ls(rev.as_deref(), path.as_deref(), long),
+        Cmd::FormatPatch { changeset } => cli::patch::cmd_format_patch(&changeset),
         Cmd::Describe { rev } if json => cli::cmd_history::cmd_describe_json(rev.as_deref()),
         Cmd::Describe { rev } => cli::cmd_history::cmd_describe(rev.as_deref()),
         Cmd::Archive { rev, output } => {

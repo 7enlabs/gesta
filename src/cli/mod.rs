@@ -25,6 +25,7 @@ pub mod gitcmds;
 pub mod ignore;
 pub mod jsonutil;
 pub mod keys;
+pub mod patch;
 pub mod review;
 pub mod security_cmds;
 pub mod subcmd;

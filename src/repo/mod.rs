@@ -8,6 +8,7 @@ pub mod history;
 pub mod hooks;
 pub mod landed;
 pub mod merge;
+pub mod unified;
 
 pub mod notes;
 pub mod rebase;

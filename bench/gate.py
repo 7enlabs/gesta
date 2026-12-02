@@ -4583,6 +4583,12 @@ def main():
         record("the parity document quotes the counts that are true now", rc == 0,
                out[-400:] if rc != 0 else "59 commands, 35 shared")
 
+    if want("format-patch"):
+        # A patch nobody else can apply is a printout. The proof is that git applies it.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/format_patch.py'")
+        record("format-patch writes a patch git applies", rc == 0,
+               out[-400:] if rc != 0 else "10 checks")
+
     if want("git-parity"):
         # A round trip that changes every commit name is not a round trip. git hashes the author line
         # including its timezone, so an export that writes +0000 where the import read +0700 produces

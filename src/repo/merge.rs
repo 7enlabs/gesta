@@ -95,7 +95,7 @@ fn anchor_matches(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
 }
 
 /// Pairs (i, j) of matching lines forming a longest common subsequence.
-fn lcs_matches(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
+pub(super) fn lcs_matches(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
     if a.is_empty() || b.is_empty() {
         return Vec::new();
     }
