@@ -448,6 +448,28 @@ fn ls_entries(
 
 pub fn cmd_show(spec: &str, json: bool) -> ZResult<()> {
     let (_root, conn) = open_repo()?;
+    // `show <changeset>` is what a git user types, and it answered "cs... was read as a file, and no
+    // file by that name is at main" - a true sentence about a question nobody asked. A changeset id
+    // is not a path, so it is answered as a changeset: the same document `changeset diff <id>` prints.
+    //
+    // Measured: `gesta show cs21b7b2485b2b` on a real id returned 3 with that message, and the only
+    // way to see the change was to know `changeset diff` exists.
+    if !spec.contains(':') && spec.starts_with("cs") {
+        let known = conn
+            .query_row(
+                "SELECT 1 FROM changesets WHERE id = ?1",
+                rusqlite::params![spec],
+                |_| Ok(()),
+            )
+            .is_ok();
+        if known {
+            return if json {
+                crate::cli::cmd_changeset_diff_json(spec)
+            } else {
+                crate::cli::cmd_changeset_diff(spec)
+            };
+        }
+    }
     let (rev, path, named_path) = match spec.split_once(':') {
         Some((r, p)) => (r.to_string(), normalise(p), true),
         None => (current_branch(&conn)?, normalise(spec), false),

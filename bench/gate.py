@@ -367,6 +367,18 @@ def main():
             (r[1] or "")[-400:],
         )
 
+    if want("failure-codes"):
+        # The code says what happened, and `show <changeset>` answers the question a git user asked.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'what_a_failure_says.py')}",
+            cwd=ZF_DIR,
+        )
+        record(
+            "the code says what happened, and the answer is to the question asked",
+            r[0] == 0 and "the code says what happened" in r[1],
+            (r[1] or "")[-400:],
+        )
+
     if want("bench-index"):
         # A generated index nobody regenerates is a paragraph that lies. `--check` compares the file
         # on disk with what the generator would write, so adding a script without running
