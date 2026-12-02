@@ -122,7 +122,7 @@ pub fn glob_is_match(pattern: &str, text: &str) -> bool {
     glob_match(pattern, text)
 }
 
-fn glob_match(pattern: &str, text: &str) -> bool {
+pub fn glob_match(pattern: &str, text: &str) -> bool {
     glob_match_counting(pattern, text, &mut 0)
 }
 

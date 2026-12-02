@@ -189,6 +189,10 @@ pub enum Cmd {
         /// Only changesets whose message contains this text
         #[arg(long)]
         grep: Option<String>,
+        /// A revset: a set expression over the history, for example `main..feature` or
+        /// `branch:agent/* and not author:bot`
+        #[arg(long)]
+        revset: Option<String>,
         /// With --json, wrap the list in an object that names its schema
         #[arg(long)]
         envelope: bool,
