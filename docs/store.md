@@ -92,7 +92,9 @@ job, described in `docs/concurrency.md`.
 fsck   1.4 s   "repository is consistent (96507 object(s), 0 orphan(s))"
 ```
 
-`[1.4 s]` is the number that decides when a repository can afford to run it. The upgrade plan carried a
-worry that verification at this size would take minutes and need splitting into "exists" and "hash
-again" phases; at 1.4 s for 96,507 objects it does not, and the worry was about a cost that is not
-there. A check cheap enough to run before every push is a different design from one that runs nightly.
+`[1.4 s]` is the existence check: it walks the object table and asks whether every referenced object
+is there. It does not re-hash the contents, so it is not the number to quote for "the store is
+intact". Re-hashing is the separate, slower mode; the point of this line is that the cheap check is
+cheap enough to run before every push and the expensive one is not. The upgrade plan carried a worry
+that even the existence check at this size would take minutes, which would have forced a nightly job;
+at 1.4 s for 96,507 objects that worry was about a cost that is not there.
