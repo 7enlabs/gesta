@@ -339,49 +339,39 @@ The baseline is not neutral: git is in this model's training data and gesta is n
 familiarity rather than quality. What the number does measure is the thing this project claims to care
 about - what an agent pays to use the tool for the first time - and on that question 2/6 at 5.3 times the
 token cost is the answer today.
-=======
-## A model ran the tasks
 
-For two years of this document the sentence above said no task drives a language model, and a project that
-claims to be for agents with no agent measurement has a claim rather than evidence. `bench/harness/model.py`
-closes that. Run on 2026-12-02 against a free model, with token counts from the provider's usage field
-rather than bytes divided by four:
+## What the guide and the verbs were worth, over four runs
 
-```
-model    nvidia/nemotron-3-ultra-550b-a55b:free
-solved   5/8
-tokens   48,601  (prompt 40,955, completion 7,646)
-seconds  262.3
-```
+The section above ends at "2/6 at 5.3 times the token cost is the answer today". Two changes were made
+from those transcripts - a first screen (`gesta guide`, #628) and the verbs a git user types
+(`gesta commit -m`, `gesta stash`, `gesta undo --keep`, #631) - and then the same six tasks were run
+again, four more times, same model, same turn budget.
 
 ```
-task                        result      tokens   seconds  turns
-first-commit                ok             862      7.4      2
-undo-and-redo               ok             244      2.5      1
-review-before-landing       ok           3,140     22.6      4
-branch-and-land             ok           4,603     31.6      6
-refuse-a-stale-landing      ok           7,189     47.6      4
-recover-with-brief          failed       3,012     20.6      6
-stash-a-deletion            failed       7,933     74.0      6
-binary-survives-a-clone     failed      21,618     56.0      6
+                    no guide     + guide     + verbs     repeat     repeat
+solved                 2/6         3/6         3/6        4/6        4/6*
+tokens                56,907      20,951      28,283     34,718
+first-commit         861 tok 2t  866 tok 2t  242 tok 1t  241 tok 1t  238 tok 1t
+branch-and-land     4,661 FAIL  3,264 FAIL  1,236 tok  4,750 tok   316 tok 1t
+review-before-land  32,315 tok  2,853 tok   2,527 tok  2,791 tok  12,244 tok
+undo-and-redo       3,605 FAIL    507 tok   3,252 FAIL   376 tok  1,081 tok
+stash-a-deletion    3,289 FAIL  3,289 FAIL  10,906 FAIL 16,392 FAIL  296 tok
+binary-clone       12,181 FAIL 10,172 FAIL  10,120 FAIL 10,168 FAIL   0/1
 ```
 
-What the transcripts say, which the totals do not:
+`*` the last column crashed inside the harness on the binary task (`UnicodeDecodeError` on bytes the
+command printed) and was re-run for that task alone; the crash is fixed in #636.
 
-- **The first task begins with the wrong verbs.** `first-commit` opened with `gesta add notes.txt` and
-  `gesta commit -m`, neither of which exists here, then recovered through `gesta changeset create` and
-  `changeset commit` on turn two for 862 tokens. A git-trained model pays for that recovery on every task.
-- **Reading a refusal is not the hard part.** `refuse-a-stale-landing` passed in four turns: the tool's
-  message about a moved target was enough to act on.
-- **The expensive failure is the one that looks simplest.** `binary-survives-a-clone` burned 21,618 tokens
-  and six turns - half the run's budget - against 862 for `first-commit`. Turn count alone would have
-  called it an ordinary task.
-- **`stash-a-deletion` failed slowly**: six turns, 74 seconds, 7,933 tokens.
+What the table supports and what it does not:
 
-A second free model, `google/gemma-4-31b-it:free`, could not be measured: six of eight tasks came back
-`429 temporarily rate limited`. That is a fact about the free tier, not about the tool, and it is recorded
-so the next person does not read it as a harness failure.
-
-One model, one run, and a free one. This is evidence where there was none, not a benchmark: it supports
-"a model can complete five of eight everyday tasks through this CLI" and says nothing about git.
->>>>>>> origin/main
+- **The cheap tasks got cheap and stayed cheap.** `first-commit` costs 238-866 tokens across five runs
+  and one turn in every run after the verbs landed; `branch-and-land` went from a six-turn failure to
+  one turn and 316 tokens in the best run.
+- **The solved count is noisy.** 2, 3, 3, 4, 4 out of 6 across five runs. One run per column cannot
+  separate the guide's effect from the model's mood, and `undo-and-redo` both passed at 507 tokens and
+  failed at 3,252.
+- **Two tasks are still unsolved most of the time.** `stash-a-deletion` passed once, at 296 tokens, and
+  burned 16,392 in another run; `binary-survives-a-clone` has not passed since the guide landed, at
+  about 10,000 tokens a try. Both have a working command sequence verified by hand
+  (`stash; stash pop; checkout <file>`) and `remote clone <dir> <dest>`), so what remains is discovery,
+  not capability.
