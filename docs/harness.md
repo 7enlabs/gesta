@@ -284,3 +284,104 @@ so the next person does not read it as a harness failure.
 
 One model, one run, and a free one. This is evidence where there was none, not a benchmark: it supports
 "a model can complete five of eight everyday tasks through this CLI" and says nothing about git.
+## The same six tasks through git, and what the gap is made of
+
+A number with nothing beside it cannot say whether the tool helped: a model that has seen git in its
+training data could be carrying the CLI rather than the CLI carrying the model. `bench/harness/model_git.py`
+runs the six tasks whose goals survive translation through git, with the same model, the same six turns
+and the same grading style.
+
+```
+                    git                        gesta
+solved              6/6                        2/6
+tokens              10,645                     56,907
+seconds             238.3                      261.1
+```
+
+```
+task                      git                 gesta
+first-commit              ok     590 tok      ok      861 tok
+branch-and-land           ok   3,191 tok      FAIL  4,661 tok
+review-before-landing     ok     861 tok      ok   32,315 tok
+undo-and-redo             ok     582 tok      FAIL  3,605 tok
+stash-a-deletion          ok   2,116 tok      FAIL  3,284 tok
+binary-survives-a-clone   ok   3,305 tok      FAIL 12,181 tok
+```
+
+### The gap is discovery, not reasoning
+
+A verbose run of one task shows what the model does when a command does not answer:
+
+```
+turn 1: ['gesta --help', 'gesta review --help', 'gesta review risky', 'gesta diff risky',
+         'gesta show risky -p', 'gesta review risky --format=json',
+         'gesta review risky --check=stale-refs', 'gesta review risky --check=dead-code',
+         'gesta review risky --check=unused', 'gesta review risky --check=call',
+         'gesta review risky --check=imports', 'gesta review risky --detailed',
+         'gesta review risky --comprehensive', 'gesta review risky --pedantic', ...]
+```
+
+That is 70-odd invented flags in one turn. The model is not reasoning badly; it is guessing an interface
+it was never shown, and every guess is a full round trip. `review-before-landing` "succeeded" at 32,315
+tokens, thirty-seven times the cost of the same task through git, and it succeeded despite the guessing.
+
+### What this changes
+
+Three of the four failures are one-line verbs the model knows in git and cannot find here: `stash`,
+`undo`, `clone` a binary tree. The work those failures point at is not a smarter model or a cheaper
+store. It is a command surface a model can learn in one screen: a `gesta guide` that lists the twelve
+verbs with their arguments, error messages that name the nearest real flag instead of rejecting an
+invented one, and help output measured in tokens because it is paid for by the caller.
+
+### The honest limit of the comparison
+
+The baseline is not neutral: git is in this model's training data and gesta is not, so part of the gap is
+familiarity rather than quality. What the number does measure is the thing this project claims to care
+about - what an agent pays to use the tool for the first time - and on that question 2/6 at 5.3 times the
+token cost is the answer today.
+=======
+## A model ran the tasks
+
+For two years of this document the sentence above said no task drives a language model, and a project that
+claims to be for agents with no agent measurement has a claim rather than evidence. `bench/harness/model.py`
+closes that. Run on 2026-12-02 against a free model, with token counts from the provider's usage field
+rather than bytes divided by four:
+
+```
+model    nvidia/nemotron-3-ultra-550b-a55b:free
+solved   5/8
+tokens   48,601  (prompt 40,955, completion 7,646)
+seconds  262.3
+```
+
+```
+task                        result      tokens   seconds  turns
+first-commit                ok             862      7.4      2
+undo-and-redo               ok             244      2.5      1
+review-before-landing       ok           3,140     22.6      4
+branch-and-land             ok           4,603     31.6      6
+refuse-a-stale-landing      ok           7,189     47.6      4
+recover-with-brief          failed       3,012     20.6      6
+stash-a-deletion            failed       7,933     74.0      6
+binary-survives-a-clone     failed      21,618     56.0      6
+```
+
+What the transcripts say, which the totals do not:
+
+- **The first task begins with the wrong verbs.** `first-commit` opened with `gesta add notes.txt` and
+  `gesta commit -m`, neither of which exists here, then recovered through `gesta changeset create` and
+  `changeset commit` on turn two for 862 tokens. A git-trained model pays for that recovery on every task.
+- **Reading a refusal is not the hard part.** `refuse-a-stale-landing` passed in four turns: the tool's
+  message about a moved target was enough to act on.
+- **The expensive failure is the one that looks simplest.** `binary-survives-a-clone` burned 21,618 tokens
+  and six turns - half the run's budget - against 862 for `first-commit`. Turn count alone would have
+  called it an ordinary task.
+- **`stash-a-deletion` failed slowly**: six turns, 74 seconds, 7,933 tokens.
+
+A second free model, `google/gemma-4-31b-it:free`, could not be measured: six of eight tasks came back
+`429 temporarily rate limited`. That is a fact about the free tier, not about the tool, and it is recorded
+so the next person does not read it as a harness failure.
+
+One model, one run, and a free one. This is evidence where there was none, not a benchmark: it supports
+"a model can complete five of eight everyday tasks through this CLI" and says nothing about git.
+>>>>>>> origin/main
