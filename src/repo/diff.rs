@@ -67,12 +67,14 @@ pub fn checkout_file(
     changeset: Option<&str>,
 ) -> ZResult<usize> {
     let hash = match changeset {
-        Some(cs) => hash_at_point(conn, rel, cs)?
-            .ok_or_else(|| bad(format!("{} not tracked as of changeset {}", rel, cs)))?,
+        Some(cs) => hash_at_point(conn, rel, cs)?.ok_or_else(|| {
+            crate::error::Error::not_found(format!("{} not tracked as of changeset {}", rel, cs))
+        })?,
         None => {
             let branch = current_branch(conn)?;
-            latest_hash(conn, rel, &branch)?
-                .ok_or_else(|| bad(format!("no committed version of {}", rel)))?
+            latest_hash(conn, rel, &branch)?.ok_or_else(|| {
+                crate::error::Error::not_found(format!("no committed version of {}", rel))
+            })?
         }
     };
 
