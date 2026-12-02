@@ -94,6 +94,21 @@ pub enum GitCmd {
 
 #[derive(Subcommand)]
 pub enum Cmd {
+    /// Snapshot the working tree and commit it in one step, the way git spells it
+    ///
+    /// `changeset create` then `changeset commit` is two commands and an id to carry between them.
+    /// Measured with an agent A/B: on `branch-and-land` the model typed `gesta commit -m` and spent
+    /// its remaining turns finding out the verb is absent. The two-step form stays for a caller that
+    /// wants to look at the snapshot before storing it.
+    Commit {
+        /// The message. Required, but optional in the parser so the refusal can carry an
+        /// example: clap prints `Usage: gesta commit --message <MESSAGE>`, which is a shape and not
+        /// a line a caller can copy.
+        #[arg(short, long)]
+        message: Option<String>,
+        #[arg(long, default_value = "agent")]
+        author: String,
+    },
     /// Merge a branch into another, the way git spells it
     ///
     /// `branch merge` is where the code lives and it takes `--target main` as a default; this is the
@@ -411,8 +426,9 @@ pub enum Cmd {
     },
     /// Save the working tree aside and reset it to the head
     Stash {
+        /// A subcommand; with none, `save`, as `git stash` itself does
         #[command(subcommand)]
-        sub: StashCmd,
+        sub: Option<StashCmd>,
     },
     /// Manage hooks that run before and after a commit
     Hook {
@@ -420,7 +436,12 @@ pub enum Cmd {
         sub: HookCmd,
     },
     /// Undo the last operation (like git reset but reversible both ways)
-    Undo,
+    Undo {
+        /// Undo the log entry but leave the files on disk exactly as they are, the way a soft
+        /// reset does: undo a commit and keep its change, ready to be committed differently
+        #[arg(long)]
+        keep: bool,
+    },
     /// Put back the most recently undone operation
     Redo,
     /// Undo the effect of one changeset by recording a new one

@@ -366,6 +366,18 @@ def main():
             , r[0] == 0 and "PASS:" in r[1], (r[1] or "")[-300:],
         )
 
+    if want("undo-keep"):
+        # The task "undo the last commit but keep its change" had no command until `undo --keep`;
+        # this runs the whole sequence through the binary, not through recorded operations.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'undo_keep.py')}"
+,          cwd=ZF_DIR,
+        )
+        record(
+            "undo --keep moves the log and leaves the file"
+,          r[0] == 0 and "PASS:" in r[1], (r[1] or "")[-300:],
+        )
+
     if want("pre-push"):
         # The hook that refuses a stale bench index. Nobody runs a hook on purpose, so it is tested
         # here against a scratch repository instead of being trusted because it looks right.

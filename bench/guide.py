@@ -18,7 +18,7 @@ PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GESTA = os.environ.get("GESTA_BIN", os.path.join(PROJECT, "target", "release", "gesta"))
 
 # The verbs the six measured tasks needed and the model could not find.
-NEEDED = ["init", "status", "changeset", "switch", "merge", "stash", "undo", "remote"]
+NEEDED = ["init", "status", "commit", "switch", "merge", "stash", "undo", "remote"]
 
 
 def main() -> int:

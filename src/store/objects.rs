@@ -23,7 +23,10 @@ pub fn hash_bytes(bytes: &[u8]) -> String {
 ///
 /// `hash_bytes` needs the whole body. A scan has to hash every tracked file whether or not it
 /// stores one, so a large binary cost its full size in memory just to be named.
+pub static HASH_FILE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub fn hash_file(p: &std::path::Path) -> std::io::Result<String> {
+    HASH_FILE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     use std::io::Read;
     let mut f = std::fs::File::open(p)?;
     let mut h = Sha256::new();

@@ -482,7 +482,17 @@ pub fn reflog(conn: &Connection, limit: usize) -> ZResult<Vec<ReflogEntry>> {
 ///
 /// The fix keeps the row and marks it, so undo becomes a pointer moving along the log, and
 /// re-materialises the tree so the disk follows the head.
-pub fn undo(conn: &Connection, root: &std::path::Path) -> ZResult<String> {
+/// The same undo, told whether the working tree follows the head.
+///
+/// `--keep` is the soft reset this program had no name for: on `undo-and-redo` the task asks to
+/// undo a commit and keep the change, and the only undo available moved the disk back with the
+/// branch, so `gesta commit` then answered "nothing to snapshot". Measured by hand before this was
+/// added: after `gesta undo` the file held the previous version again.
+pub fn undo_with(
+    conn: &Connection,
+    root: &std::path::Path,
+    keep_worktree: bool,
+) -> ZResult<String> {
     // The newest operation still in effect.
     let last: Option<(i64, String, Option<String>)> = conn
         .query_row(
@@ -539,15 +549,21 @@ pub fn undo(conn: &Connection, root: &std::path::Path) -> ZResult<String> {
     // operation cannot be rolled back at this point - it is committed and the head is on the old
     // state - so the message says what is true: the log moved, the files did not.
     let branch: String = crate::store::current_branch(conn)?;
-    let written = match crate::repo::materialise(conn, root, &branch) {
-        Ok(n) => n,
-        Err(e) => {
-            return Err(bad(format!(
+    let written = if keep_worktree {
+        // The head moved and the disk did not. Reported as zero files so the message cannot claim
+        // work that was deliberately skipped.
+        (0usize, 0usize)
+    } else {
+        match crate::repo::materialise(conn, root, &branch) {
+            Ok(n) => n,
+            Err(e) => {
+                return Err(bad(format!(
             "operation {} was undone in the log, but the working tree could not be brought back \
                  to branch '{}' and the files on disk no longer match the head: {}. The undo is in \
                  the log; run `gesta status` to see what the tree is missing.",
             id, branch, e
         )))
+            }
         }
     };
 
@@ -555,6 +571,12 @@ pub fn undo(conn: &Connection, root: &std::path::Path) -> ZResult<String> {
         Some(t) => format!("{} {}", kind, t),
         None => kind.clone(),
     };
+    if keep_worktree {
+        return Ok(format!(
+            "undid {} (operation {}); the working tree was left as it was",
+            what, id
+        ));
+    }
     Ok(format!(
         "undid {} (operation {}, {} file(s) written, {} removed)",
         what, id, written.0, written.1
@@ -714,7 +736,7 @@ mod tests {
             .unwrap();
         record(&conn, "commit", Some("cs2"), None).unwrap();
 
-        let msg = undo(&conn, &dir).unwrap();
+        let msg = undo_with(&conn, &dir, false).unwrap();
         assert!(msg.contains("commit"), "{}", msg);
         assert_eq!(
             crate::store::branch_head(&conn, "main").unwrap().as_deref(),
@@ -736,7 +758,7 @@ mod tests {
     fn undo_without_operations_is_an_error() {
         let conn = mem_db();
         let dir = std::env::temp_dir().join(format!("gesta-undoerr-{}", std::process::id()));
-        let err = undo(&conn, &dir).unwrap_err().to_string();
+        let err = undo_with(&conn, &dir, false).unwrap_err().to_string();
         assert!(err.contains("nothing to undo"), "got: {}", err);
     }
 
@@ -752,7 +774,7 @@ mod tests {
         .unwrap();
         record(&conn, "branch create", Some("dev"), None).unwrap();
 
-        undo(&conn, &dir).unwrap();
+        undo_with(&conn, &dir, false).unwrap();
         let exists: Option<String> = conn
             .query_row("SELECT name FROM branches WHERE name='dev'", [], |r| {
                 r.get(0)
@@ -778,6 +800,7 @@ mod tests {
     /// Undo has to move three things together: the head, the log pointer, and the disk.
     /// Each was broken in a different way, and each is asserted here.
     #[test]
+
     fn undo_moves_the_head_the_log_and_the_disk_together() {
         let conn = mem_db();
         let dir = std::env::temp_dir().join(format!("gesta-undo-{}", std::process::id()));
@@ -822,7 +845,7 @@ mod tests {
         crate::support::ops::record(&conn, "commit", Some("u2"), None).unwrap();
 
         // Undo the second commit: the head goes back and the file comes back.
-        undo(&conn, &dir).unwrap();
+        undo_with(&conn, &dir, false).unwrap();
         assert_eq!(
             crate::store::branch_head(&conn, "main").unwrap().as_deref(),
             Some("u1"),
@@ -847,7 +870,7 @@ mod tests {
 
         // A file the repository never tracked is not touched by any of this.
         std::fs::write(dir.join("mine.txt"), "user data\n").unwrap();
-        undo(&conn, &dir).unwrap();
+        undo_with(&conn, &dir, false).unwrap();
         assert!(
             dir.join("mine.txt").exists(),
             "undo deleted a file it does not own"
@@ -862,7 +885,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gesta-undo0-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let err = undo(&conn, &dir).unwrap_err();
+        let err = undo_with(&conn, &dir, false).unwrap_err();
         assert!(err.to_string().contains("nothing to undo"), "got: {}", err);
         let err = redo(&conn, &dir).unwrap_err();
         assert!(err.to_string().contains("nothing to redo"), "got: {}", err);
@@ -890,7 +913,7 @@ mod tests {
         crate::store::set_state(&conn, "current_branch", "main").unwrap();
         record(&conn, "commit", Some("c1"), None).unwrap();
 
-        undo(&conn, &dir).unwrap();
+        undo_with(&conn, &dir, false).unwrap();
 
         assert!(
             !dir.join("a.txt").exists(),
@@ -966,7 +989,7 @@ mod tests {
             .unwrap();
         record(&conn, "commit", Some("cs2"), None).unwrap();
 
-        match undo(&conn, &dir) {
+        match undo_with(&conn, &dir, false) {
             Ok(msg) => panic!("the disk could not follow the head, yet undo reported: {msg}"),
             Err(e) => {
                 let msg = e.to_string();
@@ -1151,8 +1174,8 @@ mod tests {
         }
 
         // Undo twice: pops op3 then op2, leaving the head at the first commit.
-        crate::support::ops::undo(&conn, &d).unwrap();
-        crate::support::ops::undo(&conn, &d).unwrap();
+        crate::support::ops::undo_with(&conn, &d, false).unwrap();
+        crate::support::ops::undo_with(&conn, &d, false).unwrap();
         let after_undo = crate::store::branch_head(&conn, "main").unwrap().unwrap();
         assert_eq!(after_undo, heads[0], "two undos leave the first commit");
 

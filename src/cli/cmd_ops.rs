@@ -2,9 +2,9 @@
 
 use super::*;
 
-pub fn cmd_undo() -> ZResult<()> {
+pub fn cmd_undo(keep: bool) -> ZResult<()> {
     let (root, conn) = open_repo()?;
-    let msg = ops::undo(&conn, &root)?;
+    let msg = ops::undo_with(&conn, &root, keep)?;
     println!("{}", msg);
     Ok(())
 }

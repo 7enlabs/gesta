@@ -40,7 +40,7 @@ pub fn has_json_form(cmd: &Cmd) -> bool {
             Cmd::Init { .. }
                 | Cmd::Anonymise { .. }
                 | Cmd::Checkout { .. }
-                | Cmd::Undo
+                | Cmd::Undo { .. }
                 | Cmd::Redo
                 | Cmd::Gc
                 | Cmd::Fsck { .. }
@@ -56,6 +56,13 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
         Cmd::Guide => {
             cli::guide::print_guide();
             Ok(())
+        }
+        Cmd::Commit { message, author } => {
+            let message = message.ok_or_else(|| {
+                bad("commit needs a message: `gesta commit -m \"what changed\"`".to_string())
+            })?;
+            let id = cli::cmd_changeset_create_paths(&message, &author, None, None, &[], false)?;
+            cli::cmd_changeset_commit(Some(&id))
         }
         Cmd::Status if json => cli::cmd_status_json(),
         Cmd::Clean {
@@ -162,7 +169,17 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
         Cmd::Bisect { sub } => cli::cmd_bisect(sub),
         Cmd::Sub { sub } => cli::cmd_sub(sub, json),
         Cmd::Submodule { sub } => cli::cmd_submodule(sub, json),
-        Cmd::Stash { sub } => cli::cmd_stash(sub, json),
+        Cmd::Stash { sub } => {
+            // `git stash` with no subcommand means save. The model typed exactly that, and a help
+            // page where a stash was asked for is what six turns of guessing were made of.
+            let sub = sub.unwrap_or(StashCmd::Save {
+                message: "wip".to_string(),
+                author: "agent".to_string(),
+                paths: Vec::new(),
+                hunks: Vec::new(),
+            });
+            cli::cmd_stash(sub, json)
+        }
         Cmd::Hook { sub } => cli::cmd_hook(sub, json),
         Cmd::Init { bare } => cli::cmd_init(bare),
         Cmd::Anonymise {
@@ -351,7 +368,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             })?;
             cli::cmd_restore_repo(&file, yes)
         }
-        Cmd::Undo => cli::cmd_undo(),
+        Cmd::Undo { keep } => cli::cmd_undo(keep),
         Cmd::Redo => cli::cmd_redo(),
         Cmd::Revert { id, reason, author } => {
             let id = id.ok_or_else(|| {

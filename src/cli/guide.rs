@@ -17,14 +17,14 @@ pub const GUIDE: &str = "\
 gesta init                              create a repository here
 gesta status                            what changed on disk
 gesta diff                              changes not yet in a changeset
-gesta changeset create \"<message>\"      snapshot the working tree, prints an id
-gesta changeset commit <id>             store that snapshot on the current branch
+gesta commit \"<message>\"                snapshot the working tree and store it
 gesta log --limit 5                     changesets, newest first
 gesta switch <branch>                   change branch
 gesta branch create <name>              make a branch
 gesta merge <branch>                    merge into the current branch
-gesta stash save | list | pop           set work aside and bring it back
-gesta undo                              reverse the last operation
+gesta stash [save|list|pop]             set work aside; pop brings it back
+gesta checkout [<file>]                 write files back from the branch
+gesta undo [--keep]                     reverse the last operation, files follow unless --keep
 gesta show <branch>:<path>              a file at a revision
 gesta remote clone <url|path> <dir>     copy a repository elsewhere
 gesta <command> --help                  every flag for one command
