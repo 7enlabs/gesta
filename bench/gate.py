@@ -401,6 +401,16 @@ def main():
 ,          r[0] == 0 and "PASS:" in r[1], (r[1] or "")[-300:],
         )
 
+    if want("conventions"):
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'track_conventions.py')}"
+,          cwd=ZF_DIR,
+        )
+        record(
+            "a convention directory is invisible until the repository asks for it"
+,          r[0] == 0 and "PASS:" in r[1], (r[1] or "")[-300:],
+        )
+
     if want("pre-push"):
         # The hook that refuses a stale bench index. Nobody runs a hook on purpose, so it is tested
         # here against a scratch repository instead of being trusted because it looks right.
