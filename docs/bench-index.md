@@ -44,7 +44,7 @@ Every script under `bench/`, with the first line of its own docstring. Generated
 | `bench/forge_pull.py` | Read from this tool's own HTTP server with `forge pull`, and check what arrived. |
 | `bench/forge_push.py` | Push to this tool's own git server using only the forge client, then read it back with git. |
 | `bench/forge_push_all.py` | Push two branches in one request, then read both back with a real git client. |
-| `bench/gate.py` | (does not parse: invalid syntax) |
+| `bench/gate.py` | The release gate: everything that must pass before a version is published. |
 | `bench/git_hooks.py` | Does a hook written for .git/hooks run when this tool's matching point fires? |
 | `bench/git_roundtrip.py` | gesta -> git -> gesta: does a round trip keep the history and the content? |
 | `bench/gitlink.py` | Does a git submodule survive a round trip through import and export? |
