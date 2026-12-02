@@ -10,7 +10,7 @@ question (does a daily user's workflow work end to end, 87 checks); this one cou
 
 The document carries
 
-    <!-- parity: 59 gesta commands, 35 with a same-named git command -->
+    <!-- parity: 59 gesta commands -->
 
 and `--check` compares that line with what is true now, so a count cannot drift from its source.
 
@@ -25,7 +25,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZF = os.environ.get("ZF_BIN", os.path.join(ROOT, "target", "release", "gesta"))
 DOC = os.path.join(ROOT, "docs", "git-parity.md")
-MARK = re.compile(r"<!-- parity: (\d+) gesta commands, (\d+) with a same-named git command -->")
+MARK = re.compile(r"<!-- parity: (\d+) gesta commands")
 
 
 def gesta_commands():
@@ -68,10 +68,12 @@ def main():
     if not found:
         print(f"\nno parity line in {os.path.relpath(DOC, ROOT)}; add one", file=sys.stderr)
         return 1
-    said = (int(found.group(1)), int(found.group(2)))
-    if said != (len(ours), len(shared)):
-        print(f"\nthe document says {said[0]} commands and {said[1]} shared; "
-              f"it is now {len(ours)} and {len(shared)}", file=sys.stderr)
+    # Only our own count is asserted. The git side depends on the version of git installed: this check
+    # ran green in the container and red on CI because the same command table met a different
+    # `git help -a`. A number that moves with somebody else's release notes is reported, not promised.
+    said = int(found.group(1))
+    if said != len(ours):
+        print(f"\nthe document says {said} commands; it is now {len(ours)}", file=sys.stderr)
         return 1
     print("\nthe document quotes the counts that are true now")
     return 0
