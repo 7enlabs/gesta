@@ -736,10 +736,28 @@ pub fn cmd_restore(file: Option<&str>) -> ZResult<()> {
 /// The list comes from `diff_worktree`, the same call `status` makes. Counting them again here would
 /// be a second definition of "untracked" that drifts from the first, and the first is the one the
 /// user reads before deciding to run this.
+/// Split the untracked list into what may be deleted and what a convention directory hid.
+///
+/// `clean --ignored --force` deleted a hand-written `build/Makefile` in a test: the walk steps into
+/// `build/`, `target/`, `dist/` and friends, and with every ignore rule dropped those files looked
+/// exactly like build output. Git deletes only what an ignore rule names; a directory it never looked
+/// inside is not a verdict on the files there, and a file somebody wrote is not recoverable.
+///
+/// A convention directory is kept unless the caller named a path inside it, which is the one signal
+/// that they meant these particular files.
+fn split_convention_dirs(paths: Vec<String>, asked: &str) -> (Vec<String>, Vec<String>) {
+    paths.into_iter().partition(|p| {
+        let hidden = crate::store::walk::CONVENTION_DIRS
+            .iter()
+            .any(|d| p.starts_with(&format!("{}/", d)) || p.contains(&format!("/{}/", d)));
+        !hidden || (!asked.is_empty() && p.starts_with(asked))
+    })
+}
+
 pub fn cmd_clean(ignored: bool, force: bool, path: Option<&str>) -> ZResult<()> {
     let (root, conn) = open_repo()?;
     let branch = current_branch(&conn)?;
-    let mut doomed: Vec<String> = if ignored {
+    let doomed: Vec<String> = if ignored {
         // `diff_worktree` applied the ignore rules, so asking it cannot see what those rules hid.
         // This scan drops every rule EXCEPT the one that hides the repository itself: `clean -x`
         // removes build output and dependencies, and deleting `.gesta/` would delete the repository
@@ -758,6 +776,12 @@ pub fn cmd_clean(ignored: bool, force: bool, path: Option<&str>) -> ZResult<()> 
     } else {
         repo::diff_worktree(&conn, &root, &branch)?.added
     };
+    let (mut doomed, kept_back) = if ignored {
+        let asked = path.map(normalise).unwrap_or_default();
+        split_convention_dirs(doomed, &asked)
+    } else {
+        (doomed, Vec::new())
+    };
 
     // A path argument narrows the list rather than replacing it: `clean src/` means the untracked
     // files under `src/`, not every file under `src/`.
@@ -767,6 +791,14 @@ pub fn cmd_clean(ignored: bool, force: bool, path: Option<&str>) -> ZResult<()> 
         doomed.retain(|p| p == &prefix || p.starts_with(&(prefix.clone() + "/")));
     }
     doomed.sort();
+
+    if !kept_back.is_empty() {
+        println!(
+            "kept {} file(s) inside a convention directory ({}): name the path to clean them",
+            kept_back.len(),
+            crate::store::walk::CONVENTION_DIRS.join(", ")
+        );
+    }
 
     if doomed.is_empty() {
         println!(
@@ -855,7 +887,7 @@ pub fn cmd_clean(ignored: bool, force: bool, path: Option<&str>) -> ZResult<()> 
 pub fn cmd_clean_json(ignored: bool, force: bool, path: Option<&str>) -> YResultAlias {
     let (root, conn) = open_repo()?;
     let branch = current_branch(&conn)?;
-    let mut doomed: Vec<String> = if ignored {
+    let doomed: Vec<String> = if ignored {
         let only_repo_dir = crate::store::walk::IgnoreRules::new(vec!["/.gesta/".to_string()]);
         let attrs = crate::support::attributes::Rules::load(&root);
         let scanned =
@@ -870,6 +902,12 @@ pub fn cmd_clean_json(ignored: bool, force: bool, path: Option<&str>) -> YResult
     } else {
         repo::diff_worktree(&conn, &root, &branch)?.added
     };
+    let (mut doomed, kept_back) = if ignored {
+        let asked = path.map(normalise).unwrap_or_default();
+        split_convention_dirs(doomed, &asked)
+    } else {
+        (doomed, Vec::new())
+    };
     if let Some(only) = path {
         let prefix = normalise(only);
         let prefix = prefix.trim_end_matches('/').to_string();
@@ -878,7 +916,19 @@ pub fn cmd_clean_json(ignored: bool, force: bool, path: Option<&str>) -> YResult
     doomed.sort();
 
     let mut deleted: Vec<String> = Vec::new();
-    let mut refused: Vec<(String, String)> = Vec::new();
+    // A file kept back because a convention directory hid it is refused for a reason worth naming, so
+    // it joins the same list as a path that could not be deleted. Seeding here rather than emitting a
+    // second key: two keys with one name in a JSON object means the last one wins and the first is
+    // silently dropped, which is how this looked correct while answering nothing.
+    let mut refused: Vec<(String, String)> = kept_back
+        .into_iter()
+        .map(|p| {
+            (
+                p,
+                "a convention directory; name the path to clean it".to_string(),
+            )
+        })
+        .collect();
     let mut bytes_freed: u64 = 0;
     if force {
         for rel in &doomed {
