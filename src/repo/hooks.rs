@@ -199,9 +199,35 @@ struct LockFile {
     path: PathBuf,
 }
 
+/// How long a lock may sit untouched before another writer takes it over.
+///
+/// Age of the file, not patience of the waiter. The rule this replaced stole the lock once *this*
+/// thread had waited ten seconds, which on a slow machine with eight writers in a queue is evidence
+/// that the queue is long, not that the holder died. Stealing then put two writers in the same
+/// critical section, and the loser's rename onto a file the other had open failed - the
+/// Windows-only flake in `two_writers_never_share_the_temp_file`, which failed one CI run in five
+/// and passed when re-run. A dead process leaves its lock untouched, so age is the signal that
+/// separates debris from a slow queue.
+const LOCK_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a writer waits for a live lock before reporting it, rather than stealing it.
+///
+/// Longer than the stale window, so the two answers cannot contradict each other: a lock that is
+/// younger than `LOCK_STALE_AFTER` is waited for, and if it stays younger for the whole wait it is
+/// a holder that is alive and slow, which is an error the caller can retry, not a licence to enter.
+const LOCK_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(40);
+
 impl LockFile {
     fn acquire(path: &Path) -> ZResult<LockFile> {
-        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        Self::acquire_with(path, LOCK_GIVE_UP, LOCK_STALE_AFTER)
+    }
+
+    fn acquire_with(
+        path: &Path,
+        give_up_after: std::time::Duration,
+        stale_after: std::time::Duration,
+    ) -> ZResult<LockFile> {
+        let give_up = std::time::Instant::now() + give_up_after;
         let mut paused = std::time::Duration::from_millis(2);
         loop {
             match std::fs::OpenOptions::new()
@@ -215,12 +241,20 @@ impl LockFile {
                     })
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if std::time::Instant::now() >= give_up {
-                        // Debris, not a live writer: take the file over and carry on. The rename in
-                        // `replace_atomically` still keeps the content whole, so the worst case is
-                        // two writers serialised by the second's retry.
+                    let age = std::fs::metadata(path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok());
+                    if age.is_some_and(|a| a > stale_after) {
+                        // Debris: nobody has touched it for the whole window, so the holder is gone.
                         let _ = std::fs::remove_file(path);
                         continue;
+                    }
+                    if std::time::Instant::now() >= give_up {
+                        return Err(bad(format!(
+                            "{} is held by another writer and has not gone stale; try again",
+                            path.display()
+                        )));
                     }
                     std::thread::sleep(paused);
                     paused = (paused * 2).min(std::time::Duration::from_millis(100));
@@ -719,6 +753,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join(crate::ZF_DIR)).unwrap();
         d
+    }
+
+    #[test]
+    fn a_live_lock_is_waited_for_and_never_stolen() {
+        // The Windows flake, as a test. Eight writers queue on one lock; every thread's own wait is
+        // short compared to the others' holds, and the old rule answered "I have waited long
+        // enough" by deleting a lock whose owner was still inside. Two writers then renamed onto
+        // one target and the loser reported an install failure for an undamaged store.
+        let d = tmp("live-lock");
+        std::fs::create_dir_all(repo_dir(&d)).unwrap();
+        let path = repo_dir(&d).join("hooks.installed.lock");
+        std::fs::write(&path, b"").unwrap();
+        let err = match LockFile::acquire_with(
+            &path,
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_secs(30),
+        ) {
+            Ok(_) => panic!("a live lock was taken, so two writers would enter"),
+            Err(e) => e,
+        };
+        assert!(
+            path.exists(),
+            "a lock younger than the stale window was removed by a waiter"
+        );
+        assert!(
+            err.to_string().contains("has not gone stale"),
+            "the error must say why it gave up, got {err}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_lock_nobody_has_touched_is_taken_over() {
+        // The other half: a lock left by a process that died has to be recoverable, or one crash
+        // locks every later install out forever. Age is what tells the two apart.
+        let d = tmp("stale-lock");
+        std::fs::create_dir_all(repo_dir(&d)).unwrap();
+        let path = repo_dir(&d).join("hooks.installed.lock");
+        std::fs::write(&path, b"").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        drop(f);
+        let guard = LockFile::acquire_with(
+            &path,
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_secs(1),
+        )
+        .expect("a lock nobody has touched for two minutes is debris");
+        assert!(path.exists(), "taking the lock must leave a lock behind");
+        drop(guard);
+        assert!(!path.exists(), "the guard must remove its lock on drop");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[cfg(unix)]
