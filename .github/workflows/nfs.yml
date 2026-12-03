@@ -1,0 +1,65 @@
+name: nfs
+
+# The NFS server behind `gesta mount` on macOS, exercised against a real kernel client.
+#
+# macOS runners are scarce, and the mount path should not be waiting on one to learn whether the
+# protocol is right. Linux speaks NFSv3 as a client too, so the same server is mounted here on every
+# push: MNT, LOOKUP, READDIR, READ and a refused write, through the kernel rather than through a test
+# client. The macOS job in `macos.yml` covers the one thing this cannot: `mount_nfs` itself.
+
+on:
+  push:
+    branches: [main]
+    paths: ["src/store/nfs.rs", ".github/workflows/nfs.yml", "src/cli/cmd_repo.rs"]
+  pull_request:
+    paths: ["src/store/nfs.rs", ".github/workflows/nfs.yml", "src/cli/cmd_repo.rs"]
+  workflow_dispatch:
+
+jobs:
+  mount:
+    name: mount (nfs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nfs-common
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Mount and read
+        run: |
+          set -eux
+          work=$(mktemp -d)
+          mkdir -p "$work/repo" "$work/mnt"
+          GESTA="$GITHUB_WORKSPACE/target/release/gesta"
+          cd "$work/repo"
+          "$GESTA" init
+          printf 'hello from a branch\n' > hello.txt
+          mkdir -p src
+          printf 'fn main() {}\n' > src/main.rs
+          "$GESTA" commit -m "one commit"
+
+          sudo "$GESTA" mount "$work/mnt" --branch main > "$work/mount.log" 2>&1 &
+          pid=$!
+          for _ in $(seq 1 60); do
+            if mount | grep -q "$work/mnt"; then break; fi
+            sleep 1
+          done
+          mount | grep "$work/mnt"
+          cat "$work/mount.log"
+
+          ls -la "$work/mnt"
+          test -f "$work/mnt/hello.txt"
+          grep -q "hello from a branch" "$work/mnt/hello.txt"
+          grep -q "fn main" "$work/mnt/src/main.rs"
+          if echo nope > "$work/mnt/hello.txt"; then
+            echo "a write to a read-only mount succeeded" >&2
+            exit 1
+          fi
+          sudo umount "$work/mnt"
+          wait $pid || true

@@ -75,7 +75,7 @@ pub fn cmd_mcp() -> ZResult<()> {
 /// another one, because a view that changed its contents under a reader mid-read would be worse than
 /// a stale view.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-pub fn cmd_mount(target: Option<String>, branch: Option<&str>) -> ZResult<()> {
+pub fn cmd_mount(target: Option<String>, branch: Option<&str>, via: Option<&str>) -> ZResult<()> {
     // clap's message for a missing argument says only that a token is absent. A refusal that names
     // the shape is what a caller can act on, and a mount is the command where the shape is least
     // obvious: the target is a directory on Linux and a drive letter or directory on Windows.
@@ -95,10 +95,35 @@ pub fn cmd_mount(target: Option<String>, branch: Option<&str>) -> ZResult<()> {
         None => current_branch(&conn)?,
     };
     drop(conn);
+    // `--via nfs` runs the NFS server on any unix. It is the only driver a macOS runner can exercise,
+    // and Linux speaks NFSv3 as a client too, so the same code path is tested on a free machine.
+    match via {
+        Some("nfs") => {
+            #[cfg(unix)]
+            return crate::store::nfs::mount(&root, &branch, target);
+            #[cfg(not(unix))]
+            return Err(Box::new(crate::support::error::Error::new(
+                crate::support::error::Code::Usage,
+                "the nfs driver is unix only; on Windows use the default fuse driver".to_string(),
+            )));
+        }
+        Some("fuse") | None => {}
+        Some(other) => {
+            return Err(Box::new(crate::support::error::Error::new(
+                crate::support::error::Code::Usage,
+                format!(
+                    "unknown mount driver {:?}: the drivers are `fuse` and `nfs`",
+                    other
+                ),
+            )));
+        }
+    }
     #[cfg(windows)]
     return crate::store::vfs::mount(&root, &branch, target);
     #[cfg(target_os = "linux")]
     return crate::store::fuse_mount::mount(&root, &branch, target);
+    #[cfg(target_os = "macos")]
+    return crate::store::nfs::mount(&root, &branch, target);
     // macOS has no FUSE without a kernel extension and a human to approve it, so the branch is served
     // as NFSv3 on the loopback and the kernel mounts that. Same lookups, different wire.
     #[cfg(target_os = "macos")]

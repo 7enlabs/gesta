@@ -606,7 +606,7 @@ pub fn run(listener: TcpListener, tree: Arc<Tree>) {
 ///
 /// This blocks until the mount goes away, which is what the Linux driver does too: a command that
 /// returns while its filesystem is mounted leaves a reader holding a view of a dead process.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub fn mount(root: &Path, branch: &str, mount_point: &str) -> crate::ZResult<()> {
     use std::process::Command;
 
@@ -633,24 +633,39 @@ pub fn mount(root: &Path, branch: &str, mount_point: &str) -> crate::ZResult<()>
         )));
     }
 
-    // Two flags carry the two ports: `-p` is the NFS service, and mountd is named in `-o` because
-    // there is no short flag for it. Both are this one listener, so the mount never talks to a
-    // portmapper - a daemon this process would otherwise need root to bind.
-    let opts = format!(
-        "vers=3,tcp,soft,timeo=100,retrans=3,nolocks,rsize=65536,wsize=65536,mountport={p}",
-        p = port
-    );
+    // Both ports are this one listener, so the mount never talks to a portmapper - a daemon this
+    // process would otherwise need root to bind. macOS names them `-p` and `mountport=`; Linux takes
+    // both in `-o`.
     let source = format!("127.0.0.1:/{}", branch);
-    let out = Command::new("/sbin/mount_nfs")
-        .args(["-o", &opts, "-p", &port.to_string(), &source, mount_point])
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let opts = format!(
+            "vers=3,tcp,soft,timeo=100,retrans=3,nolocks,rsize=65536,wsize=65536,mountport={p}",
+            p = port
+        );
+        let mut c = Command::new("/sbin/mount_nfs");
+        c.args(["-o", &opts, "-p", &port.to_string()]);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let opts = format!(
+            "vers=3,tcp,soft,timeo=10,retrans=3,nolock,port={p},mountport={p}",
+            p = port
+        );
+        let mut c = Command::new("mount");
+        c.args(["-t", "nfs", "-o", &opts]);
+        c
+    };
+    let out = cmd
+        .arg(&source)
+        .arg(mount_point)
         .output()
-        .map_err(|e| crate::bad(format!("cannot run mount_nfs: {}", e)))?;
+        .map_err(|e| crate::bad(format!("cannot run the mount command: {}", e)))?;
     if !out.status.success() {
         return Err(crate::bad(format!(
-            "mount_nfs refused {} with `-o {} -p {}`: {}",
+            "the mount command refused {}: {}",
             source,
-            opts,
-            port,
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
@@ -678,8 +693,8 @@ pub fn mount(root: &Path, branch: &str, mount_point: &str) -> crate::ZResult<()>
     }
 }
 
-/// `geteuid`, declared here rather than pulling in the `libc` crate for one number.
-#[cfg(target_os = "macos")]
+// `geteuid`, declared here rather than pulling in the `libc` crate for one number.
+#[cfg(unix)]
 extern "C" {
     #[link_name = "geteuid"]
     fn libc_geteuid() -> u32;

@@ -596,7 +596,11 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
         }
         Cmd::Mcp => cli::cmd_mcp(),
         #[cfg(any(windows, target_os = "linux"))]
-        Cmd::Mount { target, branch } => cli::cmd_mount(target, branch.as_deref()),
+        Cmd::Mount {
+            target,
+            branch,
+            via,
+        } => cli::cmd_mount(target, branch.as_deref(), via.as_deref()),
         Cmd::Serve {
             bind,
             port,
