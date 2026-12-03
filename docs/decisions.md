@@ -446,3 +446,31 @@ Three things this settles and one it does not:
   that touches the server;
 - it does not prove `mount_nfs` itself, which is macOS-only. `macos.yml` runs the same commands with
   `sudo`, and the job queues for a machine like every other macOS job here.
+
+### The line that made it mount: UDP
+
+The mount failed with `Connection refused` and then, once a portmapper existed, hung with no reply at
+all. Both symptoms had one cause: **the portmapper and the mount protocol are UDP services.** macOS
+asks port 111 over UDP; a TCP-only listener answers nothing, and `mount_nfs` reports that as a refused
+connection rather than as a protocol it could not reach. With `mountport=` alone it waits for a reply
+that never comes.
+
+Measured on `macos-15-intel`, the label that answers while the arm64 pool keeps cancelling:
+
+```
+mounted branch main at /var/folders/.../mnt through NFS on port 49179 (read-only)
+-r--r--r--  1 root wheel  20 Jan  1  1970 hello.txt
+grep 'hello from a branch'  -> matched
+grep 'fn main'              -> matched
+echo nope > hello.txt       -> Permission denied
+```
+
+So macOS is no longer "built, not tested": a real Mac mounts a branch, reads two files, and cannot
+write to either. Five things had to be true first, and four of them were only visible on a Mac:
+
+1. `Cmd::Mount` in the dispatch match on macOS (a `cfg` that excluded it failed the build with E0004);
+2. the mount protocol answered for versions 1, 2 and 3, with a 32-byte handle for version 1;
+3. `sec=sys` in the option list, or `mount_nfs` assumes kerberos;
+4. a portmapper on 111, because `mount_nfs` asks it before anything else;
+5. and both the portmapper and the mount protocol answered over **UDP**, which is what this entry
+   exists to record.
