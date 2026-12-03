@@ -315,7 +315,14 @@ pub fn scan_with_cache_opts(
     // Compare against the cached paths already in memory instead of staging every live path in a
     // temp table. Measured on a 100,000 file tree: the temp table cost 69 to 73 ms of a 190 ms scan,
     // per `status`, to compare two lists that were both already loaded.
-    let ms_prune = {
+    // A scan where every cached row was hit and every live file was a hit has nothing to prune, and
+    // proving it costs two comparisons instead of sorting 100,000 cached paths to compare them. Each
+    // hit consumes a distinct path, so `cached == known.len()` says every row names a file on disk,
+    // and `cached == files.len()` says every file on disk had a row: the two sets are equal.
+    let cache_is_current = cached == known_len && cached == files.len();
+    let ms_prune = if cache_is_current {
+        0
+    } else {
         let t = std::time::Instant::now();
         prune_cache(conn, &files, &known)?;
         t.elapsed().as_millis()
@@ -1119,6 +1126,37 @@ mod tests {
         let mut sorted = paths.clone();
         sorted.sort();
         assert_eq!(paths, sorted, "the scan must hand back paths in order");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_deleted_file_leaves_the_cache() {
+        // The guard that skips `prune_cache` when every cached row was hit rests on the two sets
+        // being equal. When one is not, the row must go: a stale row for a deleted path is a row
+        // that would answer for a file that comes back with the same size and timestamp.
+        let d = std::env::temp_dir().join(format!("gesta-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for n in ["one.txt", "two.txt"] {
+            std::fs::write(d.join(n), "x\n").unwrap();
+        }
+        let conn = crate::store::tests::mem_db();
+        let rules = IgnoreRules::with_defaults(&[]);
+        let attrs = crate::support::attributes::Rules::load(&d);
+        let first = scan_with_cache(&conn, &d, &rules, &attrs).unwrap();
+        assert_eq!(first.files.len(), 2);
+        assert_eq!(load_cache(&conn).unwrap().len(), 2);
+
+        std::fs::remove_file(d.join("two.txt")).unwrap();
+        let second = scan_with_cache(&conn, &d, &rules, &attrs).unwrap();
+        assert_eq!(second.files.len(), 1);
+        let cached = load_cache(&conn).unwrap();
+        assert_eq!(
+            cached.len(),
+            1,
+            "the row for the deleted path must be pruned"
+        );
+        assert!(cached.contains_key("one.txt"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }
