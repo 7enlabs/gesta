@@ -353,6 +353,19 @@ asked on that run:
 | re-hashing every pending changeset's files | 1,600 MB per changeset | the stat cache already holds the hash |
 | `tree_at` of the checked-out tree | 168 ms | only needed when a tracked path is missing, which a clean tree never is |
 
+The next thing to change is the shape of the cache, and the size of the prize is measured rather than
+assumed: `cargo run --release --example cache_shape` reads the same 100,000 records three ways.
+
+```
+sqlite rows into owned map   17.3 ms
+flat file, owned map          7.3 ms
+flat file, borrowed map       5.6 ms
+```
+
+`status` does two of those SQLite reads per run - `worktree_cache` and `branch_tree` - so a flat file is
+worth about 20 ms of a 180 ms command, and a borrowed one a little more. The example is the harness the
+rewrite should be judged against.
+
 Two experiments that measured **nothing**, kept here so they are not repeated:
 
 - **The ignore index on a synthetic tree.** 306.9 ms against 334.3 ms, thrown away, and the conclusion
