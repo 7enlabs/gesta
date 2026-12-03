@@ -619,6 +619,24 @@ fn write_message<Wr: Write>(s: &mut Wr, body: &[u8]) -> std::io::Result<()> {
     s.flush()
 }
 
+/// Answer one datagram: the same dispatch, without the record marking TCP needs.
+///
+/// macOS asks the portmapper over UDP, and it asks the mount protocol over UDP too unless it is told
+/// otherwise. A TCP-only server answers neither: the client gets `Connection refused` for the
+/// portmapper, and once the portmapper answers it waits for a reply that never comes.
+pub fn run_udp(socket: std::net::UdpSocket, tree: Arc<Tree>) {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let (n, from) = match socket.recv_from(&mut buf) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if let Some(reply) = dispatch(&tree, &buf[..n]) {
+            let _ = socket.send_to(&reply, from);
+        }
+    }
+}
+
 /// Serve one connection until the client goes away.
 fn serve_conn(tree: &Arc<Tree>, mut s: TcpStream) {
     while let Some(msg) = read_message(&mut s) {
@@ -684,6 +702,20 @@ pub fn mount(root: &Path, branch: &str, mount_point: &str) -> crate::ZResult<()>
     std::thread::spawn(move || {
         if let Ok(pmap) = TcpListener::bind("127.0.0.1:111") {
             run(pmap, tree_for_pmap);
+        }
+    });
+    // The same port and the same 111, over UDP. The portmapper is a UDP service first, and the
+    // mount protocol follows whatever the option list says only after the portmapper answers.
+    let tree_for_udp = Arc::clone(&tree);
+    std::thread::spawn(move || {
+        if let Ok(udp) = std::net::UdpSocket::bind(("127.0.0.1", port)) {
+            run_udp(udp, tree_for_udp);
+        }
+    });
+    let tree_for_pmap_udp = Arc::clone(&tree);
+    std::thread::spawn(move || {
+        if let Ok(udp) = std::net::UdpSocket::bind("127.0.0.1:111") {
+            run_udp(udp, tree_for_pmap_udp);
         }
     });
     std::thread::spawn(move || run(listener, tree));
