@@ -20,6 +20,14 @@ use std::sync::Arc;
 
 use super::treeindex::{self, TreeIndex};
 
+/// The portmapper, which macOS asks before anything else.
+///
+/// `mountport=` in the option list was not enough: `mount_nfs` still asked port 111 and got
+/// `Connection refused`, because nothing was listening there. A portmapper is one procedure this
+/// server can answer, and binding 111 needs the same root the mount already needs.
+const PMAP_PROG: u32 = 100000;
+const PMAP_VERS: u32 = 2;
+
 /// NFS version 3, the version macOS mounts with `mount_nfs -o vers=3`.
 const NFS_PROG: u32 = 100003;
 const NFS_VERS: u32 = 3;
@@ -60,6 +68,8 @@ pub(crate) struct Tree {
     children: HashMap<u64, Vec<u64>>,
     root: PathBuf,
     index: TreeIndex,
+    /// The NFS port, so the portmapper can answer without a second source of truth.
+    nfs_port: u16,
 }
 
 impl Tree {
@@ -70,6 +80,7 @@ impl Tree {
             children: HashMap::new(),
             root: root.to_path_buf(),
             index,
+            nfs_port: 0,
         };
         t.nodes.insert(
             ROOT_INO,
@@ -242,13 +253,17 @@ fn fh(w: &mut W, ino: u64) {
     w.opaque(&ino.to_be_bytes());
 }
 
+/// Read a file handle back into an inode.
+///
+/// The mount protocol version 1 pads a handle to 32 bytes, so a length of 8 is not the only shape a
+/// client sends; the first eight bytes are the inode in both dialects and the rest is padding.
 fn read_fh(r: &mut R) -> Option<u64> {
     let b = r.opaque()?;
-    let mut a = [0u8; 8];
-    if b.len() != 8 {
+    if b.len() < 8 {
         return None;
     }
-    a.copy_from_slice(b);
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&b[..8]);
     Some(u64::from_be_bytes(a))
 }
 
@@ -334,7 +349,10 @@ fn dispatch(tree: &Tree, buf: &[u8]) -> Option<Vec<u8>> {
     let (xid, mut c) = parse_call(buf)?;
     let mut w = accepted(xid);
     match (c.prog, c.vers) {
-        (MOUNT_PROG, MOUNT_VERS) => match c.proc_ {
+        // macOS asks the mount protocol for a root handle before it touches NFS, and it may open
+        // with version 1. Answering only version 3 dropped the connection, and `mount_nfs` then sat
+        // there until the kernel gave up: the mount never appeared and the log said nothing.
+        (MOUNT_PROG, vers @ 1..=3) => match c.proc_ {
             0 => {}
             1 => {
                 // MNT: the path argument is ignored on purpose. This serves one branch, and a mount
@@ -342,14 +360,29 @@ fn dispatch(tree: &Tree, buf: &[u8]) -> Option<Vec<u8>> {
                 // pretending to satisfy.
                 let _path = c.args.opaque()?;
                 w.u32(NFS3_OK);
-                fh(&mut w, ROOT_INO);
-                w.u32(1); // one auth flavour
-                w.u32(AUTH_UNIX);
+                if vers == 3 {
+                    fh(&mut w, ROOT_INO);
+                    w.u32(1); // one auth flavour
+                    w.u32(AUTH_UNIX);
+                } else {
+                    // Version 1 carries a fixed 32-byte handle and no flavour list.
+                    let mut handle = [0u8; 32];
+                    handle[..8].copy_from_slice(&ROOT_INO.to_be_bytes());
+                    w.opaque(&handle);
+                }
             }
             3 => {
                 // UMNT: nothing to release, because the server holds no per-client state.
             }
             _ => w.u32(NFS3ERR_NOTSUPP),
+        },
+        (PMAP_PROG, PMAP_VERS) => match c.proc_ {
+            0 => {}
+            3 => {
+                let port = pmap_getport(tree, &mut c.args)?;
+                w.u32(port);
+            }
+            _ => return None,
         },
         (NFS_PROG, NFS_VERS) => match c.proc_ {
             0 => {}
@@ -531,9 +564,27 @@ fn dispatch(tree: &Tree, buf: &[u8]) -> Option<Vec<u8>> {
             7 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 21 => w.u32(NFS3ERR_ROFS),
             _ => w.u32(NFS3ERR_NOTSUPP),
         },
-        _ => return None,
+        (prog, vers) => {
+            // A client this server does not speak to is worth naming: the alternative is a mount
+            // that hangs with no message anywhere.
+            eprintln!("gesta nfs: unsupported program {} version {}", prog, vers);
+            return None;
+        }
     }
     Some(w.buf)
+}
+
+/// GETPORT for this server's own programs, or zero for anything else.
+///
+/// A portmapper that guessed would be worse than none: zero is a legal answer and the client turns
+/// it into a clear "program not registered".
+fn pmap_getport(tree: &Tree, args: &mut R) -> Option<u32> {
+    let prog = args.u32()?;
+    let vers = args.u32()?;
+    let prot = args.u32()?;
+    let _port = args.u32()?;
+    let known = (prog == NFS_PROG || prog == MOUNT_PROG) && (1..=3).contains(&vers) && prot == 6;
+    Some(if known { tree.nfs_port as u32 } else { 0 })
 }
 
 /// Read one record-marked RPC message off a stream.
@@ -587,10 +638,14 @@ fn serve_conn(tree: &Arc<Tree>, mut s: TcpStream) {
 /// Start the server on `127.0.0.1`, answering with the port it bound.
 pub fn serve(root: &Path, branch: &str) -> crate::ZResult<(TcpListener, Arc<Tree>)> {
     let index = TreeIndex::from_store(root, branch)?;
-    let tree = Arc::new(Tree::build(root, index));
+    let mut tree = Tree::build(root, index);
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| crate::bad(format!("cannot listen on 127.0.0.1: {}", e)))?;
-    Ok((listener, tree))
+    tree.nfs_port = listener
+        .local_addr()
+        .map_err(|e| crate::bad(format!("cannot read the port: {}", e)))?
+        .port();
+    Ok((listener, Arc::new(tree)))
 }
 
 /// Accept connections until the process ends, one thread per client.
@@ -621,6 +676,16 @@ pub fn mount(root: &Path, branch: &str, mount_point: &str) -> crate::ZResult<()>
         .local_addr()
         .map_err(|e| crate::bad(format!("cannot read the port: {}", e)))?
         .port();
+    // The portmapper on 111, when this process may bind it. macOS asks it before it asks the
+    // mount protocol, and `mountport=` did not stop that: the client got `Connection refused`.
+    // A deployment without the privilege still has `mountport=` in the option list as a second
+    // route, so this is an addition rather than a requirement.
+    let tree_for_pmap = Arc::clone(&tree);
+    std::thread::spawn(move || {
+        if let Ok(pmap) = TcpListener::bind("127.0.0.1:111") {
+            run(pmap, tree_for_pmap);
+        }
+    });
     std::thread::spawn(move || run(listener, tree));
 
     // The kernel will not mount NFS without root, and `mount_nfs` says so only after the server is
@@ -696,7 +761,7 @@ fn mount_argv(style: &str, port: u16, source: &str, point: &str) -> (String, Vec
             vec![
                 "-o".to_string(),
                 format!(
-                    "vers=3,tcp,soft,timeo=100,retrans=3,nolocks,rsize=65536,wsize=65536,mountport={}",
+                    "vers=3,tcp,sec=sys,soft,timeo=100,retrans=3,nolocks,rsize=65536,wsize=65536,mountport={}",
                     port
                 ),
                 "-p".to_string(),

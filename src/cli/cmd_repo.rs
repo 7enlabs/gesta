@@ -109,8 +109,8 @@ pub fn cmd_mount(target: Option<String>, branch: Option<&str>, via: Option<&str>
         }
         // On macOS the FUSE driver does not exist without macFUSE, so asking for it by name must
         // say that rather than quietly mounting something else.
-        #[cfg(target_os = "macos")]
         Some("fuse") => {
+            #[cfg(target_os = "macos")]
             return Err(Box::new(crate::support::error::Error::new(
                 crate::support::error::Code::Usage,
                 "there is no fuse driver on macOS without macFUSE; use `--via nfs`, which is the \
@@ -118,7 +118,7 @@ pub fn cmd_mount(target: Option<String>, branch: Option<&str>, via: Option<&str>
                     .to_string(),
             )));
         }
-        Some("fuse") | None => {}
+        None => {}
         Some(other) => {
             return Err(Box::new(crate::support::error::Error::new(
                 crate::support::error::Code::Usage,
