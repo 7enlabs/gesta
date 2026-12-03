@@ -242,13 +242,17 @@ fn fh(w: &mut W, ino: u64) {
     w.opaque(&ino.to_be_bytes());
 }
 
+/// Read a file handle back into an inode.
+///
+/// The mount protocol version 1 pads a handle to 32 bytes, so a length of 8 is not the only shape a
+/// client sends; the first eight bytes are the inode in both dialects and the rest is padding.
 fn read_fh(r: &mut R) -> Option<u64> {
     let b = r.opaque()?;
-    let mut a = [0u8; 8];
-    if b.len() != 8 {
+    if b.len() < 8 {
         return None;
     }
-    a.copy_from_slice(b);
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&b[..8]);
     Some(u64::from_be_bytes(a))
 }
 
@@ -334,7 +338,10 @@ fn dispatch(tree: &Tree, buf: &[u8]) -> Option<Vec<u8>> {
     let (xid, mut c) = parse_call(buf)?;
     let mut w = accepted(xid);
     match (c.prog, c.vers) {
-        (MOUNT_PROG, MOUNT_VERS) => match c.proc_ {
+        // macOS asks the mount protocol for a root handle before it touches NFS, and it may open
+        // with version 1. Answering only version 3 dropped the connection, and `mount_nfs` then sat
+        // there until the kernel gave up: the mount never appeared and the log said nothing.
+        (MOUNT_PROG, vers @ 1..=3) => match c.proc_ {
             0 => {}
             1 => {
                 // MNT: the path argument is ignored on purpose. This serves one branch, and a mount
@@ -342,9 +349,16 @@ fn dispatch(tree: &Tree, buf: &[u8]) -> Option<Vec<u8>> {
                 // pretending to satisfy.
                 let _path = c.args.opaque()?;
                 w.u32(NFS3_OK);
-                fh(&mut w, ROOT_INO);
-                w.u32(1); // one auth flavour
-                w.u32(AUTH_UNIX);
+                if vers == 3 {
+                    fh(&mut w, ROOT_INO);
+                    w.u32(1); // one auth flavour
+                    w.u32(AUTH_UNIX);
+                } else {
+                    // Version 1 carries a fixed 32-byte handle and no flavour list.
+                    let mut handle = [0u8; 32];
+                    handle[..8].copy_from_slice(&ROOT_INO.to_be_bytes());
+                    w.opaque(&handle);
+                }
             }
             3 => {
                 // UMNT: nothing to release, because the server holds no per-client state.
@@ -531,7 +545,12 @@ fn dispatch(tree: &Tree, buf: &[u8]) -> Option<Vec<u8>> {
             7 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 21 => w.u32(NFS3ERR_ROFS),
             _ => w.u32(NFS3ERR_NOTSUPP),
         },
-        _ => return None,
+        (prog, vers) => {
+            // A client this server does not speak to is worth naming: the alternative is a mount
+            // that hangs with no message anywhere.
+            eprintln!("gesta nfs: unsupported program {} version {}", prog, vers);
+            return None;
+        }
     }
     Some(w.buf)
 }

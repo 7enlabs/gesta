@@ -40,12 +40,17 @@ jobs:
 
           sudo "$GESTA" mount "$work/mnt" --branch main > "$work/mount.log" 2>&1 &
           pid=$!
-          for _ in $(seq 1 45); do
+          for _ in $(seq 1 20); do
             if mount | grep -q "$work/mnt"; then break; fi
             sleep 1
           done
+          echo "--- what the mount command said"
           cat "$work/mount.log" || true
-          mount | grep "$work/mnt"
+          echo "--- what the kernel has"
+          if ! mount | grep "$work/mnt"; then
+            echo "the mount never appeared" >&2
+            exit 1
+          fi
 
           ls -la "$work/mnt"
           grep -q "hello from a branch" "$work/mnt/hello.txt"
