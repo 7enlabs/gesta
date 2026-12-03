@@ -372,6 +372,16 @@ What the table supports and what it does not:
   failed at 3,252.
 - **Two tasks are still unsolved most of the time.** `stash-a-deletion` passed once, at 296 tokens, and
   burned 16,392 in another run; `binary-survives-a-clone` has not passed since the guide landed, at
-  about 10,000 tokens a try. Both have a working command sequence verified by hand
+  about 10,000 tokens a try.
+
+  **The 296-token pass is not evidence of the model doing the work.** That task needs proof that a
+  stash was saved, and the file holding it was written one directory above the working tree - which,
+  because the working tree is a fresh temp directory, is the system temp directory, shared by every
+  task and every run. A `/tmp/stash-log.txt` left by an earlier run satisfied the check, so an attempt
+  that ran nothing could score "solved"; the file in this container is dated nine hours before the run
+  it was credited to. `GESTA_TASK_LOG` now names a fresh directory per attempt and the task reads the
+  log from there, and `test_a_task_cannot_be_solved_by_a_file_outside_its_working_tree` fails if that
+  ever regresses. Every `stash-a-deletion` figure in this file predates the fix and should be read as
+  "passed, if it passed, for a reason that was not the model". Both have a working command sequence verified by hand
   (`stash; stash pop; checkout <file>`) and `remote clone <dir> <dest>`), so what remains is discovery,
   not capability.

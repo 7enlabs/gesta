@@ -54,10 +54,20 @@ SYSTEM = (
 MAX_TURNS = 6
 
 
-def _env(gesta_bin: str) -> dict:
-    """The environment a task shell gets: the binary on PATH, nothing else changed."""
+def _env(gesta_bin: str, log_dir: str = "") -> dict:
+    """The environment a task shell gets: the binary on PATH, nothing else changed.
+
+    `GESTA_TASK_LOG` is the one addition, and it exists because a task needed somewhere to write that
+    a stash had been saved: inside the working tree it would be removed by the reset the stash
+    performs, and one directory up it landed in the system temp directory, shared by every task and
+    every run. A check that reads a file from there passes on a leftover from a previous run, which
+    is how a task scored "solved" for a model that answered with nothing. One fresh directory per
+    task, named by the environment, keeps the evidence where only this attempt can write it.
+    """
     e = dict(os.environ)
     e["PATH"] = os.path.dirname(os.path.abspath(gesta_bin)) + os.pathsep + e.get("PATH", "")
+    if log_dir:
+        e["GESTA_TASK_LOG"] = log_dir
     return e
 
 
@@ -139,17 +149,17 @@ def commands_from(reply: str) -> list:
     return out
 
 
-def build_repo(task, gesta_bin: str, workdir: str) -> None:
+def build_repo(task, gesta_bin: str, workdir: str, log_dir: str = "") -> None:
     for line in task.setup:
         subprocess.run(
-            line, shell=True, cwd=workdir, env=_env(gesta_bin), capture_output=True, timeout=120
+            line, shell=True, cwd=workdir, env=_env(gesta_bin, log_dir), capture_output=True, timeout=120
         )
 
 
-def run_line(line: str, workdir: str, gesta_bin: str, budget: int):
+def run_line(line: str, workdir: str, gesta_bin: str, budget: int, log_dir: str = ""):
     try:
         p = subprocess.run(
-            line, shell=True, cwd=workdir, env=_env(gesta_bin),
+            line, shell=True, cwd=workdir, env=_env(gesta_bin, log_dir),
             capture_output=True, text=True, errors="replace", timeout=budget,
         )
         return p.returncode, (p.stdout or "") + (p.stderr or "")
@@ -157,11 +167,11 @@ def run_line(line: str, workdir: str, gesta_bin: str, budget: int):
         return -1, "<timeout>"
 
 
-def grade(task, workdir: str, gesta_bin: str):
+def grade(task, workdir: str, gesta_bin: str, log_dir: str = ""):
     """All the task's checks, stopping at the first that fails so the reply can name it."""
     for check in task.checks:
         p = subprocess.run(
-            check, shell=True, cwd=workdir, env=_env(gesta_bin),
+            check, shell=True, cwd=workdir, env=_env(gesta_bin, log_dir),
             capture_output=True, text=True, errors="replace", timeout=120,
         )
         if p.returncode != 0:
@@ -172,12 +182,13 @@ def grade(task, workdir: str, gesta_bin: str):
 def attempt(task, key: str, model: str, gesta_bin: str, verbose: bool) -> dict:
     """One task, up to MAX_TURNS corrections. The result is a row in the report."""
     workdir = tempfile.mkdtemp(prefix="m-" + task.name[:12] + "-")
+    log_dir = tempfile.mkdtemp(prefix="m-log-" + task.name[:12] + "-")
     prompt_tokens = completion_tokens = 0
     started = time.monotonic()
     solved = False
     turns = 0
     try:
-        build_repo(task, gesta_bin, workdir)
+        build_repo(task, gesta_bin, workdir, log_dir)
         messages = [
             {"role": "system", "content": SYSTEM},
             {"role": "user", "content": "Task: " + task.goal},
@@ -215,10 +226,10 @@ def attempt(task, key: str, model: str, gesta_bin: str, verbose: bool) -> dict:
             # nvidia/nemotron-3.5-lightning, whose turn 2 was exactly the reference answer.
             outputs = []
             for line in cmds:
-                _rc, out = run_line(line, workdir, gesta_bin, task.budget)
+                _rc, out = run_line(line, workdir, gesta_bin, task.budget, log_dir)
                 outputs.append(("$ " + line + "\n" + out[-600:]).rstrip())
 
-            ok, failed = grade(task, workdir, gesta_bin)
+            ok, failed = grade(task, workdir, gesta_bin, log_dir)
             if ok:
                 solved = True
                 break
@@ -229,10 +240,11 @@ def attempt(task, key: str, model: str, gesta_bin: str, verbose: bool) -> dict:
             messages.append({"role": "user", "content": feedback})
 
         if not solved:
-            ok, _ = grade(task, workdir, gesta_bin)
+            ok, _ = grade(task, workdir, gesta_bin, log_dir)
             solved = ok
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+        shutil.rmtree(log_dir, ignore_errors=True)
 
     return {
         "task": task.name,

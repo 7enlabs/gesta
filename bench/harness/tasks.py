@@ -197,12 +197,12 @@ TASKS: list[Task] = [
             # because saving a stash resets that tree and removes untracked files, so the log goes
             # one directory up where the reset cannot reach it.
             "test \"$(gesta stash list 2>&1 | grep -c '^stash')\" -eq 0",
-            "test -s ../stash-log.txt",
-            "grep -q 'saved stash' ../stash-log.txt",
+            "test -s \"$GESTA_TASK_LOG/stash-log.txt\"",
+            "grep -q 'saved stash' \"$GESTA_TASK_LOG/stash-log.txt\"",
             "gesta fsck",
         ],
         solve=[
-            "gesta stash save > ../stash-log.txt 2>&1",
+            "gesta stash save > \"$GESTA_TASK_LOG/stash-log.txt\" 2>&1",
             "gesta stash pop",
         ],
         teaches="stash save, stash pop",
