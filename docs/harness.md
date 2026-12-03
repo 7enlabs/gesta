@@ -413,6 +413,20 @@ What the table supports and what it does not:
   18,000 completion tokens and **no command in any of them** - the provider returning nothing, which is
   the same silence the harness now refuses to charge as an attempt.
 
+- **Eight runs of this model, after all three fixes, score 2 to 6 of 8.** Four more runs with the
+  task checks fixed (#670): 3/8, 2/8, 5/8 and 4/8, at 99,699, 100,358, 80,263 and 95,501 tokens. Across
+  all eight runs the score has been 2, 3, 4, 5 and 6 of 8 at 75,000-100,000 tokens. Per task over the
+  last four: `review-before-landing` 4/4, `recover-with-brief` 3/4, `first-commit` 2/4,
+  `undo-and-redo` 2/4, `stash-a-deletion` 2/4, `branch-and-land` 1/4, `refuse-a-stale-landing` 0/4,
+  `binary-survives-a-clone` 0/4.
+
+  That supports one sentence: `review-before-landing` is stable, so the tool is not what is failing
+  there. It does not support "gesta solves N of 8". Both tasks at zero are dominated by replies that
+  carried no command, which is the provider; the task that reached zero before #670 was the task's own
+  checks. Confusing the two is how a harness blames the wrong half of the system. Until a model answers
+  on every turn, the honest line is the range and the per-task table, not a mean that hides a four-task
+  spread.
+
 - **What the older table said, and what it is worth.** It recorded `stash-a-deletion` passing once at
   296 tokens and burning 16,392 in another run, and `binary-survives-a-clone` never passing since the
   guide landed, at about 10,000 tokens a try.
