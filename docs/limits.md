@@ -90,8 +90,11 @@ at once peak at about 2 GB RSS rather than 3 GB:
 ms, `tree_at` 81 ms, `committed_tree` 33 ms. `rebuild_blame` takes 628 s, 93% of it during import.
 `serve` handles bundles on one connection at a time.
 
-**Tokens.** Driving gesta costs about 3.41x the tokens of driving git for the same task, down from 7.82x.
-The remaining gap is turns, not words: a merge task takes four round trips against git's two.
+**Tokens.** Driving gesta costs about 1.14x the tokens of driving git for the same three tasks, 6 attempts
+each, every one solved; on the attempts that never hit an empty reply it is 0.68x. The row used to read
+3.41x, which was measured on a run where the free model answered nothing on five turns for both tools and
+the retries were charged to gesta. `bench/harness/tool_ab.py` now records every command and reply, so the
+next number can be argued about instead of assumed.
 
 ## What is deliberately missing
 

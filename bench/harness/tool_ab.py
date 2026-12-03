@@ -126,6 +126,12 @@ def run(tool: str, task: dict, key: str, model: str, root: str, seconds_budget: 
     ]
     pt = ct = 0
     turns = 0
+    # Every command the model ran and what the tool answered. Without it a row says "3 turns against
+    # 1" and nothing about why, and the only way to find out would be to guess - which is how the
+    # ignore matcher got blamed for a cost it did not have.
+    steps: list = []
+    empty_replies = 0
+    turns_with_commands = 0
     started = time.monotonic()
     solved = False
     note = ""
@@ -145,12 +151,15 @@ def run(tool: str, task: dict, key: str, model: str, root: str, seconds_budget: 
             # an empty string, and turn 2 with the same prompt answered correctly. Counting that as a
             # failed attempt measures the provider's token accounting, not the tool, so an empty reply
             # is asked for again rather than scored.
+            empty_replies += 1
             messages.append({"role": "user", "content": "Answer with the shell commands only."})
             continue
         outs = []
         for line in cmds:
             rc, out = M.run_line(line, work, M.GESTA, seconds_budget)
             outs.append(("$ " + line + "\\n" + out[-400:]).rstrip())
+        turns_with_commands += 1
+        steps.append({"turn": turns, "commands": list(cmds), "outputs": [o[-400:] for o in outs]})
         # grade: every check must run, and each wanted string must appear somewhere in the outputs
         got = []
         for check in task["checks"]:
@@ -175,6 +184,12 @@ def run(tool: str, task: dict, key: str, model: str, root: str, seconds_budget: 
         "seconds": round(time.monotonic() - started, 2),
         "turns": turns,
         "error": note,
+        "steps": steps,
+        # Two numbers the row needs to be read honestly: a turn that asked for commands and got an
+        # empty string is the provider's accounting, not the tool's friction, and a task that took
+        # six turns because five were empty says nothing about how usable the command line is.
+        "empty_replies": empty_replies,
+        "turns_with_commands": turns_with_commands,
     }
 
 
@@ -198,8 +213,10 @@ def main(argv: list) -> int:
             for _ in range(args.k):
                 r = run(tool, task, key, args.model, root, 120)
                 rows.append(r)
+                extra = f"  {r['empty_replies']} empty" if r["empty_replies"] else ""
                 print(f"  {tool:6s} {task['name']:20s} {'solved' if r['solved'] else 'unsolved':9s} "
-                      f"{r['tokens']:6d} tok  {r['seconds']:6.1f}s  {r['turns']} turn(s)")
+                      f"{r['tokens']:6d} tok  {r['seconds']:6.1f}s  {r['turns']} turn(s)"
+                      f"  ({r['turns_with_commands']} with commands){extra}")
     shutil.rmtree(root, ignore_errors=True)
     print()
     summary = {}
@@ -210,19 +227,37 @@ def main(argv: list) -> int:
         solved = sum(1 for r in mine if r["solved"])
         tok = sum(r["tokens"] for r in mine)
         secs = sum(r["seconds"] for r in mine)
+        # Rows that never hit an empty reply. A retry for an empty reply is the provider's token
+        # accounting, not the tool's friction: on 2026-12-03 the same sentence produced 3.41x for
+        # gesta in one run and 0.68x in the next, and in both runs the tasks that failed failed with
+        # five empty replies each, for both tools. The clean rows are the only ones where the
+        # difference between two command lines can be read at all.
+        clean = [r for r in mine if r["empty_replies"] == 0]
+        clean_solved = sum(1 for r in clean if r["solved"])
+        clean_tok = sum(r["tokens"] for r in clean)
         summary[tool] = {
             "attempts": len(mine),
             "solved": solved,
             "tokens": tok,
             "tokens_per_solve": round(tok / solved, 1) if solved else None,
             "seconds": round(secs, 1),
+            "empty_replies": sum(r["empty_replies"] for r in mine),
+            "clean_attempts": len(clean),
+            "clean_solved": clean_solved,
+            "clean_tokens_per_solve": round(clean_tok / clean_solved, 1) if clean_solved else None,
         }
         print(f"{tool:6s}: {solved}/{len(mine)} solved  {tok} tokens  {secs:.1f}s  "
-              f"{(tok/solved if solved else 0):.0f} tokens per solve")
+              f"{(tok/solved if solved else 0):.0f} tokens per solve  "
+              f"[clean {clean_solved}/{len(clean)}: "
+              f"{summary[tool]['clean_tokens_per_solve']} tokens per solve, "
+              f"{summary[tool]['empty_replies']} empty replies]")
     if len(summary) == 2:
         a, b = summary["gesta"], summary["git"]
         if a["solved"] and b["solved"]:
             print(f"\\ngesta uses {a['tokens_per_solve']/b['tokens_per_solve']:.2f}x the tokens of git per solve")
+        if a["clean_tokens_per_solve"] and b["clean_tokens_per_solve"]:
+            ratio = a["clean_tokens_per_solve"] / b["clean_tokens_per_solve"]
+            print(f"on rows with no empty reply: {ratio:.2f}x")
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:
             json.dump({"model": args.model, "summary": summary, "rows": rows}, fh, indent=2)
