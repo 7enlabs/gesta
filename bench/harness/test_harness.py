@@ -312,6 +312,34 @@ def test_a_task_cannot_be_solved_by_a_file_outside_its_working_tree():
         shutil.rmtree(log, ignore_errors=True)
 
 
+
+def test_only_commands_are_taken_from_a_reply():
+    """A reply is a program, not prose with commands in it.
+
+    The harness used to run every non-blank line, so a model that explained itself had each sentence
+    executed and spent its turn reading "command not found" for words it never meant as commands. It
+    also ran the info string of a fence: a reply opening with ```bash ran `bash` and fed it the block.
+    """
+    import model as M
+
+    prose = "I will create the file first.\nThen I will commit it.\nDone."
+    cmds, rejected = M.commands_and_rejects(prose)
+    assert cmds == [], f"prose became commands: {cmds}"
+    assert len(rejected) == 3
+
+    fenced = "```bash\ngesta init\nprintf 'x\\n' > a.txt\n```"
+    assert M.commands_from(fenced) == ["gesta init", "printf 'x\\n' > a.txt"]
+
+    mixed = "First, a quick look.\n$ gesta status\nThat should show nothing."
+    assert M.commands_from(mixed) == ["gesta status"]
+
+    plain = "gesta changeset create 'one' --commit"
+    assert M.commands_from(plain) == [plain]
+
+    # A fence with no language tag is still a fence.
+    assert M.commands_from("```\ngesta log\n```") == ["gesta log"]
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):
