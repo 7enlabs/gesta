@@ -84,3 +84,59 @@ jobs:
 
           sudo umount "$work/mnt"
           wait $pid || true
+
+  # The NFS mount, on a real Mac. `test` above builds and lints; this one runs the command a user
+  # runs, under sudo because `mount_nfs` needs root. Two runner labels rather than one: the arm64
+  # pool has cancelled every dispatch while queued, and an Intel machine is a different queue.
+  mount:
+    name: mount (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-13, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          sw_vers
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Mount and read
+        run: |
+          set -eux
+          work=$(mktemp -d)
+          mkdir -p "$work/repo" "$work/mnt"
+          GESTA="$GITHUB_WORKSPACE/target/release/gesta"
+          cd "$work/repo"
+          "$GESTA" init
+          printf 'hello from a branch\n' > hello.txt
+          mkdir -p src
+          printf 'fn main() {}\n' > src/main.rs
+          "$GESTA" commit -m "one commit"
+
+          sudo "$GESTA" mount "$work/mnt" --branch main > "$work/mount.log" 2>&1 &
+          pid=$!
+          for _ in $(seq 1 45); do
+            if mount | grep -q "$work/mnt"; then break; fi
+            sleep 1
+          done
+          cat "$work/mount.log" || true
+          mount | grep "$work/mnt"
+
+          ls -la "$work/mnt"
+          grep -q "hello from a branch" "$work/mnt/hello.txt"
+          grep -q "fn main" "$work/mnt/src/main.rs"
+          if echo nope > "$work/mnt/hello.txt"; then
+            echo "a write to a read-only mount succeeded" >&2
+            exit 1
+          fi
+          sudo umount "$work/mnt"
+          wait $pid || true
