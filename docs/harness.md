@@ -413,6 +413,25 @@ What the table supports and what it does not:
   18,000 completion tokens and **no command in any of them** - the provider returning nothing, which is
   the same silence the harness now refuses to charge as an attempt.
 
+- **With a model that answers every turn, the number is 5-7 of 8.** `nvidia/nemotron-3-ultra-550b-a55b:free`,
+  three runs of the eight tasks, all three instrument fixes in place:
+
+  | run | solved | tokens | seconds |
+  |---|---:|---:|---:|
+  | 1 | 6/8 | 42,033 | 324 |
+  | 2 | 7/8 | 43,247 | - |
+  | 3 | 5/8 | 63,774 | - |
+
+  Mean 6/8. Per task over the three runs: `first-commit` 3/3 (238 tokens and one turn in the first run,
+  the same figure this file recorded for it before the verbs landed), `review-before-landing` 3/3,
+  `undo-and-redo` 3/3, `refuse-a-stale-landing` 3/3, `binary-survives-a-clone` **3/3** - the task that
+  was unwinnable before #670 - `recover-with-brief` 2/3, `branch-and-land` 1/3, and `stash-a-deletion`
+  **0/3**.
+
+  The model was chosen by measurement: nine free models were asked one trivial task twice, and this one
+  and `baidu/ernie-5.5-flash-preview` were the only two that returned commands both times. The rest
+  returned the empty string, which is what made the earlier tables in this section unreadable.
+
 - **Eight runs of this model, after all three fixes, score 2 to 6 of 8.** Four more runs with the
   task checks fixed (#670): 3/8, 2/8, 5/8 and 4/8, at 99,699, 100,358, 80,263 and 95,501 tokens. Across
   all eight runs the score has been 2, 3, 4, 5 and 6 of 8 at 75,000-100,000 tokens. Per task over the
