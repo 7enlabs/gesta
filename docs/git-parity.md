@@ -434,6 +434,41 @@ The ratio to carry forward is the one measured on a fixture that is written down
 a tree of 100,000 two-line files. A ratio quoted without the shape of the tree beside it is not a
 measurement.
 
+### The same fixture, rebuilt, and the 14x does not survive it
+
+That shape was written down, so it can be rebuilt: one hundred directories of a thousand files, two
+lines each, a commit in each tool. `bench/status_vs_git.py`, 21 interleaved rounds, both tools on the
+same tree in the same session:
+
+| | median | p10 | p90 |
+|---|---:|---:|---:|
+| gesta | 193.0 ms | 186.8 | 206.1 |
+| `git status` | 54.9 ms | 52.9 | 66.9 |
+
+**3.52x, not 14x.** A second run of eleven rounds on the same fixture: 201.3 ms against 53.7, 3.75x.
+The gap between 779.5 and 193.0 is the work done since that number was taken, not drift: an index for
+the ignore rules (name, suffix, anchored prefix, basename), a cache answer for the pending-changeset
+check instead of re-hashing 1.6 GB, and a checked-out tree that is only read when something is missing.
+
+Where the 193 ms goes, `GESTA_PROFILE=1` on the same fixture:
+
+```
+walk            115-129 ms   (is_ignored 69-79, stat 30-46)
+load_cache          23 ms   for 100,003 rows
+cache writes        15 ms
+prune                8 ms
+committed_tree      25 ms
+compare             14 ms
+```
+
+The stats and the walk are still the floor, and the gap to git is the per-file object churn a scan
+builds: a `String` for the path, one for the hash and one for the mode, for every file. Closing the
+rest of it means not building those, which is a change of shape rather than a change of constant.
+
+Absolute numbers in this file move with the machine - git's own median has been 54.9, 77.9 and 58.1 ms
+on the same fixture in different sessions - so a ratio is only comparable to another ratio from the
+same session, and every ratio above is quoted with the run that produced it.
+
 ### Why the maps are still there
 
 Both tables have a unique index on `path`, so `ORDER BY path` is free: measured 3.2 ms extra over the
