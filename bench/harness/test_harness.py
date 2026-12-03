@@ -280,6 +280,38 @@ def test_a_rate_limit_is_retried_and_a_wrong_request_is_not():
         M.time.sleep = real_sleep
 
 
+
+def test_a_task_cannot_be_solved_by_a_file_outside_its_working_tree():
+    """The evidence a task asks for has to live where only that attempt can write it.
+
+    `stash-a-deletion` needs proof that a stash was saved, and the file holding it cannot live in the
+    working tree (the stash reset removes it), so it used to go one directory up - which, because the
+    working tree is a fresh temp directory, meant the system temp directory, shared by every task and
+    every run. A stale `/tmp/stash-log.txt` from an earlier run then satisfied the check for a model
+    that answered with nothing, and the task scored "solved" for free. Measured here: an attempt that
+    runs no commands must fail, and the same attempt after the solve lines must pass.
+    """
+    import tempfile
+    import shutil
+
+    import model as M
+
+    task = next(t for t in tasks.TASKS if t.name == "stash-a-deletion")
+    work = tempfile.mkdtemp(prefix="t-cheat-")
+    log = tempfile.mkdtemp(prefix="t-cheat-log-")
+    try:
+        M.build_repo(task, M.GESTA, work, log)
+        ok, failed = M.grade(task, work, M.GESTA, log)
+        assert not ok, f"graded as solved before any command ran (at {failed})"
+        for line in task.solve:
+            M.run_line(line, work, M.GESTA, 60, log)
+        ok2, failed2 = M.grade(task, work, M.GESTA, log)
+        assert ok2, f"the solve lines do not satisfy the checks ({failed2})"
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(log, ignore_errors=True)
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

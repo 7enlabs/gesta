@@ -240,6 +240,14 @@ def run_task(task: Task, gesta_bin: str, tries: int, budget: int, mutant=None) -
     """Build a fresh repository for the task and score one attempt at it."""
     root = tempfile.mkdtemp(prefix=f"gesta-task-{task.name}-")
     env = scrub_env()
+    # Where a task may leave evidence it is not allowed to keep in the working tree: a stash reset
+    # removes untracked files, so the reference answer writes a log beside the repository rather than
+    # inside it. It used to write one directory up, which is the system temp directory and therefore
+    # shared with every other task and run - a leftover there satisfied the check for an attempt that
+    # did nothing. A directory this attempt owns is the only place the evidence can come from.
+    log_dir = os.path.join(root, "log")
+    os.makedirs(log_dir, exist_ok=True)
+    env["GESTA_TASK_LOG"] = log_dir
     attempt = Attempt(task=task.name, tries=tries, outcome="not-run")
 
     # Reachable by name inside the task's shell, so a task does not have to hardcode a path.
