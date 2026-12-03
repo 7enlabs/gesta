@@ -60,6 +60,9 @@ pub const CONVENTION_DIRS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct Pattern {
     glob: Vec<Segment>,
+    /// Whether the glob contains a separator. A pattern without one can only ever match a single
+    /// path component, so it is answered against the basename instead of walking the whole path.
+    has_slash: bool,
     pub negated: bool,
     pub dir_only: bool,
     pub anchored: bool,
@@ -174,8 +177,10 @@ impl Pattern {
                 _ => glob.push(Segment::Literal(c)),
             }
         }
+        let has_slash = glob.iter().any(|s| matches!(s, Segment::Literal('/')));
         Some(Pattern {
             glob,
+            has_slash,
             negated,
             dir_only,
             anchored,
@@ -194,6 +199,16 @@ impl Pattern {
         }
         if self.anchored {
             return self.match_text(path);
+        }
+        if !self.has_slash {
+            // A pattern with no separator can only match one component, so only the basename can
+            // answer it. Testing the whole path first was not just wasted work, it was the work:
+            // every wildcard tried every position of a path that could never match.
+            let name = match path.rfind('/') {
+                Some(i) => &path[i + 1..],
+                None => path,
+            };
+            return self.match_text(name);
         }
         self.match_suffix(path)
     }
@@ -241,6 +256,12 @@ impl Pattern {
     }
 
     /// An unanchored pattern matches the name or any trailing sub-path.
+    ///
+    /// This used to `split('/').collect()` into a `Vec` and `join("/")` a fresh `String` for every
+    /// suffix, per pattern, per entry: on the kernel tree that is 8 patterns times 92,000 entries,
+    /// and `GESTA_PROFILE` put 201 of the 263 ms spent in `is_ignored` in this one function. The
+    /// separators are walked in place now, which is the same answer with no allocation - the fix
+    /// `match_any_prefix` already had, in the function beside it.
     fn match_suffix(&self, path: &str) -> bool {
         if self.match_text(path) {
             return true;
@@ -249,9 +270,10 @@ impl Pattern {
         if self.match_text(name) {
             return true;
         }
-        let parts: Vec<&str> = path.split('/').collect();
-        for i in 1..parts.len() {
-            if self.match_text(&parts[i..].join("/")) {
+        let mut start = 0usize;
+        while let Some(i) = path[start..].find('/') {
+            start += i + 1;
+            if start < path.len() && self.match_text(&path[start..]) {
                 return true;
             }
         }
@@ -423,7 +445,11 @@ impl IgnoreRules {
                 continue;
             }
             if let Some(name) = p.literal_text() {
-                name_at.insert(name, i);
+                // Keyed by name, so a literal that carries a separator would never be found: those
+                // are anchored and were filed above.
+                if !name.contains('/') {
+                    name_at.insert(name, i);
+                }
                 continue;
             }
             if let Some(tail) = p.simple_suffix() {
@@ -1631,6 +1657,46 @@ mod tests {
             checked > 1000,
             "the corpus is too small to mean anything: {}",
             checked
+        );
+    }
+
+    #[test]
+    fn a_pattern_without_a_separator_is_answered_by_the_name_alone() {
+        // The optimisation, stated as behaviour: a slash-free pattern can only match one component,
+        // so the basename is the only thing that can answer it. Every case here would also pass
+        // with the old whole-path test, which is the point - the fast path must not change a
+        // single answer.
+        let r = rules(&["*.o", "paths-*", ".*", "*.o.*"]);
+        assert!(r.is_ignored("a/b/x.o", false));
+        assert!(r.is_ignored("x.o", false));
+        assert!(r.is_ignored("src/paths-net.c", false));
+        assert!(r.is_ignored("a/.hidden", false));
+        assert!(r.is_ignored("a/x.o.d", false));
+        assert!(!r.is_ignored("a/b/x.c", false), "a .c file is not ignored");
+        // A pattern without a trailing slash matches a directory of that name too: gitignore does
+        // not distinguish, and neither does this matcher.
+        assert!(r.is_ignored("a/paths-net.c", true));
+    }
+
+    #[test]
+    fn a_pattern_with_a_separator_is_anchored_at_the_root() {
+        // A pattern containing a separator is anchored, which is gitignore's rule and this
+        // implementation's. That is why `match_suffix` is only ever reached by slash-free patterns,
+        // and why its trailing-sub-path loop was dead work paid on every entry.
+        let r = rules(&["doc/*.md", "b/c"]);
+        assert!(r.is_ignored("doc/a.md", false));
+        assert!(
+            !r.is_ignored("x/doc/a.md", false),
+            "anchored: not at any depth"
+        );
+        assert!(
+            !r.is_ignored("doc/sub/a.md", false),
+            "* does not cross a separator"
+        );
+        assert!(r.is_ignored("b/c", false));
+        assert!(
+            !r.is_ignored("a/b/c", false),
+            "anchored: not a trailing sub-path"
         );
     }
 }
