@@ -325,11 +325,17 @@ checked-out tree. The kernel tree measures like this, `GESTA_PROFILE=1`, release
 
 ```
 walk            115 ms   (is_ignored 69, stat 30)
-scan total      219 ms   (load_cache 23, walk+hash 192, cache writes 14, prune 8)
+scan total      219 ms   (load_cache 23, walk+hash 192 including that load,
+                          sort 13, writes 0, prune 8)
 committed_tree   25 ms
 compare          14 ms
 status total  ~283-355 ms   against git's 92-95 ms
 ```
+
+The sort is 13 ms of that scan and was invisible until the profile line was read carefully: the timer
+labelled "cache writes" was placed after the sort, so the sort's time was printed as a write that had
+not happened. Both numbers are separate now, and the write is 0 ms for 0 rows, which is what a clean
+`status` should cost.
 
 The three stages that were removed rather than optimised, because they answered a question nobody had
 asked on that run:

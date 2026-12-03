@@ -454,17 +454,17 @@ Where the 193 ms goes, `GESTA_PROFILE=1` on this fixture - not on the kernel tre
 fourteen times larger and whose numbers belong to `docs/speed.md`:
 
 ```
-walk                 34 ms   (is_ignored 5, stat 37)
-scan total          142 ms   (load_cache 31 for 100,000 rows, walk+hash 118,
-                              cache writes 15, prune 9)
-committed_tree       31 ms
+walk                 30 ms   (is_ignored 5, stat 33)
+scan total          126 ms   (load_cache 24 for 100,000 rows, walk+hash 104 including that load,
+                              sort 13, writes 0 for 0 rows, prune 9)
+committed_tree       25 ms
 compare             ~14 ms
 ```
 
 Two things follow from the split. The ignore work, which is what the last three changes attacked, is
 **5 ms here**: this fixture has eight patterns and no `.gitignore`, so it measures the shape of a tree
 with nothing to ignore, and the kernel tree is where that work shows. What costs here is the bookkeeping
-around the scan - 55 ms of SQLite work to load, rewrite and prune 100,000 cache rows - against 118 ms of
+around the scan - 33 ms of SQLite to load and prune 100,000 rows, 13 ms to sort them - against 80 ms of
 walk and stat, and git has neither of those because its index is one mmapped file.
 
 Closing the rest means changing the shape of the cache rather than shaving a constant: a flat file
