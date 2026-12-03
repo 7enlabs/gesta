@@ -2553,7 +2553,7 @@ fn the_nfs_server_serves_a_branch_to_a_real_client() {
     fn put_opaque(v: &mut Vec<u8>, b: &[u8]) {
         put_u32(v, b.len() as u32);
         v.extend_from_slice(b);
-        while v.len() % 4 != 0 {
+        while !v.len().is_multiple_of(4) {
             v.push(0);
         }
     }
