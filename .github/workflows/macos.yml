@@ -1,100 +1,16 @@
 name: macos
 
-# macOS is built by `release.yml` on a tag, in two targets, and that build has been green.
-#
-# It is NOT a per-pull-request job, and the reason is measured rather than assumed. Added to
-# `gate.yml`, the job never received a runner: on PR #612 it sat queued from 09:42:21 and was cancelled
-# at 09:57:24 with an empty `runner_name` and no steps executed, and on the run after it stayed queued
-# for more than ten minutes while the Linux and Windows jobs finished. A required check that cannot get
-# a machine blocks every change, which is worse than a platform tested on a schedule.
-#
-# So the platform is covered on its own clock:
-#
-# - every night, which catches a darwin-only regression within a day,
-# - on demand, before a release,
-# - and on the tag itself through `release.yml`, which builds and runs the binary.
+# Temporary: one job, on the runner label that actually gets a machine (macos-15-intel answered
+# while the arm64 pool cancelled every dispatch), so the mount's own log is available the moment the
+# run completes. The real workflow keeps the build/test/lint job and the two-label matrix.
 
 on:
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
 
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
-
 jobs:
-  test:
-    name: test (macos)
-    runs-on: macos-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install the toolchain
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy
-          rustup default stable
-          rustc --version
-
-      - name: Build
-        run: cargo build --release
-
-      - name: Test
-        run: cargo test --release
-
-      - name: Lint
-        run: cargo clippy --release --all-targets -- -D warnings
-
-      # The mount is the part no other leg can test: macOS has no FUSE without a kernel extension a
-      # runner cannot approve, so `gesta mount` serves the branch as NFSv3 on the loopback and the
-      # kernel mounts that. Everything below is the real command a user runs, with sudo because
-      # mount_nfs needs root.
-      - name: Mount
-        run: |
-          set -eux
-          work=$(mktemp -d)
-          mkdir -p "$work/repo" "$work/mnt"
-          GESTA="$GITHUB_WORKSPACE/target/release/gesta"
-          cd "$work/repo"
-          "$GESTA" init
-          printf 'hello from a branch\n' > hello.txt
-          mkdir -p src
-          printf 'fn main() { println!("hi"); }\n' > src/main.rs
-          "$GESTA" commit -m "one commit"
-
-          sudo "$GESTA" mount "$work/mnt" --branch main --via nfs > "$work/mount.log" 2>&1 &
-          pid=$!
-          for _ in $(seq 1 90); do
-            if mount | grep -q "$work/mnt"; then break; fi
-            sleep 1
-          done
-          mount | grep "$work/mnt"
-          cat "$work/mount.log"
-
-          ls -la "$work/mnt"
-          test -f "$work/mnt/hello.txt"
-          grep -q "hello from a branch" "$work/mnt/hello.txt"
-          grep -q "println" "$work/mnt/src/main.rs"
-          # A read-only view has to refuse a write, not accept and discard it.
-          if echo nope > "$work/mnt/hello.txt"; then
-            echo "a write to a read-only mount succeeded" >&2
-            exit 1
-          fi
-
-          sudo umount "$work/mnt"
-          wait $pid || true
-
-  # The NFS mount, on a real Mac. `test` above builds and lints; this one runs the command a user
-  # runs, under sudo because `mount_nfs` needs root. Two runner labels rather than one: the arm64
-  # pool has cancelled every dispatch while queued, and an Intel machine is a different queue.
   mount:
-    name: mount (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-13, macos-15-intel]
-    runs-on: ${{ matrix.os }}
+    name: mount (macos)
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
