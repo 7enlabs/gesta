@@ -306,7 +306,11 @@ pub fn scan_with_cache_opts(
     // The cost is 7.2 ms on 100,003 paths against a 183 ms status, which is worth paying for a
     // contract every caller can rely on instead of one each has to remember not to depend on.
     let t_sort0 = std::time::Instant::now();
-    files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    // Unstable on purpose: two entries never share a path, so there is no equal pair whose order
+    // could change. The stable merge sort moves 100,000 of these 72-byte records through a buffer;
+    // the unstable pattern-defeating sort does the same compare with less memory traffic. Measured
+    // on 100,000 paths: 12-13 ms against 6-7 ms, five runs each.
+    files.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));
     let ms_sort = t_sort0.elapsed().as_millis();
     // Compare against the cached paths already in memory instead of staging every live path in a
     // temp table. Measured on a 100,000 file tree: the temp table cost 69 to 73 ms of a 190 ms scan,
@@ -1091,6 +1095,30 @@ mod tests {
                 None
             );
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_scan_result_is_sorted_by_path() {
+        // `prune_cache` walks this list beside the cached paths with one cursor, and any caller that
+        // prints it relies on the order being the same on two machines. The sort is unstable, which
+        // is only safe because no two entries share a path - this pins the order the sort exists for.
+        let d = std::env::temp_dir().join(format!("gesta-scanorder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for sub in ["b", "a"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+            for n in ["z.txt", "m.txt"] {
+                std::fs::write(d.join(sub).join(n), "x\n").unwrap();
+            }
+        }
+        let conn = crate::store::tests::mem_db();
+        let rules = IgnoreRules::with_defaults(&[]);
+        let attrs = crate::support::attributes::Rules::load(&d);
+        let scanned = scan_with_cache(&conn, &d, &rules, &attrs).unwrap();
+        let paths: Vec<&str> = scanned.files.iter().map(|f| f.rel.as_str()).collect();
+        let mut sorted = paths.clone();
+        sorted.sort();
+        assert_eq!(paths, sorted, "the scan must hand back paths in order");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
