@@ -450,20 +450,25 @@ The gap between 779.5 and 193.0 is the work done since that number was taken, no
 the ignore rules (name, suffix, anchored prefix, basename), a cache answer for the pending-changeset
 check instead of re-hashing 1.6 GB, and a checked-out tree that is only read when something is missing.
 
-Where the 193 ms goes, `GESTA_PROFILE=1` on the same fixture:
+Where the 193 ms goes, `GESTA_PROFILE=1` on this fixture - not on the kernel tree, whose rule set is
+fourteen times larger and whose numbers belong to `docs/speed.md`:
 
 ```
-walk            115-129 ms   (is_ignored 69-79, stat 30-46)
-load_cache          23 ms   for 100,003 rows
-cache writes        15 ms
-prune                8 ms
-committed_tree      25 ms
-compare             14 ms
+walk                 34 ms   (is_ignored 5, stat 37)
+scan total          142 ms   (load_cache 31 for 100,000 rows, walk+hash 118,
+                              cache writes 15, prune 9)
+committed_tree       31 ms
+compare             ~14 ms
 ```
 
-The stats and the walk are still the floor, and the gap to git is the per-file object churn a scan
-builds: a `String` for the path, one for the hash and one for the mode, for every file. Closing the
-rest of it means not building those, which is a change of shape rather than a change of constant.
+Two things follow from the split. The ignore work, which is what the last three changes attacked, is
+**5 ms here**: this fixture has eight patterns and no `.gitignore`, so it measures the shape of a tree
+with nothing to ignore, and the kernel tree is where that work shows. What costs here is the bookkeeping
+around the scan - 55 ms of SQLite work to load, rewrite and prune 100,000 cache rows - against 118 ms of
+walk and stat, and git has neither of those because its index is one mmapped file.
+
+Closing the rest means changing the shape of the cache rather than shaving a constant: a flat file
+instead of 100,000 rows, and no `String` per path, hash and mode in the result.
 
 Absolute numbers in this file move with the machine - git's own median has been 54.9, 77.9 and 58.1 ms
 on the same fixture in different sessions - so a ratio is only comparable to another ratio from the
