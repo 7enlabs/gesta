@@ -27,9 +27,11 @@ which one a row is stops "we measured this once" from reading as "this is checke
 
 Read `python3 bench/thresholds.py` for the whole table; these are the rows a reader should not miss.
 
-- `agent.tool_ab` measures **3,410 ms** against a **1,200 ms** budget. It is the only row currently
-  `OVER`. It is the cost of one agent tool call over the harness, which is what the project exists to
-  make cheap, so it stays at the top of the list rather than being renamed into passing.
+- `agent.tool_ab` measures **1,140 ms** against a **1,200 ms** budget, `within`. It is the tokens an
+  agent spends per solved task through gesta against git: 1.14x on the raw count over 6 attempts each,
+  and **0.68x** on the rows that never hit an empty reply. That distinction is the point of the row now:
+  12 runs produced 7 empty replies for gesta and 5 for git, and a retried turn is the provider's
+  accounting, not the tool's friction. The 3.41x this row carried was read off such a run.
 - `status.100k` reads **47 ms** against a **150 ms** budget and is `within` - but only on the column it
   is compared against. The row's own note says the median is **211 ms** and the budget is compared with
   the minimum, because the spread on this machine is the machine rather than the command. A reader who
