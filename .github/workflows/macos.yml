@@ -63,7 +63,7 @@ jobs:
           printf 'fn main() { println!("hi"); }\n' > src/main.rs
           "$GESTA" commit -m "one commit"
 
-          sudo "$GESTA" mount "$work/mnt" --branch main > "$work/mount.log" 2>&1 &
+          sudo "$GESTA" mount "$work/mnt" --branch main --via nfs > "$work/mount.log" 2>&1 &
           pid=$!
           for _ in $(seq 1 90); do
             if mount | grep -q "$work/mnt"; then break; fi
