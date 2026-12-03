@@ -97,6 +97,28 @@ impl Pattern {
         }
     }
 
+    /// The literal path prefix of an anchored pattern, up to the first wildcard.
+    ///
+    /// `/arch/x86/*/generated/` has the prefix `arch/x86/`, which is enough to skip the pattern for
+    /// every path outside those two components. Empty when the pattern starts with a wildcard, and
+    /// then the caller keeps it in the ordered list.
+    fn anchor_prefix(&self) -> Option<String> {
+        if !self.anchored {
+            return None;
+        }
+        let mut out = String::new();
+        for seg in &self.glob {
+            match seg {
+                Segment::Literal(c) => out.push(*c),
+                _ => break,
+            }
+        }
+        Some(match out.rfind('/') {
+            Some(i) => out[..=i].to_string(),
+            None => out,
+        })
+    }
+
     fn literal_text(&self) -> Option<String> {
         if !self.is_plain_literal() {
             return None;
@@ -351,8 +373,13 @@ pub struct IgnoreRules {
     name_at: std::collections::HashMap<String, usize>,
     /// An unanchored `*.ext` pattern and the index of its last occurrence.
     suffix_at: Vec<(String, usize)>,
-    /// Everything the tables cannot answer, with its index: anchored patterns,
-    /// directory-only patterns, and anything with a wildcard that is not a suffix.
+    /// Anchored patterns with a literal prefix, keyed by the first component of that prefix, so a
+    /// path is only tested against the patterns that could possibly reach it. The kernel's rule set
+    /// has 43 patterns that the name and suffix tables cannot answer, most of them anchored under
+    /// `arch/` or `drivers/`, and testing all 43 for all 86,453 entries is most of what a scan costs.
+    anchored_literal: std::collections::HashMap<String, Vec<(String, usize, Pattern)>>,
+    /// Everything else the tables cannot answer: directory-only patterns and anchored patterns that
+    /// start with a wildcard.
     remaining: Vec<(usize, Pattern)>,
     /// The full list, in order, so an index from a table can be read back.
     patterns: Vec<Pattern>,
@@ -375,8 +402,23 @@ impl IgnoreRules {
             std::collections::HashMap::new();
         let mut suffix_at: Vec<(String, usize)> = Vec::new();
         let mut remaining: Vec<(usize, Pattern)> = Vec::new();
+        let mut anchored_literal: std::collections::HashMap<String, Vec<(String, usize, Pattern)>> =
+            std::collections::HashMap::new();
         for (i, p) in parsed.iter().enumerate() {
-            if p.anchored || p.dir_only {
+            if p.anchored {
+                match p.anchor_prefix() {
+                    Some(prefix) if !prefix.is_empty() => {
+                        let first = prefix.split('/').next().unwrap_or(&prefix).to_string();
+                        anchored_literal
+                            .entry(first)
+                            .or_default()
+                            .push((prefix, i, p.clone()));
+                    }
+                    _ => remaining.push((i, p.clone())),
+                }
+                continue;
+            }
+            if p.dir_only {
                 remaining.push((i, p.clone()));
                 continue;
             }
@@ -397,6 +439,7 @@ impl IgnoreRules {
             anchored_dirs,
             name_at,
             suffix_at,
+            anchored_literal,
             remaining,
             patterns: parsed,
         }
@@ -461,6 +504,22 @@ impl IgnoreRules {
                 best = Some(*i);
             }
         }
+        // Anchored patterns, filtered by the first component of their literal prefix: a path under
+        // `drivers/` can never match `/arch/x86/...`, and most paths match nothing here at all.
+        let first = match path.find('/') {
+            Some(i) => &path[..i],
+            None => path,
+        };
+        if let Some(list) = self.anchored_literal.get(first) {
+            for (prefix, i, p) in list {
+                if best.is_none_or(|b| *i > b)
+                    && path.starts_with(prefix.as_str())
+                    && p.matches(path, is_dir)
+                {
+                    best = Some(*i);
+                }
+            }
+        }
         for (i, p) in &self.remaining {
             if best.is_none_or(|b| *i > b) && p.matches(path, is_dir) {
                 best = Some(*i);
@@ -483,6 +542,19 @@ impl IgnoreRules {
             }
         }
         ignored
+    }
+
+    /// How the pattern set is split: names, suffixes, and everything still walked in order.
+    ///
+    /// Printed by `GESTA_PROFILE`, because the cost of a scan is the third number and the only way
+    /// to know it is to ask the set rather than guess from the patterns.
+    pub fn shapes(&self) -> (usize, usize, usize, usize) {
+        (
+            self.anchored_dirs.len(),
+            self.name_at.len(),
+            self.suffix_at.len(),
+            self.remaining.len(),
+        )
     }
 
     pub fn len(&self) -> usize {
@@ -652,12 +724,16 @@ fn scan_files_inner(
     let statted = stat_in_parallel(found, STAT_THREADS);
     if std::env::var_os("GESTA_PROFILE").is_some() {
         eprintln!(
-            "[p] walk {} ms over {} entries in {} dirs, is_ignored {} ms with {} patterns, stat {} ms for {} files",
+            "[p] walk {} ms over {} entries in {} dirs, is_ignored {} ms with {} patterns ({} anchored dirs, {} names, {} suffixes, {} in order), stat {} ms for {} files",
             walked / 1_000_000,
             entries_seen,
             dirs_seen,
             ign_ns / 1_000_000,
             rules.len(),
+            rules.shapes().0,
+            rules.shapes().1,
+            rules.shapes().2,
+            rules.shapes().3,
             st0.elapsed().as_millis(),
             files
         );
