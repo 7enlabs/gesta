@@ -380,9 +380,35 @@ What the table supports and what it does not:
   tasks went from **2/8 to 4/8** (`nodecode-cyber-v1`, one run each, so a direction rather than a rate;
   61,350 tokens against 95,501, the extra turns being real work rather than retried silence).
 
-- **Two tasks are still unsolved most of the time.** `stash-a-deletion` passed once, at 296 tokens, and
-  burned 16,392 in another run; `binary-survives-a-clone` has not passed since the guide landed, at
-  about 10,000 tokens a try.
+- **One run of this model cannot support a claim.** Four runs of the same eight tasks, same model
+  (`nodecode-cyber-v1`), after both instrument fixes: **4, 6, 2 and 3 of 8 solved** - a range of four
+  tasks - at 95,501, 75,546, 89,121 and 88,715 tokens. The mean is 3.75/8, and nothing in the spread
+  is attributable to the tool: the tasks are rebuilt from scratch each run and the model is the only
+  variable.
+
+  Per task across those four runs:
+
+  | task | solved |
+  |---|---:|
+  | `review-before-landing` | 4/4 |
+  | `undo-and-redo` | 3/4 |
+  | `stash-a-deletion` | 3/4 |
+  | `recover-with-brief` | 2/4 |
+  | `first-commit` | 1/4 |
+  | `branch-and-land` | 1/4 |
+  | `refuse-a-stale-landing` | 1/4 |
+  | `binary-survives-a-clone` | **0/4** |
+
+  `first-commit` at one in four is the surprise: the table above records it as solved in every run at
+  238-866 tokens, and those runs predate the two instrument fixes. A task that costs one turn in one
+  run and six in the next says more about the model than about the command line.
+
+- **`binary-survives-a-clone` is the one consistent failure**, four runs, never solved, and the only
+  task where the reference answer and the model disagree on every attempt.
+
+- **What the older table said, and what it is worth.** It recorded `stash-a-deletion` passing once at
+  296 tokens and burning 16,392 in another run, and `binary-survives-a-clone` never passing since the
+  guide landed, at about 10,000 tokens a try.
 
   **The 296-token pass is not evidence of the model doing the work.** That task needs proof that a
   stash was saved, and the file holding it was written one directory above the working tree - which,
