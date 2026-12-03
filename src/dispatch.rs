@@ -595,7 +595,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             }
         }
         Cmd::Mcp => cli::cmd_mcp(),
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         Cmd::Mount {
             target,
             branch,
