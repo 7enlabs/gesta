@@ -346,72 +346,59 @@ pub struct IgnoreRules {
     /// default rules is of this shape. The walk calls is_ignored once per entry,
     /// so eight glob matches per file became the largest single cost of a scan.
     anchored_dirs: Vec<String>,
-    /// Names matched exactly at any depth, such as `.DS_Store`.
-    plain_names: std::collections::HashSet<String>,
-    /// Suffixes matched at any depth, such as `.swp` from `*.swp`.
-    suffixes: std::collections::HashSet<String>,
-    /// Patterns with a leading `!`. Any of them makes the cheap answers unsafe,
-    /// because a negation can undo a rule the tables would have matched first.
-    negations: Vec<String>,
-    /// Everything else: `**`, `?`, a wildcard in the middle, a negation.
+    /// An unanchored literal name and the index of its *last* pattern, so a match
+    /// answers the question the loop answers: the last rule that matches wins.
+    name_at: std::collections::HashMap<String, usize>,
+    /// An unanchored `*.ext` pattern and the index of its last occurrence.
+    suffix_at: Vec<(String, usize)>,
+    /// Everything the tables cannot answer, with its index: anchored patterns,
+    /// directory-only patterns, and anything with a wildcard that is not a suffix.
+    remaining: Vec<(usize, Pattern)>,
+    /// The full list, in order, so an index from a table can be read back.
     patterns: Vec<Pattern>,
-    /// The patterns the fast tables cannot answer, decided once at load.
-    ///
-    /// The loop that runs per entry used to recompute that predicate for every pattern: on the
-    /// kernel tree 1,887 patterns times 97,000 entries, which is where the walk spent its time.
-    remaining: Vec<Pattern>,
 }
 
 impl IgnoreRules {
     pub fn new(patterns: Vec<String>) -> IgnoreRules {
         let parsed: Vec<Pattern> = patterns.iter().filter_map(|p| Pattern::parse(p)).collect();
-        // A directory rule anchored at the root, such as `/.git/`: the only
-        // pattern shape whose match is a prefix test. Collected once here so the
-        // walk does not re-derive it for every entry in the tree.
         let anchored_dirs: Vec<String> = parsed
             .iter()
             .filter(|p| p.anchored && p.dir_only && !p.negated && p.is_plain_literal())
             .filter_map(|p| p.literal_text())
             .collect();
-        // A plain name that is not anchored matches any file with that name at any
-        // depth, which is a string compare after the last separator.
-        let plain_names: std::collections::HashSet<String> = parsed
-            .iter()
-            .filter(|p| !p.anchored && !p.dir_only && !p.negated && p.is_plain_literal())
-            .filter_map(|p| p.literal_text())
-            .collect();
-        // The `*.ext` shape: one wildcard, then literals. Matched by suffix.
-        let suffixes: std::collections::HashSet<String> = parsed
-            .iter()
-            .filter(|p| !p.anchored && !p.dir_only && !p.negated)
-            .filter_map(|p| p.simple_suffix())
-            .collect();
-        // Any negated pattern at all, including a wildcard one: `!*.log` is just as
-        // capable of undoing a `*.log` table match as `!keep.log` was.
-        let negations: Vec<String> = parsed
-            .iter()
-            .filter(|p| p.negated)
-            .enumerate()
-            .map(|(i, _)| i.to_string())
-            .collect();
 
+        // Index by name and by suffix, keeping the last index of each. The loop this replaces
+        // walked every pattern for every entry and remembered the last match; storing the last
+        // index answers the same question in one hash lookup. Negations are indexed too: a
+        // `!keep.log` after a `*.log` has a higher index and wins, which is the rule.
+        let mut name_at: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut suffix_at: Vec<(String, usize)> = Vec::new();
+        let mut remaining: Vec<(usize, Pattern)> = Vec::new();
+        for (i, p) in parsed.iter().enumerate() {
+            if p.anchored || p.dir_only {
+                remaining.push((i, p.clone()));
+                continue;
+            }
+            if let Some(name) = p.literal_text() {
+                name_at.insert(name, i);
+                continue;
+            }
+            if let Some(tail) = p.simple_suffix() {
+                match suffix_at.iter_mut().find(|(t, _)| *t == tail) {
+                    Some(slot) => slot.1 = i,
+                    None => suffix_at.push((tail, i)),
+                }
+                continue;
+            }
+            remaining.push((i, p.clone()));
+        }
         IgnoreRules {
             anchored_dirs,
-            plain_names,
-            suffixes,
-            negations,
-            patterns: parsed.clone(),
-            remaining: parsed
-                .iter()
-                .filter(|p| {
-                    !((p.anchored && p.dir_only && !p.negated)
-                        || (!p.anchored
-                            && !p.dir_only
-                            && !p.negated
-                            && (p.is_plain_literal() || p.simple_suffix().is_some())))
-                })
-                .cloned()
-                .collect(),
+            name_at,
+            suffix_at,
+            remaining,
+            patterns: parsed,
         }
     }
 
@@ -454,47 +441,43 @@ impl IgnoreRules {
         self.match_remaining(path, is_dir)
     }
 
-    /// The general matcher, minus the shapes answered by the cheap tables.
+    /// Answer with the last matching rule, without walking every pattern.
+    ///
+    /// The tables hold the index of the last rule of each simple shape, and `remaining` holds the
+    /// rest in order. The answer is the highest index that matches, which is exactly what the
+    /// ordered loop computed; the difference is that a name or suffix match is one lookup instead
+    /// of a walk over every rule in the set.
     fn match_remaining(&self, path: &str, is_dir: bool) -> bool {
         let name = match path.rfind('/') {
             Some(i) => &path[i + 1..],
             None => path,
         };
-
-        // A negation anywhere in the set means a cheap answer cannot be trusted:
-        // `!keep.log` has to undo an earlier `*.log`, and returning true at the
-        // first name match skipped it. With a negation present the general loop
-        // runs, which is the only thing that knows the order.
-        if !self.negations.is_empty() {
-            return self.general(path, is_dir);
+        let mut best: Option<usize> = None;
+        if let Some(&i) = self.name_at.get(name) {
+            best = Some(i);
         }
-
-        // A name rule ignores the file itself. A directory of the same name is not
-        // what the rule says, which is why is_dir is checked rather than assumed.
-        if !is_dir && self.plain_names.contains(name) {
-            return true;
+        for (tail, i) in &self.suffix_at {
+            if name.ends_with(tail.as_str()) && best.is_none_or(|b| *i > b) {
+                best = Some(*i);
+            }
         }
-        if !is_dir && self.suffixes.iter().any(|s| name.ends_with(s.as_str())) {
-            return true;
+        for (i, p) in &self.remaining {
+            if best.is_none_or(|b| *i > b) && p.matches(path, is_dir) {
+                best = Some(*i);
+            }
         }
-        self.general_without_tables(path, is_dir)
+        match best {
+            Some(i) => !self.patterns[i].negated,
+            None => false,
+        }
     }
 
-    /// Every pattern, in order, with no shortcut.
+    /// Every pattern, in order, with no shortcut. Kept for the differential test: the tables are
+    /// only correct if they agree with this on every path the test can generate.
+    #[cfg(test)]
     fn general(&self, path: &str, is_dir: bool) -> bool {
         let mut ignored = false;
         for p in &self.patterns {
-            if p.matches(path, is_dir) {
-                ignored = !p.negated;
-            }
-        }
-        ignored
-    }
-
-    /// The general matcher, skipping the shapes the tables already answered.
-    fn general_without_tables(&self, path: &str, is_dir: bool) -> bool {
-        let mut ignored = false;
-        for p in &self.remaining {
             if p.matches(path, is_dir) {
                 ignored = !p.negated;
             }
@@ -572,10 +555,15 @@ fn scan_files_inner(
     // The directory being walked, with its relative path already built. Carrying the prefix down the
     // stack means a file's repository path is one concatenation instead of a component walk over an
     // absolute path, which measured 21 ms per 100,000 files.
+    let started = std::time::Instant::now();
+    let mut entries_seen: u64 = 0;
+    let mut dirs_seen: u64 = 0;
+    let mut ign_ns: u64 = 0;
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     // Convention directories met at this level, so `status` can name them instead of staying silent.
     let mut skipped_dirs: Vec<String> = Vec::new();
     while let Some((dir, prefix)) = stack.pop() {
+        dirs_seen += 1;
         let entries = match fs::read_dir(&dir) {
             Ok(e) => e,
             Err(_) => continue,
@@ -629,7 +617,9 @@ fn scan_files_inner(
             }
             rel.push_str(&name);
             let is_dir = ftype.is_dir();
+            let ign_t0 = std::time::Instant::now();
             let ign = rules.is_ignored(&rel, is_dir);
+            ign_ns += ign_t0.elapsed().as_nanos() as u64;
             if is_dir {
                 if ign {
                     continue;
@@ -645,6 +635,7 @@ fn scan_files_inner(
             if is_dir || ign {
                 continue;
             }
+            entries_seen += 1;
             found.push((rel, entry.path()));
         }
     }
@@ -655,7 +646,23 @@ fn scan_files_inner(
     // Sorted order is not used by any caller. The scan's result becomes a map keyed by relative
     // path, and the tests ask whether a path is present. Sorting 100,002 PathBuf values measured
     // 79 ms of a 244 ms walk, because comparing paths compares components rather than bytes.
-    Ok((stat_in_parallel(found, STAT_THREADS), skipped_dirs))
+    let walked = started.elapsed().as_nanos() as u64;
+    let files = found.len();
+    let st0 = std::time::Instant::now();
+    let statted = stat_in_parallel(found, STAT_THREADS);
+    if std::env::var_os("GESTA_PROFILE").is_some() {
+        eprintln!(
+            "[p] walk {} ms over {} entries in {} dirs, is_ignored {} ms with {} patterns, stat {} ms for {} files",
+            walked / 1_000_000,
+            entries_seen,
+            dirs_seen,
+            ign_ns / 1_000_000,
+            rules.len(),
+            st0.elapsed().as_millis(),
+            files
+        );
+    }
+    Ok((statted, skipped_dirs))
 }
 
 /// How many threads the stat phase uses.
@@ -1461,5 +1468,93 @@ mod tests {
         let root = std::path::Path::new("/repo");
         let p = root.join("tài-liệu").join("ghi-chú.md");
         assert_eq!(rel_path(root, &p), "tài-liệu/ghi-chú.md");
+    }
+
+    #[test]
+    fn the_index_answers_exactly_what_the_ordered_loop_answered() {
+        // The tables are an optimisation, so the only acceptable difference is none: every path is
+        // answered twice, once by the index and once by the loop it replaced, on pattern sets that
+        // mix negations, directory rules, anchored rules and wildcards.
+        let sets: Vec<Vec<String>> = vec![
+            DEFAULT_IGNORES.iter().map(|s| s.to_string()).collect(),
+            vec![
+                "*.log".into(),
+                "!keep.log".into(),
+                "build/".into(),
+                "/target/".into(),
+                "*.tmp".into(),
+                "!src/*.tmp".into(),
+                "**/gen/**".into(),
+                "a?c.txt".into(),
+                "docs/**/*.md".into(),
+                "!docs/keep.md".into(),
+                "node_modules/".into(),
+            ],
+            vec![
+                "*.o".into(),
+                "*.cmd".into(),
+                "!scripts/*.cmd".into(),
+                "/.config".into(),
+                ".*.swp".into(),
+            ],
+        ];
+        let parts = [
+            "src",
+            "docs",
+            "build",
+            "node_modules",
+            "target",
+            "gen",
+            "deep",
+            "a",
+            "abc",
+            "keep.log",
+            "x.log",
+            "y.tmp",
+            "z.md",
+            "keep.md",
+            "init.cmd",
+            "obj.o",
+            ".config",
+            ".a.swp",
+            "a.c",
+            "Makefile",
+        ];
+        let mut paths: Vec<String> = parts.iter().map(|p| p.to_string()).collect();
+        for a in &parts {
+            for b in &parts {
+                paths.push(format!("{}/{}", a, b));
+            }
+        }
+        for a in ["src", "docs", "build", "deep"] {
+            for b in &parts {
+                for c in ["x.log", "y.tmp", "z.md", "keep.md", "obj.o"] {
+                    paths.push(format!("{}/{}/{}", a, b, c));
+                }
+            }
+        }
+
+        let mut checked = 0usize;
+        for set in &sets {
+            let rules = IgnoreRules::new(set.clone());
+            for path in &paths {
+                for is_dir in [false, true] {
+                    assert_eq!(
+                        rules.is_ignored(path, is_dir),
+                        rules.general(path, is_dir),
+                        "set {:?} path {:?} is_dir {}",
+                        set,
+                        path,
+                        is_dir
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(
+            checked > 1000,
+            "the corpus is too small to mean anything: {}",
+            checked
+        );
     }
 }

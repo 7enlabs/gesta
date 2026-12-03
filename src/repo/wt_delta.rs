@@ -105,7 +105,9 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
 
     // The committed tree is fetched once. Asking per file made this quadratic:
     // each lookup re-walked the whole parent chain.
+    let t_ms0 = std::time::Instant::now();
     let committed = committed_tree(conn, branch)?;
+    let ms_committed = t_ms0.elapsed().as_millis();
 
     // The tree the disk was last written from, which is how a missing file is told apart from one
     // that never arrived (#342). `None` when no checkout has been recorded - an older repository -
@@ -120,7 +122,15 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
     // The scan uses the stat cache, so an unchanged file is not re-read from
     // disk and re-hashed on every `status`.
     let attrs = crate::support::attributes::Rules::load(root);
+    let t_scan0 = std::time::Instant::now();
     let scanned = crate::store::cache::scan_with_cache(conn, root, &rules, &attrs)?;
+    let ms_scan = t_scan0.elapsed().as_millis();
+    if std::env::var_os("GESTA_PROFILE").is_some() {
+        eprintln!(
+            "[p] committed_tree {} ms, scan_with_cache {} ms",
+            ms_committed, ms_scan
+        );
+    }
     d.skipped_dirs = scanned.skipped_dirs.clone();
     for f in &scanned.files {
         // A sparse checkout leaves out-of-scope files on disk. Counting them

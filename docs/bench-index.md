@@ -77,7 +77,7 @@ Every script under `bench/`, with the first line of its own docstring. Generated
 | `bench/hooks.py` | Does every declared hook point actually run, and does a refusing hook actually refuse? |
 | `bench/http_auth.py` | Check access control on the HTTP remote, over a real socket. |
 | `bench/http_remote.py` | Prove the HTTP remote works over a real socket, not an in-memory shortcut. |
-| `bench/ignore_time.py` | Time `status` on a tree, and record what an ignore-matcher rewrite was worth. |
+| `bench/ignore_time.py` | Time `status` on a tree, and the two measurements that decide what to fix. |
 | `bench/ignore_tree.py` | A tree shaped like the one the slow status was measured on. |
 | `bench/installer.py` | Check that install.sh can actually find a release asset, without installing anything. |
 | `bench/json_contract.py` | The `--json` surface is a contract, and nothing was checking it. |
