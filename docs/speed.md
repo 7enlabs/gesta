@@ -329,8 +329,15 @@ scan total      219 ms   (load_cache 23, walk+hash 192 including that load,
                           sort 13, writes 0, prune 8)
 committed_tree   25 ms
 compare          14 ms
-status total  ~283-355 ms   against git's 92-95 ms
+status total  ~289-296 ms   against git's 93-100 ms, 2.95-3.0x
 ```
+
+Those last two numbers are only true with the binary copied off the bind mount. Running
+`target/release/gesta` straight from `/work` - a Docker bind mount onto the Windows host - adds 36 to
+45 ms per invocation before a line of the program runs: measured on the same two trees, `status` at
+100,000 files took 217.7 ms from the mount and 181.9 ms from `/tmp`, and on the kernel tree 337.0
+against 292.3. Every wall-clock figure in this file was taken from a copy in `/tmp`; a stage timing
+printed by `GESTA_PROFILE` is measured inside the process and is unaffected.
 
 The sort is 13 ms of that scan and was invisible until the profile line was read carefully: the timer
 labelled "cache writes" was placed after the sort, so the sort's time was printed as a write that had
