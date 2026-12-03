@@ -113,12 +113,6 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
     // that never arrived (#342). `None` when no checkout has been recorded - an older repository -
     // and then a missing path is called deleted, as before: that is the safe answer for a user who
     // did remove the file, and it is the only one available.
-    let checked_out_tree: Option<Vec<(String, String)>> =
-        match crate::store::get_state(conn, &format!("checkout_head:{branch}"))? {
-            Some(head) if !head.is_empty() => Some(crate::store::tree_at(conn, &head)?),
-            _ => None,
-        };
-
     // The scan uses the stat cache, so an unchanged file is not re-read from
     // disk and re-hashed on every `status`.
     let attrs = crate::support::attributes::Rules::load(root);
@@ -132,6 +126,7 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
         );
     }
     d.skipped_dirs = scanned.skipped_dirs.clone();
+    let t_cmp0 = std::time::Instant::now();
     for f in &scanned.files {
         // A sparse checkout leaves out-of-scope files on disk. Counting them
         // would report the rest of the repository as new.
@@ -145,6 +140,7 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
             Some(_) => d.unchanged += 1,
         }
     }
+    let ms_compare = t_cmp0.elapsed().as_millis();
     if let Some(first) = scanned.unreadable.first() {
         // A file that cannot be read cannot be compared, so reporting it as
         // unchanged or missing would be a lie either way.
@@ -170,25 +166,47 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
     // their files belong to another repository.
     let mut subs = crate::repo::subrepo::excluded_paths(conn);
     subs.extend(crate::repo::submodule::excluded_paths(root));
-    let checked_out_set: Option<std::collections::HashSet<&str>> = checked_out_tree
-        .as_ref()
-        .map(|tree| tree.iter().map(|(p, _)| p.as_str()).collect());
-    for path in committed.keys() {
-        if !scope.contains(path) {
-            continue;
+
+    // Which tracked paths the scan did not find. Normally none, and then the checked-out tree is
+    // never read at all: loading it is `tree_at`, which walks the ancestry and materialises 86,453
+    // rows - measured at 168 ms of a 540 ms `status` on the kernel tree - and it exists only to
+    // tell a deletion from a path that arrived by a push. A clean tree has no such question.
+    let missing: Vec<&String> = committed
+        .keys()
+        .filter(|path| scope.contains(path))
+        .filter(|path| !crate::repo::subrepo::is_inside_sub(path, &subs))
+        .filter(|path| !seen.contains(path.as_str()))
+        .collect();
+
+    if !missing.is_empty() {
+        // The tree the disk was last written from, which is how a missing file is told apart from
+        // one that never arrived (#342). `None` when no checkout has been recorded - an older
+        // repository - and then a missing path is called deleted, as before: that is the safe
+        // answer for a user who did remove the file, and it is the only one available.
+        let t_co0 = std::time::Instant::now();
+        let checked_out_tree: Option<Vec<(String, String)>> =
+            match crate::store::get_state(conn, &format!("checkout_head:{branch}"))? {
+                Some(head) if !head.is_empty() => Some(crate::store::tree_at(conn, &head)?),
+                _ => None,
+            };
+        let checked_out_set: Option<std::collections::HashSet<&str>> = checked_out_tree
+            .as_ref()
+            .map(|tree| tree.iter().map(|(p, _)| p.as_str()).collect());
+        if std::env::var_os("GESTA_PROFILE").is_some() {
+            eprintln!(
+                "[p] compare {} ms, checked_out_tree {} ms for {} missing of {}",
+                ms_compare,
+                t_co0.elapsed().as_millis(),
+                missing.len(),
+                committed.len()
+            );
         }
-        if crate::repo::subrepo::is_inside_sub(path, &subs) {
-            continue;
-        }
-        if !seen.contains(path.as_str()) {
+        for path in missing {
             // Which of the two this is depends on whether the path was ever checked out here.
             //
             // A file the user deleted was on disk, so the tree this working copy was materialised
             // from named it. A file that arrived by a push was never on disk: that tree did not name
             // it. With no recorded tree there is nothing to compare against, so the old answer stands.
-            // A set, not a scan. `tree.iter().any(...)` inside this loop is O(n^2): every absent
-            // path re-walked the whole checked-out tree. One set built outside the loop answers the
-            // same question in constant time.
             match &checked_out_set {
                 Some(set) if !set.contains(path.as_str()) => d.absent.push(path.clone()),
                 _ => d.deleted.push(path.clone()),
