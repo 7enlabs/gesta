@@ -370,6 +370,16 @@ What the table supports and what it does not:
 - **The solved count is noisy.** 2, 3, 3, 4, 4 out of 6 across five runs. One run per column cannot
   separate the guide's effect from the model's mood, and `undo-and-redo` both passed at 507 tokens and
   failed at 3,252.
+- **A turn with no commands is not an attempt, and prose is not a command.** Two instrument faults
+  made every number above pessimistic in a way that looked like the tool's fault. The parser took
+  every non-blank line of a reply as a command, so a model that explained itself had its sentences
+  executed and spent the turn reading failures it never caused; it also ran the info string of a fence,
+  so a reply opening with a fence tried to run the fence's language. And an empty reply - a reasoning
+  model spending its completion budget and returning the string - consumed one of the six attempts, so
+  half a task's budget could go to the provider. Both are fixed, and the same model on the same eight
+  tasks went from **2/8 to 4/8** (`nodecode-cyber-v1`, one run each, so a direction rather than a rate;
+  61,350 tokens against 95,501, the extra turns being real work rather than retried silence).
+
 - **Two tasks are still unsolved most of the time.** `stash-a-deletion` passed once, at 296 tokens, and
   burned 16,392 in another run; `binary-survives-a-clone` has not passed since the guide landed, at
   about 10,000 tokens a try.

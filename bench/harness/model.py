@@ -51,6 +51,7 @@ SYSTEM = (
     "`gesta --help` or `gesta <command> --help` as your first line if you need to learn the commands."
 )
 
+MAX_EMPTY_REPLIES = 3
 MAX_TURNS = 6
 
 
@@ -137,16 +138,65 @@ def call_model_retrying(key: str, model: str, messages: list, attempts: int = 4,
 
 
 def commands_from(reply: str) -> list:
-    """The shell lines in a reply, with fences and narration stripped."""
-    out = []
-    for raw in reply.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or line.startswith("```"):
+    """The shell lines in a reply, and nothing that is not one.
+
+    The harness used to take every non-blank line of the reply. A model that answered with prose
+    therefore had its sentences run as commands: a missing binary per line, an error per line, and a
+    turn of the model's budget spent reading failures it had not caused. It also kept the info string
+    of a fenced block as a command, so a reply opening with ```bash tried to run `bash` with the block
+    as its stdin.
+
+    Two passes, in order:
+
+    1. If the reply has fenced blocks, only their contents are commands. The system prompt asks for no
+       fences; a model that adds them anyway is still answering in commands, so the block wins.
+    2. Otherwise a line counts when it starts with `$ ` or its first word is a program this harness
+       can expect on the PATH. Noun phrases and explanations are dropped, which is the point: an
+       attempt that issued no command has to be scored as no command, not as a wall of shell errors.
+
+    What is dropped is returned beside the commands by `commands_and_rejects`, so a run can say how
+    much of a reply was narration.
+    """
+    return commands_and_rejects(reply)[0]
+
+
+# Programs a task can reasonably need. Deliberately not "any word": the cost of admitting prose is a
+# turn of noise, and the cost of admitting one program too few is a legitimate command dropped.
+PROGRAMS = (
+    "gesta git sh bash zsh printf echo cat ls cd pwd rm cp mv mkdir touch chmod "
+    "test grep egrep head tail sed awk python3 python wc sort uniq diff find xargs cut tr "
+    "base64 tar gzip gunzip true false sleep env export set unset source"
+).split()
+
+
+def commands_and_rejects(reply: str) -> tuple:
+    """The commands in a reply, and the lines that were narration rather than commands."""
+    lines = [raw.strip() for raw in reply.splitlines()]
+    fenced = []
+    in_block = False
+    for line in lines:
+        if line.startswith("```"):
+            # The opening fence carries a language tag on some models; it is never a command.
+            in_block = not in_block
             continue
-        if line.startswith("$ "):
-            line = line[2:].strip()
-        out.append(line)
-    return out
+        if in_block:
+            fenced.append(line)
+    pool = fenced if fenced else lines
+
+    out = []
+    rejected = []
+    for line in pool:
+        if not line or line.startswith("#"):
+            continue
+        body = line[2:].strip() if line.startswith("$ ") else line
+        if not body:
+            continue
+        first = body.split()[0]
+        if body != line or first in PROGRAMS:
+            out.append(body)
+        else:
+            rejected.append(body)
+    return out, rejected
 
 
 def build_repo(task, gesta_bin: str, workdir: str, log_dir: str = "") -> None:
@@ -193,7 +243,15 @@ def attempt(task, key: str, model: str, gesta_bin: str, verbose: bool) -> dict:
             {"role": "system", "content": SYSTEM},
             {"role": "user", "content": "Task: " + task.goal},
         ]
-        for _ in range(MAX_TURNS):
+        # A reply with no commands is not an attempt: a reasoning model can spend its whole
+        # completion budget thinking and return the empty string, and counting that against the six
+        # attempts spent half a task's budget on the provider. Bounded anyway, so a model that never
+        # answers ends the task instead of looping.
+        empty_replies = 0
+        budget_of_turns = MAX_TURNS + MAX_EMPTY_REPLIES
+        for _ in range(budget_of_turns):
+            if empty_replies > MAX_EMPTY_REPLIES:
+                break
             turns += 1
             try:
                 reply, pt, ct = call_model_retrying(key, model, messages)
