@@ -106,7 +106,11 @@ pub fn scan_with_cache_opts(
     attrs: &crate::support::attributes::Rules,
     descend_conventions: bool,
 ) -> ZResult<ScanResult> {
+    let t_all0 = std::time::Instant::now();
+    let t_load0 = std::time::Instant::now();
     let known = load_cache(conn)?;
+    let ms_load = t_load0.elapsed().as_millis();
+    let known_len = known.len();
     // Sized up front. Growing a vector of 2000 entries by doubling copies every
     // element several times, which is measurable when the elements hold strings.
     let estimate = known.len().max(64);
@@ -269,6 +273,8 @@ pub fn scan_with_cache_opts(
         }
     }
 
+    let ms_walk = t_all0.elapsed().as_millis();
+    let t_w0 = std::time::Instant::now();
     if !pending_writes.is_empty() {
         let tx = conn.unchecked_transaction()?;
         {
@@ -301,7 +307,23 @@ pub fn scan_with_cache_opts(
     // Compare against the cached paths already in memory instead of staging every live path in a
     // temp table. Measured on a 100,000 file tree: the temp table cost 69 to 73 ms of a 190 ms scan,
     // per `status`, to compare two lists that were both already loaded.
+    let ms_writes = t_w0.elapsed().as_millis();
+    let t_p0 = std::time::Instant::now();
     prune_cache(conn, &files, &known)?;
+    if std::env::var_os("GESTA_PROFILE").is_some() {
+        eprintln!(
+            "[p] scan: {} ms total, load_cache {} ms for {} rows, walk+hash {} ms, cache writes {} ms, prune {} ms, {} files ({} cached {} rehashed)",
+            t_all0.elapsed().as_millis(),
+            ms_load,
+            known_len,
+            ms_walk,
+            ms_writes,
+            t_p0.elapsed().as_millis(),
+            files.len(),
+            cached,
+            rehashed
+        );
+    }
     Ok(ScanResult {
         files,
         rehashed,

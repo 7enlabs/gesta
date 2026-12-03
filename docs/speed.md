@@ -317,6 +317,43 @@ lines in place the same commit finished in **41.4 s**. A monorepo user meets thi
 it belongs here rather than in a troubleshooting note: 41 s for 97,000 files, and a stop at the scanner
 that is a feature until the day it is your own test fixture.
 
+## What a `status` costs now, stage by stage
+
+Five changes came out of the profile below: an index for the ignore rules (name and suffix tables, then
+anchored prefixes, then the basename rule), a cache answer for the pending-changeset check, and a lazy
+checked-out tree. The kernel tree measures like this, `GESTA_PROFILE=1`, release build, warm cache:
+
+```
+walk            115 ms   (is_ignored 69, stat 30)
+scan total      219 ms   (load_cache 23, walk+hash 192, cache writes 14, prune 8)
+committed_tree   25 ms
+compare          14 ms
+status total  ~283-355 ms   against git's 92-95 ms
+```
+
+The three stages that were removed rather than optimised, because they answered a question nobody had
+asked on that run:
+
+| what | cost | why it went |
+|---|---|---|
+| the ordered ignore loop | 2,113 ms | every pattern for every entry; now a table lookup and eight ordered patterns |
+| re-hashing every pending changeset's files | 1,600 MB per changeset | the stat cache already holds the hash |
+| `tree_at` of the checked-out tree | 168 ms | only needed when a tracked path is missing, which a clean tree never is |
+
+Two experiments that measured **nothing**, kept here so they are not repeated:
+
+- **The ignore index on a synthetic tree.** 306.9 ms against 334.3 ms, thrown away, and the conclusion
+  "the matcher is not the cost" was written into a PR before the fixture was checked. The fixture put
+  `.gitignore` files in subdirectories; the walk reads them from the repository root only, so only eight
+  patterns were in play. On the real tree, where 114 are, the same index is a 3.6x win.
+- **Suffix buckets.** Bucketing the 42 `*.ext` rules by the name's last byte cut the measured
+  `is_ignored` share but changed nothing end to end: 281.3 ms against 282.9 ms, eight interleaved runs
+  each, twice. Not shipped.
+
+One caveat on every number in this file: this container's timings move by up to 25 % between sessions.
+Only interleaved medians from one session can be compared, which is why the ratio to git is quoted beside
+each absolute figure.
+
 ## A profile of the 7,900 ms, and the number it contradicts
 
 The marks below are `eprintln!` probes inside `diff_worktree`, on the kernel tree, release build,
