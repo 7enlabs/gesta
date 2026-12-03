@@ -637,29 +637,18 @@ pub fn mount(root: &Path, branch: &str, mount_point: &str) -> crate::ZResult<()>
     // process would otherwise need root to bind. macOS names them `-p` and `mountport=`; Linux takes
     // both in `-o`.
     let source = format!("127.0.0.1:/{}", branch);
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let opts = format!(
-            "vers=3,tcp,soft,timeo=100,retrans=3,nolocks,rsize=65536,wsize=65536,mountport={p}",
-            p = port
-        );
-        let mut c = Command::new("/sbin/mount_nfs");
-        c.args(["-o", &opts, "-p", &port.to_string()]);
-        c
+    let style = if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
     };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let opts = format!(
-            "vers=3,tcp,soft,timeo=10,retrans=3,nolock,port={p},mountport={p}",
-            p = port
-        );
-        let mut c = Command::new("mount");
-        c.args(["-t", "nfs", "-o", &opts]);
-        c
-    };
+    let (program, args) = mount_argv(style, port, &source, mount_point);
+    let mut cmd = Command::new(program);
+    cmd.args(&args);
+    // The argv already ends with the source and the mount point; appending them again made the
+    // command refuse with a usage error while the server kept running, which is a mount that fails
+    // silently until the wait loop times out.
     let out = cmd
-        .arg(&source)
-        .arg(mount_point)
         .output()
         .map_err(|e| crate::bad(format!("cannot run the mount command: {}", e)))?;
     if !out.status.success() {
@@ -693,6 +682,46 @@ pub fn mount(root: &Path, branch: &str, mount_point: &str) -> crate::ZResult<()>
     }
 }
 
+/// The command and arguments a mount needs, for one of the two unix dialects.
+///
+/// Split out of `mount` so both dialects are compiled and tested on every platform. The macOS branch
+/// used to live behind `#[cfg(target_os = "macos")]`, which meant a typo in it would be found by the
+/// first macOS run - and the macOS job here queues for a machine that does not always come.
+fn mount_argv(style: &str, port: u16, source: &str, point: &str) -> (String, Vec<String>) {
+    match style {
+        // macOS has no short form for the mountd port, so it goes in the option list and the NFS
+        // port goes in `-p`. Both name the same listener.
+        "macos" => (
+            "/sbin/mount_nfs".to_string(),
+            vec![
+                "-o".to_string(),
+                format!(
+                    "vers=3,tcp,soft,timeo=100,retrans=3,nolocks,rsize=65536,wsize=65536,mountport={}",
+                    port
+                ),
+                "-p".to_string(),
+                port.to_string(),
+                source.to_string(),
+                point.to_string(),
+            ],
+        ),
+        // Linux takes both in `-o`, and spells no-locking `nolock`.
+        _ => (
+            "mount".to_string(),
+            vec![
+                "-t".to_string(),
+                "nfs".to_string(),
+                "-o".to_string(),
+                format!(
+                    "vers=3,tcp,soft,timeo=10,retrans=3,nolock,port={p},mountport={p}",
+                    p = port
+                ),
+                source.to_string(),
+                point.to_string(),
+            ],
+        ),
+    }
+}
 // `geteuid`, declared here rather than pulling in the `libc` crate for one number.
 #[cfg(unix)]
 extern "C" {
@@ -840,5 +869,30 @@ mod tests {
         let got = read_message(&mut b).expect("reassembled");
         assert_eq!(got.len(), msg.len(), "the two fragments must reassemble");
         assert_eq!(got, msg);
+    }
+
+    #[test]
+    fn the_macos_mount_command_names_both_ports_and_asks_for_nfsv3() {
+        let (program, args) = mount_argv("macos", 45777, "127.0.0.1:/main", "/Volumes/x");
+        assert_eq!(program, "/sbin/mount_nfs");
+        let opts = &args[1];
+        assert!(opts.contains("vers=3"), "{}", opts);
+        assert!(opts.contains("nolocks"), "{}", opts);
+        assert!(opts.contains("mountport=45777"), "{}", opts);
+        assert_eq!(args[2], "-p");
+        assert_eq!(args[3], "45777");
+        assert_eq!(args[4], "127.0.0.1:/main");
+        assert_eq!(args[5], "/Volumes/x");
+    }
+
+    #[test]
+    fn the_linux_mount_command_puts_both_ports_in_the_option_list() {
+        let (program, args) = mount_argv("linux", 45777, "127.0.0.1:/main", "/mnt/x");
+        assert_eq!(program, "mount");
+        assert_eq!(&args[..2], ["-t", "nfs"]);
+        let opts = &args[3];
+        assert!(opts.contains("port=45777"), "{}", opts);
+        assert!(opts.contains("mountport=45777"), "{}", opts);
+        assert!(opts.contains("nolock,"), "{}", opts);
     }
 }
