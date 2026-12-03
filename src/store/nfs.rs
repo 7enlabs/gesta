@@ -645,9 +645,10 @@ pub fn mount(root: &Path, branch: &str, mount_point: &str) -> crate::ZResult<()>
     let (program, args) = mount_argv(style, port, &source, mount_point);
     let mut cmd = Command::new(program);
     cmd.args(&args);
+    // The argv already ends with the source and the mount point; appending them again made the
+    // command refuse with a usage error while the server kept running, which is a mount that fails
+    // silently until the wait loop times out.
     let out = cmd
-        .arg(&source)
-        .arg(mount_point)
         .output()
         .map_err(|e| crate::bad(format!("cannot run the mount command: {}", e)))?;
     if !out.status.success() {

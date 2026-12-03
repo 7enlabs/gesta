@@ -50,8 +50,10 @@ jobs:
             if mount | grep -q "$work/mnt"; then break; fi
             sleep 1
           done
+          # Print the server's own log first: a failed mount explains itself there, and asserting
+          # before printing turns a clear refusal into a bare exit code.
+          cat "$work/mount.log" || true
           mount | grep "$work/mnt"
-          cat "$work/mount.log"
 
           ls -la "$work/mnt"
           test -f "$work/mnt/hello.txt"
