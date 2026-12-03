@@ -2515,3 +2515,116 @@ fn without_a_recorded_checkout_a_missing_file_is_still_called_deleted() {
 
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn the_nfs_server_serves_a_branch_to_a_real_client() {
+    // The storage tier may not call up into this one, so the round trip lives here: a fixture
+    // repository committed through the normal path, the server started the way the mount starts it,
+    // and a client that mounts, looks a file up and reads it over TCP.
+    let dir = std::env::temp_dir().join(format!("gesta-nfs-round-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    {
+        let conn = crate::store::open_db(&dir).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        std::fs::write(dir.join("hello.txt"), "hello from a branch\n").unwrap();
+        let cs = crate::repo::create_changeset(&conn, &dir, "seed", "t")
+            .unwrap()
+            .expect("one file is a changeset");
+        crate::repo::commit_one(&conn, &cs.id).unwrap();
+    }
+
+    let (listener, tree) = crate::store::nfs::serve(&dir, "main").expect("serves");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || crate::store::nfs::run(listener, tree));
+
+    // A minimal NFSv3 client: the RPC header, then the arguments each procedure takes.
+    fn put_u32(v: &mut Vec<u8>, n: u32) {
+        v.extend_from_slice(&n.to_be_bytes());
+    }
+    fn put_u64(v: &mut Vec<u8>, n: u64) {
+        v.extend_from_slice(&n.to_be_bytes());
+    }
+    fn put_opaque(v: &mut Vec<u8>, b: &[u8]) {
+        put_u32(v, b.len() as u32);
+        v.extend_from_slice(b);
+        while !v.len().is_multiple_of(4) {
+            v.push(0);
+        }
+    }
+    fn call(prog: u32, proc_: u32, args: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        put_u32(&mut v, 0xBADF00D);
+        put_u32(&mut v, 0); // CALL
+        put_u32(&mut v, 2); // RPC version
+        put_u32(&mut v, prog);
+        put_u32(&mut v, 3);
+        put_u32(&mut v, proc_);
+        put_u32(&mut v, 0); // AUTH_NULL
+        put_u32(&mut v, 0);
+        put_u32(&mut v, 0); // verifier
+        put_u32(&mut v, 0);
+        v.extend_from_slice(args);
+        v
+    }
+    fn round(s: &mut std::net::TcpStream, body: Vec<u8>) -> Vec<u8> {
+        use std::io::{Read, Write};
+        let mut frame = Vec::new();
+        put_u32(&mut frame, (body.len() as u32) | 0x8000_0000);
+        frame.extend_from_slice(&body);
+        s.write_all(&frame).unwrap();
+        let mut head = [0u8; 4];
+        s.read_exact(&mut head).unwrap();
+        let len = (u32::from_be_bytes(head) & 0x7fff_ffff) as usize;
+        let mut out = vec![0u8; len];
+        s.read_exact(&mut out).unwrap();
+        out
+    }
+    fn u32_at(b: &[u8], at: usize) -> u32 {
+        u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+    }
+    fn opaque_at(b: &[u8], at: usize) -> (Vec<u8>, usize) {
+        let len = u32_at(b, at) as usize;
+        let body = b[at + 4..at + 4 + len].to_vec();
+        (body, at + 4 + ((len + 3) & !3))
+    }
+
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    // Every reply starts with xid, REPLY, MSG_ACCEPTED, verifier flavour and length, SUCCESS.
+    const HEADER: usize = 24;
+
+    let mut args = Vec::new();
+    put_opaque(&mut args, b"/");
+    let reply = round(&mut s, call(100005, 1, &args));
+    assert_eq!(u32_at(&reply, HEADER), 0, "MNT must succeed");
+    let (root, _) = opaque_at(&reply, HEADER + 4);
+    assert_eq!(root.len(), 8);
+
+    let mut args = Vec::new();
+    put_opaque(&mut args, &root);
+    put_opaque(&mut args, b"hello.txt");
+    let reply = round(&mut s, call(100003, 3, &args));
+    assert_eq!(u32_at(&reply, HEADER), 0, "LOOKUP must find hello.txt");
+    let (fh, _) = opaque_at(&reply, HEADER + 4);
+
+    let mut args = Vec::new();
+    put_opaque(&mut args, &fh);
+    put_u64(&mut args, 0);
+    put_u32(&mut args, 4096);
+    let reply = round(&mut s, call(100003, 6, &args));
+    assert_eq!(u32_at(&reply, HEADER), 0, "READ must succeed");
+    // Then post_op_attr: a present flag and the 21 words of fattr3.
+    let mut at = HEADER + 4 + 4 + 21 * 4;
+    let count = u32_at(&reply, at) as usize;
+    at += 4 + 4; // count, eof
+    let (data, _) = opaque_at(&reply, at);
+    assert_eq!(count, data.len());
+    assert_eq!(String::from_utf8_lossy(&data), "hello from a branch\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

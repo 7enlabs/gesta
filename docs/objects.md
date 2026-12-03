@@ -47,6 +47,11 @@ the hash space and the token scope aligned per repository rather than per file: 
 ## Why this is the substrate for a lazy mount
 
 A mount that materialises files on first read needs exactly two things: a way to ask for one object
-by hash, and a cache that survives. Both are here and both are measured. The macOS driver that would
-use them is not: it needs macFUSE, which is a kernel extension a headless CI runner cannot install or
-approve, so this repository ships the protocol and the cache and does not claim a macOS mount.
+by hash, and a cache that survives. Both are here and both are measured.
+
+The macOS driver does not use them yet, and that is worth saying precisely: `gesta mount` on macOS
+serves the branch over NFSv3 on the loopback and lets the kernel mount that, because macFUSE is a
+kernel extension a CI runner cannot approve. It reads through `store::treeindex` directly, which is
+the same lookup an object-at-a-time fetch would populate. Making the mount fetch on demand - one
+object per first read, cached at `.gesta/cache/objects` - is the next step, and the pieces for it are
+the endpoint and the cache above.

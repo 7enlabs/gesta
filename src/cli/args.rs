@@ -585,7 +585,7 @@ pub enum Cmd {
         key: Option<String>,
     },
     /// Present a branch as a read-only drive or directory, without checking it out
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Mount {
         /// Where to mount: a drive letter or a directory on Windows, a directory on Linux
         #[arg(
@@ -597,6 +597,13 @@ pub enum Cmd {
         /// Branch to show; defaults to the current one
         #[arg(long)]
         branch: Option<String>,
+        /// Which driver: `fuse` or `nfs`
+        ///
+        /// Default is the platform's own: FUSE on Linux and Windows, NFS on macOS where FUSE needs a
+        /// kernel extension. `--via nfs` works on both unices and is how the NFS path is tested on a
+        /// runner that is free to schedule.
+        #[arg(long)]
+        via: Option<String>,
     },
     /// Limit the working tree to a set of paths
     Sparse {

@@ -411,3 +411,38 @@ Linux and Windows both consume it, so neither leg could see this.
 The module stays compiled on every platform because its tests are meant to run everywhere; it now
 carries `#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]`, which says exactly
 that: the code is not dead, this platform has no driver for it.
+
+## macOS mounts through NFS, because a runner has no keyboard
+
+macFUSE is a kernel extension. Installing it needs a human to approve it in System Settings, and a CI
+runner has no screen, so the FUSE driver cannot be exercised on the only macOS machine this project
+has. FUSE-T avoids the kext by serving NFSv4 in userspace, but `fuser` cannot mount it (the INIT reply
+size and the stream socket differ), which would mean a second driver written against its private ABI.
+
+What a runner does have is an NFS client in the kernel and root. So `gesta mount` on macOS serves the
+branch as an NFSv3 server on `127.0.0.1` and asks the kernel to mount that. The lookups are the same
+`store::treeindex` the Linux driver uses; only the wire changes.
+
+Measured on `ubuntu-latest` with the Linux kernel as the client, which speaks the same protocol:
+
+```
+127.0.0.1:/main on /tmp/tmp.a1LgZ8U4ha/mnt type nfs
+  (rw,vers=3,rsize=65536,wsize=65536,soft,nolock,proto=tcp,port=45777,mountport=45777,mountproto=tcp)
+mounted branch main at /tmp/tmp.a1LgZ8U4ha/mnt through NFS on port 45777 (read-only)
+-r--r--r-- 1 root root 20 Jan  1  1970 hello.txt
+echo nope > hello.txt   ->  Permission denied
+```
+
+The `rw` in that line is the client's idea of the mount; every mutating procedure answers
+`NFS3ERR_ROFS`, and the write above is refused by the permission bits as well, which is the second
+lock rather than the only one.
+
+Three things this settles and one it does not:
+
+- the protocol is right: a real kernel client mounted it, read two files, and could not write;
+- the server needs no kext and no privileged port: NFS and mountd share one listener, named with `-p`
+  and `mountport=`, so no portmapper runs;
+- `--via nfs` makes the same path testable on a free runner, which is why `nfs.yml` runs on every push
+  that touches the server;
+- it does not prove `mount_nfs` itself, which is macOS-only. `macos.yml` runs the same commands with
+  `sudo`, and the job queues for a machine like every other macOS job here.
