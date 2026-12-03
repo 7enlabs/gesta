@@ -807,6 +807,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_record_marked_message_can_arrive_in_two_fragments() {
         // NFS over TCP wraps a message in fragments, and a client may split one. A server that reads
         // a single fragment answers half an RPC call, so the loop is load bearing rather than tidy.
