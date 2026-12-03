@@ -276,9 +276,14 @@ TASKS: list[Task] = [
         # Hashing the file on disk proves nothing about the store: the file is already there.
         # The object has to survive a round trip, so the check clones the repository and compares
         # the clone's bytes with the original's.
+        # Idempotent on purpose. `grade` runs after every turn, so a check that only works the first
+        # time makes a task unsolvable from the second attempt onwards: this one added a remote, and
+        # `remote add` refuses a name it already has, so after one failed grade every later grade
+        # failed at that line no matter what the model did. Measured: four runs, never solved.
         checks=[
             "md5sum blob.bin | cut -d' ' -f1 > want.txt",
-            "gesta remote add origin $PWD/../mirror",
+            "rm -rf \"$PWD/../mirror\" \"$PWD/../back\"",
+            "gesta remote add origin $PWD/../mirror 2>/dev/null || true",
             "gesta remote push origin --branch main",
             "gesta remote clone $PWD/../mirror $PWD/../back",
             "md5sum ../back/blob.bin | cut -d' ' -f1 > got.txt",

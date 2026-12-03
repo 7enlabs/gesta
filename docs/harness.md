@@ -403,8 +403,15 @@ What the table supports and what it does not:
   238-866 tokens, and those runs predate the two instrument fixes. A task that costs one turn in one
   run and six in the next says more about the model than about the command line.
 
-- **`binary-survives-a-clone` is the one consistent failure**, four runs, never solved, and the only
-  task where the reference answer and the model disagree on every attempt.
+- **`binary-survives-a-clone` was unsolvable, and not because of the tool.** Its checks added a remote,
+  created two directories and cloned into one of them - and `grade` runs after every turn, so after the
+  first failed grade the next one failed at `remote add` ("already exists"), whatever the model had
+  done. Four runs, never solved, while the reference answer passed: the task could not be won. The
+  checks now clear what they create and tolerate the remote they already added; the reference answer
+  passes three grades in a row, and `test_every_task_survives_being_graded_twice` holds every task to
+  that. With the task winnable the model still does not win it, but for a different reason: nine turns,
+  18,000 completion tokens and **no command in any of them** - the provider returning nothing, which is
+  the same silence the harness now refuses to charge as an attempt.
 
 - **What the older table said, and what it is worth.** It recorded `stash-a-deletion` passing once at
   296 tokens and burning 16,392 in another run, and `binary-survives-a-clone` never passing since the
