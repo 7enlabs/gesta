@@ -340,6 +340,37 @@ def test_only_commands_are_taken_from_a_reply():
     assert M.commands_from("```\ngesta log\n```") == ["gesta log"]
 
 
+
+def test_every_task_survives_being_graded_twice():
+    """A check that only works once makes a task unsolvable after the first failure.
+
+    `grade` runs after every turn, so by the third attempt a task whose checks add a remote, create a
+    directory or write a file into the repository has already done it. `binary-survives-a-clone` added
+    a remote in its checks, `remote add` refuses a name it already has, and after one failed grade every
+    later grade failed at that line whatever the model did - four runs, never solved, while its
+    reference answer passed. The guard is general: every task, reference answer applied, graded three
+    times, must pass every time.
+    """
+    import tempfile
+    import shutil
+
+    import model as M
+
+    for task in tasks.TASKS:
+        work = tempfile.mkdtemp(prefix="t-idem-")
+        log = tempfile.mkdtemp(prefix="t-idem-log-")
+        try:
+            M.build_repo(task, M.GESTA, work, log)
+            for line in task.solve:
+                M.run_line(line, work, M.GESTA, 120, log)
+            for attempt in (1, 2, 3):
+                ok, failed = M.grade(task, work, M.GESTA, log)
+                assert ok, f"{task.name} fails on grade {attempt}: {failed}"
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+            shutil.rmtree(log, ignore_errors=True)
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):
