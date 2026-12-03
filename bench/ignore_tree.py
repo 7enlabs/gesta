@@ -32,6 +32,11 @@ NEGATIONS = 5
 
 def main() -> int:
     os.makedirs(ROOT, exist_ok=True)
+    # At the root, not in the subdirectories: the walk reads `.gitignore` and `.zenignore` from the
+    # repository root only. A fixture that scatters them measures the default rules alone, which is
+    # how a first attempt at this blamed the matcher and then failed to see it (see ignore_time.py).
+    with open(os.path.join(ROOT, ".gitignore"), "w") as f:
+        f.write("\n".join(PATTERNS) + "\n")
     files = 0
     for g in range(40):
         for s in range(50):
