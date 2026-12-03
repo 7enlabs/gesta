@@ -291,6 +291,8 @@ pub fn scan_with_cache_opts(
         }
         tx.commit()?;
     }
+    let ms_writes = t_w0.elapsed().as_millis();
+    let rows_written = pending_writes.len();
 
     // Pruning uses the scan's own results: `files` holds the text paths and
     // the scanned ones, which together are every path present on
@@ -303,22 +305,28 @@ pub fn scan_with_cache_opts(
     //
     // The cost is 7.2 ms on 100,003 paths against a 183 ms status, which is worth paying for a
     // contract every caller can rely on instead of one each has to remember not to depend on.
+    let t_sort0 = std::time::Instant::now();
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    let ms_sort = t_sort0.elapsed().as_millis();
     // Compare against the cached paths already in memory instead of staging every live path in a
     // temp table. Measured on a 100,000 file tree: the temp table cost 69 to 73 ms of a 190 ms scan,
     // per `status`, to compare two lists that were both already loaded.
-    let ms_writes = t_w0.elapsed().as_millis();
-    let t_p0 = std::time::Instant::now();
-    prune_cache(conn, &files, &known)?;
+    let ms_prune = {
+        let t = std::time::Instant::now();
+        prune_cache(conn, &files, &known)?;
+        t.elapsed().as_millis()
+    };
     if std::env::var_os("GESTA_PROFILE").is_some() {
         eprintln!(
-            "[p] scan: {} ms total, load_cache {} ms for {} rows, walk+hash {} ms, cache writes {} ms, prune {} ms, {} files ({} cached {} rehashed)",
+            "[p] scan: {} ms total, load_cache {} ms for {} rows, walk+hash {} ms, sort {} ms, writes {} ms for {} rows, prune {} ms, {} files ({} cached {} rehashed)",
             t_all0.elapsed().as_millis(),
             ms_load,
             known_len,
             ms_walk,
+            ms_sort,
             ms_writes,
-            t_p0.elapsed().as_millis(),
+            rows_written,
+            ms_prune,
             files.len(),
             cached,
             rehashed
