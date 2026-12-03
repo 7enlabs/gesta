@@ -715,7 +715,7 @@ fn mount_argv(style: &str, port: u16, source: &str, point: &str) -> (String, Vec
             vec![
                 "-o".to_string(),
                 format!(
-                    "vers=3,tcp,soft,timeo=100,retrans=3,nolocks,rsize=65536,wsize=65536,mountport={}",
+                    "vers=3,tcp,sec=sys,soft,timeo=100,retrans=3,nolocks,rsize=65536,wsize=65536,mountport={}",
                     port
                 ),
                 "-p".to_string(),
