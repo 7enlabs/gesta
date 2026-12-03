@@ -311,7 +311,43 @@ pub fn scan_with_cache_opts(
     })
 }
 
-fn load_cache(conn: &Connection) -> ZResult<HashMap<String, (i64, i64, String)>> {
+/// The hash of a file, taken from the cache, when its stat still matches the row.
+///
+/// The question `status` asks about a pending changeset is "does the file on disk still have the
+/// hash the snapshot recorded". Answering it by reading every file is what made `status` cost about
+/// 1.3 s per pending changeset on a kernel tree: 86 thousand files, 1.6 GB, every run. The cache
+/// already holds the hash of every file it has stat-ed, so a file whose size and modification time
+/// are unchanged needs no read at all.
+///
+/// `None` means "do not trust the cache for this path", and the caller reads the file: no row, a
+/// different stat, a symlink (whose target can change without the link's own stat moving), or a file
+/// young enough that two writes could share one timestamp.
+pub(crate) fn cached_hash_if_unchanged(
+    known: &HashMap<String, (i64, i64, String)>,
+    abs: &Path,
+    rel: &str,
+    now_ns: i64,
+) -> Option<String> {
+    let (cm, cs, ch) = known.get(rel)?;
+    let meta = std::fs::symlink_metadata(abs).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i64)?;
+    if mtime != *cm || meta.len() as i64 != *cs {
+        return None;
+    }
+    if now_ns.saturating_sub(mtime) < RACY_WINDOW_NS {
+        return None;
+    }
+    Some(ch.clone())
+}
+
+pub(crate) fn load_cache(conn: &Connection) -> ZResult<HashMap<String, (i64, i64, String)>> {
     // Reserving matters here: the map holds one entry per file and growing it by doubling rehashes
     // every string it already holds. The count is a cheap query on a table that is already in page
     // cache by the time this runs.
@@ -937,5 +973,94 @@ mod tests {
             "and the file has to be read, which is what makes the stale row harmless"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_cache_answers_only_when_the_stat_has_not_moved() {
+        // The pending-changeset check now trusts this answer instead of reading every file, so the
+        // four reasons to refuse have to be reasons. A cache that answered "yes" to any of them
+        // would report an edited file as unchanged, which is the one thing `status` cannot do.
+        let d = std::env::temp_dir().join(format!("gesta-cachehit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let abs = d.join("a.txt");
+        std::fs::write(&abs, "hello").unwrap();
+        // Age the file past the racy window, the way a real file is after any edit settles.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+        let f = std::fs::OpenOptions::new().write(true).open(&abs).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        drop(f);
+        let meta = std::fs::metadata(&abs).unwrap();
+        let mtime = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64;
+        let size = meta.len() as i64;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64;
+
+        let mut known = HashMap::new();
+        known.insert("a.txt".to_string(), (mtime, size, "hash-1".to_string()));
+        assert_eq!(
+            cached_hash_if_unchanged(&known, &abs, "a.txt", now).as_deref(),
+            Some("hash-1"),
+            "an unchanged stat must answer without opening the file"
+        );
+
+        // A different size is a different file.
+        let mut wrong_size = HashMap::new();
+        wrong_size.insert("a.txt".to_string(), (mtime, size + 1, "hash-1".to_string()));
+        assert_eq!(
+            cached_hash_if_unchanged(&wrong_size, &abs, "a.txt", now),
+            None
+        );
+
+        // A different modification time is a different file, even at the same size.
+        let mut wrong_mtime = HashMap::new();
+        wrong_mtime.insert("a.txt".to_string(), (mtime - 1, size, "hash-1".to_string()));
+        assert_eq!(
+            cached_hash_if_unchanged(&wrong_mtime, &abs, "a.txt", now),
+            None
+        );
+
+        // A path nobody has cached is not answered at all.
+        assert_eq!(cached_hash_if_unchanged(&known, &abs, "b.txt", now), None);
+
+        // A file young enough for two writes to share one timestamp is refused.
+        let young_now = mtime + 1;
+        assert_eq!(
+            cached_hash_if_unchanged(&known, &abs, "a.txt", young_now),
+            None,
+            "a file inside the racy window must be read, not trusted"
+        );
+
+        // A symlink is refused: its own stat does not move when its target changes.
+        #[cfg(unix)]
+        {
+            let link = d.join("link");
+            std::os::unix::fs::symlink(&abs, &link).unwrap();
+            let lm = std::fs::symlink_metadata(&link).unwrap();
+            let lmtime = lm
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as i64;
+            let mut link_cache = HashMap::new();
+            link_cache.insert(
+                "link".to_string(),
+                (lmtime, lm.len() as i64, "hash-2".to_string()),
+            );
+            assert_eq!(
+                cached_hash_if_unchanged(&link_cache, &link, "link", now),
+                None
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -261,6 +261,15 @@ pub(crate) fn pending_out_of_date(
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
+    // The hash of a file whose stat has not moved is already in the cache. Asking it for each path
+    // turns the staleness check from "read 1.6 GB per pending changeset" into "stat each file once",
+    // which is what this function should always have cost: it runs on every `status`.
+    let known = crate::store::cache::load_cache(conn)?;
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+
     let mut stale: Vec<(String, Vec<String>)> = Vec::new();
     for (id, path) in pending {
         let recorded: Option<String> = conn
@@ -271,12 +280,16 @@ pub(crate) fn pending_out_of_date(
             )
             .optional()?
             .flatten();
-        let on_disk = match std::fs::read(root.join(&path)) {
-            // The same recomputation as `brief`, and the same bug: a lossy hash never matches what
-            // was recorded for a binary file, so the snapshot is always out of date.
-            Ok(bytes) => Some(crate::store::hash_bytes(&bytes)),
-            Err(_) => None,
-        };
+        let abs = root.join(&path);
+        let on_disk =
+            match crate::store::cache::cached_hash_if_unchanged(&known, &abs, &path, now_ns) {
+                Some(h) => Some(h),
+                // Unchanged stat is the common case; a file that did move is read and hashed, which is
+                // the only way to tell "edited back to the same bytes" from "edited".
+                None => std::fs::read(&abs)
+                    .ok()
+                    .map(|bytes| crate::store::hash_bytes(&bytes)),
+            };
         if recorded != on_disk {
             match stale.iter_mut().find(|(sid, _)| sid == &id) {
                 Some((_, paths)) => paths.push(path),
