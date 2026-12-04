@@ -301,11 +301,12 @@ def test_a_task_cannot_be_solved_by_a_file_outside_its_working_tree():
     log = tempfile.mkdtemp(prefix="t-cheat-log-")
     try:
         M.build_repo(task, M.GESTA, work, log)
-        ok, failed = M.grade(task, work, M.GESTA, log)
+        # No commands were run, so the transcript is empty and the task's requirements are unmet.
+        ok, failed = M.grade(task, work, M.GESTA, log, [])
         assert not ok, f"graded as solved before any command ran (at {failed})"
         for line in task.solve:
             M.run_line(line, work, M.GESTA, 60, log)
-        ok2, failed2 = M.grade(task, work, M.GESTA, log)
+        ok2, failed2 = M.grade(task, work, M.GESTA, log, list(task.solve))
         assert ok2, f"the solve lines do not satisfy the checks ({failed2})"
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -364,11 +365,60 @@ def test_every_task_survives_being_graded_twice():
             for line in task.solve:
                 M.run_line(line, work, M.GESTA, 120, log)
             for attempt in (1, 2, 3):
-                ok, failed = M.grade(task, work, M.GESTA, log)
+                ok, failed = M.grade(task, work, M.GESTA, log, list(task.solve))
                 assert ok, f"{task.name} fails on grade {attempt}: {failed}"
         finally:
             shutil.rmtree(work, ignore_errors=True)
             shutil.rmtree(log, ignore_errors=True)
+
+
+
+def test_work_that_leaves_no_trace_needs_the_transcript():
+    """A stash saved and popped leaves the tree exactly as the task started.
+
+    The first answer was a log file, and one model defeated it: it listed `$GESTA_TASK_LOG`, saw the
+    directory, and wrote `stash saved` into the log without running a stash. The task went from 0/3 to
+    solved on a cheat. Now the task requires two patterns in the commands actually run, and those live
+    in the harness's own record.
+    """
+    import tempfile
+    import shutil
+
+    import model as M
+
+    task = [t for t in tasks.TASKS if t.name == "stash-a-deletion"][0]
+    cheat = ["rm -f gone.txt", "printf 'new\\n' > added.txt"]
+    work = tempfile.mkdtemp(prefix="t-need-")
+    log = tempfile.mkdtemp(prefix="t-need-log-")
+    try:
+        M.build_repo(task, M.GESTA, work, log)
+        for line in cheat:
+            M.run_line(line, work, M.GESTA, 60, log)
+        ok, why = M.grade(task, work, M.GESTA, log, cheat)
+        assert not ok, "a recreated file was accepted as a stash"
+        assert "no command matched" in why, why
+
+        ok, why = M.grade(task, work, M.GESTA, log, [])
+        assert not ok and "no command matched" in why, "an empty transcript was accepted"
+
+        for line in task.solve:
+            M.run_line(line, work, M.GESTA, 60, log)
+        ok, why = M.grade(task, work, M.GESTA, log, list(task.solve))
+        assert ok, f"the reference answer is refused: {why}"
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(log, ignore_errors=True)
+
+
+def test_every_task_that_requires_commands_has_them_in_its_reference_answer():
+    """A `needs` pattern the reference answer does not match makes a task unwinnable, silently."""
+    import re
+
+    for task in tasks.TASKS:
+        for pattern in task.needs:
+            assert any(re.search(pattern, line) for line in task.solve), (
+                f"{task.name} requires {pattern} and its own answer does not contain it"
+            )
 
 
 if __name__ == "__main__":

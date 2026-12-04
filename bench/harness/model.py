@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -217,8 +218,14 @@ def run_line(line: str, workdir: str, gesta_bin: str, budget: int, log_dir: str 
         return -1, "<timeout>"
 
 
-def grade(task, workdir: str, gesta_bin: str, log_dir: str = ""):
-    """All the task's checks, stopping at the first that fails so the reply can name it."""
+def grade(task, workdir: str, gesta_bin: str, log_dir: str = "", commands: list = ()):
+    """All the task's checks, stopping at the first that fails so the reply can name it.
+
+    `commands` is every line actually run in this attempt. A task can require some of them, for work
+    whose result is indistinguishable from the starting state - a stash saved and popped leaves the
+    tree exactly as it was. Files cannot carry that evidence: the model can write any file the checks
+    can read, and one did. The transcript it cannot write, because the harness writes it.
+    """
     for check in task.checks:
         p = subprocess.run(
             check, shell=True, cwd=workdir, env=_env(gesta_bin, log_dir),
@@ -226,6 +233,9 @@ def grade(task, workdir: str, gesta_bin: str, log_dir: str = ""):
         )
         if p.returncode != 0:
             return False, check
+    for pattern in task.needs:
+        if not any(re.search(pattern, line) for line in commands):
+            return False, "no command matched " + pattern
     return True, ""
 
 
@@ -237,6 +247,7 @@ def attempt(task, key: str, model: str, gesta_bin: str, verbose: bool) -> dict:
     started = time.monotonic()
     solved = False
     turns = 0
+    ran: list = []
     try:
         build_repo(task, gesta_bin, workdir, log_dir)
         messages = [
@@ -283,11 +294,12 @@ def attempt(task, key: str, model: str, gesta_bin: str, verbose: bool) -> dict:
             # just written, and the next turns were spent re-reading help. Measured on
             # nvidia/nemotron-3.5-lightning, whose turn 2 was exactly the reference answer.
             outputs = []
+            ran.extend(cmds)
             for line in cmds:
                 _rc, out = run_line(line, workdir, gesta_bin, task.budget, log_dir)
                 outputs.append(("$ " + line + "\n" + out[-600:]).rstrip())
 
-            ok, failed = grade(task, workdir, gesta_bin, log_dir)
+            ok, failed = grade(task, workdir, gesta_bin, log_dir, ran)
             if ok:
                 solved = True
                 break
@@ -298,7 +310,7 @@ def attempt(task, key: str, model: str, gesta_bin: str, verbose: bool) -> dict:
             messages.append({"role": "user", "content": feedback})
 
         if not solved:
-            ok, _ = grade(task, workdir, gesta_bin, log_dir)
+            ok, _ = grade(task, workdir, gesta_bin, log_dir, ran)
             solved = ok
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
