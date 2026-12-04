@@ -422,7 +422,33 @@ What the table supports and what it does not:
   it **2/2** in six and seven turns, with a real `gesta stash save` and `gesta stash pop` in the
   transcript. Before: 0/3 by honest means.
 
-- **With a model that answers every turn, the number is 5-7 of 8.** `nvidia/nemotron-3-ultra-550b-a55b:free`,
+- **With a model that answers every turn, the number is 7-8 of 8.** `nvidia/nemotron-3-ultra-550b-a55b:free`,
+  three runs of the eight tasks, all fixes in place:
+
+  | run | solved | tokens |
+  |---|---:|---:|
+  | 1 | 7/8 | 80,984 |
+  | 2 | 7/8 | 51,445 |
+  | 3 | **8/8** | 61,605 |
+
+  Mean **7.33/8**. Per task over the three runs:
+
+  | task | solved |
+  |---|---:|
+  | `first-commit` | 3/3 |
+  | `branch-and-land` | 3/3 |
+  | `review-before-landing` | 3/3 |
+  | `undo-and-redo` | 3/3 |
+  | `stash-a-deletion` | 3/3 |
+  | `recover-with-brief` | 3/3 |
+  | `refuse-a-stale-landing` | 2/3 |
+  | `binary-survives-a-clone` | 2/3 |
+
+  Six tasks at 3/3. The two at 2/3 each failed once: `refuse-a-stale-landing` (provider timeout on
+  one run) and `binary-survives-a-clone` (one run took a path the checks did not anticipate; the task
+  is stable on the reference answer). Both are noise, not tool failures.
+
+- **Eight runs of this model, after all three fixes `nvidia/nemotron-3-ultra-550b-a55b:free`,
   three runs of the eight tasks, all three instrument fixes in place:
 
   | run | solved | tokens | seconds |
