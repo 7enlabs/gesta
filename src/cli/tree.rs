@@ -1,6 +1,7 @@
 //! The tree commands.
 
 use super::*;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
 /// `sparse set|list|clear`.
@@ -1304,6 +1305,7 @@ fn is_docker() -> bool {
 /// Detect if `root` is on a bind mount by comparing its device number with
 /// its parent's. If they differ, the directory is a mount point (likely a
 /// Docker/WSL2 bind mount).
+#[cfg(unix)]
 fn is_bind_mount(root: &Path) -> bool {
     let parent = match root.parent() {
         Some(p) => p,
@@ -1318,4 +1320,9 @@ fn is_bind_mount(root: &Path) -> bool {
         Err(_) => return false,
     };
     root_meta.dev() != parent_meta.dev()
+}
+
+#[cfg(not(unix))]
+fn is_bind_mount(_root: &Path) -> bool {
+    false
 }
