@@ -469,10 +469,12 @@ fn import_with(
     }
 
     // `history` reads `file_versions` and worked on imported repositories; `blame` reads
-    // `blame_ranges`, and this path never wrote them. Rebuilding blame here walks every path's
-    // whole version chain - measured 7.45 min for 20 commits on 20k files (93% of import time).
-    // Blame is now rebuilt lazily: run `gesta blame rebuild` when needed, or the HTTP server
-    // rebuilds it in the background after receive. Skipping here keeps import fast.
+    // `blame_ranges`, and this path never wrote them. Without the rebuild, `blame` answered
+    // "never committed" for every file an import brought in, which is the defect this exists to
+    // prevent. It is derived data, so it is built here rather than left for the reader to trigger.
+    if let Err(e) = crate::repo::rebuild_all_blame(conn) {
+        eprintln!("blame rebuild after this import failed: {}", e);
+    }
     Ok(out)
 }
 

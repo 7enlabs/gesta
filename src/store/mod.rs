@@ -2,7 +2,6 @@
 //! SQLite storage: schema, compressed object store, refs, graph queries.
 
 pub mod cache;
-pub mod watcher;
 pub mod content;
 pub mod delta;
 pub mod delta_pack;

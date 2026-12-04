@@ -76,11 +76,11 @@ pub enum Expr {
 /// Date comparison operator
 #[derive(Debug, Clone, PartialEq)]
 pub enum DateOp {
-    Gt,  // >
-    Lt,  // <
-    Ge,  // >=
-    Le,  // <=
-    Eq,  // ==
+    Gt, // >
+    Lt, // <
+    Ge, // >=
+    Le, // <=
+    Eq, // ==
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -91,8 +91,8 @@ enum Tok {
     Tilde(usize),
     LParen,
     RParen,
-    DateColon,  // date:
-    DoubleColon,  // ::
+    DateColon,   // date:
+    DoubleColon, // ::
 }
 
 fn lex(input: &str) -> Result<Vec<Tok>, String> {
@@ -137,24 +137,32 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
                     i += 2;
                 }
             }
-            'd' if i + 4 < b.len() && b[i..i+5] == ['d', 'a', 't', 'e', ':'] => {
+            'd' if i + 4 < b.len() && b[i..i + 5] == ['d', 'a', 't', 'e', ':'] => {
                 out.push(Tok::DateColon);
                 i += 5;
             }
-            'b' if i + 6 < b.len() && b[i..i+7] == ['b', 'r', 'a', 'n', 'c', 'h', ':'] => {
+            'b' if i + 6 < b.len() && b[i..i + 7] == ['b', 'r', 'a', 'n', 'c', 'h', ':'] => {
                 // branch: prefix - consume the whole word including the prefix
                 let start = i;
                 i += 7; // skip "branch:"
-                while i < b.len() && !b[i].is_whitespace() && !matches!(b[i], '(' | ')' | '^' | '~') && !(b[i] == '.' && i + 1 < b.len() && b[i + 1] == '.') {
+                while i < b.len()
+                    && !b[i].is_whitespace()
+                    && !matches!(b[i], '(' | ')' | '^' | '~')
+                    && !(b[i] == '.' && i + 1 < b.len() && b[i + 1] == '.')
+                {
                     i += 1;
                 }
                 out.push(Tok::Word(b[start..i].iter().collect()));
             }
-            'a' if i + 6 < b.len() && b[i..i+7] == ['a', 'u', 't', 'h', 'o', 'r', ':'] => {
+            'a' if i + 6 < b.len() && b[i..i + 7] == ['a', 'u', 't', 'h', 'o', 'r', ':'] => {
                 // author: prefix - consume the whole word including the prefix
                 let start = i;
                 i += 7; // skip "author:"
-                while i < b.len() && !b[i].is_whitespace() && !matches!(b[i], '(' | ')' | '^' | '~') && !(b[i] == '.' && i + 1 < b.len() && b[i + 1] == '.') {
+                while i < b.len()
+                    && !b[i].is_whitespace()
+                    && !matches!(b[i], '(' | ')' | '^' | '~')
+                    && !(b[i] == '.' && i + 1 < b.len() && b[i + 1] == '.')
+                {
                     i += 1;
                 }
                 out.push(Tok::Word(b[start..i].iter().collect()));
@@ -301,19 +309,29 @@ impl Parser {
                 self.at += 1;
                 // Parse date expression: >timestamp, <timestamp, >=timestamp, <=timestamp, ==timestamp, or timestamp1..timestamp2
                 if let Some(rest) = w.strip_prefix(">=") {
-                    let ts = rest.parse::<i64>().map_err(|_| format!("invalid timestamp: {}", rest))?;
+                    let ts = rest
+                        .parse::<i64>()
+                        .map_err(|_| format!("invalid timestamp: {}", rest))?;
                     Ok(Expr::DateFilter(DateOp::Ge, ts, None))
                 } else if let Some(rest) = w.strip_prefix("<=") {
-                    let ts = rest.parse::<i64>().map_err(|_| format!("invalid timestamp: {}", rest))?;
+                    let ts = rest
+                        .parse::<i64>()
+                        .map_err(|_| format!("invalid timestamp: {}", rest))?;
                     Ok(Expr::DateFilter(DateOp::Le, ts, None))
                 } else if let Some(rest) = w.strip_prefix("==") {
-                    let ts = rest.parse::<i64>().map_err(|_| format!("invalid timestamp: {}", rest))?;
+                    let ts = rest
+                        .parse::<i64>()
+                        .map_err(|_| format!("invalid timestamp: {}", rest))?;
                     Ok(Expr::DateFilter(DateOp::Eq, ts, None))
                 } else if let Some(rest) = w.strip_prefix(">") {
-                    let ts = rest.parse::<i64>().map_err(|_| format!("invalid timestamp: {}", rest))?;
+                    let ts = rest
+                        .parse::<i64>()
+                        .map_err(|_| format!("invalid timestamp: {}", rest))?;
                     Ok(Expr::DateFilter(DateOp::Gt, ts, None))
                 } else if let Some(rest) = w.strip_prefix("<") {
-                    let ts = rest.parse::<i64>().map_err(|_| format!("invalid timestamp: {}", rest))?;
+                    let ts = rest
+                        .parse::<i64>()
+                        .map_err(|_| format!("invalid timestamp: {}", rest))?;
                     Ok(Expr::DateFilter(DateOp::Lt, ts, None))
                 } else if w.contains("..") {
                     // Range: timestamp1..timestamp2
@@ -321,11 +339,17 @@ impl Parser {
                     if parts.len() != 2 {
                         return Err("date range must be timestamp1..timestamp2".to_string());
                     }
-                    let ts1 = parts[0].parse::<i64>().map_err(|_| format!("invalid timestamp: {}", parts[0]))?;
-                    let ts2 = parts[1].parse::<i64>().map_err(|_| format!("invalid timestamp: {}", parts[1]))?;
+                    let ts1 = parts[0]
+                        .parse::<i64>()
+                        .map_err(|_| format!("invalid timestamp: {}", parts[0]))?;
+                    let ts2 = parts[1]
+                        .parse::<i64>()
+                        .map_err(|_| format!("invalid timestamp: {}", parts[1]))?;
                     Ok(Expr::DateFilter(DateOp::Ge, ts1, Some(ts2)))
                 } else {
-                    let ts = w.parse::<i64>().map_err(|_| format!("invalid timestamp: {}", w))?;
+                    let ts = w
+                        .parse::<i64>()
+                        .map_err(|_| format!("invalid timestamp: {}", w))?;
                     Ok(Expr::DateFilter(DateOp::Eq, ts, None))
                 }
             }
@@ -475,9 +499,13 @@ pub fn eval(expr: &Expr, nodes: &[Node], heads: &HashMap<String, String>) -> Has
                     DateOp::Le => created <= ts1_val,
                     DateOp::Eq => created == ts1_val,
                 };
-                if !matches { continue; }
+                if !matches {
+                    continue;
+                }
                 if let Some(ts2) = ts2_val {
-                    if created > ts2 { continue; }
+                    if created > ts2 {
+                        continue;
+                    }
                 }
                 out.insert(node.id.clone());
             }

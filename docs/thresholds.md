@@ -32,7 +32,7 @@ Read `python3 bench/thresholds.py` for the whole table; these are the rows a rea
   and **0.68x** on the rows that never hit an empty reply. That distinction is the point of the row now:
   12 runs produced 7 empty replies for gesta and 5 for git, and a retried turn is the provider's
   accounting, not the tool's friction. The 3.41x this row carried was read off such a run.
-- `status.100k` reads **154 ms** against a **150 ms** budget and is `WITHIN` noise. It used to read 193 ms
+- `status.100k` reads **154 ms** against a **150 ms** budget and is `OVER` by 4 ms. It used to read 193 ms
   before the FxHashMap cache and merge-join committed tree (#677). It compares with the median now - 21
   interleaved rounds against git's `status` on the same 100,000 files, p10 149, p90 162, git at 55 ms,
   so **2.8x**. The five changes that took `status` from 2,681 ms to ~340 ms on the kernel tree did not

@@ -5,12 +5,14 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::repo;
-use crate::store::{ancestors, branch_head, current_branch, init_schema, open_db, set_state, sidecar};
+use crate::store::{
+    ancestors, branch_head, current_branch, init_schema, open_db, set_state, sidecar,
+};
 use crate::support::error::{code_of, Code};
 use crate::support::ops;
 use crate::transport::http;
 use crate::transport::remote;
-use crate::{bad, now, open_repo, repo_dir, ZF_DB, ZResult};
+use crate::{bad, now, open_repo, repo_dir, ZResult, ZF_DB};
 
 use crate::cli::cli_remote::{
     clone_http, merge_fetched, pull_http, push_http, remote_url, restore_from_snapshot,
@@ -281,14 +283,9 @@ fn pull_s3(
     // failing here would describe a successful transfer as a failed one. That is the shape #330
     // fixed and this is the same defect one layer down.
     // Blame rebuild runs in the background so the transfer returns immediately (P4.4).
-    let root_blame = root.to_path_buf();
-    std::thread::spawn(move || {
-        if let Ok(c) = crate::store::open_db(&root_blame) {
-            if let Err(e) = crate::repo::rebuild_all_blame(&c) {
-                eprintln!("blame rebuild after this transfer failed: {}", e);
-            }
-        }
-    });
+    if let Err(e) = crate::repo::rebuild_all_blame(conn) {
+        eprintln!("blame rebuild after this transfer failed: {}", e);
+    }
     crate::store::refresh_branch_tree(conn, branch)?;
 
     let head = branch_head(conn, branch)?.unwrap_or_else(|| "(none)".to_string());
@@ -335,14 +332,9 @@ pub fn cmd_pull(remote_name: &str, branch: &str, author: &str) -> ZResult<()> {
     // Without this a pulled file answered "never committed" on the side that received it.
     // Reported, not returned: see the note on the S3 pull path above.
     // Blame rebuild runs in the background so the transfer returns immediately (P4.4).
-    let root_blame = root.to_path_buf();
-    std::thread::spawn(move || {
-        if let Ok(c) = crate::store::open_db(&root_blame) {
-            if let Err(e) = crate::repo::rebuild_all_blame(&c) {
-                eprintln!("blame rebuild after this transfer failed: {}", e);
-            }
-        }
-    });
+    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
+        eprintln!("blame rebuild after this transfer failed: {}", e);
+    }
 
     // The branch tree is the other derived table a bundle does not carry. A pull moves the head but
     // left this describing the changesets that arrived before it, and `fsck` reported the gap as
@@ -447,14 +439,9 @@ pub fn cmd_clone(
     // remote paths were still answering "never committed" for every file a clone brought in.
     // Deriving them once here costs a pass over the newest version of each path.
     // Blame rebuild runs in the background so the transfer returns immediately (P4.4).
-    let target_blame = target.to_path_buf();
-    std::thread::spawn(move || {
-        if let Ok(c) = crate::store::open_db(&target_blame) {
-            if let Err(e) = crate::repo::rebuild_all_blame(&c) {
-                eprintln!("blame rebuild after this transfer failed: {}", e);
-            }
-        }
-    });
+    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
+        eprintln!("blame rebuild after this transfer failed: {}", e);
+    }
 
     println!(
         "cloned {} into {} ({} changeset(s), {} file(s) on disk)",
@@ -490,13 +477,18 @@ fn clone_local(url: &str, target: &Path, branch: Option<&str>, pin: Option<&str>
     };
     drop(remote_conn);
 
-    // Copy the SQLite database file. The .gesta directory holds gesta.db plus any
-    // ancillary files; copying just the DB is enough because the sidecar is hardlinked
-    // below and the DB references objects by hash.
-    let remote_db = remote_path.join(ZF_DB);
-    let target_db = target.join(ZF_DB);
-    if remote_db.exists() {
-        std::fs::copy(&remote_db, &target_db)?;
+    // Copy the SQLite database. The files live in `<root>/.gesta/`: gesta.db plus its
+    // WAL and shared-memory sidecars when a writer is active. Copying the .db alone
+    // while the source is in WAL mode can miss committed rows still in gesta.db-wal,
+    // so all three travel together.
+    let remote_zf = repo_dir(&remote_path);
+    let target_zf = repo_dir(target);
+    fs::create_dir_all(&target_zf)?;
+    for suffix in ["", "-wal", "-shm"] {
+        let src = remote_zf.join(format!("{}{}", ZF_DB, suffix));
+        if src.exists() {
+            fs::copy(&src, target_zf.join(format!("{}{}", ZF_DB, suffix)))?;
+        }
     }
 
     // Hardlink sidecar objects: no data is copied, both repositories share the same
@@ -541,14 +533,9 @@ fn clone_local(url: &str, target: &Path, branch: Option<&str>, pin: Option<&str>
     let written = repo::restore_worktree(&conn, target, &branch)?.0;
 
     // Blame rebuild in the background (P4.4).
-    let target_blame = target.to_path_buf();
-    std::thread::spawn(move || {
-        if let Ok(c) = crate::store::open_db(&target_blame) {
-            if let Err(e) = crate::repo::rebuild_all_blame(&c) {
-                eprintln!("blame rebuild after this transfer failed: {}", e);
-            }
-        }
-    });
+    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
+        eprintln!("blame rebuild after this transfer failed: {}", e);
+    }
 
     println!(
         "cloned {} into {} ({} file(s) on disk, hardlinked sidecar objects)",
@@ -616,14 +603,9 @@ fn clone_s3(url: &str, target: &Path, branch: Option<&str>, depth: Option<usize>
     // Same reason as the bundle path above: blame ranges are this store's index, not part of what
     // the transfer carries, so they have to be derived on arrival.
     // Blame rebuild runs in the background so the clone returns immediately (P4.4).
-    let target_blame = target.to_path_buf();
-    std::thread::spawn(move || {
-        if let Ok(c) = crate::store::open_db(&target_blame) {
-            if let Err(e) = crate::repo::rebuild_all_blame(&c) {
-                eprintln!("blame rebuild after this transfer failed: {}", e);
-            }
-        }
-    });
+    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
+        eprintln!("blame rebuild after this transfer failed: {}", e);
+    }
 
     println!(
         "cloned {} into {} ({} changeset(s), {} file(s) on disk{})",

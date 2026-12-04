@@ -138,6 +138,12 @@ pub fn cmd_anonymise(authors: &[String], to: &str, branch: &str, dry_run: bool) 
 
 pub fn cmd_status() -> ZResult<()> {
     let (root, conn) = open_repo()?;
+    if is_docker() && is_bind_mount(&root) {
+        eprintln!(
+            "warning: this repository sits on a Docker/WSL2 bind mount; SQLite I/O there can be \
+             16x slower than native, and status pays it. Run gesta on the host filesystem for speed."
+        );
+    }
     let branch = current_branch(&conn)?;
 
     println!("On branch {}", branch);
@@ -795,7 +801,7 @@ pub fn cmd_clean(ignored: bool, force: bool, path: Option<&str>) -> ZResult<()> 
         let only_repo_dir = crate::store::walk::IgnoreRules::new(vec!["/.gesta/".to_string()]);
         let attrs = crate::support::attributes::Rules::load(&root);
         let scanned =
-            crate::store::cache::scan_with_cache_opts(&conn, &root, &only_repo_dir, &attrs, true, None)?;
+            crate::store::cache::scan_with_cache_opts(&conn, &root, &only_repo_dir, &attrs, true)?;
         let committed = repo::committed_tree(&conn, &branch)?;
         scanned
             .files
@@ -921,7 +927,7 @@ pub fn cmd_clean_json(ignored: bool, force: bool, path: Option<&str>) -> YResult
         let only_repo_dir = crate::store::walk::IgnoreRules::new(vec!["/.gesta/".to_string()]);
         let attrs = crate::support::attributes::Rules::load(&root);
         let scanned =
-            crate::store::cache::scan_with_cache_opts(&conn, &root, &only_repo_dir, &attrs, true, None)?;
+            crate::store::cache::scan_with_cache_opts(&conn, &root, &only_repo_dir, &attrs, true)?;
         let committed = repo::committed_tree(&conn, &branch)?;
         scanned
             .files
@@ -1285,7 +1291,6 @@ pub fn cmd_diff_range_json(from: Option<&str>, to: Option<&str>, name_only: bool
     Ok(())
 }
 
-
 /// Detect if running inside Docker (or a container that behaves like Docker).
 /// Checks for /.dockerenv or "docker" in /proc/1/cgroup.
 fn is_docker() -> bool {
@@ -1314,4 +1319,3 @@ fn is_bind_mount(root: &Path) -> bool {
     };
     root_meta.dev() != parent_meta.dev()
 }
-

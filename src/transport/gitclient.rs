@@ -35,8 +35,8 @@ impl Refs {
     pub fn sha_of(&self, branch: &str) -> Option<&str> {
         let full = if branch.starts_with("refs/") {
             branch.to_string()
-        } else if branch.starts_with("pull/") {
-            format!("refs/pull/{}/head", &branch[5..])
+        } else if let Some(num) = branch.strip_prefix("pull/") {
+            format!("refs/pull/{num}/head")
         } else {
             format!("refs/heads/{branch}")
         };
@@ -44,18 +44,6 @@ impl Refs {
             .iter()
             .find(|(n, _)| n == &full)
             .map(|(_, s)| s.as_str())
-    }
-
-    /// Pull-ref names (`refs/pull/<n>/head` -> `pull/<n>`) with their shas, for GitHub/GitLab-style remotes.
-    pub fn pull_refs(&self) -> Vec<(String, String)> {
-        self.refs
-            .iter()
-            .filter_map(|(name, sha)| {
-                name.strip_prefix("refs/pull/").and_then(|rest| {
-                    rest.strip_suffix("/head").map(|n| (format!("pull/{n}"), sha.clone()))
-                })
-            })
-            .collect()
     }
 
     /// The branch `HEAD` advertises, falling back to whichever branch exists.

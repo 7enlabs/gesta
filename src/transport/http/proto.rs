@@ -80,6 +80,9 @@ impl Request {
     }
 }
 
+/// A closure that writes a response body to a stream without buffering it whole.
+pub type StreamBody = Box<dyn Fn(&mut dyn std::io::Write) -> std::io::Result<()> + Send + Sync>;
+
 pub struct Response {
     pub status: u16,
     pub reason: &'static str,
@@ -88,7 +91,7 @@ pub struct Response {
     /// If true, use chunked transfer encoding instead of Content-Length
     pub chunked: bool,
     /// Optional streaming body writer for chunked responses
-    pub stream_body: Option<Box<dyn Fn(&mut dyn std::io::Write) -> std::io::Result<()> + Send + Sync>>,
+    pub stream_body: Option<StreamBody>,
 }
 
 impl Default for Response {
@@ -520,7 +523,6 @@ pub fn request_with_pin(
     Ok((status, payload))
 }
 
-
 /// Writer for HTTP chunked transfer encoding
 pub struct ChunkedWriter<W: std::io::Write> {
     inner: W,
@@ -531,12 +533,13 @@ impl<W: std::io::Write> ChunkedWriter<W> {
         ChunkedWriter { inner }
     }
 
-
     pub fn finish(&mut self) -> std::io::Result<()> {
         // Write final chunk (0 length)
-        self.inner.write_all(b"0
+        self.inner.write_all(
+            b"0
 
-")?;
+",
+        )?;
         self.inner.flush()
     }
 }
@@ -546,12 +549,17 @@ impl<W: std::io::Write> std::io::Write for ChunkedWriter<W> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let size_hex = format!("{:x}
-", buf.len());
+        let size_hex = format!(
+            "{:x}
+",
+            buf.len()
+        );
         self.inner.write_all(size_hex.as_bytes())?;
         self.inner.write_all(buf)?;
-        self.inner.write_all(b"
-")?;
+        self.inner.write_all(
+            b"
+",
+        )?;
         Ok(buf.len())
     }
 
@@ -560,10 +568,8 @@ impl<W: std::io::Write> std::io::Write for ChunkedWriter<W> {
     }
 }
 
-
 /// Reader for HTTP chunked transfer encoding on incoming request bodies.
 /// Parses `chunk-size\r\n chunk-data \r\n ... 0\r\n0\r\n\r\n` trailer
-
 pub struct ChunkedReader<R: std::io::Read> {
     inner: R,
     remaining_in_chunk: usize,
@@ -594,7 +600,8 @@ impl<R: std::io::Read> ChunkedReader<R> {
         loop {
             // If we have buffered data remaining in the current chunk, return it
             if self.remaining_in_chunk > 0 && self.chunk_buffer_pos < self.chunk_buffer.len() {
-                let end = (self.chunk_buffer_pos + self.remaining_in_chunk).min(self.chunk_buffer.len());
+                let end =
+                    (self.chunk_buffer_pos + self.remaining_in_chunk).min(self.chunk_buffer.len());
                 let data = self.chunk_buffer[self.chunk_buffer_pos..end].to_vec();
                 self.chunk_buffer_pos = end;
                 self.remaining_in_chunk -= data.len();
@@ -664,8 +671,11 @@ impl<R: std::io::Read> ChunkedReader<R> {
         loop {
             self.chunk_buffer.clear();
             self.read_line()?;
-            if self.chunk_buffer.is_empty() || self.chunk_buffer == b"
-" {
+            if self.chunk_buffer.is_empty()
+                || self.chunk_buffer
+                    == b"
+"
+            {
                 break;
             }
         }
@@ -692,8 +702,12 @@ impl<R: std::io::Read> std::io::Read for ChunkedReader<R> {
         while total < buf.len() {
             if self.chunk_buffer_pos < self.chunk_buffer.len() {
                 let available = self.chunk_buffer.len() - self.chunk_buffer_pos;
-                let to_copy = available.min(buf.len() - total).min(self.remaining_in_chunk);
-                buf[total..total + to_copy].copy_from_slice(&self.chunk_buffer[self.chunk_buffer_pos..self.chunk_buffer_pos + to_copy]);
+                let to_copy = available
+                    .min(buf.len() - total)
+                    .min(self.remaining_in_chunk);
+                buf[total..total + to_copy].copy_from_slice(
+                    &self.chunk_buffer[self.chunk_buffer_pos..self.chunk_buffer_pos + to_copy],
+                );
                 self.chunk_buffer_pos += to_copy;
                 self.remaining_in_chunk -= to_copy;
                 total += to_copy;

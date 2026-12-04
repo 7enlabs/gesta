@@ -59,6 +59,17 @@ class McpSession:
     """A persistent MCP session over stdio."""
 
     def __init__(self, gesta_bin: str, cwd: str):
+        # Initialize a gesta repo in the working directory first
+        try:
+            subprocess.run(
+                [gesta_bin, "init"],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except Exception:
+            pass
         self.proc = subprocess.Popen(
             [gesta_bin, "mcp"],
             cwd=cwd,
@@ -185,6 +196,70 @@ class NodecodeClient(ModelClient):
         return choices[0].get("message", {}).get("content", "")
 
 
+class NvidiaClient(ModelClient):
+    def __init__(self, model: str, api_key: str, endpoint: str = "https://integrate.api.nvidia.com/v1/chat/completions"):
+        self.model = model
+        self.api_key = api_key
+        self.endpoint = endpoint
+
+    def chat(self, messages: list[dict]) -> str:
+        data = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0,
+        }
+        req = urllib.request.Request(
+            self.endpoint,
+            data=json.dumps(data).encode(),
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                body = json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"NVIDIA HTTP {exc.code}: {exc.read().decode()[:200]}")
+        choices = body.get("choices", [])
+        if not choices:
+            raise RuntimeError(f"NVIDIA returned no choices: {body}")
+        return choices[0].get("message", {}).get("content", "")
+
+
+class GenericClient(ModelClient):
+    def __init__(self, model: str, api_key: str, base_url: str, endpoint: str = "/v1/chat/completions"):
+        self.model = model
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.endpoint = endpoint
+
+    def chat(self, messages: list[dict]) -> str:
+        url = self.base_url + self.endpoint
+        data = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0,
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(data).encode(),
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                body = json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"Generic HTTP {exc.code}: {exc.read().decode()[:200]}")
+        choices = body.get("choices", [])
+        if not choices:
+            raise RuntimeError(f"Generic returned no choices: {body}")
+        return choices[0].get("message", {}).get("content", "")
+
+
 def run_mcp_bench(
     model_client: ModelClient,
     task_name: str,
@@ -235,6 +310,7 @@ def run_mcp_bench(
                 tool_calls = _extract_tool_calls(reply)
                 if not tool_calls:
                     # Model gave up or answered directly
+                    error = f"model did not emit tool calls; last reply: {reply[:300]}"
                     break
 
                 for tc in tool_calls:
@@ -256,6 +332,8 @@ def run_mcp_bench(
 
         except Exception as exc:
             error = str(exc)
+            if 'reply' in dir() and reply:
+                error += f" | last model reply: {reply[:300]}"
 
         session.close()
         elapsed = time.time() - start
@@ -273,24 +351,56 @@ def run_mcp_bench(
 
 
 def _extract_tool_calls(reply: str) -> list[dict]:
-    """Extract tool calls from a model reply."""
+    """Extract tool calls from a model reply.
+    
+    The model emits JSON-RPC 2.0 tools/call messages like:
+        {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell","arguments":{"command":"..."}}}
+    """
     calls = []
     try:
         import re
 
-        # Pattern: tools/call with name and arguments
-        pattern = r'"method"\s*:\s*"tools/call".*?"arguments"\s*:\s*(\{.*?\})'
-        for m in re.finditer(pattern, reply, re.DOTALL):
-            try:
-                args = json.loads(m.group(1))
-                # Find the name near this arguments block
-                start = m.start() - 200
-                context = reply[max(0, start):m.start()]
-                name_match = re.search(r'"name"\s*:\s*"([^"]+)"', context)
-                if name_match:
-                    calls.append({"name": name_match.group(1), "arguments": args})
-            except (json.JSONDecodeError, KeyError):
+        # Find all tools/call invocations
+        pattern = r'"method"\s*:\s*"tools/call"'
+        for m in re.finditer(pattern, reply):
+            # Extract the params object from this invocation
+            start = m.end()
+            # Find the params block
+            params_match = re.search(r'\s*"params"\s*:\s*\{', reply[start:start+500])
+            if not params_match:
                 continue
+            params_start = start + params_match.end()
+            # Find matching closing brace for params
+            depth = 1
+            i = params_start
+            while i < len(reply) and depth > 0:
+                if reply[i] == '{':
+                    depth += 1
+                elif reply[i] == '}':
+                    depth -= 1
+                i += 1
+            if depth != 0:
+                continue
+            params_str = reply[params_start:i-1]
+            try:
+                params = json.loads("{" + params_str + "}")
+            except json.JSONDecodeError:
+                # Try to extract name and arguments separately
+                name_match = re.search(r'"name"\s*:\s*"([^"]+)"', params_str)
+                args_match = re.search(r'"arguments"\s*:\s*(\{.*?\})', params_str, re.DOTALL)
+                if name_match and args_match:
+                    try:
+                        args = json.loads(args_match.group(1))
+                    except json.JSONDecodeError:
+                        args = {}
+                    calls.append({"name": name_match.group(1), "arguments": args})
+                    continue
+                continue
+            
+            name = params.get("name")
+            arguments = params.get("arguments", {})
+            if name:
+                calls.append({"name": name, "arguments": arguments})
     except Exception:
         pass
 
@@ -322,11 +432,19 @@ def main() -> int:
     parser.add_argument("--model", required=True, help="Model name")
     parser.add_argument("--provider", default="openrouter", help="openrouter or nodecode")
     parser.add_argument("--endpoint", default=None, help="Custom API endpoint")
+    parser.add_argument("--base-url", default=None, help="Custom base URL for generic provider")
     parser.add_argument("--task", default=None, help="Specific task name to run")
     parser.add_argument("--max-turns", type=int, default=8, help="Max turns per task")
     args = parser.parse_args()
 
-    api_key = os.environ.get("NODECODE_API_KEY") if args.provider == "nodecode" else os.environ.get("OPENROUTER_API_KEY")
+    if args.provider == "nodecode":
+        api_key = os.environ.get("NODECODE_API_KEY")
+    elif args.provider == "nvidia":
+        api_key = os.environ.get("NVIDIA_API_KEY")
+    elif args.provider == "generic":
+        api_key = os.environ.get("GENERIC_API_KEY")
+    else:
+        api_key = os.environ.get("OPENROUTER_API_KEY")
     if not api_key:
         print(f"Error: {args.provider.upper()}_API_KEY not set", file=sys.stderr)
         return 1
@@ -337,6 +455,11 @@ def main() -> int:
 
     if args.provider == "nodecode":
         client = NodecodeClient(args.model, api_key, endpoint or "")
+    elif args.provider == "nvidia":
+        client = NvidiaClient(args.model, api_key, endpoint or "https://integrate.api.nvidia.com/v1/chat/completions")
+    elif args.provider == "generic":
+        base_url = args.base_url or os.environ.get("GENERIC_BASE_URL", "https://api.oneaiapikey.com/v1")
+        client = GenericClient(args.model, api_key, base_url, endpoint or "/v1/chat/completions")
     else:
         client = OpenRouterClient(args.model, api_key, endpoint or DEFAULT_ENDPOINT)
 

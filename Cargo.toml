@@ -57,7 +57,6 @@ rustc-hash = "1.1"
 
 # Filesystem watcher for gesta status: keeps an in-memory map of file stats so
 # status only re-checks changed paths instead of walking the whole tree.
-notify = "6"
 
 # `sigaction` for the accept loop, unix only. Declared in its own section because Windows has no
 # SIGTERM; the loop still polls the flag there, and nothing sets it by signal.

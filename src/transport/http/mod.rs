@@ -17,14 +17,13 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
-
 
 use crate::store::{ancestors, branch_head, init_schema, open_db};
 use crate::transport::auth::{is_loopback, Auth, Role};
-use crate::transport::remote::{self, Bundle};
 use crate::transport::http::proto::{ChunkedReader, ChunkedWriter};
+use crate::transport::remote::{self, Bundle};
 use crate::{bad, ZResult};
 
 /// Refuse bodies larger than this rather than reading until memory runs out.
@@ -103,13 +102,10 @@ fn build_request_head(
 
 /// How many connections are handled at once.
 ///
-/// Threads are cheap (~10 kB RSS each); the earlier 128 ceiling was set when a blocking wait in
-/// the accept loop stopped every connection. Now the accept loop never blocks: each connection
-/// thread waits for a slot with a timeout, so the ceiling is a soft throttle, not a hard refusal.
-const MAX_CONNECTIONS: usize = 512;
-
-/// How long a connection waits for a slot before giving up and answering 503.
-const SLOT_WAIT_SECS: u64 = 30;
+/// A thread per connection with no ceiling is an outage waiting for a caller: a few hundred
+/// sockets that open and never speak cost a few hundred threads, and the server that was meant to
+/// answer a team stops answering anyone.
+const MAX_CONNECTIONS: usize = 128;
 
 /// How many bytes of request bodies may be held at once, across every connection.
 ///
@@ -170,40 +166,25 @@ impl Drop for BodyReservation {
     }
 }
 
-/// Claim one connection slot, waiting up to `SLOT_WAIT_SECS` for one to free.
+/// Claim one connection slot, or report that the ceiling is reached.
 ///
-/// The accept loop never blocks: it just spawns a thread per connection, and that thread calls
-/// `take_slot`. If every slot is busy the thread waits here (cheap: a parked thread, not a socket
-/// held open). When a slot is released, `SlotGuard::drop` notifies one waiter.
-///
-/// Returns `None` only if the timeout expires - the connection thread then answers 503 itself.
-fn take_slot(slots: &Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>) -> Option<SlotGuard> {
-    let (lock, cvar) = &**slots;
-    let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let result = loop {
-        if *n < MAX_CONNECTIONS {
-            *n += 1;
-            break Some(SlotGuard(Arc::clone(slots)));
-        }
-        match cvar.wait_timeout(n, Duration::from_secs(SLOT_WAIT_SECS)) {
-            Ok((guard, timeout_result)) => {
-                if timeout_result.timed_out() {
-                    break None;
-                }
-                // Spurious wakeup or notified - recheck the count
-                n = guard;
-            }
-            Err(_) => break None,
-        }
-    };
-    result
+/// **Never waits.** This function is called from the accept loop, so a blocking wait here would
+/// stop the loop that accepts everybody. A caller past the ceiling gets `None` and answers the
+/// refusal itself, which is what `refuse_over_ceiling` is for.
+fn take_slot(slots: &Arc<std::sync::Mutex<usize>>) -> Option<SlotGuard> {
+    let mut n = slots.lock().unwrap_or_else(|e| e.into_inner());
+    if *n >= MAX_CONNECTIONS {
+        return None;
+    }
+    *n += 1;
+    Some(SlotGuard(Arc::clone(slots)))
 }
 
-/// Answer a connection that waited for a slot but timed out, then close it.
+/// Answer a connection that arrived while every slot was busy, then close it.
 ///
 /// A refusal costs one write and needs no slot. `503` rather than `429`: the ceiling is a concurrency
-/// limit inside the server, not a per-client quota. A connection that waits `SLOT_WAIT_SECS` without
-/// getting a slot answers 503 so the client knows to retry, rather than hanging forever.
+/// limit inside the server, not a per-client quota. Before this, a caller over the ceiling held a
+/// socket nothing would ever write to, which from the client side is a hang.
 fn refuse_over_ceiling(mut stream: std::net::TcpStream) {
     use std::io::Write;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -243,14 +224,12 @@ where
 }
 
 /// Returns one connection slot when it goes out of scope, panic or not.
-struct SlotGuard(Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>);
+struct SlotGuard(Arc<std::sync::Mutex<usize>>);
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
-        let (lock, cvar) = &*self.0;
-        let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut n = self.0.lock().unwrap_or_else(|e| e.into_inner());
         *n = n.saturating_sub(1);
-        cvar.notify_one();
     }
 }
 
@@ -297,7 +276,7 @@ pub fn serve_tls(
     let auth_path = Arc::new(crate::repo_dir(&root).join("auth"));
     let root = Arc::new(root);
     let auth = Arc::new(std::sync::Mutex::new(auth));
-    let slots = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+    let slots = Arc::new(std::sync::Mutex::new(0usize));
     for incoming in listener.incoming() {
         let stream = match incoming {
             Ok(s) => s,
@@ -442,7 +421,7 @@ pub fn serve(
     let accept_auth = Arc::clone(&auth);
     let accept_auth_path = Arc::clone(&auth_path);
     let accept_forward = Arc::clone(&forward);
-    let accept_slots = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+    let accept_slots = Arc::new(std::sync::Mutex::new(0usize));
     std::thread::spawn(move || {
         for incoming in listener.incoming() {
             let stream = match incoming {
@@ -587,16 +566,15 @@ fn read_request(stream: &mut TcpStream) -> ZResult<Request> {
     read_request_generic(stream)
 }
 
-/// The request reader, generic over the socket so TLS and plaintext share it.
-
-
 /// Read a request body using chunked transfer encoding.
 /// Returns the body bytes decoded from chunks. Unlike read_capped, this does
 /// not enforce MAX_BODY on the raw wire bytes; the decoded size is what
 /// matters for memory. Callers should still enforce their own limits.
 fn read_chunked_body(stream: &mut dyn std::io::Read) -> ZResult<Vec<u8>> {
     let mut reader = ChunkedReader::new(stream);
-    reader.read_all().map_err(|e| bad(format!("chunked request body: {}", e)))
+    reader
+        .read_all()
+        .map_err(|e| bad(format!("chunked request body: {}", e)))
 }
 
 fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
@@ -667,7 +645,9 @@ fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
     let is_chunked = head_text
         .split("\r\n")
         .filter_map(|l| l.split_once(':'))
-        .any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.trim().eq_ignore_ascii_case("chunked"));
+        .any(|(k, v)| {
+            k.eq_ignore_ascii_case("transfer-encoding") && v.trim().eq_ignore_ascii_case("chunked")
+        });
 
     if is_chunked {
         body = read_chunked_body(stream)?;

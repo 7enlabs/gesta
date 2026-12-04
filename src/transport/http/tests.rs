@@ -95,9 +95,9 @@ fn a_panicking_worker_gives_its_slot_back() {
     //
     // The panic is caught here so the test process survives; what is asserted is the counter, which
     // is what the wait loop reads.
-    let slots = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+    let slots = Arc::new(std::sync::Mutex::new(0usize));
 
-    let before = *slots.0.lock().unwrap();
+    let before = *slots.lock().unwrap();
     let s2 = slots.clone();
     // Silence the panic output: this test deliberately panics.
     let prev = std::panic::take_hook();
@@ -113,7 +113,7 @@ fn a_panicking_worker_gives_its_slot_back() {
     // spawned, so the slot is released by the guard when that thread ends.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        let n = *slots.0.lock().unwrap();
+        let n = *slots.lock().unwrap();
         if n == before {
             break;
         }
@@ -370,35 +370,31 @@ fn the_connection_ceiling_refuses_at_once_and_never_waits() {
     //     a well-behaved client on the same server -> no answer, 10 s client timeout
     //     the 258 sockets closed                  -> answered in 2 ms
     //
-    // The ceiling is real: every slot can be held at once.
-    // Reaching it no longer refuses immediately: a new caller waits for a slot to free.
-    let slots = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
-    let mut held: Vec<SlotGuard> = (0..MAX_CONNECTIONS)
+    // Hence two assertions: the ceiling is real, and reaching it costs no wait.
+    let slots = Arc::new(std::sync::Mutex::new(0usize));
+    let held: Vec<SlotGuard> = (0..MAX_CONNECTIONS)
         .map(|i| take_slot(&slots).unwrap_or_else(|| panic!("slot {i} refused")))
         .collect();
-    assert_eq!(*slots.0.lock().unwrap(), MAX_CONNECTIONS);
+    assert_eq!(*slots.lock().unwrap(), MAX_CONNECTIONS);
 
-    // A new caller at the ceiling waits for a slot instead of being refused immediately.
-    // Spawn it in a thread so we can observe that it blocks.
-    let waiter_slots = slots.clone();
-    let waiter = std::thread::spawn(move || {
-        take_slot(&waiter_slots)
-    });
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    // The waiter should still be blocked (no slot available yet)
-    assert!(waiter.is_finished() == false, "waiter got a slot immediately at the ceiling - it should wait instead");
-
-    // Release all slots - the waiter should get one
-    drop(held);
-    let result = waiter.join().unwrap();
+    let started = std::time::Instant::now();
     assert!(
-        result.is_some(),
-        "waiter did not get a slot after slots were released"
+        take_slot(&slots).is_none(),
+        "a {}-th connection was granted a slot past the ceiling of {MAX_CONNECTIONS}",
+        MAX_CONNECTIONS + 1
     );
-    // The waiter's SlotGuard lives in `result`; drop it so the count returns to 0
-    drop(result);
+    let waited = started.elapsed();
+    assert!(
+        waited < std::time::Duration::from_millis(50),
+        "refusing at the ceiling took {waited:?}: the caller waits for a slot instead of being \
+             told there is none, which is what stalled the accept loop"
+    );
+
+    // Every slot returns when its worker ends, so one busy moment does not leave the server
+    // permanently at its ceiling.
+    drop(held);
     assert_eq!(
-        *slots.0.lock().unwrap(),
+        *slots.lock().unwrap(),
         0,
         "the slots were not released, so the server stays at its ceiling forever"
     );

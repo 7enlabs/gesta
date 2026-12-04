@@ -11,7 +11,7 @@ use flate2::Compression;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::path::Path;
 
 use crate::store::{branch_head, get_object, hash_content, init_schema, open_db, put_object};
@@ -192,34 +192,57 @@ impl Bundle {
     /// This avoids building the entire bundle in memory at once.
     pub fn write_to<W: std::io::Write + ?Sized>(&self, writer: &mut W) -> ZResult<()> {
         let mut enc_stream = ZlibEncoder::new(writer, Compression::default());
-        
+
         writeln!(enc_stream, "gesta-bundle 1")?;
         writeln!(enc_stream, "branch	{}", enc(&self.branch))?;
-        writeln!(enc_stream, "head	{}", self.head.clone().unwrap_or_else(|| "-".into()))?;
+        writeln!(
+            enc_stream,
+            "head	{}",
+            self.head.clone().unwrap_or_else(|| "-".into())
+        )?;
         if let Some(root) = &self.shallow_root {
             writeln!(enc_stream, "shallow	{}", root)?;
         }
         for c in &self.changesets {
-            writeln!(enc_stream, "cs\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            writeln!(
+                enc_stream,
+                "cs\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 c.id,
                 c.created_at,
                 enc(&c.author),
                 enc(&c.message),
                 c.parent.clone().unwrap_or_else(|| "-".into()),
                 c.parent2.clone().unwrap_or_else(|| "-".into()),
-                c.session.clone().map(|v| enc(&v)).unwrap_or_else(|| "-".into()),
-                c.intent.clone().map(|v| enc(&v)).unwrap_or_else(|| "-".into()),
+                c.session
+                    .clone()
+                    .map(|v| enc(&v))
+                    .unwrap_or_else(|| "-".into()),
+                c.intent
+                    .clone()
+                    .map(|v| enc(&v))
+                    .unwrap_or_else(|| "-".into()),
             )?;
         }
         for (path, ver, hash, cs, ts) in &self.versions {
-            writeln!(enc_stream, "fv	{}	{}	{}	{}	{}",
-                enc(path), ver, hash, cs, ts)?;
+            writeln!(
+                enc_stream,
+                "fv	{}	{}	{}	{}	{}",
+                enc(path),
+                ver,
+                hash,
+                cs,
+                ts
+            )?;
         }
         for (cs, path, old, new) in &self.files {
-            writeln!(enc_stream, "cf	{}	{}	{}	{}",
-                cs, enc(path),
+            writeln!(
+                enc_stream,
+                "cf	{}	{}	{}	{}",
+                cs,
+                enc(path),
                 old.clone().unwrap_or_else(|| "-".into()),
-                new.clone().unwrap_or_else(|| "-".into()))?;
+                new.clone().unwrap_or_else(|| "-".into())
+            )?;
         }
         for (path, hash) in &self.snapshot {
             writeln!(enc_stream, "sn	{}	{}", enc(path), hash)?;
@@ -228,13 +251,19 @@ impl Bundle {
         // Each entry is independent, so we can use all cores via std::thread.
         let object_count = self.objects.len() + self.binaries.len() + self.deltas.len();
         if object_count > 1000 {
-            let num_cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+            let num_cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
 
             let encode_objects = |objs: &[(String, String)]| -> Vec<(String, String)> {
-                objs.iter().map(|(hash, content)| (hash.clone(), enc_base64(content.as_bytes()))).collect()
+                objs.iter()
+                    .map(|(hash, content)| (hash.clone(), enc_base64(content.as_bytes())))
+                    .collect()
             };
             let encode_binaries = |bins: &[(String, Vec<u8>)]| -> Vec<(String, String)> {
-                bins.iter().map(|(hash, bytes)| (hash.clone(), enc_base64(bytes))).collect()
+                bins.iter()
+                    .map(|(hash, bytes)| (hash.clone(), enc_base64(bytes)))
+                    .collect()
             };
             let encode_deltas = |dels: &[(String, String, Vec<crate::store::delta::Op>)]| -> Vec<(String, String, String)> {
                 dels.iter().map(|(hash, base, ops)| {
@@ -249,46 +278,52 @@ impl Bundle {
 
             let (objects, binaries, deltas) = std::thread::scope(|s| {
                 let mut handles = vec![];
-                let chunk = (objects_slice.len() + num_cpus - 1) / num_cpus;
+                let chunk = objects_slice.len().div_ceil(num_cpus);
                 for i in 0..num_cpus {
                     let start = i * chunk;
                     let end = ((i + 1) * chunk).min(objects_slice.len());
                     if start < end {
                         let objs = &objects_slice[start..end];
-                        handles.push(s.spawn(move || {
-                            encode_objects(objs)
-                        }));
+                        handles.push(s.spawn(move || encode_objects(objs)));
                     }
                 }
-                let objects: Vec<(String, String)> = handles.into_iter().filter_map(|h| h.join().ok()).flatten().collect();
+                let objects: Vec<(String, String)> = handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .flatten()
+                    .collect();
 
                 let mut handles = vec![];
-                let chunk = (binaries_slice.len() + num_cpus - 1) / num_cpus;
+                let chunk = binaries_slice.len().div_ceil(num_cpus);
                 for i in 0..num_cpus {
                     let start = i * chunk;
                     let end = ((i + 1) * chunk).min(binaries_slice.len());
                     if start < end {
                         let bins = &binaries_slice[start..end];
-                        handles.push(s.spawn(move || {
-                            encode_binaries(bins)
-                        }));
+                        handles.push(s.spawn(move || encode_binaries(bins)));
                     }
                 }
-                let binaries: Vec<(String, String)> = handles.into_iter().filter_map(|h| h.join().ok()).flatten().collect();
+                let binaries: Vec<(String, String)> = handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .flatten()
+                    .collect();
 
                 let mut handles = vec![];
-                let chunk = (deltas_slice.len() + num_cpus - 1) / num_cpus;
+                let chunk = deltas_slice.len().div_ceil(num_cpus);
                 for i in 0..num_cpus {
                     let start = i * chunk;
                     let end = ((i + 1) * chunk).min(deltas_slice.len());
                     if start < end {
                         let dels = &deltas_slice[start..end];
-                        handles.push(s.spawn(move || {
-                            encode_deltas(dels)
-                        }));
+                        handles.push(s.spawn(move || encode_deltas(dels)));
                     }
                 }
-                let deltas: Vec<(String, String, String)> = handles.into_iter().filter_map(|h| h.join().ok()).flatten().collect();
+                let deltas: Vec<(String, String, String)> = handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .flatten()
+                    .collect();
 
                 (objects, binaries, deltas)
             });
@@ -315,7 +350,7 @@ impl Bundle {
             }
         }
         writeln!(enc_stream, "end")?;
-        
+
         enc_stream.finish()?;
         Ok(())
     }
@@ -515,10 +550,7 @@ impl Bundle {
     /// avoiding holding the entire decompressed bundle in memory at once.
     /// Changesets, versions, files and deltas are collected in the returned Bundle
     /// for later application via [apply_bundle_opts].
-    pub fn decode_stream<R: std::io::Read>(
-        reader: R,
-        conn: &Connection,
-    ) -> ZResult<Bundle> {
+    pub fn decode_stream<R: std::io::Read>(reader: R, conn: &Connection) -> ZResult<Bundle> {
         use std::io::BufRead;
 
         let mut b = Bundle {
@@ -570,8 +602,16 @@ impl Bundle {
                     message: dec_str(message),
                     author: dec_str(author),
                     created_at: ts.parse().unwrap_or(0),
-                    parent: if *p1 == "-" { None } else { Some(p1.to_string()) },
-                    parent2: if *p2 == "-" { None } else { Some(p2.to_string()) },
+                    parent: if *p1 == "-" {
+                        None
+                    } else {
+                        Some(p1.to_string())
+                    },
+                    parent2: if *p2 == "-" {
+                        None
+                    } else {
+                        Some(p2.to_string())
+                    },
                     session: None,
                     intent: None,
                 }),
@@ -581,10 +621,26 @@ impl Bundle {
                         message: dec_str(message),
                         author: dec_str(author),
                         created_at: ts.parse().unwrap_or(0),
-                        parent: if *p1 == "-" { None } else { Some(p1.to_string()) },
-                        parent2: if *p2 == "-" { None } else { Some(p2.to_string()) },
-                        session: if *session == "-" { None } else { Some(dec_str(session)) },
-                        intent: if *intent == "-" { None } else { Some(dec_str(intent)) },
+                        parent: if *p1 == "-" {
+                            None
+                        } else {
+                            Some(p1.to_string())
+                        },
+                        parent2: if *p2 == "-" {
+                            None
+                        } else {
+                            Some(p2.to_string())
+                        },
+                        session: if *session == "-" {
+                            None
+                        } else {
+                            Some(dec_str(session))
+                        },
+                        intent: if *intent == "-" {
+                            None
+                        } else {
+                            Some(dec_str(intent))
+                        },
                     })
                 }
                 ["fv", path, ver, hash, cs, ts] => b.versions.push((
@@ -597,8 +653,16 @@ impl Bundle {
                 ["cf", cs, path, old, new] => b.files.push((
                     cs.to_string(),
                     dec_str(path),
-                    if *old == "-" { None } else { Some(old.to_string()) },
-                    if *new == "-" { None } else { Some(new.to_string()) },
+                    if *old == "-" {
+                        None
+                    } else {
+                        Some(old.to_string())
+                    },
+                    if *new == "-" {
+                        None
+                    } else {
+                        Some(new.to_string())
+                    },
                 )),
                 ["sn", path, hash] => b.snapshot.push((dec_str(path), hash.to_string())),
                 ["dl", hash, base, ops] => {
@@ -614,7 +678,9 @@ impl Bundle {
                     let s = String::from_utf8(bytes)
                         .map_err(|e| bad(format!("object {} is not UTF-8: {}", hash, e)))?;
                     b.hashes.push(hash.to_string());
-                    b.objects.push((hash.to_string(), s));
+                    // Store immediately, the same way binaries are, so a large bundle is not
+                    // held whole in memory waiting for apply_bundle to write it.
+                    crate::store::put_object(conn, &s)?;
                 }
                 ["bn", hash, content] => {
                     let bytes = dec_base64(content)
@@ -634,12 +700,8 @@ impl Bundle {
         b.binaries.clear();
 
         Ok(b)
-
     }
-
 }
-
-
 
 fn enc(s: &str) -> String {
     s.replace('\\', "\\\\")

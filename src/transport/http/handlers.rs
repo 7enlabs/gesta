@@ -267,8 +267,6 @@ pub(super) fn fetch_bundle_stream<W: std::io::Write + ?Sized>(
     Ok(Some(()))
 }
 
-
-
 /// Stream a bundle from a chunked request body directly into the store.
 /// Reads chunked transfer encoding, zlib-decompresses, and applies incrementally.
 /// Avoids holding the entire bundle in memory at once.
@@ -346,7 +344,13 @@ pub(super) fn receive_bundle_stream<R: std::io::Read + Send>(
     let head = branch_head(&conn, branch)?;
     let head_str = head.as_deref().unwrap_or("-");
 
-    log_access(root, who, "push", branch, &format!("{} changesets, head {}", applied, head_str));
+    log_access(
+        root,
+        who,
+        "push",
+        branch,
+        &format!("{} changesets, head {}", applied, head_str),
+    );
 
     Ok(format!("applied {}\nhead {}\n", applied, head_str))
 }
