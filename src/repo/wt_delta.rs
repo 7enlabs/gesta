@@ -103,10 +103,11 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
     // for a set that is read once, right here.
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
 
-    // The committed tree is fetched once. Asking per file made this quadratic:
-    // each lookup re-walked the whole parent chain.
+    // The committed tree is fetched once, sorted by path for merge-join comparison.
+    // Both scanned.files (from scan_with_cache) and committed_tree_sorted are
+    // sorted by path, so we can compare in a single linear pass without a HashMap.
     let t_ms0 = std::time::Instant::now();
-    let committed = committed_tree(conn, branch)?;
+    let committed = committed_tree_sorted(conn, branch)?;
     let ms_committed = t_ms0.elapsed().as_millis();
 
     // The tree the disk was last written from, which is how a missing file is told apart from one
@@ -121,25 +122,47 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
     let ms_scan = t_scan0.elapsed().as_millis();
     if std::env::var_os("GESTA_PROFILE").is_some() {
         eprintln!(
-            "[p] committed_tree {} ms, scan_with_cache {} ms",
+            "[p] committed_tree_sorted {} ms, scan_with_cache {} ms",
             ms_committed, ms_scan
         );
     }
     d.skipped_dirs = scanned.skipped_dirs.clone();
     let t_cmp0 = std::time::Instant::now();
+
+    // Merge-join: both scanned.files and committed are sorted by path.
+    // Collect missing committed paths for later deleted/absent classification.
+    let mut ci = 0;
+    let mut missing: Vec<String> = Vec::new();
     for f in &scanned.files {
-        // A sparse checkout leaves out-of-scope files on disk. Counting them
-        // would report the rest of the repository as new.
         if !scope.contains(&f.rel) {
             continue;
         }
         seen.insert(f.rel.as_str());
-        match committed.get(&f.rel) {
-            None => d.added.push(f.rel.clone()),
-            Some(old) if old != &f.hash => d.modified.push(f.rel.clone()),
-            Some(_) => d.unchanged += 1,
+        // Advance committed iterator to catch up to f.rel
+        while ci < committed.len() && committed[ci].0 < f.rel {
+            // Committed path not on disk - collect for classification
+            missing.push(committed[ci].0.clone());
+            ci += 1;
+        }
+        if ci < committed.len() && committed[ci].0 == f.rel {
+            // Path exists in both
+            if committed[ci].1 != f.hash {
+                d.modified.push(f.rel.clone());
+            } else {
+                d.unchanged += 1;
+            }
+            ci += 1;
+        } else {
+            // Path on disk but not in committed -> added
+            d.added.push(f.rel.clone());
         }
     }
+    // Remaining committed paths are missing from disk
+    while ci < committed.len() {
+        missing.push(committed[ci].0.clone());
+        ci += 1;
+    }
+
     let ms_compare = t_cmp0.elapsed().as_millis();
     if let Some(first) = scanned.unreadable.first() {
         // A file that cannot be read cannot be compared, so reporting it as
@@ -167,15 +190,11 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
     let mut subs = crate::repo::subrepo::excluded_paths(conn);
     subs.extend(crate::repo::submodule::excluded_paths(root));
 
-    // Which tracked paths the scan did not find. Normally none, and then the checked-out tree is
-    // never read at all: loading it is `tree_at`, which walks the ancestry and materialises 86,453
-    // rows - measured at 168 ms of a 540 ms `status` on the kernel tree - and it exists only to
-    // tell a deletion from a path that arrived by a push. A clean tree has no such question.
-    let missing: Vec<&String> = committed
-        .keys()
+    // Classify missing committed paths: deleted if in checked-out tree, absent otherwise.
+    let missing: Vec<String> = missing
+        .into_iter()
         .filter(|path| scope.contains(path))
         .filter(|path| !crate::repo::subrepo::is_inside_sub(path, &subs))
-        .filter(|path| !seen.contains(path.as_str()))
         .collect();
 
     if !missing.is_empty() {
@@ -208,8 +227,8 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
             // from named it. A file that arrived by a push was never on disk: that tree did not name
             // it. With no recorded tree there is nothing to compare against, so the old answer stands.
             match &checked_out_set {
-                Some(set) if !set.contains(path.as_str()) => d.absent.push(path.clone()),
-                _ => d.deleted.push(path.clone()),
+                Some(set) if !set.contains(path.as_str()) => d.absent.push(path),
+                _ => d.deleted.push(path),
             }
         }
     }

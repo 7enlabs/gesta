@@ -9,6 +9,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use rustc_hash::FxHashMap;
+
 use rusqlite::params;
 use rusqlite::Connection;
 
@@ -108,7 +110,7 @@ pub fn scan_with_cache_opts(
 ) -> ZResult<ScanResult> {
     let t_all0 = std::time::Instant::now();
     let t_load0 = std::time::Instant::now();
-    let known = load_cache(conn)?;
+    let known: FxHashMap<String, (i64, i64, String)> = load_cache(conn)?;
     let ms_load = t_load0.elapsed().as_millis();
     let known_len = known.len();
     // Sized up front. Growing a vector of 2000 entries by doubling copies every
@@ -363,8 +365,8 @@ pub fn scan_with_cache_opts(
 /// `None` means "do not trust the cache for this path", and the caller reads the file: no row, a
 /// different stat, a symlink (whose target can change without the link's own stat moving), or a file
 /// young enough that two writes could share one timestamp.
-pub(crate) fn cached_hash_if_unchanged(
-    known: &HashMap<String, (i64, i64, String)>,
+pub(crate) fn cached_hash_if_unchanged<S: std::hash::BuildHasher>(
+    known: &HashMap<String, (i64, i64, String), S>,
     abs: &Path,
     rel: &str,
     now_ns: i64,
@@ -388,14 +390,14 @@ pub(crate) fn cached_hash_if_unchanged(
     Some(ch.clone())
 }
 
-pub(crate) fn load_cache(conn: &Connection) -> ZResult<HashMap<String, (i64, i64, String)>> {
+pub(crate) fn load_cache(conn: &Connection) -> ZResult<FxHashMap<String, (i64, i64, String)>> {
     // Reserving matters here: the map holds one entry per file and growing it by doubling rehashes
     // every string it already holds. The count is a cheap query on a table that is already in page
     // cache by the time this runs.
     let n: i64 = conn
         .query_row("SELECT COUNT(*) FROM worktree_cache", [], |r| r.get(0))
         .unwrap_or(0);
-    let mut out = HashMap::with_capacity(n.max(0) as usize);
+    let mut out = FxHashMap::with_capacity_and_hasher(n.max(0) as usize, Default::default());
     let mut stmt = conn
         .prepare("SELECT path, mtime, size, hash FROM worktree_cache WHERE cache_version = ?1")?;
     let rows = stmt.query_map(rusqlite::params![CACHE_VERSION], |r| {
@@ -417,10 +419,10 @@ pub(crate) fn load_cache(conn: &Connection) -> ZResult<HashMap<String, (i64, i64
 ///
 /// Equal counts do not prove equal membership. Populate a temporary live set and
 /// delete stale rows by membership, including when the two counts are equal.
-fn prune_cache(
+fn prune_cache<S: std::hash::BuildHasher>(
     conn: &Connection,
     files: &[ScannedFile],
-    known: &HashMap<String, (i64, i64, String)>,
+    known: &HashMap<String, (i64, i64, String), S>,
 ) -> ZResult<()> {
     // Delete cache rows whose path is no longer on disk, by walking two sorted lists once.
     //

@@ -53,6 +53,7 @@ x509-parser = { version = "0.18", optional = true }
 # search keeps a smaller binary. The engine is the Rust one, which has no lookaround or
 # backreferences: a pattern relying on them is refused rather than silently mismatched.
 regex = { version = "1.13", optional = true, default-features = false, features = ["std", "perf", "unicode"] }
+rustc-hash = "1.1"
 
 # `sigaction` for the accept loop, unix only. Declared in its own section because Windows has no
 # SIGTERM; the loop still polls the flag there, and nothing sets it by signal.

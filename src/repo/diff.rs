@@ -1,5 +1,7 @@
 use super::*;
 
+use rustc_hash::FxHashMap;
+
 /// Diff two changesets (or a changeset against its first parent).
 pub fn changeset_diff(conn: &Connection, id: &str) -> ZResult<Vec<FileDiff>> {
     let parent: Option<String> = conn
@@ -59,6 +61,44 @@ pub fn changeset_diff(conn: &Connection, id: &str) -> ZResult<Vec<FileDiff>> {
     Ok(out)
 }
 
+/// Same data as `committed_tree` but returned as a vector sorted by path, for merge-join comparison.
+/// Avoids building a HashMap and 100k lookups; the scan result is already sorted by path.
+pub fn committed_tree_sorted(
+    conn: &Connection,
+    branch: &str,
+) -> ZResult<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT path, hash FROM branch_tree WHERE branch = ?1 ORDER BY path"
+    )?;
+    let rows = stmt.query_map(params![branch], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+
+    if out.is_empty() {
+        if let Some(head) = branch_head(conn, branch)? {
+            let files = crate::store::tree_at(conn, &head)?;
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut ins = tx.prepare(
+                    "INSERT OR REPLACE INTO branch_tree(branch, path, hash) VALUES(?1, ?2, ?3)",
+                )?;
+                for (path, hash) in &files {
+                    ins.execute(params![branch, path, hash])?;
+                }
+            }
+            tx.commit()?;
+            // files from tree_at is already sorted by path
+            out = files;
+        }
+    }
+    Ok(out)
+}
+
+
 /// Write a committed file back to disk.
 pub fn checkout_file(
     conn: &Connection,
@@ -99,7 +139,7 @@ pub fn checkout_file(
 pub fn committed_tree(
     conn: &Connection,
     branch: &str,
-) -> ZResult<std::collections::HashMap<String, String>> {
+) -> ZResult<FxHashMap<String, String>> {
     // Read the maintained table. Rebuilding from the whole history cost about
     // 2 ms on a 2000 file repository, on every `status` and every `diff`.
     //
@@ -112,7 +152,7 @@ pub fn committed_tree(
             |r| r.get(0),
         )
         .unwrap_or(0);
-    let mut out = std::collections::HashMap::with_capacity(n.max(0) as usize);
+    let mut out = FxHashMap::with_capacity_and_hasher(n.max(0) as usize, Default::default());
     let mut stmt = conn.prepare("SELECT path, hash FROM branch_tree WHERE branch = ?1")?;
     let rows = stmt.query_map(params![branch], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))

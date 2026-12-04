@@ -2,6 +2,8 @@
 
 use super::*;
 
+use rustc_hash::FxHashMap;
+
 /// Whether this database already holds the schema, asking the database rather than guessing.
 ///
 /// `COUNT(*)` always returns a row, so a failure here means the database could not answer - a lock,
@@ -264,7 +266,7 @@ pub(crate) fn pending_out_of_date(
     // The hash of a file whose stat has not moved is already in the cache. Asking it for each path
     // turns the staleness check from "read 1.6 GB per pending changeset" into "stat each file once",
     // which is what this function should always have cost: it runs on every `status`.
-    let known = crate::store::cache::load_cache(conn)?;
+    let known: FxHashMap<String, (i64, i64, String)> = crate::store::cache::load_cache(conn)?;
     let now_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
