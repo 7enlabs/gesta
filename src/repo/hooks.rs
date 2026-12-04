@@ -240,7 +240,14 @@ impl LockFile {
                         path: path.to_path_buf(),
                     })
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Windows reports a racing `create_new` as `Access is denied` (5) or
+                // `sharing violation` (32), not `AlreadyExists`, while another thread or a
+                // scanner holds the name. Those are the same contention this loop already
+                // waits for; treating them as fatal is what failed `concurrent_installs_keep_every_entry`.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                        || (cfg!(windows) && matches!(e.raw_os_error(), Some(5) | Some(32))) =>
+                {
                     let age = std::fs::metadata(path)
                         .and_then(|m| m.modified())
                         .ok()
