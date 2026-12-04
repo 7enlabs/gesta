@@ -57,8 +57,18 @@ class Task:
     solve: list[str]
     """Commands that accomplish the goal, used as the reference answer."""
 
+    """Regexes that the commands actually run must match, wherever the checks cannot see them.
+
+    Some work is invisible in the result: a stash that is saved and popped leaves the tree exactly as
+    it was. A log file was the first answer, and it was wrong - the model can write the log itself, and
+    one did (`echo "stash saved" > $GESTA_TASK_LOG/stash-log.txt`) after listing that directory. The
+    transcript is the one record the model cannot edit, because the harness writes it.
+    """
+
     teaches: str
     """Which gesture of the tool this exercises, so a failure names the area."""
+
+    needs: tuple[str, ...] = ()
 
     budget: int = 120
     """Seconds before an attempt is stopped. Reported as a timeout, never as a wrong answer."""
@@ -193,16 +203,15 @@ TASKS: list[Task] = [
             "test -f added.txt",
             "test ! -f gone.txt",
             "gesta show main:gone.txt | grep -qx gone",
-            # A stash was made and then dropped. The evidence cannot live in the working tree,
-            # because saving a stash resets that tree and removes untracked files, so the log goes
-            # one directory up where the reset cannot reach it.
             "test \"$(gesta stash list 2>&1 | grep -c '^stash')\" -eq 0",
-            "test -s \"$GESTA_TASK_LOG/stash-log.txt\"",
-            "grep -q 'saved stash' \"$GESTA_TASK_LOG/stash-log.txt\"",
             "gesta fsck",
         ],
+        needs=(
+            r"\bgesta\s+stash\b",
+            r"\bstash\s+(pop|apply)\b",
+        ),
         solve=[
-            "gesta stash save > \"$GESTA_TASK_LOG/stash-log.txt\" 2>&1",
+            "gesta stash save",
             "gesta stash pop",
         ],
         teaches="stash save, stash pop",

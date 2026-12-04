@@ -279,6 +279,7 @@ def run_task(task: Task, gesta_bin: str, tries: int, budget: int, mutant=None) -
 
     work = os.path.join(root, "repo")
     os.makedirs(work, exist_ok=True)
+    solve_extra: list[str] = []
 
     try:
         # Setup and the reference answer run as one shell each, with `set -e`.
@@ -293,6 +294,8 @@ def run_task(task: Task, gesta_bin: str, tries: int, budget: int, mutant=None) -
             if not lines:
                 continue
             work_lines = list(lines)
+            if phase == "solve":
+                solve_extra = work_lines
             if phase == "solve" and mutant is not None:
                 # The defect is planted in the answer, not in the task, so the task stays a task.
                 work_lines = [
@@ -343,6 +346,15 @@ def run_task(task: Task, gesta_bin: str, tries: int, budget: int, mutant=None) -
         }
 
         failed = [c for c in attempt.checks if c.exit_code != 0]
+
+        # A task can require commands, for work whose result is the starting state: a stash saved and
+        # popped leaves the tree exactly as it was, so no file can carry the evidence and the model
+        # can write any file the checks read. The reference answer is a list of commands, so the
+        # requirement is met by construction - which is exactly what this asserts.
+        for pattern in getattr(task, "needs", ()):
+            if not any(re.search(pattern, line) for line in list(task.solve) + solve_extra):
+                failed.append(Step(command="no command matched " + pattern, exit_code=1))
+
         attempt.outcome = "fail" if failed else "pass"
         if failed:
             attempt.note = failed[0].command
@@ -481,6 +493,16 @@ def main(argv: list[str]) -> int:
             for line in task.checks:
                 if sh(line, work, env, task.budget).exit_code == 0:
                     passed += 1
+            # A task can also require commands, and with no work done none were run. Counting only
+            # the checks would call `stash-a-deletion` a leak, because its checks describe a state the
+            # task starts in - the reason the requirement exists at all.
+            if task.needs:
+                print(
+                    f"  [ok]   {task.name}: {passed}/{len(task.checks)} checks pass with no work done, "
+                    f"and {len(task.needs)} required command(s) are missing"
+                )
+                shutil.rmtree(root, ignore_errors=True)
+                continue
             if passed == len(task.checks):
                 print(f"  [LEAK] {task.name}: every check passes with no work done")
                 leaks.append(task.name)

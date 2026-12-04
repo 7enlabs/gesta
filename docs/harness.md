@@ -413,6 +413,15 @@ What the table supports and what it does not:
   18,000 completion tokens and **no command in any of them** - the provider returning nothing, which is
   the same silence the harness now refuses to charge as an attempt.
 
+- **`stash-a-deletion` was won by writing the evidence file, then won honestly once the evidence
+  moved to the transcript.** Its check read `$GESTA_TASK_LOG/stash-log.txt`, and the goal never
+  mentioned a log, so the only way to fill it was to redirect `gesta stash save` into a path the task
+  did not name. A model that listed the environment found it and wrote `stash saved` into the file by
+  hand: solved, without running a stash. Measured after the change - the check now reads only the
+  repository, and the task requires two patterns in the commands actually run - the same model solves
+  it **2/2** in six and seven turns, with a real `gesta stash save` and `gesta stash pop` in the
+  transcript. Before: 0/3 by honest means.
+
 - **With a model that answers every turn, the number is 5-7 of 8.** `nvidia/nemotron-3-ultra-550b-a55b:free`,
   three runs of the eight tasks, all three instrument fixes in place:
 
