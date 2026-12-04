@@ -142,6 +142,8 @@ pub enum Found {
     AlreadyThere,
     /// No such object.
     Missing,
+    /// An upload the server wants: it does not hold the bytes and a link to send them follows.
+    NeedsUpload,
 }
 
 /// Build the batch response body.
@@ -170,6 +172,14 @@ where
                 pairs.push(("actions", Json::obj(vec![("download", action)])));
             }
             Found::AlreadyThere => {}
+            Found::NeedsUpload => {
+                pairs.push(("authenticated", Json::Bool(true)));
+                let action = Json::obj(vec![
+                    ("href", Json::str(href_for(&obj.oid))),
+                    ("expires_at", Json::str(expires_at.to_string())),
+                ]);
+                pairs.push(("actions", Json::obj(vec![("upload", action)])));
+            }
             Found::Missing => {
                 let err = Json::obj(vec![
                     ("code", Json::int(404)),
@@ -660,5 +670,42 @@ mod tests {
         let (op, objs) = parse_batch(body).expect("sizes are the client's business");
         assert_eq!(op, "download");
         assert_eq!(objs.len(), 2);
+    }
+
+    #[test]
+    fn an_upload_batch_asks_for_bytes_the_store_does_not_hold() {
+        let results = vec![
+            (
+                BatchObject {
+                    oid: "aa".into(),
+                    size: 10,
+                },
+                Found::AlreadyThere,
+            ),
+            (
+                BatchObject {
+                    oid: "bb".into(),
+                    size: 20,
+                },
+                Found::NeedsUpload,
+            ),
+        ];
+        let body = batch_response(&results, |oid| format!("objects/{oid}"), "later");
+        assert!(
+            !body.contains("objects/aa"),
+            "an object already held needs no link: {body}"
+        );
+        assert!(
+            body.contains("\"upload\""),
+            "an object the store lacks needs an upload action: {body}"
+        );
+        assert!(
+            body.contains("objects/bb"),
+            "the upload link names the oid: {body}"
+        );
+        assert!(
+            !body.contains("\"code\":404"),
+            "a wanted upload is not an error: {body}"
+        );
     }
 }

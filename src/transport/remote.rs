@@ -11,7 +11,7 @@ use flate2::Compression;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{BufReader, Write};
 use std::path::Path;
 
 use crate::store::{branch_head, get_object, hash_content, init_schema, open_db, put_object};
@@ -186,6 +186,173 @@ impl Bundle {
         let mut enc_stream = ZlibEncoder::new(Vec::new(), Compression::default());
         enc_stream.write_all(s.as_bytes())?;
         Ok(enc_stream.finish()?)
+    }
+
+    /// Write the bundle to a writer in streaming fashion.
+    /// This avoids building the entire bundle in memory at once.
+    pub fn write_to<W: std::io::Write + ?Sized>(&self, writer: &mut W) -> ZResult<()> {
+        let mut enc_stream = ZlibEncoder::new(writer, Compression::default());
+
+        writeln!(enc_stream, "gesta-bundle 1")?;
+        writeln!(enc_stream, "branch	{}", enc(&self.branch))?;
+        writeln!(
+            enc_stream,
+            "head	{}",
+            self.head.clone().unwrap_or_else(|| "-".into())
+        )?;
+        if let Some(root) = &self.shallow_root {
+            writeln!(enc_stream, "shallow	{}", root)?;
+        }
+        for c in &self.changesets {
+            writeln!(
+                enc_stream,
+                "cs\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                c.id,
+                c.created_at,
+                enc(&c.author),
+                enc(&c.message),
+                c.parent.clone().unwrap_or_else(|| "-".into()),
+                c.parent2.clone().unwrap_or_else(|| "-".into()),
+                c.session
+                    .clone()
+                    .map(|v| enc(&v))
+                    .unwrap_or_else(|| "-".into()),
+                c.intent
+                    .clone()
+                    .map(|v| enc(&v))
+                    .unwrap_or_else(|| "-".into()),
+            )?;
+        }
+        for (path, ver, hash, cs, ts) in &self.versions {
+            writeln!(
+                enc_stream,
+                "fv	{}	{}	{}	{}	{}",
+                enc(path),
+                ver,
+                hash,
+                cs,
+                ts
+            )?;
+        }
+        for (cs, path, old, new) in &self.files {
+            writeln!(
+                enc_stream,
+                "cf	{}	{}	{}	{}",
+                cs,
+                enc(path),
+                old.clone().unwrap_or_else(|| "-".into()),
+                new.clone().unwrap_or_else(|| "-".into())
+            )?;
+        }
+        for (path, hash) in &self.snapshot {
+            writeln!(enc_stream, "sn	{}	{}", enc(path), hash)?;
+        }
+        // Encode objects, binaries, and deltas in parallel for large bundles.
+        // Each entry is independent, so we can use all cores via std::thread.
+        let object_count = self.objects.len() + self.binaries.len() + self.deltas.len();
+        if object_count > 1000 {
+            let num_cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+
+            let encode_objects = |objs: &[(String, String)]| -> Vec<(String, String)> {
+                objs.iter()
+                    .map(|(hash, content)| (hash.clone(), enc_base64(content.as_bytes())))
+                    .collect()
+            };
+            let encode_binaries = |bins: &[(String, Vec<u8>)]| -> Vec<(String, String)> {
+                bins.iter()
+                    .map(|(hash, bytes)| (hash.clone(), enc_base64(bytes)))
+                    .collect()
+            };
+            let encode_deltas = |dels: &[(String, String, Vec<crate::store::delta::Op>)]| -> Vec<(String, String, String)> {
+                dels.iter().map(|(hash, base, ops)| {
+                    let packed = enc_base64(&crate::store::delta::to_bytes(ops));
+                    (hash.clone(), base.clone(), packed)
+                }).collect()
+            };
+
+            let objects_slice: &[(String, String)] = &self.objects;
+            let binaries_slice: &[(String, Vec<u8>)] = &self.binaries;
+            let deltas_slice: &[(String, String, Vec<crate::store::delta::Op>)] = &self.deltas;
+
+            let (objects, binaries, deltas) = std::thread::scope(|s| {
+                let mut handles = vec![];
+                let chunk = objects_slice.len().div_ceil(num_cpus);
+                for i in 0..num_cpus {
+                    let start = i * chunk;
+                    let end = ((i + 1) * chunk).min(objects_slice.len());
+                    if start < end {
+                        let objs = &objects_slice[start..end];
+                        handles.push(s.spawn(move || encode_objects(objs)));
+                    }
+                }
+                let objects: Vec<(String, String)> = handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .flatten()
+                    .collect();
+
+                let mut handles = vec![];
+                let chunk = binaries_slice.len().div_ceil(num_cpus);
+                for i in 0..num_cpus {
+                    let start = i * chunk;
+                    let end = ((i + 1) * chunk).min(binaries_slice.len());
+                    if start < end {
+                        let bins = &binaries_slice[start..end];
+                        handles.push(s.spawn(move || encode_binaries(bins)));
+                    }
+                }
+                let binaries: Vec<(String, String)> = handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .flatten()
+                    .collect();
+
+                let mut handles = vec![];
+                let chunk = deltas_slice.len().div_ceil(num_cpus);
+                for i in 0..num_cpus {
+                    let start = i * chunk;
+                    let end = ((i + 1) * chunk).min(deltas_slice.len());
+                    if start < end {
+                        let dels = &deltas_slice[start..end];
+                        handles.push(s.spawn(move || encode_deltas(dels)));
+                    }
+                }
+                let deltas: Vec<(String, String, String)> = handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .flatten()
+                    .collect();
+
+                (objects, binaries, deltas)
+            });
+
+            for (hash, encoded) in &objects {
+                writeln!(enc_stream, "ob	{}	{}", hash, encoded)?;
+            }
+            for (hash, encoded) in &binaries {
+                writeln!(enc_stream, "bn	{}	{}", hash, encoded)?;
+            }
+            for (hash, base, packed) in &deltas {
+                writeln!(enc_stream, "dl	{}	{}	{}", hash, base, packed)?;
+            }
+        } else {
+            for (hash, content) in &self.objects {
+                writeln!(enc_stream, "ob	{}	{}", hash, enc_base64(content.as_bytes()))?;
+            }
+            for (hash, bytes) in &self.binaries {
+                writeln!(enc_stream, "bn	{}	{}", hash, enc_base64(bytes))?;
+            }
+            for (hash, base, ops) in &self.deltas {
+                let packed = enc_base64(&crate::store::delta::to_bytes(ops));
+                writeln!(enc_stream, "dl	{}	{}	{}", hash, base, packed)?;
+            }
+        }
+        writeln!(enc_stream, "end")?;
+
+        enc_stream.finish()?;
+        Ok(())
     }
 
     pub fn decode(bytes: &[u8]) -> ZResult<Bundle> {
@@ -374,6 +541,163 @@ impl Bundle {
         for (path, _) in &b.snapshot {
             refuse_unsafe_bundle_path(path)?;
         }
+
+        Ok(b)
+    }
+
+    /// Stream-decode a bundle from a reader, decompressing incrementally.
+    /// Objects and binaries are stored to the DB immediately as they are read,
+    /// avoiding holding the entire decompressed bundle in memory at once.
+    /// Changesets, versions, files and deltas are collected in the returned Bundle
+    /// for later application via [apply_bundle_opts].
+    pub fn decode_stream<R: std::io::Read>(reader: R, conn: &Connection) -> ZResult<Bundle> {
+        use std::io::BufRead;
+
+        let mut b = Bundle {
+            branch: "main".into(),
+            head: None,
+            changesets: Vec::new(),
+            objects: Vec::new(),
+            binaries: Vec::new(),
+            versions: Vec::new(),
+            files: Vec::new(),
+            hashes: Vec::new(),
+            shallow_root: None,
+            snapshot: Vec::new(),
+            deltas: Vec::new(),
+        };
+
+        let mut branch_seen = false;
+        let mut head_seen = false;
+        let mut lines = BufReader::new(ZlibDecoder::new(reader)).lines();
+
+        // First line must be the bundle header
+        let first = lines.next().ok_or_else(|| bad("bundle is empty"))??;
+        match first.as_str() {
+            "gesta-bundle 1" | "zenforge-bundle 1" => {}
+            _ => return Err(bad("unrecognised bundle header")),
+        }
+
+        for line in lines {
+            let line = line.map_err(|e| bad(format!("bundle read error: {e}")))?;
+            let f: Vec<&str> = line.split('\t').collect();
+            match f.as_slice() {
+                ["branch", name] => {
+                    if branch_seen {
+                        return Err(bad("bundle carries more than one branch record"));
+                    }
+                    branch_seen = true;
+                    b.branch = dec_str(name);
+                }
+                ["head", h] => {
+                    if head_seen {
+                        return Err(bad("bundle carries more than one head record"));
+                    }
+                    head_seen = true;
+                    b.head = if *h == "-" { None } else { Some(h.to_string()) };
+                }
+                ["shallow", root] => b.shallow_root = Some(root.to_string()),
+                ["cs", id, ts, author, message, p1, p2] => b.changesets.push(ChangesetRow {
+                    id: id.to_string(),
+                    message: dec_str(message),
+                    author: dec_str(author),
+                    created_at: ts.parse().unwrap_or(0),
+                    parent: if *p1 == "-" {
+                        None
+                    } else {
+                        Some(p1.to_string())
+                    },
+                    parent2: if *p2 == "-" {
+                        None
+                    } else {
+                        Some(p2.to_string())
+                    },
+                    session: None,
+                    intent: None,
+                }),
+                ["cs", id, ts, author, message, p1, p2, session, intent] => {
+                    b.changesets.push(ChangesetRow {
+                        id: id.to_string(),
+                        message: dec_str(message),
+                        author: dec_str(author),
+                        created_at: ts.parse().unwrap_or(0),
+                        parent: if *p1 == "-" {
+                            None
+                        } else {
+                            Some(p1.to_string())
+                        },
+                        parent2: if *p2 == "-" {
+                            None
+                        } else {
+                            Some(p2.to_string())
+                        },
+                        session: if *session == "-" {
+                            None
+                        } else {
+                            Some(dec_str(session))
+                        },
+                        intent: if *intent == "-" {
+                            None
+                        } else {
+                            Some(dec_str(intent))
+                        },
+                    })
+                }
+                ["fv", path, ver, hash, cs, ts] => b.versions.push((
+                    dec_str(path),
+                    ver.parse().unwrap_or(0),
+                    hash.to_string(),
+                    cs.to_string(),
+                    ts.parse().unwrap_or(0),
+                )),
+                ["cf", cs, path, old, new] => b.files.push((
+                    cs.to_string(),
+                    dec_str(path),
+                    if *old == "-" {
+                        None
+                    } else {
+                        Some(old.to_string())
+                    },
+                    if *new == "-" {
+                        None
+                    } else {
+                        Some(new.to_string())
+                    },
+                )),
+                ["sn", path, hash] => b.snapshot.push((dec_str(path), hash.to_string())),
+                ["dl", hash, base, ops] => {
+                    let raw = dec_base64(ops)
+                        .ok_or_else(|| bad(format!("delta for {} is not valid base64", hash)))?;
+                    let parsed = crate::store::delta::from_bytes(&raw)
+                        .ok_or_else(|| bad(format!("delta for {} is unreadable", hash)))?;
+                    b.deltas.push((hash.to_string(), base.to_string(), parsed));
+                }
+                ["ob", hash, content] => {
+                    let bytes = dec_base64(content)
+                        .ok_or_else(|| bad(format!("object {} has invalid payload", hash)))?;
+                    let s = String::from_utf8(bytes)
+                        .map_err(|e| bad(format!("object {} is not UTF-8: {}", hash, e)))?;
+                    b.hashes.push(hash.to_string());
+                    // Store immediately, the same way binaries are, so a large bundle is not
+                    // held whole in memory waiting for apply_bundle to write it.
+                    crate::store::put_object(conn, &s)?;
+                }
+                ["bn", hash, content] => {
+                    let bytes = dec_base64(content)
+                        .ok_or_else(|| bad(format!("object {} has invalid payload", hash)))?;
+                    b.hashes.push(hash.to_string());
+                    // Store immediately to avoid holding the whole bundle in memory
+                    crate::store::put_object_bytes(conn, &bytes)?;
+                }
+                ["end"] => break,
+                _ => {} // forward compatibility: ignore unknown records
+            }
+        }
+
+        // Objects and binaries were stored to DB during streaming.
+        // Clear them from the Bundle so apply_bundle_opts doesn't try to store them again.
+        b.objects.clear();
+        b.binaries.clear();
 
         Ok(b)
     }

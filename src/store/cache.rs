@@ -42,7 +42,7 @@ pub struct ScannedFile {
 /// Windows has no executable bit, so a checkout there reports `100644` for everything and the bit is
 /// whatever git recorded. That is why the mode is read where the format knows about it (import) and
 /// carried as data everywhere else, rather than recomputed from the filesystem on the way out.
-fn mode_of(meta: &fs::Metadata) -> String {
+pub(crate) fn mode_of(meta: &fs::Metadata) -> String {
     if meta.file_type().is_symlink() {
         return "120000".into();
     }

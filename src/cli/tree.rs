@@ -1,6 +1,8 @@
 //! The tree commands.
 
 use super::*;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 /// `sparse set|list|clear`.
 pub fn cmd_sparse(sub: crate::SparseCmd) -> ZResult<()> {
@@ -137,6 +139,12 @@ pub fn cmd_anonymise(authors: &[String], to: &str, branch: &str, dry_run: bool) 
 
 pub fn cmd_status() -> ZResult<()> {
     let (root, conn) = open_repo()?;
+    if is_docker() && is_bind_mount(&root) {
+        eprintln!(
+            "warning: this repository sits on a Docker/WSL2 bind mount; SQLite I/O there can be \
+             16x slower than native, and status pays it. Run gesta on the host filesystem for speed."
+        );
+    }
     let branch = current_branch(&conn)?;
 
     println!("On branch {}", branch);
@@ -1282,4 +1290,39 @@ pub fn cmd_diff_range_json(from: Option<&str>, to: Option<&str>, name_only: bool
         ("files", Json::arr(files)),
     ]));
     Ok(())
+}
+
+/// Detect if running inside Docker (or a container that behaves like Docker).
+/// Checks for /.dockerenv or "docker" in /proc/1/cgroup.
+fn is_docker() -> bool {
+    std::path::Path::new("/.dockerenv").exists()
+        || std::fs::read_to_string("/proc/1/cgroup")
+            .ok()
+            .map(|c| c.lines().any(|l| l.contains("docker")))
+            .unwrap_or(false)
+}
+
+/// Detect if `root` is on a bind mount by comparing its device number with
+/// its parent's. If they differ, the directory is a mount point (likely a
+/// Docker/WSL2 bind mount).
+#[cfg(unix)]
+fn is_bind_mount(root: &Path) -> bool {
+    let parent = match root.parent() {
+        Some(p) => p,
+        None => return false,
+    };
+    let root_meta = match root.symlink_metadata() {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    let parent_meta = match parent.symlink_metadata() {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    root_meta.dev() != parent_meta.dev()
+}
+
+#[cfg(not(unix))]
+fn is_bind_mount(_root: &Path) -> bool {
+    false
 }

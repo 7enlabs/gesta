@@ -1,6 +1,7 @@
 //! The branch commands.
 
 use super::*;
+use crate::store::gc;
 
 /// What the repository does have, for an error that just said what it does not.
 ///
@@ -270,6 +271,8 @@ pub fn branch_delete(
         rusqlite::params![name],
     )?;
     ops::record(conn, "branch delete", Some(name), None)?;
+    // Auto-gc to clean up objects no longer referenced after branch deletion
+    let _ = gc(conn);
     Ok(BranchDeleted {
         name: name.to_string(),
         head,

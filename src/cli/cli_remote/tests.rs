@@ -669,15 +669,15 @@ fn a_failed_blame_rebuild_after_a_transfer_is_reported_not_swallowed() {
     let handled_needle = format!("if let {} = crate::repo::rebuild_all_blame", "Err(e)");
     let handled = src.matches(&handled_needle).count();
     assert_eq!(
-        handled, 6,
-        "the six transfer sites (s3 pull, local pull, clone, s3 clone, http pull, http clone) \
+        handled, 7,
+        "the seven transfer sites (s3 pull, local pull, clone, s3 clone, http pull, http clone, local hardlink clone) \
              must each report the failure, got {handled}"
     );
     // And each one says so on stderr, so `pull` and `clone` in a script leave a trace.
     let print_needle = format!("blame rebuild after this {} failed", "transfer");
     assert_eq!(
         src.matches(&print_needle).count(),
-        6,
+        7,
         "a handled error that prints nothing is still silent"
     );
 }

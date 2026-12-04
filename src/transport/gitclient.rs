@@ -35,6 +35,8 @@ impl Refs {
     pub fn sha_of(&self, branch: &str) -> Option<&str> {
         let full = if branch.starts_with("refs/") {
             branch.to_string()
+        } else if let Some(num) = branch.strip_prefix("pull/") {
+            format!("refs/pull/{num}/head")
         } else {
             format!("refs/heads/{branch}")
         };

@@ -515,6 +515,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
                 check_identity,
             } => cli_remote::cmd_inspect(&remote, &branch, json_inspect || json, check_identity),
             RemoteCmd::Push { remote, branch } => cli::cmd_push(&remote, branch.as_deref()),
+            RemoteCmd::Fetch { remote, branch } => cli_remote::cmd_remote_fetch(&remote, &branch),
             RemoteCmd::Pull {
                 remote,
                 branch,

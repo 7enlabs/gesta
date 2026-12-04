@@ -1159,6 +1159,17 @@ pub enum RemoteCmd {
         #[arg(long)]
         branch: Option<String>,
     },
+    /// Fetch a remote branch without touching the working tree
+    ///
+    /// Downloads objects from the remote and records them in the local store, updating
+    /// remote-tracking refs, but does not check out or merge anything. Use `gesta remote merge`
+    /// afterwards to integrate the fetched changes.
+    Fetch {
+        #[arg(default_value = "origin")]
+        remote: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
+    },
     /// Fetch a remote branch and merge it into the current branch
     Pull {
         #[arg(default_value = "origin")]

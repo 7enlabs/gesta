@@ -1,7 +1,9 @@
 use super::handlers::{
-    create_changeset_from_json, fetch_bundle_with_depth, list_branches, receive_bundle, ChangeErr,
+    create_changeset_from_json, fetch_bundle_stream, fetch_bundle_with_depth, list_branches,
+    receive_bundle, receive_bundle_stream, ChangeErr,
 };
 use super::*;
+use crate::repo::rebuild_all_blame;
 
 /// What a whole-repository read returns as its refusal, worded once.
 const PATH_SCOPED_WHOLE_REPO_MESSAGE: &str = "this token is scoped to particular paths, and this \
@@ -238,6 +240,70 @@ pub fn route(
                 ),
             }
         }
+        // Streaming bundle endpoint for large repositories
+        // Uses chunked transfer encoding to stream the bundle without buffering in memory
+        ("GET", "/v1/bundle/stream") => {
+            // Same access control as regular bundle
+            if let Some(denial) = whole_repo_read_denial(grant.as_ref()) {
+                log_access(root, &who, "bundle", "refused", denial);
+                crate::support::audit::record_with(
+                    root,
+                    &crate::support::audit::Event {
+                        who: &who,
+                        decision: crate::support::audit::Decision::PathRefused,
+                        action: req.method.as_str(),
+                        target: path,
+                        reason: denial,
+                        remote: None,
+                    },
+                    forward,
+                );
+                return Response::error(403, "Forbidden", PATH_SCOPED_WHOLE_REPO_MESSAGE);
+            }
+            let branch: String = req.param("branch").unwrap_or("main").to_string();
+            let have: HashSet<String> = req
+                .param("have")
+                .map(|h| {
+                    h.split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let depth = req
+                .param("depth")
+                .and_then(|d| d.trim().parse::<usize>().ok());
+
+            // Check branch exists before streaming (same as regular bundle)
+            let conn = match open_db(root) {
+                Ok(c) => c,
+                Err(e) => {
+                    return Response::error(
+                        status_of(e.as_ref()).0,
+                        status_of(e.as_ref()).1,
+                        e.to_string(),
+                    )
+                }
+            };
+            if let Err(e) = init_schema(&conn) {
+                return Response::error(
+                    status_of(e.as_ref()).0,
+                    status_of(e.as_ref()).1,
+                    e.to_string(),
+                );
+            }
+            if branch_head(&conn, &branch).is_err() {
+                return Response::error(404, "Not Found", format!("no branch {}", branch));
+            }
+
+            // Stream the bundle using chunked transfer encoding
+            let root_owned = root.to_path_buf();
+            Response::ok_binary_streaming(move |writer| {
+                fetch_bundle_stream(&root_owned, &branch, &have, depth, writer)
+                    .map(|_| ())
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+            })
+        }
         // ---- git-lfs ----
         //
         // The batch call is how a client learns where to fetch a large object, and the object route is
@@ -454,6 +520,16 @@ pub fn route(
             // The answer comes from the store, never from what the request claimed. An oid the store
             // does not hold is reported as missing inside the batch, so a client learns the object is
             // gone instead of retrying a link that never worked.
+            let conn = match crate::store::open_db(root) {
+                Ok(c) => c,
+                Err(_) => {
+                    return Response::error(
+                        500,
+                        "Internal Server Error",
+                        "cannot open the store".to_string(),
+                    )
+                }
+            };
             let mut results = Vec::new();
             let mut present = 0usize;
             let mut held = 0usize;
@@ -461,20 +537,19 @@ pub fn route(
                 // An upload asks "do you need these bytes?" and the answer for an object the store
                 // already holds is "no", with no actions block. That is a different answer from
                 // Missing: a client that reads Missing for an upload retries forever, while
-                // AlreadyThere tells it the transfer is done.
-                let found = match crate::store::sidecar::read(root, &obj.oid) {
-                    Some(bytes) => {
+                // AlreadyThere tells it the transfer is done. Presence is read from the row, so an
+                // inline or chunked object counts too, not only a sidecar file.
+                let found = match crate::store::object_size(&conn, &obj.oid) {
+                    Some(size) => {
                         present += 1;
                         if op == "upload" {
                             held += 1;
                             crate::transport::lfs::Found::AlreadyThere
                         } else {
-                            crate::transport::lfs::Found::Present {
-                                size: bytes.len() as u64,
-                            }
+                            crate::transport::lfs::Found::Present { size }
                         }
                     }
-                    None if op == "upload" => crate::transport::lfs::Found::Missing,
+                    None if op == "upload" => crate::transport::lfs::Found::NeedsUpload,
                     None => crate::transport::lfs::Found::Missing,
                 };
                 results.push((obj.clone(), found));
@@ -497,8 +572,17 @@ pub fn route(
             );
             Response::ok_with_type(body.into_bytes(), "application/vnd.git-lfs+json")
         }
-        ("GET", p) if p.contains("/info/lfs/objects/") => {
-            let oid = p.rsplit('/').next().unwrap_or("");
+        // An upload the batch said the server wants. The bytes are named by their hash, so the
+        // server checks that the body it received hashes to the oid it was told: a mismatch is the
+        // client's error, and storing it under the claimed name would corrupt every later read.
+        ("PUT", p) if p.contains("/info/lfs/objects/") => {
+            let oid = p
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .split('?')
+                .next()
+                .unwrap_or("");
             if oid.len() != 64 || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Response::error(
                     400,
@@ -506,8 +590,64 @@ pub fn route(
                     "an oid is 64 hex characters".to_string(),
                 );
             }
-            match crate::store::sidecar::read(root, oid) {
-                Some(bytes) => {
+            if crate::store::hash_bytes(&req.body) != oid {
+                return Response::error(
+                    422,
+                    "Unprocessable Entity",
+                    "the uploaded bytes do not hash to the oid".to_string(),
+                );
+            }
+            let conn = match crate::store::open_db(root) {
+                Ok(c) => c,
+                Err(_) => {
+                    return Response::error(
+                        500,
+                        "Internal Server Error",
+                        "cannot open the store".to_string(),
+                    )
+                }
+            };
+            match crate::store::put_object_bytes(&conn, &req.body) {
+                Ok(_) => {
+                    log_access(
+                        root,
+                        &who,
+                        "git-lfs-upload",
+                        p,
+                        &format!("{} bytes", req.body.len()),
+                    );
+                    Response::ok_text("stored".to_string())
+                }
+                Err(e) => Response::error(400, "Bad Request", e.to_string()),
+            }
+        }
+        ("GET", p) if p.contains("/info/lfs/objects/") => {
+            let oid = p
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .split('?')
+                .next()
+                .unwrap_or("");
+            if oid.len() != 64 || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Response::error(
+                    400,
+                    "Bad Request",
+                    "an oid is 64 hex characters".to_string(),
+                );
+            }
+            let conn = match crate::store::open_db(root) {
+                Ok(c) => c,
+                Err(_) => {
+                    return Response::error(
+                        500,
+                        "Internal Server Error",
+                        "cannot open the store".to_string(),
+                    )
+                }
+            };
+            match crate::store::get_object_bytes(&conn, oid) {
+                Ok(bytes) => {
                     log_access(
                         root,
                         &who,
@@ -517,7 +657,7 @@ pub fn route(
                     );
                     Response::ok_with_type(bytes, "application/octet-stream")
                 }
-                None => Response::error(404, "Not Found", format!("no object {oid}")),
+                Err(_) => Response::error(404, "Not Found", format!("no object {oid}")),
             }
         }
         // ---- git smart HTTP ----
@@ -860,7 +1000,41 @@ pub fn route(
         ("POST", "/v1/bundle") => {
             let branch = req.param("branch").unwrap_or("main");
             match receive_bundle(root, branch, &req.body, &who, grant.as_ref()) {
-                Ok(msg) => Response::ok_text(msg),
+                Ok(msg) => {
+                    let root_bg = root.to_path_buf();
+                    std::thread::spawn(move || {
+                        if let Ok(conn) = crate::store::open_db(&root_bg) {
+                            let _ = rebuild_all_blame(&conn);
+                        }
+                    });
+                    Response::ok_text(msg)
+                }
+                Err(ApplyError::Rejected(msg)) => Response::error(409, "Conflict", msg),
+                Err(ApplyError::Other(e)) => Response::error(400, "Bad Request", e.to_string()),
+            }
+        }
+        // Streaming bundle upload for large repositories (>512 MiB)
+        // mod.rs reads chunked transfer encoding bodies without the Content-Length cap,
+        // so any size can be uploaded. req.body holds the full decoded body here;
+        // for multi-GB bundles this would stream directly to a temp file.
+        ("POST", "/v1/bundle/stream") => {
+            let branch = req.param("branch").unwrap_or("main");
+            match receive_bundle_stream(
+                root,
+                branch,
+                std::io::Cursor::new(&req.body),
+                &who,
+                grant.as_ref(),
+            ) {
+                Ok(msg) => {
+                    let root_bg = root.to_path_buf();
+                    std::thread::spawn(move || {
+                        if let Ok(conn) = crate::store::open_db(&root_bg) {
+                            let _ = rebuild_all_blame(&conn);
+                        }
+                    });
+                    Response::ok_text(msg)
+                }
                 Err(ApplyError::Rejected(msg)) => Response::error(409, "Conflict", msg),
                 Err(ApplyError::Other(e)) => Response::error(400, "Bad Request", e.to_string()),
             }

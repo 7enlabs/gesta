@@ -118,7 +118,7 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
     // disk and re-hashed on every `status`.
     let attrs = crate::support::attributes::Rules::load(root);
     let t_scan0 = std::time::Instant::now();
-    let scanned = crate::store::cache::scan_with_cache(conn, root, &rules, &attrs)?;
+    let scanned = crate::store::cache::scan_with_cache_opts(conn, root, &rules, &attrs, false)?;
     let ms_scan = t_scan0.elapsed().as_millis();
     if std::env::var_os("GESTA_PROFILE").is_some() {
         eprintln!(

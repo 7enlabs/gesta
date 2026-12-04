@@ -273,6 +273,152 @@ pub fn request_with_auth(
     request_with_headers(method, url, &headers, body)
 }
 
+/// Read HTTP response headers from `stream` until the `\r\n\r\n` terminator.
+/// Bounded at 64 KiB - headers should be small; anything larger is malformed.
+fn read_http_headers(stream: &mut dyn std::io::Read) -> ZResult<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = stream.read(&mut byte)?;
+        if n == 0 {
+            return Err(bad("connection closed before response headers".to_string()));
+        }
+        buf.push(byte[0]);
+        if buf.len() >= 4 && &buf[buf.len() - 4..] == b"\r\n\r\n" {
+            return Ok(buf);
+        }
+        if buf.len() > 64 * 1024 {
+            return Err(bad("response headers too large".to_string()));
+        }
+    }
+}
+
+/// Object-safe alias for `Read + Write` so both `TcpStream` and TLS streams
+/// can be held in one `Box<dyn ReadWrite>`.
+trait ReadWrite: std::io::Read + std::io::Write {}
+impl<T: std::io::Read + std::io::Write> ReadWrite for T {}
+
+/// Download a bundle via streaming (`Transfer-Encoding: chunked`) directly to a file,
+/// without holding the whole body in memory. No `MAX_BODY` cap applies to the streamed body.
+/// The server must answer `GET <url>` with `Transfer-Encoding: chunked` (e.g. `/v1/bundle/stream`).
+pub fn download_bundle_to_file(
+    url: &str,
+    token: Option<&str>,
+    pin: Option<&str>,
+    out_path: &std::path::Path,
+) -> ZResult<()> {
+    use std::io::{Read, Write};
+
+    let u = parse_http_url(url)?;
+    let timeout = Duration::from_secs(300);
+
+    let mut head = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: */*\r\n",
+        if u.base_path.is_empty() {
+            "/".to_string()
+        } else {
+            u.base_path.clone()
+        },
+        super::host_header(&u),
+    );
+    if let Some(tok) = token {
+        head.push_str("Authorization: Bearer ");
+        head.push_str(tok);
+    }
+    head.push_str("\r\n\r\n");
+
+    let mut stream: Box<dyn ReadWrite> = if u.tls {
+        #[cfg(feature = "tls")]
+        {
+            Box::new(crate::transport::tls::connect(
+                &u.host, u.port, pin, timeout,
+            )?)
+        }
+        #[cfg(not(feature = "tls"))]
+        return Err(bad(
+            "this build has no TLS support: rebuild with --features tls".to_string(),
+        ));
+    } else {
+        let tcp = TcpStream::connect((u.host.as_str(), u.port))
+            .map_err(|e| bad(format!("cannot connect to {}:{}: {}", u.host, u.port, e)))?;
+        tcp.set_read_timeout(Some(timeout))?;
+        tcp.set_write_timeout(Some(timeout))?;
+        Box::new(tcp)
+    };
+
+    // Send request
+    stream.write_all(head.as_bytes())?;
+    stream.flush()?;
+
+    // Read headers only (bounded; body is streamed separately)
+    let header_buf = read_http_headers(&mut *stream)?;
+
+    // Split headers from any body bytes that arrived with them
+    let split = header_buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| bad("response has no end of headers".to_string()))?;
+
+    let head_text = std::str::from_utf8(&header_buf[..split])
+        .map_err(|_| bad("response head not UTF-8".to_string()))?;
+    let body_start = &header_buf[split + 4..];
+
+    // Parse status
+    let status = head_text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| bad("response has no status code".to_string()))?;
+
+    if status != 200 {
+        return Err(bad(format!(
+            "cannot fetch bundle ({}): {}",
+            status,
+            String::from_utf8_lossy(body_start).trim()
+        )));
+    }
+
+    // Check for chunked transfer encoding
+    let is_chunked = head_text.split("\r\n").any(|l| {
+        let (k, v) = l.split_once(':').unwrap_or(("", ""));
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+    });
+
+    let mut out = std::fs::File::create(out_path)
+        .map_err(|e| bad(format!("cannot create output file: {e}")))?;
+
+    if is_chunked {
+        // Chain any body-start bytes with the remaining stream, wrap in ChunkedReader,
+        // then copy straight to the output file - nothing is held whole in memory.
+        let body_reader = std::io::Cursor::new(body_start.to_vec()).chain(stream);
+        let mut chunked = ChunkedReader::new(body_reader);
+        std::io::copy(&mut chunked, &mut out)
+            .map_err(|e| bad(format!("failed to stream bundle body: {e}")))?;
+        return Ok(());
+    }
+
+    // A Content-Length response is a plain body. Write the bytes that arrived with the
+    // headers, then copy the rest up to the declared length (or to EOF when none is given).
+    out.write_all(body_start)
+        .map_err(|e| bad(format!("cannot write bundle body: {e}")))?;
+    let declared = declared_length(head_text);
+    let already = body_start.len();
+    match declared {
+        Some(total) if total > already => {
+            let need = total - already;
+            let mut limited = (&mut stream).take(need as u64);
+            std::io::copy(&mut limited, &mut out)
+                .map_err(|e| bad(format!("failed to stream bundle body: {e}")))?;
+        }
+        Some(_) => {}
+        None => {
+            std::io::copy(&mut stream, &mut out)
+                .map_err(|e| bad(format!("failed to stream bundle body: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
 /// Standard base64, which is what a Basic header carries.
 fn base64_encode(input: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

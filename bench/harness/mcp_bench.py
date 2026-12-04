@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""Frontier-model benchmark through the real MCP protocol."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import tasks as task_mod  # noqa: E402
+
+PROJECT = os.path.dirname(os.path.dirname(HERE))
+GESTA = os.environ.get("GESTA_BIN", os.path.join(PROJECT, "target", "release", "gesta"))
+
+DEFAULT_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+
+SYSTEM = (
+    "You are an MCP client. You have no shell: sh, bash, cat, exec and running `gesta` as a "
+    "command do not exist. The only tools you may call are the ones listed in the user message, "
+    "by their exact names. Call one by replying with a JSON-RPC 2.0 tools/call message as plain "
+    "text, with no markdown fence: {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+    "\"params\":{\"name\":\"<exact tool name>\",\"arguments\":{...}}}. When you have the answer, "
+    "reply with it in one sentence and no tool call.\n"
+)
+
+MCP_INIT = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": "2024-11-05",
+        "capabilities": {},
+        "clientInfo": {"name": "mcp-bench", "version": "1.0.0"},
+    },
+}
+
+MCP_INITIALIZED = {
+    "jsonrpc": "2.0",
+    "method": "notifications/initialized",
+    "params": {},
+}
+
+
+def _env(gesta_bin: str) -> dict:
+    env = dict(os.environ)
+    env["PATH"] = os.path.dirname(gesta_bin) + os.pathsep + env.get("PATH", "")
+    return env
+
+
+class McpSession:
+    """A persistent MCP session over stdio."""
+
+    def __init__(self, gesta_bin: str, cwd: str):
+        # Initialize a gesta repo in the working directory first
+        try:
+            subprocess.run(
+                [gesta_bin, "init"],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except Exception:
+            pass
+        self.proc = subprocess.Popen(
+            [gesta_bin, "mcp"],
+            cwd=cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_env(gesta_bin),
+        )
+        self._id = 0
+        self._send(MCP_INIT)
+        self._send(MCP_INITIALIZED)
+
+    def _send(self, msg: dict) -> None:
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(json.dumps(msg) + "\n")
+        self.proc.stdin.flush()
+
+    def _recv(self) -> dict:
+        assert self.proc.stdout is not None
+        line = self.proc.stdout.readline()
+        if not line:
+            raise RuntimeError("MCP server closed stdout")
+        return json.loads(line)
+
+    def request(self, method: str, params: dict | None = None) -> dict:
+        self._id += 1
+        msg = {"jsonrpc": "2.0", "id": self._id, "method": method}
+        if params is not None:
+            msg["params"] = params
+        self._send(msg)
+        while True:
+            resp = self._recv()
+            if resp.get("id") == self._id:
+                return resp
+
+    def list_tools(self) -> list[dict]:
+        resp = self.request("tools/list")
+        return resp.get("result", {}).get("tools", [])
+
+    def call_tool(self, name: str, args: dict) -> dict:
+        resp = self.request(
+            "tools/call",
+            {"name": name, "arguments": args},
+        )
+        if "error" in resp:
+            return {"error": resp["error"]}
+        return resp.get("result", {})
+
+    def close(self) -> None:
+        if self.proc.stdin:
+            self.proc.stdin.close()
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            self.proc.wait(timeout=5)
+
+
+class ModelClient:
+    """Base class for model clients. Subclasses implement chat()."""
+
+    def chat(self, messages: list[dict]) -> str:
+        raise NotImplementedError
+
+
+class OpenRouterClient(ModelClient):
+    def __init__(self, model: str, api_key: str, endpoint: str = DEFAULT_ENDPOINT):
+        self.model = model
+        self.api_key = api_key
+        self.endpoint = endpoint
+
+    def chat(self, messages: list[dict]) -> str:
+        data = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0,
+        }
+        req = urllib.request.Request(
+            self.endpoint,
+            data=json.dumps(data).encode(),
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                body = json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"OpenRouter HTTP {exc.code}: {exc.read().decode()[:200]}")
+        choices = body.get("choices", [])
+        if not choices:
+            raise RuntimeError(f"OpenRouter returned no choices: {body}")
+        return choices[0].get("message", {}).get("content", "")
+
+
+class NodecodeClient(ModelClient):
+    def __init__(self, model: str, api_key: str, endpoint: str = "https://api.nodecode.ai/v1/chat/completions"):
+        self.model = model
+        self.api_key = api_key
+        self.endpoint = endpoint
+
+    def chat(self, messages: list[dict]) -> str:
+        data = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0,
+        }
+        req = urllib.request.Request(
+            self.endpoint,
+            data=json.dumps(data).encode(),
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                body = json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"Nodecode HTTP {exc.code}: {exc.read().decode()[:200]}")
+        choices = body.get("choices", [])
+        if not choices:
+            raise RuntimeError(f"Nodecode returned no choices: {body}")
+        msg = choices[0].get("message", {})
+        content = msg.get("content")
+        if content is not None:
+            return content
+        # Some servers answer with native `tool_calls` and a null `content`. Turn each into the
+        # JSON-RPC text this benchmark reads, so a model is not scored zero for using the shape the
+        # API documents instead of the one the prompt asked for.
+        parts = []
+        for i, call in enumerate(msg.get("tool_calls") or [], 1):
+            fn = call.get("function", {})
+            args = fn.get("arguments")
+            try:
+                args = json.loads(args) if isinstance(args, str) else (args or {})
+            except json.JSONDecodeError:
+                args = {}
+            parts.append(json.dumps({
+                "jsonrpc": "2.0", "id": i, "method": "tools/call",
+                "params": {"name": fn.get("name"), "arguments": args},
+            }))
+        if parts:
+            return "\n".join(parts)
+        return msg.get("reasoning") or ""
+
+
+class NvidiaClient(ModelClient):
+    def __init__(self, model: str, api_key: str, endpoint: str = "https://integrate.api.nvidia.com/v1/chat/completions"):
+        self.model = model
+        self.api_key = api_key
+        self.endpoint = endpoint
+
+    def chat(self, messages: list[dict]) -> str:
+        data = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0,
+        }
+        req = urllib.request.Request(
+            self.endpoint,
+            data=json.dumps(data).encode(),
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                body = json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"NVIDIA HTTP {exc.code}: {exc.read().decode()[:200]}")
+        choices = body.get("choices", [])
+        if not choices:
+            raise RuntimeError(f"NVIDIA returned no choices: {body}")
+        return choices[0].get("message", {}).get("content", "")
+
+
+class GenericClient(ModelClient):
+    def __init__(self, model: str, api_key: str, base_url: str, endpoint: str = "/v1/chat/completions"):
+        self.model = model
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.endpoint = endpoint
+
+    def chat(self, messages: list[dict]) -> str:
+        url = self.base_url + self.endpoint
+        data = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0,
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(data).encode(),
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                body = json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"Generic HTTP {exc.code}: {exc.read().decode()[:200]}")
+        choices = body.get("choices", [])
+        if not choices:
+            raise RuntimeError(f"Generic returned no choices: {body}")
+        return choices[0].get("message", {}).get("content", "")
+
+
+def run_mcp_bench(
+    model_client: ModelClient,
+    task_name: str,
+    task: dict,
+    max_turns: int = 8,
+) -> dict:
+    """Run one benchmark task through the MCP protocol."""
+    tmp = tempfile.mkdtemp(prefix="mcp_bench_")
+    try:
+        # Prepare the repository before the MCP server starts, so it opens a store that already
+        # holds the files and commits the task asks about.
+        subprocess.run([GESTA, "init"], cwd=tmp, capture_output=True)
+        if task.get("setup"):
+            subprocess.run(task["setup"], shell=True, cwd=tmp, capture_output=True)
+
+        session = McpSession(GESTA, tmp)
+
+        # Discover tools
+        tools = session.list_tools()
+        tool_descs = []
+        for t in tools:
+            tool_descs.append(
+                f"- {t['name']}: {t.get('description', '')}\n"
+                f"  args: {json.dumps(t.get('inputSchema', {}))}"
+            )
+        tool_list = "\n".join(tool_descs)
+        tool_names = [t["name"] for t in tools]
+
+        # Build the task prompt
+        user_prompt = (
+            f"Valid tool names, use exactly one of these: {', '.join(tool_names)}\n"
+            f"\nTask: {task['goal']}\n"
+            f"\nWorking directory: {tmp}\n"
+            f"\nAvailable MCP tools:\n{tool_list}\n"
+            f"\nThere is no shell tool: only the MCP tools listed above exist. "
+            f"Call them by sending JSON-RPC 2.0 `tools/call` requests. "
+            f"When you are done, answer with a summary of what you accomplished."
+        )
+
+        messages = [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        start = time.time()
+        turns = 0
+        error = None
+        solved = False
+        final_reply = ""
+
+        try:
+            for turn in range(max_turns):
+                turns = turn + 1
+                reply = model_client.chat(messages) or ""
+                if os.environ.get("MCP_BENCH_VERBOSE"):
+                    print(f"  [turn {turn + 1}] model: {reply[:400]}", flush=True)
+                messages.append({"role": "assistant", "content": reply})
+
+                # Try to parse tool calls from the reply
+                tool_calls = _extract_tool_calls(reply)
+                if not tool_calls:
+                    # A model that probes `tools/list` already has the list in its prompt; this is
+                    # discovery noise, not a failure. Nudge it once and let the loop continue.
+                    if "tools/list" in reply:
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "The tool list is already in your prompt; do not call tools/list. "
+                                "Send one JSON-RPC tools/call request, with no markdown fence: "
+                                '{"jsonrpc":"2.0","id":1,"method":"tools/call",'
+                                '"params":{"name":"<tool>","arguments":{...}}}'
+                            ),
+                        })
+                        continue
+                    # No tool call is the model's final answer. It is scored by `expect` or the
+                    # task check, not treated as a harness failure.
+                    final_reply = reply
+                    break
+
+                for tc in tool_calls:
+                    tool_name = tc.get("name")
+                    tool_args = tc.get("arguments", {})
+                    result = session.call_tool(tool_name, tool_args)
+                    unknown = "unknown tool" in json.dumps(result)
+                    if os.environ.get("MCP_BENCH_VERBOSE"):
+                        print(f"  [turn {turn + 1}] {tool_name}({json.dumps(tool_args)[:120]}) -> {json.dumps(result)[:300]}", flush=True)
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "content": json.dumps(result),
+                            "name": tool_name,
+                        }
+                    )
+                    if unknown:
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "That tool name does not exist. The only valid names are: "
+                                + ", ".join(tool_names)
+                                + ". The tool for searching file content is gesta_grep; "
+                                "for reading a file it is gesta_read_file."
+                            ),
+                        })
+
+                # Check if task is solved by running its check
+                if _check_solved(task, tmp) or _answer_matches(task, reply):
+                    solved = True
+                    final_reply = reply
+                    break
+
+        except Exception as exc:
+            error = str(exc)
+            if 'reply' in dir() and reply:
+                error += f" | last model reply: {reply[:300]}"
+
+        if not solved and _answer_matches(task, final_reply):
+            solved = True
+
+        session.close()
+        elapsed = time.time() - start
+
+        return {
+            "task": task_name,
+            "solved": solved,
+            "turns": turns,
+            "seconds": round(elapsed, 2),
+            "error": error,
+        }
+
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _extract_tool_calls(reply: str) -> list[dict]:
+    """Extract tool calls from a model reply.
+    
+    The model emits JSON-RPC 2.0 tools/call messages like:
+        {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell","arguments":{"command":"..."}}}
+    """
+    calls = []
+    try:
+        import re
+
+        # Find all tools/call invocations
+        pattern = r'"method"\s*:\s*"tools/call"'
+        for m in re.finditer(pattern, reply):
+            # Extract the params object from this invocation
+            start = m.end()
+            # Find the params block
+            params_match = re.search(r'\s*"params"\s*:\s*\{', reply[start:start+500])
+            if not params_match:
+                continue
+            params_start = start + params_match.end()
+            # Find matching closing brace for params
+            depth = 1
+            i = params_start
+            while i < len(reply) and depth > 0:
+                if reply[i] == '{':
+                    depth += 1
+                elif reply[i] == '}':
+                    depth -= 1
+                i += 1
+            if depth != 0:
+                continue
+            params_str = reply[params_start:i-1]
+            try:
+                params = json.loads("{" + params_str + "}")
+            except json.JSONDecodeError:
+                # Try to extract name and arguments separately
+                name_match = re.search(r'"name"\s*:\s*"([^"]+)"', params_str)
+                args_match = re.search(r'"arguments"\s*:\s*(\{.*?\})', params_str, re.DOTALL)
+                if name_match and args_match:
+                    try:
+                        args = json.loads(args_match.group(1))
+                    except json.JSONDecodeError:
+                        args = {}
+                    calls.append({"name": name_match.group(1), "arguments": args})
+                    continue
+                continue
+            
+            name = params.get("name")
+            arguments = params.get("arguments", {})
+            if name:
+                calls.append({"name": name, "arguments": arguments})
+    except Exception:
+        pass
+
+    return calls
+
+
+def _answer_matches(task: dict, reply: str) -> bool:
+    """True when the model's final answer names what the task asked for."""
+    expect = task.get("expect")
+    return bool(expect) and expect.lower() in (reply or "").lower()
+
+
+def _check_solved(task: dict, cwd: str) -> bool:
+    """Run the task's check function in the working directory."""
+    check = task.get("check")
+    if not check:
+        return False
+    try:
+        # The check is a shell command; return 0 means solved
+        result = subprocess.run(
+            check,
+            shell=True,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Frontier-model MCP benchmark")
+    parser.add_argument("--model", required=True, help="Model name")
+    parser.add_argument("--provider", default="openrouter", help="openrouter or nodecode")
+    parser.add_argument("--endpoint", default=None, help="Custom API endpoint")
+    parser.add_argument("--base-url", default=None, help="Custom base URL for generic provider")
+    parser.add_argument("--task", default=None, help="Specific task name to run")
+    parser.add_argument("--max-turns", type=int, default=8, help="Max turns per task")
+    args = parser.parse_args()
+
+    if args.provider == "nodecode":
+        api_key = os.environ.get("NODECODE_API_KEY")
+    elif args.provider == "nvidia":
+        api_key = os.environ.get("NVIDIA_API_KEY")
+    elif args.provider == "generic":
+        api_key = os.environ.get("GENERIC_API_KEY")
+    else:
+        api_key = os.environ.get("OPENROUTER_API_KEY")
+    if not api_key:
+        print(f"Error: {args.provider.upper()}_API_KEY not set", file=sys.stderr)
+        return 1
+
+    endpoint = args.endpoint
+    if args.provider == "nodecode" and not endpoint:
+        endpoint = "https://api.nodecode.ai/v1/chat/completions"
+
+    if args.provider == "nodecode":
+        client = NodecodeClient(args.model, api_key, endpoint or "")
+    elif args.provider == "nvidia":
+        client = NvidiaClient(args.model, api_key, endpoint or "https://integrate.api.nvidia.com/v1/chat/completions")
+    elif args.provider == "generic":
+        base_url = args.base_url or os.environ.get("GENERIC_BASE_URL", "https://api.oneaiapikey.com/v1")
+        client = GenericClient(args.model, api_key, base_url, endpoint or "/v1/chat/completions")
+    else:
+        client = OpenRouterClient(args.model, api_key, endpoint or DEFAULT_ENDPOINT)
+
+    # Define benchmark tasks
+    # The MCP surface is read/plan: it has no shell and no file-write tool, by design. A task that
+    # asks the model to create a file cannot be solved with the tools it is given, and scoring it as
+    # a model failure measures the task, not the model. Each task below is answerable with the twelve
+    # tools the server exposes; `setup` prepares the repository with the CLI before the model starts.
+    tasks = [
+        {
+            "name": "read_a_file",
+            "goal": "Read the file src/app.rs with the gesta MCP tools and answer with the exact "
+                    "value of the TOKEN constant.",
+            "setup": "mkdir -p src && printf 'pub const TOKEN: &str = \"zephyr-42\";\n' > src/app.rs "
+                     "&& CS=$(/work/gesta/target/release/gesta changeset create seed --author t --json | grep -o 'cs[0-9a-f]*' | head -1); "
+                     "/work/gesta/target/release/gesta changeset commit \"$CS\" >/dev/null 2>&1 || true",
+            "expect": "zephyr-42",
+        },
+        {
+            "name": "latest_commit_message",
+            "goal": "Use the gesta MCP tools to report the message of the most recent changeset.",
+            "setup": "printf 'hello\n' > README.md "
+                     "&& CS=$(/work/gesta/target/release/gesta changeset create 'add the app module' --author t --json | grep -o 'cs[0-9a-f]*' | head -1); "
+                     "/work/gesta/target/release/gesta changeset commit \"$CS\" >/dev/null 2>&1 || true",
+            "expect": "add the app module",
+        },
+        {
+            "name": "grep_finds_symbol",
+            "goal": "Use the gesta MCP tools to find which file defines compute_checksum and answer "
+                    "with its path.",
+            "setup": "mkdir -p src && printf 'pub fn compute_checksum(x: u32) -> u32 { x }\n' > src/util.rs "
+                     "&& printf 'fn main() {}\n' > src/main.rs "
+                     "&& CS=$(/work/gesta/target/release/gesta changeset create seed --author t --json | grep -o 'cs[0-9a-f]*' | head -1); "
+                     "/work/gesta/target/release/gesta changeset commit \"$CS\" >/dev/null 2>&1 || true",
+            "expect": "src/util.rs",
+        },
+        {
+            "name": "status_is_clean",
+            "goal": "Use the gesta MCP tools to report whether the working tree is clean.",
+            "setup": "printf 'hi\n' > note.txt "
+                     "&& CS=$(/work/gesta/target/release/gesta changeset create seed --author t --json | grep -o 'cs[0-9a-f]*' | head -1); "
+                     "/work/gesta/target/release/gesta changeset commit \"$CS\" >/dev/null 2>&1 || true",
+            "expect": "clean",
+        },
+    ]
+
+    if args.task:
+        tasks = [t for t in tasks if t["name"] == args.task]
+        if not tasks:
+            print(f"Task '{args.task}' not found", file=sys.stderr)
+            return 1
+
+    results = []
+    for task in tasks:
+        print(f"\n=== {task['name']} ===")
+        result = run_mcp_bench(client, task["name"], task, max_turns=args.max_turns)
+        results.append(result)
+        status = "SOLVED" if result["solved"] else "FAILED"
+        print(f"  {status} in {result['turns']} turns, {result['seconds']}s")
+        if result["error"]:
+            print(f"  error: {result['error']}")
+
+    solved = sum(1 for r in results if r["solved"])
+    total = len(results)
+    print(f"\n=== Summary: {solved}/{total} solved ===")
+
+    return 0 if solved == total else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
