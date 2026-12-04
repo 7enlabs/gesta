@@ -493,6 +493,16 @@ def main(argv: list[str]) -> int:
             for line in task.checks:
                 if sh(line, work, env, task.budget).exit_code == 0:
                     passed += 1
+            # A task can also require commands, and with no work done none were run. Counting only
+            # the checks would call `stash-a-deletion` a leak, because its checks describe a state the
+            # task starts in - the reason the requirement exists at all.
+            if task.needs:
+                print(
+                    f"  [ok]   {task.name}: {passed}/{len(task.checks)} checks pass with no work done, "
+                    f"and {len(task.needs)} required command(s) are missing"
+                )
+                shutil.rmtree(root, ignore_errors=True)
+                continue
             if passed == len(task.checks):
                 print(f"  [LEAK] {task.name}: every check passes with no work done")
                 leaks.append(task.name)
