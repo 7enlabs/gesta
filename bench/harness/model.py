@@ -259,7 +259,8 @@ def attempt(task, key: str, model: str, gesta_bin: str, verbose: bool) -> dict:
         # attempts spent half a task's budget on the provider. Bounded anyway, so a model that never
         # answers ends the task instead of looping.
         empty_replies = 0
-        budget_of_turns = MAX_TURNS + MAX_EMPTY_REPLIES
+        max_turns = task.max_turns if task.max_turns else MAX_TURNS
+        budget_of_turns = max_turns + MAX_EMPTY_REPLIES
         for _ in range(budget_of_turns):
             if empty_replies > MAX_EMPTY_REPLIES:
                 break
