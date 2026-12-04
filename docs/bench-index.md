@@ -127,7 +127,7 @@ Every script under `bench/`, with the first line of its own docstring. Generated
 | `bench/sha256_repo.py` | Does a SHA-256 git repository survive a round trip through this tool? |
 | `bench/shallow_clone.py` | Does `clone --depth` actually fetch less, and is the result usable? |
 | `bench/show_json.py` | `show --json` for text, binary and absent paths, as a caller parses it. |
-| `bench/sidecar.py` | Does a large file leave the database, come back byte for byte, and survive a fsck? |
+| `bench/sidecar.py` | Does a large file leave its row, come back byte for byte, and survive a fsck? |
 | `bench/signature_covers_content.py` | A signature over a changeset must cover the files it names, not only the words. |
 | `bench/size_compare.py` | Store size for the same 500-line workload in gesta and in git, so the two can be compared. |
 | `bench/sparse.py` | Check sparse checkout, including the failure mode that matters. |

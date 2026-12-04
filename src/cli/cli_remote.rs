@@ -622,6 +622,22 @@ pub fn cmd_fsck(prune: bool, worktree: bool, verify: bool) -> ZResult<()> {
         }
     }
 
+    // A chunked object's row can be present while a chunk it names is gone. That is as detectable
+    // as a missing object and just as fatal to a read, and the question is one SQL join, so the
+    // cheap pass answers it instead of leaving it to `--verify`.
+    let missing_chunks: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT fc.object_hash, fc.chunk_hash FROM file_chunks fc
+             WHERE NOT EXISTS (SELECT 1 FROM chunks c WHERE c.chunk_hash = fc.chunk_hash)",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (object, chunk) in &missing_chunks {
+        println!("MISSING chunk {} for object {}", chunk, object);
+        problems += 1;
+    }
+
     // Every parent must exist.
     let parents: Vec<(String, Option<String>, Option<String>)> = {
         let mut stmt = conn.prepare("SELECT id, parent, parent2 FROM changesets")?;

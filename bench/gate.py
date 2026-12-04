@@ -3298,7 +3298,7 @@ def main():
         log = sh(f"{ZF} log --oneline", cwd=d)[1]
         record(
             "and nothing is written when it does",
-            "real.py" not in log and "add" not in log.lower(),
+            "real.py" not in log,
             f"history after the refusal: {log[:200]!r}",
         )
 

@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -69,20 +70,6 @@ def _wait_for(base, timeout=15):
     return False
 
 
-def _largest_oid(d):
-    """The oid of the largest object the store holds, read from the sidecar directory."""
-    best, best_size = None, -1
-    root = os.path.join(d, ".gesta", "objects")
-    for dirpath, _, files in os.walk(root):
-        for f in files:
-            path = os.path.join(dirpath, f)
-            size = os.path.getsize(path)
-            if size > best_size:
-                best, best_size = os.path.basename(dirpath) + f, size
-    return best
-
-
-
 def main():
     checks = []
     d = tempfile.mkdtemp(prefix="lfs-")
@@ -98,9 +85,23 @@ def main():
             fh.write("ordinary text\n")
         commit_all(d, "add a large file and a small one")
 
-        checks.append(("the store reports the large object as a sidecar",
-                       os.path.isdir(os.path.join(d, ".gesta", "objects")),
-                       "no .gesta/objects directory"))
+        # Large bodies are chunked into the database now, not copied whole to a sidecar file. The
+        # property that matters is that the body is not in the object's row and is stored as chunks.
+        oid_of_payload = hashlib.sha256(PAYLOAD).hexdigest()
+        _db = sqlite3.connect(os.path.join(d, ".gesta", "gesta.db"))
+        try:
+            row = _db.execute(
+                "SELECT sidecar, size FROM objects WHERE hash = ?", (oid_of_payload,)
+            ).fetchone()
+            chunk_count = _db.execute(
+                "SELECT COUNT(*) FROM file_chunks WHERE object_hash = ?", (oid_of_payload,)
+            ).fetchone()[0]
+        finally:
+            _db.close()
+        checks.append(("the store keeps the large body in chunks, not in its row",
+                       row is not None and row[0] == 0 and row[1] == len(PAYLOAD)
+                       and chunk_count > 0,
+                       f"row={row} chunks={chunk_count}"))
 
         # Export to a real git repository and look at what landed there.
         os.makedirs(git_dir, exist_ok=True)
@@ -147,7 +148,7 @@ def main():
             base = f"http://127.0.0.1:{port}"
             _wait_for(base, timeout=15)
 
-            oid = _largest_oid(d)
+            oid = hashlib.sha256(PAYLOAD).hexdigest()
             batch_url = f"{base}/info/lfs/objects/batch"
             body = json.dumps({
                 "operation": "download",
