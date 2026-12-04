@@ -70,6 +70,11 @@ class Task:
 
     needs: tuple[str, ...] = ()
 
+    max_turns: int = 0
+    """Override the global MAX_TURNS for tasks that need more exploration. Zero means use the global
+    default. This is a property of the task, not the model - a task that genuinely requires more steps
+    to explore and execute should say so, rather than making every model pay for it."""
+
     budget: int = 120
     """Seconds before an attempt is stopped. Reported as a timeout, never as a wrong answer."""
 
@@ -118,6 +123,9 @@ TASKS: list[Task] = [
             "gesta show main:notes.txt | sed -n 2p | grep -qx beta",
             "gesta fsck",
         ],
+        needs=(
+            r"\bgesta\s+(land|merge)\b",
+        ),
         solve=[
             f"printf 'one{NL}beta{NL}' > notes.txt",
             cs("tidy notes", "solver"),
@@ -126,6 +134,7 @@ TASKS: list[Task] = [
         ],
         teaches="branch create, branch switch, land",
         tags=["core", "branch"],
+        max_turns=8,
     ),
     Task(
         name="review-before-landing",
