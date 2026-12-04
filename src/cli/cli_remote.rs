@@ -27,7 +27,7 @@ pub fn cmd_remote_add(
     token: Option<&str>,
     pin: Option<&str>,
 ) -> ZResult<()> {
-    let (_root, conn) = open_repo()?;
+    let (root, conn) = open_repo()?;
     if let Some(p) = pin {
         // Reject a malformed pin now, not on the first push over a network.
         #[cfg(feature = "tls")]
@@ -99,7 +99,7 @@ pub(super) fn remote_pin(conn: &rusqlite::Connection, name: &str) -> ZResult<Opt
 pub fn cmd_remote_list_json() -> ZResult<()> {
     use crate::cli::jsonutil::emit;
     use crate::support::json::Json;
-    let (_root, conn) = open_repo()?;
+    let (root, conn) = open_repo()?;
     let mut stmt = conn.prepare("SELECT name, url, pin FROM remotes ORDER BY name")?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -121,7 +121,7 @@ pub fn cmd_remote_list_json() -> ZResult<()> {
     Ok(())
 }
 pub fn cmd_remote_list() -> ZResult<()> {
-    let (_root, conn) = open_repo()?;
+    let (root, conn) = open_repo()?;
     let all: Vec<(String, String, Option<String>)> = {
         let mut stmt = conn.prepare("SELECT name, url, pin FROM remotes ORDER BY name")?;
         let rows = stmt.query_map([], |r| {
@@ -173,7 +173,7 @@ pub fn cmd_remote_list() -> ZResult<()> {
 /// Separate from `remote add` on purpose: `add` needs a token to store, and this one needs the
 /// absence of a token, which is the direction a migration goes.
 pub fn cmd_remote_token_clear(name: &str) -> ZResult<()> {
-    let (_root, conn) = open_repo()?;
+    let (root, conn) = open_repo()?;
     let had: Option<String> = conn
         .query_row(
             "SELECT token FROM remotes WHERE name = ?1",
@@ -289,7 +289,7 @@ pub fn cmd_inspect(
     json: bool,
     check_identity: bool,
 ) -> ZResult<()> {
-    let (_root, conn) = open_repo()?;
+    let (root, conn) = open_repo()?;
     let url = remote_url(&conn, remote_name)?;
 
     // Only a local remote can be asked what it already holds without inventing an answer. For a
@@ -489,7 +489,7 @@ pub(crate) fn unreachable_but_kept(conn: &rusqlite::Connection) -> ZResult<(i64,
 }
 
 pub fn cmd_gc() -> ZResult<()> {
-    let (_root, conn) = open_repo()?;
+    let (root, conn) = open_repo()?;
     let deleted = crate::store::gc(&conn)?;
     // Grouping runs after the removal, so a group never holds an object that gc just deleted.
     let (groups, moved) = crate::store::pack::repack(&conn)?;
@@ -1224,21 +1224,26 @@ pub(super) fn pull_http(
         have
     };
 
-    let target = http::bundle_url(base, branch, &have);
     let pin = remote_pin(conn, remote_name)?;
-    let (status, body) =
-        http::request_with_pin("GET", &target, None, token.as_deref(), pin.as_deref())?;
-    if status != 200 {
-        return Err(bad(format!(
-            "cannot fetch branch {} from {} ({}): {}",
-            branch,
-            remote_name,
-            status,
-            String::from_utf8_lossy(&body).trim()
-        )));
-    }
-
-    let bundle = remote::Bundle::decode(&body)?;
+    // Stream the bundle to a temp file instead of buffering it in RAM —
+    // removes the 512 MiB MAX_BODY cap on bundle downloads (P4.1).
+    let bundle_tmp = std::env::temp_dir().join(format!(
+        "gesta-bundle-{}-{}",
+        std::process::id(),
+        branch
+    ));
+    let _ = std::fs::remove_file(&bundle_tmp);
+    http::download_bundle_to_file(
+        &http::bundle_url(base, branch, &have),
+        token.as_deref(),
+        pin.as_deref(),
+        &bundle_tmp,
+    )?;
+    let bundle = remote::Bundle::decode_stream(
+        std::fs::File::open(&bundle_tmp).map_err(|e| bad(format!("cannot open bundle temp file: {e}")))?,
+        conn,
+    )?;
+    let _ = std::fs::remove_file(&bundle_tmp);
     let remote_head = bundle.head.clone().ok_or_else(|| {
         bad(format!(
             "remote {} returned no head for {}",
@@ -1259,9 +1264,15 @@ pub(super) fn pull_http(
     // rebuilds them. Blame ranges are this store's index over the history, and the branch tree is
     // what `status` and `fsck` read; skipping them left an HTTP pull answering "never committed" for
     // every arrived file and reporting the branch tree as stale.
-    if let Err(e) = crate::repo::rebuild_all_blame(conn) {
-        eprintln!("blame rebuild after this transfer failed: {}", e);
-    }
+    // Blame rebuild runs in the background so the pull returns immediately (P4.4).
+    let root_blame = root.to_path_buf();
+    std::thread::spawn(move || {
+        if let Ok(c) = crate::store::open_db(&root_blame) {
+            if let Err(e) = crate::repo::rebuild_all_blame(&c) {
+                eprintln!("blame rebuild after this transfer failed: {}", e);
+            }
+        }
+    });
     crate::store::refresh_branch_tree(conn, branch)?;
     // The tracking branch the merge came through, not just the branch that received it. `fsck` reads
     // every branch, and the bundle's changesets land on `<remote>/<branch>` first - so refreshing only
@@ -1273,6 +1284,80 @@ pub(super) fn pull_http(
     println!(
         "pulled {} changeset(s) from {} ({}) into {}",
         applied, remote_name, base, branch
+    );
+    Ok(())
+}
+
+
+/// Fetch a remote branch without touching the working tree.
+///
+/// Downloads objects from the remote bundle and records them in the local store,
+/// updating remote-tracking refs. Does not check out, merge, or materialise anything.
+pub fn cmd_remote_fetch(remote_name: &str, branch: &str) -> ZResult<()> {
+    let (_root, conn) = open_repo()?;
+    let base = remote_url(&conn, remote_name)?;
+    let token = remote_token(&conn, remote_name)?;
+    let have: Vec<String> = ancestors(
+        &conn,
+        &branch_head(&conn, branch)?.unwrap_or_else(|| "none".into()),
+    )
+    .unwrap_or_default();
+    let have: Vec<String> = if have == vec!["none".to_string()] {
+        Vec::new()
+    } else {
+        have
+    };
+
+    let pin = remote_pin(&conn, remote_name)?;
+    // Stream the bundle to a temp file instead of buffering it in RAM —
+    // removes the 512 MiB MAX_BODY cap on bundle downloads (P4.1).
+    let bundle_tmp = std::env::temp_dir().join(format!(
+        "gesta-bundle-{}-{}",
+        std::process::id(),
+        branch
+    ));
+    let _ = std::fs::remove_file(&bundle_tmp);
+    http::download_bundle_to_file(
+        &http::bundle_url(&base, branch, &have),
+        token.as_deref(),
+        pin.as_deref(),
+        &bundle_tmp,
+    )?;
+    let bundle = remote::Bundle::decode_stream(
+        std::fs::File::open(&bundle_tmp).map_err(|e| bad(format!("cannot open bundle temp file: {e}")))?,
+        &conn,
+    )?;
+    let _ = std::fs::remove_file(&bundle_tmp);
+    let remote_head = bundle.head.clone().ok_or_else(|| {
+        bad(format!(
+            "remote {} returned no head for {}",
+            remote_name, branch
+        ))
+    })?;
+
+    // Fetch the objects but do NOT move the local branch. The remote-tracking ref
+    // is updated so `gesta remote merge` can integrate later.
+    let applied = remote::apply_bundle_opts(&conn, &bundle, false)?;
+
+    // Record the remote-tracking branch
+    let tracking = format!("{}/{}", remote_name, branch);
+    conn.execute(
+        "INSERT INTO branches(name, head, created_at, from_branch) VALUES(?1, NULL, ?2, NULL)
+         ON CONFLICT(name) DO UPDATE SET head = excluded.head",
+        rusqlite::params![tracking, &remote_head],
+    )?;
+    crate::store::set_branch_head(&conn, &tracking, &remote_head)?;
+
+    // Refresh the branch tree for the tracking ref so `fsck` doesn't complain
+    crate::store::refresh_branch_tree(&conn, &tracking)?;
+
+    ops::record(&conn, "fetch", Some(&remote_head), Some(remote_name))?;
+    println!(
+        "fetched {} objects from {}/{} (head {})",
+        applied,
+        remote_name,
+        branch,
+        &remote_head[..remote_head.len().min(12)]
     );
     Ok(())
 }
@@ -1323,28 +1408,29 @@ pub(super) fn clone_http(
         None => pick_main_from_listing(&listing)?,
     };
 
-    let (status, body) = http::request_with_pin(
-        "GET",
+    // Stream the bundle to a temp file instead of buffering it in RAM —
+    // removes the 512 MiB MAX_BODY cap on bundle downloads (P4.1).
+    let bundle_tmp = std::env::temp_dir().join(format!(
+        "gesta-bundle-{}-{}",
+        std::process::id(),
+        branch
+    ));
+    let _ = std::fs::remove_file(&bundle_tmp);
+    http::download_bundle_to_file(
         &http::bundle_url_depth(base, &branch, &[], depth),
-        None,
         token,
         pin,
+        &bundle_tmp,
     )?;
-    if status != 200 {
-        return Err(bad(format!(
-            "cannot fetch {} from {} ({}): {}",
-            branch,
-            base,
-            status,
-            String::from_utf8_lossy(&body).trim()
-        )));
-    }
-    let bundle = remote::Bundle::decode(&body)?;
-
     let zf = repo_dir(target);
     fs::create_dir_all(&zf)?;
     let conn = open_db(target)?;
     init_schema(&conn)?;
+    let bundle = remote::Bundle::decode_stream(
+        std::fs::File::open(&bundle_tmp).map_err(|e| bad(format!("cannot open bundle temp file: {e}")))?,
+        &conn,
+    )?;
+    let _ = std::fs::remove_file(&bundle_tmp);
     remote::apply_bundle(&conn, &bundle)?;
     set_state(&conn, "current_branch", &branch)?;
     // `clone --token` is the second door into the same defect (#201): it wrote the credential to
@@ -1388,9 +1474,15 @@ pub(super) fn clone_http(
     // so blame has to be derived on arrival. This is the function `remote clone` actually reaches
     // over HTTP, and it was the third of three clone paths, which is why fixing the first two left
     // the bench still reading zeros.
-    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
-        eprintln!("blame rebuild after this transfer failed: {}", e);
-    }
+    // Blame rebuild runs in the background so the clone returns immediately (P4.4).
+    let target_blame = target.to_path_buf();
+    std::thread::spawn(move || {
+        if let Ok(c) = crate::store::open_db(&target_blame) {
+            if let Err(e) = crate::repo::rebuild_all_blame(&c) {
+                eprintln!("blame rebuild after this transfer failed: {}", e);
+            }
+        }
+    });
 
     println!(
         "cloned {} into {} (branch {}, {} changeset(s), {} file(s){})",
@@ -1500,7 +1592,7 @@ pub use crate::cli::tokens::*;
 /// its own database and an HTTP remote would need a listing endpoint that no
 /// deployment is required to expose.
 pub fn cmd_remote_ls(remote_name: &str) -> ZResult<()> {
-    let (_root, conn) = open_repo()?;
+    let (root, conn) = open_repo()?;
     let url = remote_url(&conn, remote_name)?;
 
     if url.starts_with("s3://") {

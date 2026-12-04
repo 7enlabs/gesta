@@ -111,6 +111,25 @@ pub fn put_object_bytes_for(
             .unwrap_or_else(|| crate::store::sidecar::is_large(bytes.len())),
         _ => crate::store::sidecar::is_large(bytes.len()),
     };
+    // LFS pointer for objects above the threshold: the row carries a text pointer
+    // and the actual bytes live in the sidecar. Two objects with identical content share
+    // one LFS oid, so a 512 MB binary referenced from many commits stores once.
+    if bytes.len() > LFS_THRESHOLD {
+        if let Some(root) = db_root(conn) {
+            let pointer = crate::transport::lfs::Pointer {
+                oid: h.clone(),
+                size: bytes.len() as u64,
+            };
+            let pointer_text = pointer.render();
+            crate::store::sidecar::write(&root, &h, bytes)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO objects(hash, content, size, compressed, created_at, sidecar)
+                 VALUES(?1, ?2, ?3, 0, ?4, 1)",
+                params![h, pointer_text.as_bytes(), bytes.len() as i64, now()],
+            )?;
+            return Ok(h);
+        }
+    }
     if send_out {
         if let Some(root) = db_root(conn) {
             crate::store::sidecar::write(&root, &h, bytes)?;
@@ -122,6 +141,18 @@ pub fn put_object_bytes_for(
             return Ok(h);
         }
         // No root to place a file beside: fall through to the inline row, which is correct and slower.
+    }
+    // CDC chunking for cross-file deduplication: objects above the threshold are split into
+    // content-defined chunks, each stored once. Two objects that share a region store that region
+    // once, so a 1 GB binary that changes slightly only stores the changed chunks.
+    if bytes.len() > CDC_THRESHOLD && !send_out {
+        store_chunked_object(conn, &h, bytes)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO objects(hash, content, size, compressed, created_at)
+             VALUES(?1, x'', ?2, 0, ?3)",
+            params![h, bytes.len() as i64, now()],
+        )?;
+        return Ok(h);
     }
     // Compress when it saves bytes, the same rule `put_object_against` uses, and on the same bytes.
     //
@@ -214,6 +245,13 @@ pub fn compress_bytes(data: &[u8]) -> ZResult<Vec<u8>> {
 /// repository or pack file somebody else wrote (#101, #156). 1 GiB is far above any file this store is
 /// meant to hold and far below what a bomb needs to be useful.
 pub const MAX_INFLATED: usize = 1024 * 1024 * 1024;
+
+/// Objects larger than this are stored as LFS pointers: the objects table carries a
+/// `version https://git-lfs.github.com/spec/v1`,
+/// `oid sha256:<hash>`, `size <n>` pointer instead
+/// of the content, and the actual bytes live in the sidecar. Two objects with the same content
+/// share one LFS oid, so a 512 MB binary referenced from ten commits stores once.
+const LFS_THRESHOLD: usize = 512 * 1024 * 1024;
 
 /// The ceiling one object may inflate to, unless the operator raised it.
 ///
@@ -955,6 +993,10 @@ pub fn get_object_bytes(conn: &Connection, hash: &str) -> ZResult<Vec<u8>> {
             return Ok(body);
         }
     }
+    // A chunked object has no body in its row; its body is in `chunks` + `file_chunks`.
+    if is_chunked_object(conn, hash)? {
+        return read_chunked_object(conn, hash);
+    }
     // A sidecar object has no body in its row. Asked before the row, because the row is present with
     // an empty body and reading it would answer "empty object" for a large one.
     if let Some(root) = db_root(conn) {
@@ -1001,6 +1043,23 @@ pub fn get_object_bytes(conn: &Connection, hash: &str) -> ZResult<Vec<u8>> {
             hash
         ))
     })?;
+    // An LFS pointer is stored as the object content: three text lines naming the sha256 oid
+    // and size. The real bytes live in the sidecar, keyed by the same hash.
+    if blob.starts_with(b"version https://git-lfs.github.com/spec/v1") {
+        if let Some(root) = db_root(conn) {
+            if let Some(bytes) = crate::store::sidecar::read(&root, hash) {
+                the_name_matches_the_bytes(hash, &bytes)?;
+                return Ok(bytes);
+            }
+        }
+        return Err(Box::new(crate::support::error::Error::new(
+            crate::support::error::Code::Corrupt,
+            format!(
+                "object {} is an LFS pointer but its sidecar file is missing; the store is damaged",
+                hash
+            ),
+        )));
+    }
     let body = if compressed == 1 {
         decompress_bytes(&blob)?
     } else {
@@ -1066,3 +1125,141 @@ mod ceiling_tests {
         );
     }
 }
+
+
+// Content-defined chunking for cross-file deduplication.
+// Splits a byte stream into variable-size chunks using a rolling hash.
+// Two files that share a region produce the same chunk boundaries for that region,
+// so the shared region is stored once and referenced by both objects.
+
+/// Objects larger than this are split into CDC chunks for cross-file dedup.
+const CDC_THRESHOLD: usize = 64 * 1024; // 64 KiB
+
+/// Rolling-hash window size for CDC boundary detection.
+const CDC_WINDOW: usize = 48;
+
+/// Minimum chunk size.
+const CDC_MIN: usize = 4 * 1024; // 4 KiB
+
+/// Maximum chunk size.
+const CDC_MAX: usize = 128 * 1024; // 128 KiB
+
+/// Modulus for cut-point decision. Lower = smaller average chunks.
+const CDC_MODULUS: u64 = 16 * 1024; // ~16 KiB average
+
+/// Split `data` into CDC chunks. Returns (offset, length) pairs covering the whole buffer.
+fn cdc_chunk_offsets(data: &[u8]) -> Vec<(usize, usize)> {
+    let mut chunks: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        let remaining = data.len() - pos;
+        if remaining <= CDC_MAX {
+            chunks.push((pos, remaining));
+            break;
+        }
+        // Scan for a cut point in [pos + CDC_MIN, pos + CDC_MAX]
+        let scan_end = pos + CDC_MAX;
+        let mut cut = CDC_MAX;
+        let mut hash: u64 = 0;
+        // Initialize rolling hash for first CDC_WINDOW bytes
+        for i in pos..(pos + CDC_WINDOW).min(pos + CDC_MIN) {
+            hash = hash.wrapping_mul(31).wrapping_add(data[i] as u64);
+        }
+        let mut i = pos + CDC_MIN;
+        while i < scan_end {
+            // Slide window: add data[i], remove data[i - CDC_WINDOW]
+            hash = hash.wrapping_mul(31).wrapping_add(data[i] as u64);
+            if i >= CDC_WINDOW {
+                hash = hash.wrapping_sub((data[i - CDC_WINDOW] as u64).wrapping_mul(31u64.pow(CDC_WINDOW as u32)));
+            }
+            if hash % CDC_MODULUS == 0 {
+                cut = i + 1 - pos;
+                break;
+            }
+            i += 1;
+        }
+        chunks.push((pos, cut));
+        pos += cut;
+    }
+    chunks
+}
+
+/// Store `bytes` using CDC chunking: each unique chunk goes into `chunks` once,
+/// and `file_chunks` records the ordered sequence for `object_hash`.
+fn store_chunked_object(
+    conn: &Connection,
+    object_hash: &str,
+    bytes: &[u8],
+) -> ZResult<()> {
+    let offsets = cdc_chunk_offsets(bytes);
+    let mut chunk_index = 0usize;
+    for (offset, length) in &offsets {
+        let chunk_data = &bytes[*offset..*offset + *length];
+        let _chunk_hash = hash_bytes(chunk_data);
+        // Chunk hash should be content-based; use raw bytes hash for binary safety.
+        let chunk_hash = {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut s = DefaultHasher::new();
+            chunk_data.hash(&mut s);
+            format!("chunk-{:x}", s.finish())
+        };
+        // Insert chunk if not present
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM chunks WHERE chunk_hash = ?1",
+                params![chunk_hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            conn.execute(
+                "INSERT OR IGNORE INTO chunks(chunk_hash, chunk_data, chunk_size) VALUES(?1, ?2, ?3)",
+                params![chunk_hash, chunk_data, *length as i64],
+            )?;
+        }
+        // Record chunk in file_chunks
+        conn.execute(
+            "INSERT INTO file_chunks(object_hash, chunk_index, chunk_hash, chunk_offset, chunk_length) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![object_hash, chunk_index as i64, chunk_hash, *offset as i64, *length as i64],
+        )?;
+        chunk_index += 1;
+    }
+    Ok(())
+}
+
+/// Read a chunked object back from `chunks` + `file_chunks`.
+fn read_chunked_object(conn: &Connection, object_hash: &str) -> ZResult<Vec<u8>> {
+    let mut stmt = conn.prepare(
+        "SELECT chunk_hash, chunk_length FROM file_chunks WHERE object_hash = ?1 ORDER BY chunk_index",
+    )?;
+    let rows = stmt.query_map(params![object_hash], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (chunk_hash, _chunk_length) = row?;
+        let data: Option<Vec<u8>> = conn.query_row(
+            "SELECT chunk_data FROM chunks WHERE chunk_hash = ?1",
+            params![chunk_hash],
+            |r| r.get(0),
+        ).optional()?;
+        match data {
+            Some(d) => out.extend_from_slice(&d),
+            None => return Err(format!("missing chunk {chunk_hash} for object {object_hash}").into()),
+        }
+    }
+    Ok(out)
+}
+
+/// Check whether an object is stored as chunks.
+fn is_chunked_object(conn: &Connection, object_hash: &str) -> ZResult<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM file_chunks WHERE object_hash = ?1",
+        params![object_hash],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+

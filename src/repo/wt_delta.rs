@@ -5,6 +5,9 @@
 //! that reads the filesystem rather than the object store.
 
 use super::*;
+use crate::store::watcher::RepoWatcher;
+
+use std::sync::OnceLock;
 
 /// What a diff of the working tree against a branch found.
 pub struct WorktreeDelta {
@@ -24,6 +27,27 @@ pub struct WorktreeDelta {
     /// Carried so `status` can name them: a tree reported clean while a populated `build/` sits on
     /// disk is accurate about the walk and misleading about the tree.
     pub skipped_dirs: Vec<String>,
+}
+
+/// One watcher per process, shared by every `status` call in this process.
+/// Long-running servers (gesta serve) benefit across invocations; CLI runs get one
+/// full walk then reuse it within the process.
+static WATCHER: OnceLock<RepoWatcher> = OnceLock::new();
+
+fn watcher_for(root: &Path) -> ZResult<&RepoWatcher> {
+    Ok(WATCHER.get_or_init(|| {
+        // get_or_init doesn't return Result, so we create the watcher and
+        // panic on error (watch failures are non-fatal: status falls back to
+        // a full scan without the watcher).
+        match RepoWatcher::new(root) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("gesta: watcher disabled: {e}");
+                // Return a dummy watcher that's always empty
+                RepoWatcher::dummy(root)
+            }
+        }
+    }))
 }
 
 /// Refuse a tree rewrite that would destroy uncommitted work (#270).
@@ -118,7 +142,8 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
     // disk and re-hashed on every `status`.
     let attrs = crate::support::attributes::Rules::load(root);
     let t_scan0 = std::time::Instant::now();
-    let scanned = crate::store::cache::scan_with_cache(conn, root, &rules, &attrs)?;
+    let watcher = watcher_for(root)?;
+    let scanned = crate::store::cache::scan_with_cache_opts(conn, root, &rules, &attrs, false, Some(&watcher))?;
     let ms_scan = t_scan0.elapsed().as_millis();
     if std::env::var_os("GESTA_PROFILE").is_some() {
         eprintln!(

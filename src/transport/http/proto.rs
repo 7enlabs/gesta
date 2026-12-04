@@ -85,6 +85,23 @@ pub struct Response {
     pub reason: &'static str,
     pub content_type: &'static str,
     pub body: Vec<u8>,
+    /// If true, use chunked transfer encoding instead of Content-Length
+    pub chunked: bool,
+    /// Optional streaming body writer for chunked responses
+    pub stream_body: Option<Box<dyn Fn(&mut dyn std::io::Write) -> std::io::Result<()> + Send + Sync>>,
+}
+
+impl Default for Response {
+    fn default() -> Self {
+        Response {
+            status: 200,
+            reason: "OK",
+            content_type: "text/plain; charset=utf-8",
+            body: Vec::new(),
+            chunked: false,
+            stream_body: None,
+        }
+    }
 }
 
 impl Response {
@@ -94,6 +111,8 @@ impl Response {
             reason: "OK",
             content_type: "text/plain; charset=utf-8",
             body: s.into().into_bytes(),
+            chunked: false,
+            stream_body: None,
         }
     }
 
@@ -103,6 +122,8 @@ impl Response {
             reason: "OK",
             content_type: "application/json; charset=utf-8",
             body: v.render().into_bytes(),
+            chunked: false,
+            stream_body: None,
         }
     }
 
@@ -114,6 +135,8 @@ impl Response {
             reason,
             content_type: "application/vnd.git-lfs+json",
             body,
+            chunked: false,
+            stream_body: None,
         }
     }
 
@@ -125,6 +148,8 @@ impl Response {
             reason: "OK",
             content_type,
             body: b,
+            chunked: false,
+            stream_body: None,
         }
     }
 
@@ -134,6 +159,23 @@ impl Response {
             reason: "OK",
             content_type: "application/octet-stream",
             body: b,
+            chunked: false,
+            stream_body: None,
+        }
+    }
+
+    /// Create a streaming binary response using chunked transfer encoding
+    pub fn ok_binary_streaming<F>(stream_fn: F) -> Response
+    where
+        F: Fn(&mut dyn std::io::Write) -> std::io::Result<()> + Send + Sync + 'static,
+    {
+        Response {
+            status: 200,
+            reason: "OK",
+            content_type: "application/octet-stream",
+            body: Vec::new(),
+            chunked: true,
+            stream_body: Some(Box::new(stream_fn)),
         }
     }
 
@@ -143,26 +185,42 @@ impl Response {
             reason,
             content_type: "text/plain; charset=utf-8",
             body: msg.into().into_bytes(),
+            chunked: false,
+            stream_body: None,
         }
     }
 
     pub(super) fn to_bytes(&self) -> Vec<u8> {
-        let mut head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-            self.status,
-            self.reason,
-            self.content_type,
-            self.body.len()
-        );
-        // A 401 without this header tells a browser or git to give up rather than to try. Git sends
-        // no credentials on the first request by design: it waits to be asked.
-        if self.status == 401 {
-            head.push_str("WWW-Authenticate: Basic realm=\"gesta\"\r\n");
+        if self.chunked {
+            // For chunked responses, we only write the headers
+            // The body will be streamed separately
+            let mut head = format!(
+                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n",
+                self.status,
+                self.reason,
+                self.content_type
+            );
+            if self.status == 401 {
+                head.push_str("WWW-Authenticate: Basic realm=\"gesta\"\r\n");
+            }
+            head.push_str("Cache-Control: no-store\r\n\r\n");
+            head.into_bytes()
+        } else {
+            let mut head = format!(
+                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                self.status,
+                self.reason,
+                self.content_type,
+                self.body.len()
+            );
+            if self.status == 401 {
+                head.push_str("WWW-Authenticate: Basic realm=\"gesta\"\r\n");
+            }
+            head.push_str("Cache-Control: no-store\r\n\r\n");
+            let mut out = head.into_bytes();
+            out.extend_from_slice(&self.body);
+            out
         }
-        head.push_str("Cache-Control: no-store\r\n\r\n");
-        let mut out = head.into_bytes();
-        out.extend_from_slice(&self.body);
-        out
     }
 }
 
@@ -460,4 +518,215 @@ pub fn request_with_pin(
     let payload = raw[split + 4..].to_vec();
     let payload = complete_body(head_text, payload)?;
     Ok((status, payload))
+}
+
+
+/// Writer for HTTP chunked transfer encoding
+pub struct ChunkedWriter<W: std::io::Write> {
+    inner: W,
+}
+
+impl<W: std::io::Write> ChunkedWriter<W> {
+    pub fn new(inner: W) -> Self {
+        ChunkedWriter { inner }
+    }
+
+
+    pub fn finish(&mut self) -> std::io::Result<()> {
+        // Write final chunk (0 length)
+        self.inner.write_all(b"0
+
+")?;
+        self.inner.flush()
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for ChunkedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let size_hex = format!("{:x}
+", buf.len());
+        self.inner.write_all(size_hex.as_bytes())?;
+        self.inner.write_all(buf)?;
+        self.inner.write_all(b"
+")?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+
+/// Reader for HTTP chunked transfer encoding on incoming request bodies.
+/// Parses `chunk-size\r\n chunk-data \r\n ... 0\r\n0\r\n\r\n` trailer
+
+pub struct ChunkedReader<R: std::io::Read> {
+    inner: R,
+    remaining_in_chunk: usize,
+    chunk_buffer: Vec<u8>,
+    chunk_buffer_pos: usize,
+    done: bool,
+}
+
+impl<R: std::io::Read> ChunkedReader<R> {
+    pub fn new(inner: R) -> Self {
+        ChunkedReader {
+            inner,
+            remaining_in_chunk: 0,
+            chunk_buffer: Vec::new(),
+            chunk_buffer_pos: 0,
+            done: false,
+        }
+    }
+
+    /// Read exactly one chunk's worth of data, returning the body bytes
+    /// without the chunk-size header or trailing CRLF. Returns Ok(None) when
+    /// the terminating 0-length chunk is reached.
+    pub fn read_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        if self.done {
+            return Ok(None);
+        }
+
+        loop {
+            // If we have buffered data remaining in the current chunk, return it
+            if self.remaining_in_chunk > 0 && self.chunk_buffer_pos < self.chunk_buffer.len() {
+                let end = (self.chunk_buffer_pos + self.remaining_in_chunk).min(self.chunk_buffer.len());
+                let data = self.chunk_buffer[self.chunk_buffer_pos..end].to_vec();
+                self.chunk_buffer_pos = end;
+                self.remaining_in_chunk -= data.len();
+                if self.remaining_in_chunk == 0 {
+                    // Chunk fully consumed, skip trailing CRLF
+                    self.skip_crlf()?;
+                    self.chunk_buffer.clear();
+                    self.chunk_buffer_pos = 0;
+                }
+                return Ok(Some(data));
+            }
+
+            // Need to read a new chunk size line
+            self.chunk_buffer.clear();
+            self.chunk_buffer_pos = 0;
+            self.read_line()?;
+
+            if self.chunk_buffer.is_empty() {
+                continue;
+            }
+
+            let line = String::from_utf8_lossy(&self.chunk_buffer);
+            let size_str = line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_str, 16).unwrap_or(0);
+
+            if size == 0 {
+                // Final chunk - consume trailers until empty line
+                self.done = true;
+                self.read_trailers()?;
+                return Ok(None);
+            }
+
+            self.remaining_in_chunk = size;
+        }
+    }
+
+    fn read_line(&mut self) -> std::io::Result<()> {
+        let mut byte = [0u8; 1];
+        loop {
+            let n = self.inner.read(&mut byte)?;
+            if n == 0 {
+                return Ok(());
+            }
+            self.chunk_buffer.push(byte[0]);
+            if byte[0] == b'\n' {
+                return Ok(());
+            }
+        }
+    }
+
+    fn skip_crlf(&mut self) -> std::io::Result<()> {
+        let mut byte = [0u8; 1];
+        // Skip up to 2 bytes (CRLF)
+        let mut skipped = 0;
+        while skipped < 2 {
+            let n = self.inner.read(&mut byte)?;
+            if n == 0 {
+                break;
+            }
+            skipped += 1;
+        }
+        Ok(())
+    }
+
+    fn read_trailers(&mut self) -> std::io::Result<()> {
+        // Read trailers until empty line
+        loop {
+            self.chunk_buffer.clear();
+            self.read_line()?;
+            if self.chunk_buffer.is_empty() || self.chunk_buffer == b"
+" {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read all remaining body data into a Vec
+    pub fn read_all(&mut self) -> std::io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        while let Some(chunk) = self.read_chunk()? {
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for ChunkedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.done {
+            return Ok(0);
+        }
+
+        let mut total = 0;
+        while total < buf.len() {
+            if self.chunk_buffer_pos < self.chunk_buffer.len() {
+                let available = self.chunk_buffer.len() - self.chunk_buffer_pos;
+                let to_copy = available.min(buf.len() - total).min(self.remaining_in_chunk);
+                buf[total..total + to_copy].copy_from_slice(&self.chunk_buffer[self.chunk_buffer_pos..self.chunk_buffer_pos + to_copy]);
+                self.chunk_buffer_pos += to_copy;
+                self.remaining_in_chunk -= to_copy;
+                total += to_copy;
+                if self.remaining_in_chunk == 0 {
+                    self.skip_crlf()?;
+                    self.chunk_buffer.clear();
+                    self.chunk_buffer_pos = 0;
+                }
+                continue;
+            }
+
+            // Need to read next chunk size
+            self.chunk_buffer.clear();
+            self.chunk_buffer_pos = 0;
+            self.read_line()?;
+
+            if self.chunk_buffer.is_empty() {
+                continue;
+            }
+
+            let line = String::from_utf8_lossy(&self.chunk_buffer);
+            let size_str = line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_str, 16).unwrap_or(0);
+
+            if size == 0 {
+                self.done = true;
+                self.read_trailers()?;
+                break;
+            }
+
+            self.remaining_in_chunk = size;
+        }
+
+        Ok(total)
+    }
 }

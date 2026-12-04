@@ -417,6 +417,28 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             hash   TEXT NOT NULL,
             PRIMARY KEY (branch, path)
         );
+        -- Content-defined chunks for cross-file deduplication. A large object is split into
+        -- variable-size chunks by a rolling hash; each unique chunk is stored once and every
+        -- object that contains it references it here. Two files that share a region (even if
+        -- they differ elsewhere) store that region once.
+        CREATE TABLE IF NOT EXISTS chunks (
+            chunk_hash TEXT PRIMARY KEY,
+            chunk_data BLOB NOT NULL,
+            chunk_size INTEGER NOT NULL
+        );
+        -- Maps a content-addressed object to its ordered chunk sequence. An object stored whole
+        -- has no rows here; an object stored as chunks has one row per chunk in order.
+        CREATE TABLE IF NOT EXISTS file_chunks (
+            object_hash TEXT NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            chunk_hash  TEXT NOT NULL,
+            chunk_offset INTEGER NOT NULL,
+            chunk_length INTEGER NOT NULL,
+            PRIMARY KEY (object_hash, chunk_index),
+            FOREIGN KEY (chunk_hash) REFERENCES chunks(chunk_hash)
+        );
+        CREATE INDEX IF NOT EXISTS idx_file_chunks_object ON file_chunks(object_hash);
+        CREATE INDEX IF NOT EXISTS idx_file_chunks_chunk ON file_chunks(chunk_hash);
         CREATE INDEX IF NOT EXISTS idx_fv_path ON file_versions(path);
         CREATE INDEX IF NOT EXISTS idx_fv_hash ON file_versions(hash);
         -- The latest version of a path, and the one before it, are asked for on every commit that

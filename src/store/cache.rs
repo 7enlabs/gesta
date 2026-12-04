@@ -42,7 +42,7 @@ pub struct ScannedFile {
 /// Windows has no executable bit, so a checkout there reports `100644` for everything and the bit is
 /// whatever git recorded. That is why the mode is read where the format knows about it (import) and
 /// carried as data everywhere else, rather than recomputed from the filesystem on the way out.
-fn mode_of(meta: &fs::Metadata) -> String {
+pub(crate) fn mode_of(meta: &fs::Metadata) -> String {
     if meta.file_type().is_symlink() {
         return "120000".into();
     }
@@ -94,7 +94,7 @@ pub fn scan_with_cache(
     rules: &IgnoreRules,
     attrs: &crate::support::attributes::Rules,
 ) -> ZResult<ScanResult> {
-    scan_with_cache_opts(conn, root, rules, attrs, false)
+    scan_with_cache_opts(conn, root, rules, attrs, false, None)
 }
 
 /// The same scan, told whether to descend into convention directories.
@@ -107,10 +107,13 @@ pub fn scan_with_cache_opts(
     rules: &IgnoreRules,
     attrs: &crate::support::attributes::Rules,
     descend_conventions: bool,
+    watcher: Option<&crate::store::watcher::RepoWatcher>,
 ) -> ZResult<ScanResult> {
     let t_all0 = std::time::Instant::now();
     let t_load0 = std::time::Instant::now();
     let known: FxHashMap<String, (i64, i64, String)> = load_cache(conn)?;
+    // Paths the watcher says changed since last status: only these need re-stat.
+    let watcher_changed = watcher.as_ref().map(|w| w.take_changed()).unwrap_or_default();
     let ms_load = t_load0.elapsed().as_millis();
     let known_len = known.len();
     // Sized up front. Growing a vector of 2000 entries by doubling copies every
@@ -160,6 +163,22 @@ pub fn scan_with_cache_opts(
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
         let size = meta.len() as i64;
+
+        // Watcher first: if we know the hash from memory and the file didn't change, skip disk I/O.
+        if let Some(w) = watcher {
+            if !watcher_changed.contains(&rel) {
+                if let Some(h) = w.get_or_hash(conn, &rel)? {
+                    files.push(ScannedFile {
+                        rel: rel.clone(),
+                        hash: h,
+                        content: String::new(),
+                        mode: mode_of(&meta),
+                    });
+                    cached += 1;
+                    continue;
+                }
+            }
+        }
 
         // Borrowed, not taken. Removing the row to hand its hash over measured 5 ms slower over 15
         // interleaved runs, because `remove` costs more than `get` plus a clone of forty bytes. The

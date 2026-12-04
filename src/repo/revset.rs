@@ -67,6 +67,20 @@ pub enum Expr {
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
     Not(Box<Expr>),
+    /// Date filter: date:>timestamp, date:<timestamp, date:timestamp1..timestamp2
+    DateFilter(DateOp, i64, Option<i64>),
+    /// x::  means all ancestors of x (including x itself)
+    Descendants(Box<Expr>),
+}
+
+/// Date comparison operator
+#[derive(Debug, Clone, PartialEq)]
+pub enum DateOp {
+    Gt,  // >
+    Lt,  // <
+    Ge,  // >=
+    Le,  // <=
+    Eq,  // ==
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,6 +91,8 @@ enum Tok {
     Tilde(usize),
     LParen,
     RParen,
+    DateColon,  // date:
+    DoubleColon,  // ::
 }
 
 fn lex(input: &str) -> Result<Vec<Tok>, String> {
@@ -112,14 +128,46 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
                 out.push(Tok::Tilde(n.max(1)));
             }
             '.' if i + 1 < b.len() && b[i + 1] == '.' => {
-                out.push(Tok::DotDot);
+                // Check for :: (double colon) first
+                if i + 2 < b.len() && b[i + 2] == ':' {
+                    out.push(Tok::DoubleColon);
+                    i += 3;
+                } else {
+                    out.push(Tok::DotDot);
+                    i += 2;
+                }
+            }
+            'd' if i + 4 < b.len() && b[i..i+5] == ['d', 'a', 't', 'e', ':'] => {
+                out.push(Tok::DateColon);
+                i += 5;
+            }
+            'b' if i + 6 < b.len() && b[i..i+7] == ['b', 'r', 'a', 'n', 'c', 'h', ':'] => {
+                // branch: prefix - consume the whole word including the prefix
+                let start = i;
+                i += 7; // skip "branch:"
+                while i < b.len() && !b[i].is_whitespace() && !matches!(b[i], '(' | ')' | '^' | '~') && !(b[i] == '.' && i + 1 < b.len() && b[i + 1] == '.') {
+                    i += 1;
+                }
+                out.push(Tok::Word(b[start..i].iter().collect()));
+            }
+            'a' if i + 6 < b.len() && b[i..i+7] == ['a', 'u', 't', 'h', 'o', 'r', ':'] => {
+                // author: prefix - consume the whole word including the prefix
+                let start = i;
+                i += 7; // skip "author:"
+                while i < b.len() && !b[i].is_whitespace() && !matches!(b[i], '(' | ')' | '^' | '~') && !(b[i] == '.' && i + 1 < b.len() && b[i + 1] == '.') {
+                    i += 1;
+                }
+                out.push(Tok::Word(b[start..i].iter().collect()));
+            }
+            ':' if i + 1 < b.len() && b[i + 1] == ':' => {
+                out.push(Tok::DoubleColon);
                 i += 2;
             }
             _ => {
                 let start = i;
                 while i < b.len()
                     && !b[i].is_whitespace()
-                    && !matches!(b[i], '(' | ')' | '^' | '~')
+                    && !matches!(b[i], '(' | ')' | '^' | '~' | ':')
                     && !(b[i] == '.' && i + 1 < b.len() && b[i + 1] == '.')
                 {
                     i += 1;
@@ -202,6 +250,10 @@ impl Parser {
                     self.at += 1;
                     e = Expr::Ancestor(Box::new(e), n);
                 }
+                Some(Tok::DoubleColon) => {
+                    self.at += 1;
+                    e = Expr::Descendants(Box::new(e));
+                }
                 _ => return Ok(e),
             }
         }
@@ -218,6 +270,11 @@ impl Parser {
                 self.at += 1;
                 Ok(e)
             }
+            Some(Tok::DateColon) => {
+                self.at += 1;
+                // Parse date filter: date:>timestamp, date:<timestamp, date:timestamp1..timestamp2
+                self.parse_date_filter()
+            }
             Some(Tok::Word(w)) => {
                 self.at += 1;
                 if let Some(rest) = w.strip_prefix("branch:") {
@@ -233,6 +290,46 @@ impl Parser {
             }
             None => Err("the revset ended where a revision was expected".to_string()),
             Some(t) => Err(format!("{:?} is not a revision", t)),
+        }
+    }
+
+    /// Parse date filter: date:>timestamp, date:<timestamp, date:timestamp1..timestamp2
+    fn parse_date_filter(&mut self) -> Result<Expr, String> {
+        // Expect a word with the date expression
+        match self.peek().cloned() {
+            Some(Tok::Word(w)) => {
+                self.at += 1;
+                // Parse date expression: >timestamp, <timestamp, >=timestamp, <=timestamp, ==timestamp, or timestamp1..timestamp2
+                if let Some(rest) = w.strip_prefix(">=") {
+                    let ts = rest.parse::<i64>().map_err(|_| format!("invalid timestamp: {}", rest))?;
+                    Ok(Expr::DateFilter(DateOp::Ge, ts, None))
+                } else if let Some(rest) = w.strip_prefix("<=") {
+                    let ts = rest.parse::<i64>().map_err(|_| format!("invalid timestamp: {}", rest))?;
+                    Ok(Expr::DateFilter(DateOp::Le, ts, None))
+                } else if let Some(rest) = w.strip_prefix("==") {
+                    let ts = rest.parse::<i64>().map_err(|_| format!("invalid timestamp: {}", rest))?;
+                    Ok(Expr::DateFilter(DateOp::Eq, ts, None))
+                } else if let Some(rest) = w.strip_prefix(">") {
+                    let ts = rest.parse::<i64>().map_err(|_| format!("invalid timestamp: {}", rest))?;
+                    Ok(Expr::DateFilter(DateOp::Gt, ts, None))
+                } else if let Some(rest) = w.strip_prefix("<") {
+                    let ts = rest.parse::<i64>().map_err(|_| format!("invalid timestamp: {}", rest))?;
+                    Ok(Expr::DateFilter(DateOp::Lt, ts, None))
+                } else if w.contains("..") {
+                    // Range: timestamp1..timestamp2
+                    let parts: Vec<&str> = w.split("..").collect();
+                    if parts.len() != 2 {
+                        return Err("date range must be timestamp1..timestamp2".to_string());
+                    }
+                    let ts1 = parts[0].parse::<i64>().map_err(|_| format!("invalid timestamp: {}", parts[0]))?;
+                    let ts2 = parts[1].parse::<i64>().map_err(|_| format!("invalid timestamp: {}", parts[1]))?;
+                    Ok(Expr::DateFilter(DateOp::Ge, ts1, Some(ts2)))
+                } else {
+                    let ts = w.parse::<i64>().map_err(|_| format!("invalid timestamp: {}", w))?;
+                    Ok(Expr::DateFilter(DateOp::Eq, ts, None))
+                }
+            }
+            _ => Err("expected date expression after date:".to_string()),
         }
     }
 }
@@ -306,7 +403,7 @@ pub fn eval(expr: &Expr, nodes: &[Node], heads: &HashMap<String, String>) -> Has
             .filter(|n| crate::transport::auth::glob_match(pat, &n.author))
             .map(|n| n.id.clone())
             .collect(),
-        Expr::Parent(inner) => {
+        Expr::Parent(ref inner) => {
             let mut out = HashSet::new();
             for id in eval(inner, nodes, heads) {
                 if let Some(p) = by_id.get(id.as_str()).and_then(|n| n.parent.clone()) {
@@ -315,7 +412,7 @@ pub fn eval(expr: &Expr, nodes: &[Node], heads: &HashMap<String, String>) -> Has
             }
             out
         }
-        Expr::Ancestor(inner, n) => {
+        Expr::Ancestor(ref inner, n) => {
             let mut cur = eval(inner, nodes, heads);
             for _ in 0..*n {
                 let mut next = HashSet::new();
@@ -328,7 +425,7 @@ pub fn eval(expr: &Expr, nodes: &[Node], heads: &HashMap<String, String>) -> Has
             }
             cur
         }
-        Expr::Range(a, b) => {
+        Expr::Range(ref a, ref b) => {
             let left = eval(a, nodes, heads);
             let right = eval(b, nodes, heads);
             // `a..b` is every ancestor of b that is not an ancestor of a: exactly "what b has that a
@@ -347,23 +444,52 @@ pub fn eval(expr: &Expr, nodes: &[Node], heads: &HashMap<String, String>) -> Has
             }
             out
         }
-        Expr::And(a, b) => {
+        Expr::And(ref a, ref b) => {
             let l = eval(a, nodes, heads);
             let r = eval(b, nodes, heads);
             l.intersection(&r).cloned().collect()
         }
-        Expr::Or(a, b) => {
+        Expr::Or(ref a, ref b) => {
             let mut l = eval(a, nodes, heads);
             l.extend(eval(b, nodes, heads));
             l
         }
-        Expr::Not(a) => {
+        Expr::Not(ref a) => {
             let l = eval(a, nodes, heads);
             nodes
                 .iter()
                 .filter(|n| !l.contains(&n.id))
                 .map(|n| n.id.clone())
                 .collect()
+        }
+        Expr::DateFilter(op, ts1, ts2_opt) => {
+            let mut out = HashSet::new();
+            let ts1_val = *ts1;
+            let ts2_val = ts2_opt.as_ref().copied();
+            for node in nodes {
+                let created = node.created_at;
+                let matches = match op {
+                    DateOp::Gt => created > ts1_val,
+                    DateOp::Lt => created < ts1_val,
+                    DateOp::Ge => created >= ts1_val,
+                    DateOp::Le => created <= ts1_val,
+                    DateOp::Eq => created == ts1_val,
+                };
+                if !matches { continue; }
+                if let Some(ts2) = ts2_val {
+                    if created > ts2 { continue; }
+                }
+                out.insert(node.id.clone());
+            }
+            out
+        }
+        Expr::Descendants(ref inner) => {
+            let mut out = HashSet::new();
+            for id in eval(inner, nodes, heads) {
+                // Include the node itself and all its ancestors
+                out.extend(ancestors_of(&id, nodes));
+            }
+            out
         }
     }
 }

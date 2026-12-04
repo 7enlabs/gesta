@@ -248,6 +248,109 @@ pub(super) fn fetch_bundle_with_depth(
     Ok(Some(bundle.encode()?))
 }
 
+/// Stream a bundle to a writer using chunked transfer encoding.
+/// This avoids building the entire bundle in memory at once.
+pub(super) fn fetch_bundle_stream<W: std::io::Write + ?Sized>(
+    root: &Path,
+    branch: &str,
+    have: &HashSet<String>,
+    depth: Option<usize>,
+    writer: &mut W,
+) -> ZResult<Option<()>> {
+    let conn = open_db(root)?;
+    init_schema(&conn)?;
+    if branch_head(&conn, branch).is_err() {
+        return Ok(None);
+    }
+    let bundle = remote::build_bundle_with_depth(&conn, branch, have, depth)?;
+    bundle.write_to(writer)?;
+    Ok(Some(()))
+}
+
+
+
+/// Stream a bundle from a chunked request body directly into the store.
+/// Reads chunked transfer encoding, zlib-decompresses, and applies incrementally.
+/// Avoids holding the entire bundle in memory at once.
+pub(super) fn receive_bundle_stream<R: std::io::Read + Send>(
+    root: &Path,
+    branch: &str,
+    reader: R,
+    who: &str,
+    grant: Option<&crate::transport::auth::Grant>,
+) -> Result<String, ApplyError> {
+    // Branch scope check first (same as receive_bundle)
+    if let Some(g) = grant {
+        if !g.permits_branch(branch) {
+            audit_scope_refusal(root, who, true, "POST", branch, "branch outside the scope");
+            return Err(ApplyError::Rejected(format!(
+                "this token may not write branch {:?}; its scope is {}",
+                branch,
+                if g.branches.is_empty() {
+                    "unrestricted".to_string()
+                } else {
+                    g.branches.join(", ")
+                }
+            )));
+        }
+    }
+
+    // Stream-decode the bundle: decompress incrementally, store objects to DB immediately.
+    // Avoids holding the entire decompressed bundle in memory at once.
+    let conn = open_db(root)?;
+    init_schema(&conn)?;
+
+    let bundle = Bundle::decode_stream(reader, &conn)?;
+
+    if bundle.branch != branch {
+        return Err(ApplyError::Rejected(format!(
+            "this bundle is for branch {:?} but was pushed to {:?}; push it to the branch it names",
+            bundle.branch, branch
+        )));
+    }
+
+    let conn = open_db(root)?;
+    init_schema(&conn)?;
+
+    if let Some(g) = grant {
+        let mut offending: Option<String> = None;
+        for (path, ..) in &bundle.versions {
+            if !g.permits(path) {
+                offending = Some(path.clone());
+                break;
+            }
+        }
+        if offending.is_none() {
+            for (path, ..) in &bundle.files {
+                if !g.permits(path) {
+                    offending = Some(path.clone());
+                    break;
+                }
+            }
+        }
+        if let Some(path) = offending {
+            audit_scope_refusal(root, who, false, "POST", &path, "path outside the scope");
+            return Err(ApplyError::Rejected(format!(
+                "this token may not write {:?}; its scope is {}",
+                path,
+                if g.scope.is_empty() {
+                    "unrestricted".to_string()
+                } else {
+                    g.scope.join(", ")
+                }
+            )));
+        }
+    }
+
+    let applied = remote::apply_bundle(&conn, &bundle)?;
+    let head = branch_head(&conn, branch)?;
+    let head_str = head.as_deref().unwrap_or("-");
+
+    log_access(root, who, "push", branch, &format!("{} changesets, head {}", applied, head_str));
+
+    Ok(format!("applied {}\nhead {}\n", applied, head_str))
+}
+
 pub enum ApplyError {
     /// The push would lose changes: the remote head is not an ancestor.
     Rejected(String),

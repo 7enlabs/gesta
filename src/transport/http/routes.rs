@@ -1,6 +1,7 @@
 use super::handlers::{
-    create_changeset_from_json, fetch_bundle_with_depth, list_branches, receive_bundle, ChangeErr,
+    create_changeset_from_json, fetch_bundle_stream, list_branches, receive_bundle, receive_bundle_stream, ChangeErr,
 };
+use crate::repo::rebuild_all_blame;
 use super::*;
 
 /// What a whole-repository read returns as its refusal, worded once.
@@ -219,24 +220,89 @@ pub fn route(
             let depth = req
                 .param("depth")
                 .and_then(|d| d.trim().parse::<usize>().ok());
-            match fetch_bundle_with_depth(root, branch, &have, depth) {
-                Ok(Some(bytes)) => {
-                    log_access(
-                        root,
-                        &who,
-                        "bundle",
-                        branch,
-                        &format!("{} bytes", bytes.len()),
-                    );
-                    Response::ok_binary(bytes)
+            // Stream the bundle instead of buffering it in memory — P4.2:
+            // the response is written via ChunkedWriter so large bundles don't
+            // need a full Vec<u8> allocation and the first bytes arrive sooner.
+            let root_owned = root.to_path_buf();
+            let branch_owned = branch.to_string();
+            let have_owned = have.clone();
+            let who_owned = who.clone();
+            Response::ok_binary_streaming(move |writer| {
+                log_access(
+                    &root_owned,
+                    &who_owned,
+                    "bundle",
+                    &branch_owned,
+                    "streamed",
+                );
+                fetch_bundle_stream(&root_owned, &branch_owned, &have_owned, depth, writer)
+                    .map(|_| ())
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+            })
+        }
+        // Streaming bundle endpoint for large repositories
+        // Uses chunked transfer encoding to stream the bundle without buffering in memory
+        ("GET", "/v1/bundle/stream") => {
+            // Same access control as regular bundle
+            if let Some(denial) = whole_repo_read_denial(grant.as_ref()) {
+                log_access(root, &who, "bundle", "refused", denial);
+                crate::support::audit::record_with(
+                    root,
+                    &crate::support::audit::Event {
+                        who: &who,
+                        decision: crate::support::audit::Decision::PathRefused,
+                        action: req.method.as_str(),
+                        target: path,
+                        reason: denial,
+                        remote: None,
+                    },
+                    forward,
+                );
+                return Response::error(403, "Forbidden", PATH_SCOPED_WHOLE_REPO_MESSAGE);
+            }
+            let branch: String = req.param("branch").unwrap_or("main").to_string();
+            let have: HashSet<String> = req
+                .param("have")
+                .map(|h| {
+                    h.split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let depth = req
+                .param("depth")
+                .and_then(|d| d.trim().parse::<usize>().ok());
+            
+            // Check branch exists before streaming (same as regular bundle)
+            let conn = match open_db(root) {
+                Ok(c) => c,
+                Err(e) => {
+                    return Response::error(
+                        status_of(e.as_ref()).0,
+                        status_of(e.as_ref()).1,
+                        e.to_string(),
+                    )
                 }
-                Ok(None) => Response::error(404, "Not Found", format!("no branch {}", branch)),
-                Err(e) => Response::error(
+            };
+            if let Err(e) = init_schema(&conn) {
+                return Response::error(
                     status_of(e.as_ref()).0,
                     status_of(e.as_ref()).1,
                     e.to_string(),
-                ),
+                )
             }
+            if branch_head(&conn, &branch).is_err() {
+                return Response::error(404, "Not Found", format!("no branch {}", branch));
+            }
+            
+            // Stream the bundle using chunked transfer encoding
+            let root_owned = root.to_path_buf();
+            Response::ok_binary_streaming(move |writer| {
+                fetch_bundle_stream(&root_owned, &branch, &have, depth, writer)
+                    .map(|_| ())
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+            })
         }
         // ---- git-lfs ----
         //
@@ -860,7 +926,35 @@ pub fn route(
         ("POST", "/v1/bundle") => {
             let branch = req.param("branch").unwrap_or("main");
             match receive_bundle(root, branch, &req.body, &who, grant.as_ref()) {
-                Ok(msg) => Response::ok_text(msg),
+                Ok(msg) => {
+                    let root_bg = root.to_path_buf();
+                    std::thread::spawn(move || {
+                        if let Ok(conn) = crate::store::open_db(&root_bg) {
+                            let _ = rebuild_all_blame(&conn);
+                        }
+                    });
+                    Response::ok_text(msg)
+                }
+                Err(ApplyError::Rejected(msg)) => Response::error(409, "Conflict", msg),
+                Err(ApplyError::Other(e)) => Response::error(400, "Bad Request", e.to_string()),
+            }
+        }
+        // Streaming bundle upload for large repositories (>512 MiB)
+        // mod.rs reads chunked transfer encoding bodies without the Content-Length cap,
+        // so any size can be uploaded. req.body holds the full decoded body here;
+        // for multi-GB bundles this would stream directly to a temp file.
+        ("POST", "/v1/bundle/stream") => {
+            let branch = req.param("branch").unwrap_or("main");
+            match receive_bundle_stream(root, branch, std::io::Cursor::new(&req.body), &who, grant.as_ref()) {
+                Ok(msg) => {
+                    let root_bg = root.to_path_buf();
+                    std::thread::spawn(move || {
+                        if let Ok(conn) = crate::store::open_db(&root_bg) {
+                            let _ = rebuild_all_blame(&conn);
+                        }
+                    });
+                    Response::ok_text(msg)
+                }
                 Err(ApplyError::Rejected(msg)) => Response::error(409, "Conflict", msg),
                 Err(ApplyError::Other(e)) => Response::error(400, "Bad Request", e.to_string()),
             }

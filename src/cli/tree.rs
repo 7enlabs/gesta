@@ -1,6 +1,7 @@
 //! The tree commands.
 
 use super::*;
+use std::os::unix::fs::MetadataExt;
 
 /// `sparse set|list|clear`.
 pub fn cmd_sparse(sub: crate::SparseCmd) -> ZResult<()> {
@@ -794,7 +795,7 @@ pub fn cmd_clean(ignored: bool, force: bool, path: Option<&str>) -> ZResult<()> 
         let only_repo_dir = crate::store::walk::IgnoreRules::new(vec!["/.gesta/".to_string()]);
         let attrs = crate::support::attributes::Rules::load(&root);
         let scanned =
-            crate::store::cache::scan_with_cache_opts(&conn, &root, &only_repo_dir, &attrs, true)?;
+            crate::store::cache::scan_with_cache_opts(&conn, &root, &only_repo_dir, &attrs, true, None)?;
         let committed = repo::committed_tree(&conn, &branch)?;
         scanned
             .files
@@ -920,7 +921,7 @@ pub fn cmd_clean_json(ignored: bool, force: bool, path: Option<&str>) -> YResult
         let only_repo_dir = crate::store::walk::IgnoreRules::new(vec!["/.gesta/".to_string()]);
         let attrs = crate::support::attributes::Rules::load(&root);
         let scanned =
-            crate::store::cache::scan_with_cache_opts(&conn, &root, &only_repo_dir, &attrs, true)?;
+            crate::store::cache::scan_with_cache_opts(&conn, &root, &only_repo_dir, &attrs, true, None)?;
         let committed = repo::committed_tree(&conn, &branch)?;
         scanned
             .files
@@ -1283,3 +1284,34 @@ pub fn cmd_diff_range_json(from: Option<&str>, to: Option<&str>, name_only: bool
     ]));
     Ok(())
 }
+
+
+/// Detect if running inside Docker (or a container that behaves like Docker).
+/// Checks for /.dockerenv or "docker" in /proc/1/cgroup.
+fn is_docker() -> bool {
+    std::path::Path::new("/.dockerenv").exists()
+        || std::fs::read_to_string("/proc/1/cgroup")
+            .ok()
+            .map(|c| c.lines().any(|l| l.contains("docker")))
+            .unwrap_or(false)
+}
+
+/// Detect if `root` is on a bind mount by comparing its device number with
+/// its parent's. If they differ, the directory is a mount point (likely a
+/// Docker/WSL2 bind mount).
+fn is_bind_mount(root: &Path) -> bool {
+    let parent = match root.parent() {
+        Some(p) => p,
+        None => return false,
+    };
+    let root_meta = match root.symlink_metadata() {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    let parent_meta = match parent.symlink_metadata() {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    root_meta.dev() != parent_meta.dev()
+}
+
