@@ -18,6 +18,7 @@ What "works" means here, exactly:
 The last one is the one worth having. A pointer that exports but does not import is a repository
 that loses its binaries on the first round trip, and nothing about the export half would show it.
 """
+import hashlib
 import json
 import os
 import shutil
@@ -192,6 +193,71 @@ def main():
                                        f"{len(got)} bytes, wanted {len(PAYLOAD)}"))
                     except Exception as e:
                         checks.append(("the href serves the payload byte for byte", False, repr(e)))
+
+                # The upload half. A batch that says "send me these bytes" and then refuses the
+                # upload is the failure this half exists to catch: the client learns a link it
+                # cannot use, and the asset never arrives.
+                up_payload = b"lfs-upload-" + bytes(range(256)) * 4096
+                up_oid = hashlib.sha256(up_payload).hexdigest()
+
+                def batch(operation, oids):
+                    body = json.dumps({
+                        "operation": operation,
+                        "transfers": ["basic"],
+                        "objects": [{"oid": o, "size": len(up_payload)} for o in oids],
+                    }).encode()
+                    req = urllib.request.Request(
+                        batch_url, data=body, method="POST",
+                        headers={"Content-Type": "application/vnd.git-lfs+json",
+                                 "Accept": "application/vnd.git-lfs+json"})
+                    try:
+                        with urllib.request.urlopen(req, timeout=20) as r:
+                            return r.status, json.loads(r.read())
+                    except urllib.error.HTTPError as e:
+                        return e.code, {"raw": e.read()[:140]}
+
+                up_status, up = batch("upload", [up_oid])
+                entry = {o["oid"]: o for o in up.get("objects", [])}.get(up_oid, {})
+                upload_href = (entry.get("actions") or {}).get("upload", {}).get("href")
+                checks.append(("an upload batch asks for bytes it does not hold",
+                               up_status == 200 and bool(upload_href),
+                               f"HTTP {up_status}: {entry}"))
+
+                if upload_href:
+                    absolute = upload_href if upload_href.startswith("http") else base + upload_href
+                    req = urllib.request.Request(
+                        absolute, data=up_payload, method="PUT",
+                        headers={"Content-Type": "application/octet-stream"})
+                    try:
+                        with urllib.request.urlopen(req, timeout=30) as r:
+                            put_status = r.status
+                            r.read()
+                    except urllib.error.HTTPError as e:
+                        put_status = e.code
+                    checks.append(("the upload href stores the bytes", put_status == 200,
+                                   f"HTTP {put_status}"))
+
+                    again_status, again = batch("upload", [up_oid])
+                    again_entry = {o["oid"]: o for o in again.get("objects", [])}.get(up_oid, {})
+                    checks.append(("a second upload batch does not ask again",
+                                   again_status == 200
+                                   and not (again_entry.get("actions") or {}).get("upload"),
+                                   f"HTTP {again_status}: {again_entry}"))
+
+                    down_status, down = batch("download", [up_oid])
+                    down_entry = {o["oid"]: o for o in down.get("objects", [])}.get(up_oid, {})
+                    down_href = (down_entry.get("actions") or {}).get("download", {}).get("href")
+                    got_back = None
+                    if down_href:
+                        absolute = down_href if down_href.startswith("http") else base + down_href
+                        try:
+                            with urllib.request.urlopen(absolute, timeout=30) as r:
+                                got_back = r.read()
+                        except Exception as e:
+                            got_back = repr(e).encode()
+                    checks.append(("an uploaded object downloads byte for byte",
+                                   got_back == up_payload,
+                                   f"got {len(got_back or b'')} of {len(up_payload)} bytes"))
         finally:
             server.terminate()
             try:

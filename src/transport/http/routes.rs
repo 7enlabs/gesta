@@ -520,6 +520,16 @@ pub fn route(
             // The answer comes from the store, never from what the request claimed. An oid the store
             // does not hold is reported as missing inside the batch, so a client learns the object is
             // gone instead of retrying a link that never worked.
+            let conn = match crate::store::open_db(root) {
+                Ok(c) => c,
+                Err(_) => {
+                    return Response::error(
+                        500,
+                        "Internal Server Error",
+                        "cannot open the store".to_string(),
+                    )
+                }
+            };
             let mut results = Vec::new();
             let mut present = 0usize;
             let mut held = 0usize;
@@ -527,20 +537,19 @@ pub fn route(
                 // An upload asks "do you need these bytes?" and the answer for an object the store
                 // already holds is "no", with no actions block. That is a different answer from
                 // Missing: a client that reads Missing for an upload retries forever, while
-                // AlreadyThere tells it the transfer is done.
-                let found = match crate::store::sidecar::read(root, &obj.oid) {
-                    Some(bytes) => {
+                // AlreadyThere tells it the transfer is done. Presence is read from the row, so an
+                // inline or chunked object counts too, not only a sidecar file.
+                let found = match crate::store::object_size(&conn, &obj.oid) {
+                    Some(size) => {
                         present += 1;
                         if op == "upload" {
                             held += 1;
                             crate::transport::lfs::Found::AlreadyThere
                         } else {
-                            crate::transport::lfs::Found::Present {
-                                size: bytes.len() as u64,
-                            }
+                            crate::transport::lfs::Found::Present { size }
                         }
                     }
-                    None if op == "upload" => crate::transport::lfs::Found::Missing,
+                    None if op == "upload" => crate::transport::lfs::Found::NeedsUpload,
                     None => crate::transport::lfs::Found::Missing,
                 };
                 results.push((obj.clone(), found));
@@ -563,8 +572,17 @@ pub fn route(
             );
             Response::ok_with_type(body.into_bytes(), "application/vnd.git-lfs+json")
         }
-        ("GET", p) if p.contains("/info/lfs/objects/") => {
-            let oid = p.rsplit('/').next().unwrap_or("");
+        // An upload the batch said the server wants. The bytes are named by their hash, so the
+        // server checks that the body it received hashes to the oid it was told: a mismatch is the
+        // client's error, and storing it under the claimed name would corrupt every later read.
+        ("PUT", p) if p.contains("/info/lfs/objects/") => {
+            let oid = p
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .split('?')
+                .next()
+                .unwrap_or("");
             if oid.len() != 64 || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Response::error(
                     400,
@@ -572,8 +590,64 @@ pub fn route(
                     "an oid is 64 hex characters".to_string(),
                 );
             }
-            match crate::store::sidecar::read(root, oid) {
-                Some(bytes) => {
+            if crate::store::hash_bytes(&req.body) != oid {
+                return Response::error(
+                    422,
+                    "Unprocessable Entity",
+                    "the uploaded bytes do not hash to the oid".to_string(),
+                );
+            }
+            let conn = match crate::store::open_db(root) {
+                Ok(c) => c,
+                Err(_) => {
+                    return Response::error(
+                        500,
+                        "Internal Server Error",
+                        "cannot open the store".to_string(),
+                    )
+                }
+            };
+            match crate::store::put_object_bytes(&conn, &req.body) {
+                Ok(_) => {
+                    log_access(
+                        root,
+                        &who,
+                        "git-lfs-upload",
+                        p,
+                        &format!("{} bytes", req.body.len()),
+                    );
+                    Response::ok_text("stored".to_string())
+                }
+                Err(e) => Response::error(400, "Bad Request", e.to_string()),
+            }
+        }
+        ("GET", p) if p.contains("/info/lfs/objects/") => {
+            let oid = p
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .split('?')
+                .next()
+                .unwrap_or("");
+            if oid.len() != 64 || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Response::error(
+                    400,
+                    "Bad Request",
+                    "an oid is 64 hex characters".to_string(),
+                );
+            }
+            let conn = match crate::store::open_db(root) {
+                Ok(c) => c,
+                Err(_) => {
+                    return Response::error(
+                        500,
+                        "Internal Server Error",
+                        "cannot open the store".to_string(),
+                    )
+                }
+            };
+            match crate::store::get_object_bytes(&conn, oid) {
+                Ok(bytes) => {
                     log_access(
                         root,
                         &who,
@@ -583,7 +657,7 @@ pub fn route(
                     );
                     Response::ok_with_type(bytes, "application/octet-stream")
                 }
-                None => Response::error(404, "Not Found", format!("no object {oid}")),
+                Err(_) => Response::error(404, "Not Found", format!("no object {oid}")),
             }
         }
         // ---- git smart HTTP ----

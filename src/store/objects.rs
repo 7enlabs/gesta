@@ -75,6 +75,24 @@ pub fn hash_content(s: &str) -> String {
 /// Store raw bytes as an object. No compression, no delta.
 /// Binary files use this: compression often inflates them and deltas are
 /// not meaningful for non-text content.
+/// The stored size of an object, by hash, without reading its body.
+///
+/// A batch API has to answer "do you hold this?" for objects it will not send, so reading the bytes
+/// to measure them would defeat the point. The row carries the original length for every layout
+/// (inline, compressed, packed, chunked, sidecar), which is what this reads.
+pub fn object_size(conn: &Connection, hash: &str) -> Option<u64> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(
+        "SELECT size FROM objects WHERE hash = ?1",
+        rusqlite::params![hash],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .map(|n| n.max(0) as u64)
+}
+
 pub fn put_object_bytes(conn: &Connection, bytes: &[u8]) -> ZResult<String> {
     put_object_bytes_for(conn, bytes, None, None)
 }
@@ -1149,15 +1167,11 @@ fn store_chunked_object(conn: &Connection, object_hash: &str, bytes: &[u8]) -> Z
     let offsets = cdc_chunk_offsets(bytes);
     for (chunk_index, (offset, length)) in offsets.iter().enumerate() {
         let chunk_data = &bytes[*offset..*offset + *length];
-        let _chunk_hash = hash_bytes(chunk_data);
-        // Chunk hash should be content-based; use raw bytes hash for binary safety.
-        let chunk_hash = {
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut s = DefaultHasher::new();
-            chunk_data.hash(&mut s);
-            format!("chunk-{:x}", s.finish())
-        };
+        // The chunk name is the sha256 of its bytes, the same namespace objects use. A 64-bit
+        // `DefaultHasher` value was the name before this: it is not collision resistant, so two
+        // different chunks could share a name and one would be served for the other, and the
+        // algorithm is not guaranteed stable across std versions, so a store was not portable.
+        let chunk_hash = hash_bytes(chunk_data);
         // Insert chunk if not present
         let exists: Option<i64> = conn
             .query_row(
@@ -1206,6 +1220,10 @@ fn read_chunked_object(conn: &Connection, object_hash: &str) -> ZResult<Vec<u8>>
             }
         }
     }
+    // The chunk names only say which rows to read; they do not prove the rows are the bytes this
+    // object should be. Re-deriving the object hash is what makes a corrupted chunk a reported
+    // corruption instead of content a reader trusts.
+    the_name_matches_the_bytes(object_hash, &out)?;
     Ok(out)
 }
 

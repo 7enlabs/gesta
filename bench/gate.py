@@ -6011,7 +6011,7 @@ def main():
         )
         record(
             "a large object leaves the tree as a pointer and comes back when asked",
-            r[0] == 0 and "10/10 lfs checks pass" in r[1],
+            r[0] == 0 and re.search(r"([0-9]+)/\1 lfs checks pass", r[1]) is not None,
             (r[1] or "")[-500:],
         )
 
