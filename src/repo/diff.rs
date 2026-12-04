@@ -63,13 +63,9 @@ pub fn changeset_diff(conn: &Connection, id: &str) -> ZResult<Vec<FileDiff>> {
 
 /// Same data as `committed_tree` but returned as a vector sorted by path, for merge-join comparison.
 /// Avoids building a HashMap and 100k lookups; the scan result is already sorted by path.
-pub fn committed_tree_sorted(
-    conn: &Connection,
-    branch: &str,
-) -> ZResult<Vec<(String, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT path, hash FROM branch_tree WHERE branch = ?1 ORDER BY path"
-    )?;
+pub fn committed_tree_sorted(conn: &Connection, branch: &str) -> ZResult<Vec<(String, String)>> {
+    let mut stmt =
+        conn.prepare("SELECT path, hash FROM branch_tree WHERE branch = ?1 ORDER BY path")?;
     let rows = stmt.query_map(params![branch], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
@@ -97,7 +93,6 @@ pub fn committed_tree_sorted(
     }
     Ok(out)
 }
-
 
 /// Write a committed file back to disk.
 pub fn checkout_file(
@@ -136,10 +131,7 @@ pub fn checkout_file(
 /// new hash of every touch, including deletions as `new_hash IS NULL`, so one
 /// ranked scan answers the whole tree.
 /// Every path on `branch` with its committed hash, in one query.
-pub fn committed_tree(
-    conn: &Connection,
-    branch: &str,
-) -> ZResult<FxHashMap<String, String>> {
+pub fn committed_tree(conn: &Connection, branch: &str) -> ZResult<FxHashMap<String, String>> {
     // Read the maintained table. Rebuilding from the whole history cost about
     // 2 ms on a 2000 file repository, on every `status` and every `diff`.
     //
