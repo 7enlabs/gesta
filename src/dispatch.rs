@@ -450,6 +450,92 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
                 author,
                 json,
             } => cli::cmd_forge_pull(&url, &branch, token.as_deref(), &remote, &author, json),
+            ForgeCmd::Pr { sub } => match sub {
+                ForgePrCmd::Create {
+                    url,
+                    title,
+                    head,
+                    base,
+                    body,
+                    draft,
+                    token,
+                    api,
+                    json,
+                } => {
+                    let token =
+                        cli::secret_not_in_argv(token, "GESTA_FORGE_TOKEN", "forge token: ", true)?;
+                    cli::cmd_forge_pr_create(cli::PrCreate {
+                        url: &url,
+                        title: &title,
+                        head: &head,
+                        base: &base,
+                        body: &body,
+                        draft,
+                        token: Some(&token),
+                        api: api.as_deref(),
+                        json,
+                    })
+                }
+                ForgePrCmd::List {
+                    url,
+                    state,
+                    limit,
+                    token,
+                    api,
+                    json,
+                } => {
+                    let token =
+                        cli::secret_not_in_argv(token, "GESTA_FORGE_TOKEN", "forge token: ", true)?;
+                    cli::cmd_forge_pr_list(&url, &state, limit, Some(&token), api.as_deref(), json)
+                }
+                ForgePrCmd::View {
+                    url,
+                    number,
+                    token,
+                    api,
+                    json,
+                } => {
+                    let token =
+                        cli::secret_not_in_argv(token, "GESTA_FORGE_TOKEN", "forge token: ", true)?;
+                    cli::cmd_forge_pr_view(&url, number, Some(&token), api.as_deref(), json)
+                }
+            },
+            ForgeCmd::Ci {
+                url,
+                sha,
+                pr,
+                token,
+                api,
+                json,
+            } => {
+                let token =
+                    cli::secret_not_in_argv(token, "GESTA_FORGE_TOKEN", "forge token: ", true)?;
+                let code = cli::cmd_forge_ci(
+                    &url,
+                    sha.as_deref(),
+                    pr,
+                    Some(&token),
+                    api.as_deref(),
+                    json,
+                )?;
+                if code != 0 {
+                    use std::io::Write;
+                    let _ = std::io::stdout().flush();
+                    std::process::exit(code);
+                }
+                Ok(())
+            }
+            ForgeCmd::Protection {
+                url,
+                branch,
+                token,
+                api,
+                json,
+            } => {
+                let token =
+                    cli::secret_not_in_argv(token, "GESTA_FORGE_TOKEN", "forge token: ", true)?;
+                cli::cmd_forge_protection(&url, &branch, Some(&token), api.as_deref(), json)
+            }
         },
         Cmd::Remote { sub } => match sub {
             RemoteCmd::Add {

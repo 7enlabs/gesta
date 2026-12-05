@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod forge;
+pub mod forge_api;
 pub mod gitclient;
 pub mod gitserver;
 pub mod http;

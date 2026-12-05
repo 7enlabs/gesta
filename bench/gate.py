@@ -5579,6 +5579,21 @@ def main():
             (r[1] or "")[-600:],
         )
 
+    if want("forge-api"):
+        # The REST half of the forge: a pull request write, CI in all three verdicts, and protection.
+        # A unit test over parsed JSON proves none of the paths or headers; this drives them.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'forge_api.py')}",
+            cwd=ZF_DIR,
+            timeout=180,
+        )
+        record(
+            "pull requests, CI and protection work over the forge REST API",
+            r[0] == 0
+            and re.search(r"([0-9]+)/\1 forge API checks pass", r[1]) is not None,
+            (r[1] or "")[-500:],
+        )
+
     if want("differential"):
         # The only check here that takes the answer away from this tool: a scenario is played with both
         # tools and both results are read back with the git binary. Every other benchmark asks whether

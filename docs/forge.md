@@ -128,3 +128,45 @@ question is what a git client reads, not what this client believes it sent.
   rather than assumptions, but no push has been run against either. The three defects found against
   GitHub were all in how the *server* answers rather than how git is spoken, so a forge that chunks
   differently or omits `report-status-v2` takes the v1 fallback path, which has no live test.
+
+## Pull requests, CI and protection
+
+Moving a branch is half of working on a forge. These three commands read and write the rest through
+the forge's REST API, with the same token and no git binary:
+
+```
+GESTA_FORGE_TOKEN=... gesta forge pr create https://github.com/owner/repo \
+    --title "Add the check" --head feature --base main --body "Why this change"
+GESTA_FORGE_TOKEN=... gesta forge pr list https://github.com/owner/repo
+GESTA_FORGE_TOKEN=... gesta forge pr view https://github.com/owner/repo 7
+GESTA_FORGE_TOKEN=... gesta forge ci https://github.com/owner/repo --sha <commit>
+GESTA_FORGE_TOKEN=... gesta forge ci https://github.com/owner/repo --pr 7
+GESTA_FORGE_TOKEN=... gesta forge protection https://github.com/owner/repo --branch main
+```
+
+- `--api <base>` points the client at GitHub Enterprise or a test server. GitHub is what is
+  implemented; a URL on another host without `--api` is refused rather than guessed at, because
+  GitLab and Gitea answer different shapes at different paths.
+- The token comes from `GESTA_FORGE_TOKEN` or `--token`. It is required for every call, including a
+  public repository, and it is never printed or stored by these commands.
+- `pr create` needs a head branch the forge already knows; push first with `gesta forge push`.
+- `ci` reads both check runs and the legacy commit status, because a repository whose gate is red
+  through the older endpoint must not report "no checks". The shell code is the verdict: **0** pass
+  or no checks, **1** red, **2** still running. `--json` carries the same fields.
+- `protection` reports the required checks, required review count and whether the rule applies to
+  admins. A branch with no protection answers "not protected" and exits 0; it is an answer, not an
+  error.
+
+### When the forge refuses
+
+A 401, 403, 404 or 422 keeps the forge's own message and adds what that status usually means there.
+The two that matter in practice:
+
+- **403**: the token lacks the scope. A classic token needs `repo`; a fine-grained one needs
+  Pull requests: write to open a request and Checks: read to report CI.
+- **404 on a write**: GitHub answers 404, not 403, when the token cannot see the repository. Check
+  the owner/repo and the token's access before assuming the branch is wrong.
+
+`bench/forge_api.py` drives all of this against a fake API: it checks the method, path, bearer token
+and JSON body the client sends, the three CI verdicts and their exit codes, protection, an
+unprotected branch, a 403, and the refusal when no token is set.
