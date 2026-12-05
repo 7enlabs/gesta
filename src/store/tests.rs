@@ -1666,7 +1666,7 @@ fn a_head_move_that_cannot_rebuild_the_tree_is_rolled_back() {
     );
 
     conn.execute_batch(
-        "CREATE TRIGGER refuse_tree BEFORE INSERT ON branch_tree
+        "CREATE TRIGGER refuse_tree BEFORE INSERT ON branch_tree_bin
              BEGIN SELECT RAISE(ABORT, 'the tree refuses'); END;",
     )
     .unwrap();
@@ -1979,4 +1979,90 @@ fn both_readers_agree_that_a_missing_sidecar_is_corruption() {
     );
 
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_old_store_gains_object_ids_without_losing_a_name() {
+    // The migration runs once on a store written before the `_bin` tables existed. It has to convert
+    // three tables, keep every hex name readable through the view, and keep a hash that has no object
+    // row (a damaged store, or a synthetic hash) rather than turning it into NULL.
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE objects (
+            hash TEXT PRIMARY KEY, content BLOB NOT NULL, size INTEGER NOT NULL,
+            compressed INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL,
+            group_id INTEGER, offset INTEGER, length INTEGER, sidecar INTEGER NOT NULL DEFAULT 0,
+            base_hash TEXT);
+        CREATE TABLE file_versions (
+            path TEXT NOT NULL, version INTEGER NOT NULL, hash TEXT NOT NULL,
+            changeset_id TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (path, version));
+        CREATE TABLE changeset_files (
+            changeset_id TEXT NOT NULL, path TEXT NOT NULL, old_hash TEXT, new_hash TEXT, mode TEXT,
+            PRIMARY KEY (changeset_id, path));
+        CREATE TABLE branch_tree (
+            branch TEXT NOT NULL, path TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (branch, path));
+        "#,
+    )
+    .unwrap();
+    let good = "a".repeat(64);
+    let dangling = "b".repeat(64);
+    conn.execute(
+        "INSERT INTO objects(hash, content, size, created_at) VALUES (?1, x'00', 1, 0)",
+        rusqlite::params![good],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO file_versions(path, version, hash, changeset_id, created_at)
+         VALUES ('kept.txt', 1, ?1, 'cs1', 0)",
+        rusqlite::params![good],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO changeset_files VALUES ('cs1', 'gone.txt', NULL, ?1, NULL)",
+        rusqlite::params![dangling],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO branch_tree VALUES ('main', 'kept.txt', ?1)",
+        rusqlite::params![good],
+    )
+    .unwrap();
+
+    assert!(super::object_ids::upgrade(&conn).unwrap());
+    assert_eq!(
+        conn.query_row(
+            "SELECT hash FROM file_versions WHERE path = 'kept.txt'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        good
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT new_hash FROM changeset_files WHERE path = 'gone.txt'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        dangling,
+        "a name with no object row must survive as a name, not become NULL"
+    );
+    conn.execute(
+        "INSERT INTO file_versions(path, version, hash, changeset_id, created_at)
+         VALUES ('new.txt', 1, ?1, 'cs1', 0)",
+        rusqlite::params![good],
+    )
+    .unwrap();
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM file_versions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert!(
+        !super::object_ids::upgrade(&conn).unwrap(),
+        "a second open must not convert again"
+    );
 }
