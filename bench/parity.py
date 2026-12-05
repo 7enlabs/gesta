@@ -510,6 +510,9 @@ def main():
     # A conflicting rebase must stop, and --abort must put the branch back.
     with open(os.path.join(rbd, "f.txt"), "w") as fh:
         fh.write("a\nSIDE2\nc\n")
+    # The switch now refuses to overwrite an edit on a path the target also names. This setup only
+    # wants to discard the edit and move, so say that explicitly instead of relying on the data loss.
+    sh(f"{GESTA} restore .", cwd=rbd)
     sh(f"{GESTA} branch switch feat", cwd=rbd)
     with open(os.path.join(rbd, "f.txt"), "w") as fh:
         fh.write("a\nSIDE3\nc\n")

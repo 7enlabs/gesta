@@ -424,6 +424,11 @@ pub fn revert_changeset(
             e
         )),
     };
+    // `commit_one` advanced `checkout_head` to the revert, but the disk still holds the pre-revert
+    // tree. Put the old head back so `materialise` removes the files the revert deleted instead of
+    // believing the disk already matches.
+    let disk_head = head.clone().unwrap_or_default();
+    let _ = crate::store::set_state(conn, &format!("checkout_head:{}", branch), &disk_head);
     // The commit updated the database; the working copy has to follow or the
     // revert looks applied while the old content is still on disk.
     if let Err(e) = materialise(conn, root, &branch) {

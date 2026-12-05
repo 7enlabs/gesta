@@ -154,6 +154,21 @@ fn glob_at(pi: usize, ti: usize, p: &[char], t: &[char], memo: &mut Vec<u8>) -> 
     answer
 }
 
+/// Whether a path on disk is a single entry this program may unlink.
+///
+/// `Path::is_file()` follows a symlink, so a dangling link answers false even though the entry is
+/// there and removing it touches only the link. A checkout that deletes a path must remove the link
+/// itself, and must not follow it: `remove_file` on the link does not touch its target.
+pub fn is_removable_entry(path: &std::path::Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let kind = meta.file_type();
+            kind.is_file() || kind.is_symlink()
+        }
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

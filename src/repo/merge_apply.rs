@@ -949,7 +949,7 @@ pub fn cherry_pick(
     }
     for path in &deleted {
         let target_path = root.join(path);
-        if target_path.is_file() {
+        if crate::support::paths::is_removable_entry(&target_path) {
             fs::remove_file(&target_path)?;
         }
     }
@@ -1006,9 +1006,10 @@ mod strategy_tests {
             .unwrap();
         crate::repo::commit_one(&conn, &side.id).unwrap();
 
-        // And main: a file the side never saw.
-        crate::store::set_state(&conn, "current_branch", "main").unwrap();
-        crate::repo::restore_worktree(&conn, &d, "main").unwrap();
+        // And main: a file the side never saw. Switch through the command path, which records what
+        // the disk last held and removes the side's file; setting the state and restoring by hand
+        // leaves `s.txt` behind and commits it into main.
+        crate::cli::branch::branch_switch(&conn, &d, "main").unwrap();
         std::fs::write(d.join("m.txt"), "mine\n").unwrap();
         let mine = crate::repo::create_changeset(&conn, &d, "mine", "t")
             .unwrap()
@@ -1134,7 +1135,10 @@ mod strategy_tests {
             .unwrap()
             .unwrap();
         crate::repo::commit_one(&conn, &side.id).unwrap();
+        // The disk holds the side's tree here. Record that as main's checkout before restoring it,
+        // so the removal step knows `s.txt` was tracked and removes it.
         crate::store::set_state(&conn, "current_branch", "main").unwrap();
+        crate::store::set_state(&conn, "checkout_head:main", &side.id).unwrap();
         crate::repo::restore_worktree(&conn, &d, "main").unwrap();
 
         merge_branch_with(&conn, &d, "feat", "main", "t", Strategy::NoFastForward).unwrap();
@@ -1173,6 +1177,7 @@ mod strategy_tests {
             .unwrap();
         crate::repo::commit_one(&c2, &s2.id).unwrap();
         crate::store::set_state(&c2, "current_branch", "main").unwrap();
+        crate::store::set_state(&c2, "checkout_head:main", &s2.id).unwrap();
         crate::repo::restore_worktree(&c2, &d2, "main").unwrap();
         merge_branch_with(&c2, &d2, "feat", "main", "t", Strategy::Merge).unwrap();
         let (q, q2) = parents(&c2, "main");

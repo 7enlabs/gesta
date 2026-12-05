@@ -285,6 +285,28 @@ pub(super) fn record_checkout(conn: &Connection, branch: &str) -> ZResult<()> {
     crate::store::set_state(conn, &format!("checkout_head:{branch}"), &head)
 }
 
+/// The paths the disk was last written from for `branch`, when a record exists.
+///
+/// Removal must be based on what this checkout actually held, not on every path ever committed:
+/// a path tracked on another branch can be an untracked file here, and deleting it would lose the
+/// user's data. `checkout_head` is the record `record_checkout` maintains for exactly this.
+pub(super) fn disk_paths(
+    conn: &Connection,
+    branch: &str,
+) -> ZResult<Option<std::collections::HashSet<String>>> {
+    let Some(head) = crate::store::get_state(conn, &format!("checkout_head:{branch}"))? else {
+        return Ok(None);
+    };
+    if head.is_empty() {
+        return Ok(Some(Default::default()));
+    }
+    let paths = crate::store::tree_at(conn, &head)?
+        .into_iter()
+        .map(|(path, _hash)| path)
+        .collect();
+    Ok(Some(paths))
+}
+
 /// Put the branch's tree on disk, and say what happened to the disk.
 ///
 /// Returns `(written, removed)`. The count used to be one number, `files.len()` - the size of the tree
@@ -314,13 +336,19 @@ pub fn materialise(conn: &Connection, root: &Path, branch: &str) -> ZResult<(usi
     // user's, including ignored build output, and deleting it would be far worse than the
     // untidiness this avoids.
     let wanted: HashSet<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
-    let known: Vec<String> = {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT path FROM file_versions
-             UNION SELECT DISTINCT path FROM changeset_files",
-        )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    // Prefer the tree the disk was last written from. The fallback is for a store written before
+    // `checkout_head` existed; it is broader and can remove an untracked path that another branch
+    // once held, so it is not used when the record is present.
+    let known: Vec<String> = match disk_paths(conn, branch)? {
+        Some(paths) => paths.into_iter().collect(),
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT path FROM file_versions
+                 UNION SELECT DISTINCT path FROM changeset_files",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        }
     };
     let mut removed = 0usize;
     for path in known {
@@ -331,7 +359,7 @@ pub fn materialise(conn: &Connection, root: &Path, branch: &str) -> ZResult<(usi
         let Ok(target) = target_inside(root, &path) else {
             continue;
         };
-        if target.is_file() && fs::remove_file(&target).is_ok() {
+        if crate::support::paths::is_removable_entry(&target) && fs::remove_file(&target).is_ok() {
             removed += 1;
         }
         // An empty directory left behind by the removal is noise, not data.
@@ -446,6 +474,41 @@ mod tests {
             meta.file_type().is_symlink(),
             "mode 120000 must produce a link"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_is_removed_by_materialise_and_restore() {
+        // A tracked path can be a symlink whose target does not exist. `Path::is_file()` follows the
+        // link, so a removal guarded by it answers false and leaves the entry on disk. `undo` then
+        // reported the commit undone while `status` still showed the link as new.
+        let root = crate::support::scratch::scratch("gesta-dangling-remove").unwrap();
+        std::fs::create_dir_all(root.join(".gesta")).unwrap();
+        let conn = crate::store::open_db(&root).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        let hash = "a".repeat(64);
+        conn.execute(
+            "INSERT INTO file_versions(path, version, hash, changeset_id, created_at)
+             VALUES('link', 1, ?1, 'cs1', 0)",
+            rusqlite::params![hash],
+        )
+        .unwrap();
+        let link = root.join("link");
+
+        std::os::unix::fs::symlink("../missing", &link).unwrap();
+        let (written, removed) = materialise(&conn, &root, "main").unwrap();
+        assert_eq!((written, removed), (0, 1));
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "materialise left the dangling symlink on disk"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
