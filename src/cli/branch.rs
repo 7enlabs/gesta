@@ -223,6 +223,8 @@ pub struct BranchDeleted {
     pub name: String,
     pub head: Option<String>,
     pub deleted: bool,
+    /// Changesets no reference could reach, deleted before the object sweep.
+    pub pruned: u64,
 }
 
 pub fn branch_delete(
@@ -270,20 +272,31 @@ pub fn branch_delete(
         "DELETE FROM branch_tree WHERE branch = ?1",
         rusqlite::params![name],
     )?;
+    // The commits this branch alone held are rows `gc` still treats as reachable, so the object sweep
+    // would keep every body they name. Prune the history first, then sweep what it released.
+    let pruned = crate::store::prune_unreachable_history(conn)?;
     ops::record(conn, "branch delete", Some(name), None)?;
-    // Auto-gc to clean up objects no longer referenced after branch deletion
+    // A failed sweep leaves garbage, not wrong data; the branch is already gone.
     let _ = gc(conn);
     Ok(BranchDeleted {
         name: name.to_string(),
         head,
         deleted: true,
+        pruned,
     })
 }
 
 pub fn cmd_branch_delete(name: &str) -> ZResult<()> {
     let (_root, conn) = open_repo()?;
     let out = branch_delete(&conn, &_root, name)?;
-    println!("deleted branch {}", out.name);
+    if out.pruned > 0 {
+        println!(
+            "deleted branch {} ({} changeset(s) reclaimed)",
+            out.name, out.pruned
+        );
+    } else {
+        println!("deleted branch {}", out.name);
+    }
     Ok(())
 }
 
@@ -630,6 +643,7 @@ pub fn cmd_branch_json(sub: crate::BranchCmd) -> YResultAlias {
                 ("schema", Json::str("gesta@1")),
                 ("name", Json::str(out.name)),
                 ("deleted", Json::Bool(out.deleted)),
+                ("pruned", Json::int(out.pruned as i64)),
                 ("head", out.head.map(Json::str).unwrap_or(Json::Null)),
             ]));
             Ok(())
@@ -837,6 +851,44 @@ mod tests {
     fn install_failing_pre_land(dir: &std::path::Path) {
         crate::repo::hooks::install(dir, "pre-land", &failing_hook())
             .expect("a pre-land hook must install");
+    }
+
+    #[test]
+    fn deleting_a_branch_reclaims_its_unique_history() {
+        // A branch's commits are rows, and `gc` treated every committed changeset as reachable, so
+        // deleting the branch reclaimed nothing. The prune runs before the sweep.
+        let dir = a_repo("reclaim");
+        let conn = crate::store::open_db(&dir).unwrap();
+        first_commit(&conn, &dir, "A\n");
+        feat_ahead(&conn, &dir);
+        let before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM changesets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            before, 2,
+            "the fixture must have a commit only feat reaches"
+        );
+
+        let out = branch_delete(&conn, &dir, "feat").unwrap();
+        assert_eq!(out.pruned, 1, "the feat-only changeset must be pruned");
+        let after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM changesets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after, 1, "only main's changeset may remain");
+        let versions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM file_versions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            versions, 1,
+            "the pruned changeset's file version must go too"
+        );
+        let objects: i64 = conn
+            .query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(objects, 1, "the pruned body must be collected");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

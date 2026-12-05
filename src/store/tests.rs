@@ -1769,6 +1769,50 @@ fn a_bomb_is_refused_instead_of_allocated() {
     );
 }
 #[test]
+fn gc_removes_the_chunk_files_of_an_object_it_collected() {
+    // The rows and the files are two stores. Deleting `file_chunks` after the file sweep left every
+    // chunk looking referenced, so gc reported success and the bytes stayed. A branch delete that
+    // prunes a large body hit exactly this.
+    let (conn, root) = gc_disk_repo("chunk-gc-files");
+    let body: Vec<u8> = (0..(400 * 1024)).map(|i| (i * 31 + 7) as u8).collect();
+    let hash = put_object_bytes(&conn, &body).unwrap();
+    assert!(object_is_chunked(&conn, &hash));
+    let files_before = count_files(&crate::store::chunks::dir(&root));
+    assert!(files_before > 0, "the fixture must have chunk files");
+
+    let removed = gc(&conn).unwrap();
+    assert!(removed >= 1, "the unreferenced object must be collected");
+    assert_eq!(
+        count_files(&crate::store::chunks::dir(&root)),
+        0,
+        "chunk files outlived the object and their rows"
+    );
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+
+    drop(conn);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn count_files(dir: &std::path::Path) -> usize {
+    let mut n = 0;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            n += count_files(&p);
+        } else {
+            n += 1;
+        }
+    }
+    n
+}
+
+#[test]
 fn gc_leaves_no_orphan_delta_row_and_the_content_stays_readable() {
     // #276: gc deleted the `objects` row and kept the `deltas` row. `get_object_at_depth` treats a
     // `deltas` row as decisive, so when the same content was stored again later - whole, because
