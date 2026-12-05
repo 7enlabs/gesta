@@ -223,10 +223,23 @@ impl Api {
         // The legacy commit-status endpoint still carries CI from services that never adopted check
         // runs. Reading one and not the other reports "no checks" for a repository whose gate is red.
         let status_path = self.repo.path(&format!("/commits/{}/status", sha));
+        // A combined status with no statuses answers `pending`, not `success`, on GitHub. Counting
+        // that as pending made a commit whose every check run was green report pending: measured on
+        // this repository, where the two check runs were completed/success and the legacy endpoint
+        // answered `pending, total_count 0`. The state speaks only when it has statuses behind it.
         let legacy_state = self
             .call_json("GET", &status_path, None)
             .ok()
             .and_then(|v| {
+                let total = json::field(&v, "total_count")
+                    .and_then(json::as_i64)
+                    .unwrap_or_else(|| match json::field(&v, "statuses") {
+                        Some(Json::Arr(items)) => items.len() as i64,
+                        _ => 0,
+                    });
+                if total <= 0 {
+                    return None;
+                }
                 json::field(&v, "state")
                     .and_then(json::as_str)
                     .map(str::to_string)
@@ -583,6 +596,20 @@ mod tests {
         let report = CiReport::build("sha", Vec::new(), None);
         assert_eq!(report.state, CiState::None);
         assert_eq!(report.state.exit_code(), 0);
+    }
+
+    #[test]
+    fn an_empty_combined_status_is_not_pending_evidence() {
+        // The legacy endpoint answers `pending` when it has no statuses. A commit whose check runs
+        // are all green must not be called pending because of that answer.
+        let checks = vec![Check {
+            name: "gate".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            details_url: None,
+        }];
+        let report = CiReport::build("sha", checks, None);
+        assert_eq!(report.state, CiState::Success);
     }
 
     #[test]
