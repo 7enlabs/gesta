@@ -118,7 +118,23 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
     // disk and re-hashed on every `status`.
     let attrs = crate::support::attributes::Rules::load(root);
     let t_scan0 = std::time::Instant::now();
-    let scanned = crate::store::cache::scan_with_cache_opts(conn, root, &rules, &attrs, false)?;
+    // When a watcher is running, the journal says which paths changed and the cache answers the
+    // rest. A directory event or an overflow says the journal cannot answer, and the full scan runs.
+    let dirty = crate::store::watch::DirtyBatch::begin(root)?;
+    let scanned = match &dirty {
+        Some(batch) if !batch.all => {
+            match crate::store::cache::scan_with_dirty(conn, root, &rules, &attrs, &batch.paths)? {
+                Some(scan) => scan,
+                None => {
+                    crate::store::cache::scan_with_cache_opts(conn, root, &rules, &attrs, false)?
+                }
+            }
+        }
+        _ => crate::store::cache::scan_with_cache_opts(conn, root, &rules, &attrs, false)?,
+    };
+    if let Some(batch) = dirty {
+        batch.finish()?;
+    }
     let ms_scan = t_scan0.elapsed().as_millis();
     if std::env::var_os("GESTA_PROFILE").is_some() {
         eprintln!(

@@ -280,9 +280,9 @@ def main() -> int:
                         found.append(parts[0])
             return found
 
-        # `serve` and `mcp` do not exit, so a timeout says nothing about their messages. Both are
-        # covered by their own gate steps.
-        skip = {"serve", "mcp"}
+        # `serve`, `mcp` and `watch` do not exit, so a timeout says nothing about their messages.
+        # Each is covered by its own gate step.
+        skip = {"serve", "mcp", "watch"}
         cases = [(c,) for c in commands_of(None) if c not in skip]
         for parent in commands_of(None):
             if parent in skip or parent == "init":

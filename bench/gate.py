@@ -1298,6 +1298,20 @@ def main():
             (r[1] or "")[-400:],
         )
 
+    if want("watch-status"):
+        # A watcher records dirty paths; status reads the cache and re-hashes only those. The bench
+        # also kills the watcher and requires the full walk to report the same three changes.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'watch_status.py')}",
+            cwd=ZF_DIR,
+            timeout=300,
+        )
+        record(
+            "a watcher makes status skip the walk",
+            r[0] == 0 and "PASS" in r[1],
+            (r[1] or "")[-400:],
+        )
+
     if want("packfile"):
         # A repository after `git gc` holds no loose objects: everything is in a pack. An import
         # that only reads loose objects works on a repository nobody has used.

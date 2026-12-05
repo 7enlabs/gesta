@@ -1521,6 +1521,34 @@ pub(super) fn clone_http(
 /// Tokens come from `.gesta/auth`, one `token:role:name` per line. Without
 /// that file the server only binds to loopback, so an open port with no
 /// password is never the accidental default.
+/// Watch the working tree and record changed paths for `status`.
+#[cfg(target_os = "linux")]
+pub fn cmd_watch() -> ZResult<()> {
+    let (root, conn) = open_repo()?;
+    let rules = crate::repo::load_ignore_rules(&root, &conn)?;
+    let attrs = crate::support::attributes::Rules::load(&root);
+    // The watches go on first, then the baseline scan writes the cache. A change between the two is
+    // queued by the kernel and applied after `ready`, so there is no window in which it is lost.
+    let mut watcher = crate::store::watch::Watcher::start(&root)?;
+    let _ = crate::store::cache::scan_with_cache_opts(&conn, &root, &rules, &attrs, false)?;
+    while watcher.pump(0).unwrap_or(0) > 0 {}
+    watcher.ready()?;
+    println!("watching {} (Ctrl-C to stop)", root.display());
+    loop {
+        if watcher.pump(-1).is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn cmd_watch() -> ZResult<()> {
+    Err(bad(
+        "`gesta watch` needs Linux inotify; this build has no filesystem watcher".to_string(),
+    ))
+}
+
 pub fn cmd_serve(
     bind: &str,
     port: u16,
