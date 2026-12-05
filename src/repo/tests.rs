@@ -373,6 +373,8 @@ fn commit_as(conn: &Connection, id: &str, author: &str, path: &str, content: &st
 /// author for a file written in one commit and three for a file written in three. The tests
 /// below are about which line belongs to whom, so the expansion belongs here.
 fn authors(conn: &Connection, path: &str) -> Vec<String> {
+    // Blame is owed after a commit and built by the first reader; this helper is a reader.
+    crate::repo::blame::ensure_blame(conn, path).unwrap();
     let mut stmt = conn
         .prepare(
             "SELECT b.start_line, b.end_line, c.author FROM blame_ranges b
@@ -837,6 +839,7 @@ fn commit_creates_versions_head_and_blame() {
     // Two lines written by one changeset are one range now. The count of rows is not the count
     // of lines, and a test that asserted otherwise was asserting the old storage shape rather
     // than the answer.
+    crate::repo::blame::ensure_blame(&conn, "f.txt").unwrap();
     let blamed: i64 = conn
         .query_row(
             "SELECT SUM(end_line - start_line + 1) FROM blame_ranges WHERE path='f.txt'",
@@ -928,6 +931,7 @@ fn blame_attributes_by_sequence_not_content() {
     let conn = mem_db();
     commit_files(&conn, "cs1", "v1", &[("f.txt", "keep\nold\nend\n")]);
     commit_files(&conn, "cs2", "v2", &[("f.txt", "keep\nnew\nend\n")]);
+    crate::repo::blame::ensure_blame(&conn, "f.txt").unwrap();
 
     let line1: String = conn
             .query_row("SELECT changeset_id FROM blame_ranges WHERE path='f.txt' AND start_line<=1 AND end_line>=1", [], |r| r.get(0))

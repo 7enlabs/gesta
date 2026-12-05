@@ -1,17 +1,18 @@
 # Why packing small objects did not help
 
-A tree of 1000 tiny files costs git between **3.8x and 5.4x** in disk on the current build, depending
+A tree of 1000 tiny files costs git between **2.5x and 3.1x** in disk on the current build, depending
 entirely on how much the files share. All three figures below are measured after each store's own
 compaction: this tool vacuumed, git packed.
 
 | Tree, 1000 files, distinct contents | gesta | git | ratio |
 |---|---|---|---|
-| every file different, nothing shared | 1,073,290 | 284,431 | **3.77x** |
-| every file has the same 200-line prologue | 1,073,290 | 198,843 | **5.40x** |
-| small JSON, same shape, different values | 1,044,618 | 260,183 | **4.01x** |
+| every file different, nothing shared | 711,306 | 284,431 | **2.50x** |
+| every file has the same 200-line prologue | 610,954 | 198,843 | **3.07x** |
+| small JSON, same shape, different values | 708,746 | 260,183 | **2.72x** |
 
 The figures move by a few percent between runs because `gc` and git's packing both depend on how much
-the files happen to share. Before object ids the same three shapes measured 4.97x, 7.11x and 5.32x.
+the files happen to share. Before object ids the same three shapes measured 4.97x, 7.11x and 5.32x;
+object ids alone took them to 3.77x, 5.40x and 4.01x.
 
 ## Object ids: the metadata stopped repeating the name
 
@@ -33,6 +34,18 @@ Two edge cases kept the old surface honest:
   The name survives the deletion long enough for `fsck` and `backup --verify` to report
   `MISSING object <hash>` instead of a bare NULL. `gc` only leaves a tombstone when a reference
   exists, so a healthy repository has none.
+
+Three more changes took it from 5.40x to 3.07x on the shared tree:
+
+- `PRAGMA page_size=512` before the first write. Thirty mostly empty tables cost 4 KB each at the
+  default 4096; at 512 the empty schema is 51 KB instead of 205 KB. `status` also got faster: smaller
+  pages fit the small rows in cache.
+- `file_versions`, `branch_tree`, `blame_ranges` and `worktree_cache` use `WITHOUT ROWID` keys where
+  no query reads a rowid, removing the separate key index.
+- `objects.base_hash` (64 bytes on every delta) became `base_id` (8 bytes), and `worktree_cache.hash`
+  became 32 raw bytes instead of the 64-character name.
+- `changeset_files.mode` stores NULL for `100644`, which is the schema's existing default, and the
+  object-size index is partial on whole objects, so a tree of 999 deltas pays one index entry.
 
 The measuring script is `bench/storage_real.py`; the gate step is `storage-cost`.
 

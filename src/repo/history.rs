@@ -694,6 +694,7 @@ y = 3
         commit_one(&conn, "cs2").unwrap();
         let _ = fs::remove_file(tmp.join("app.py"));
 
+        crate::repo::blame::ensure_blame(&conn, "main.py").unwrap();
         let keep_me: String = conn
             .query_row(
                 "SELECT changeset_id FROM blame_ranges

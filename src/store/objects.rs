@@ -437,13 +437,13 @@ pub(super) fn delta_depth(conn: &Connection, hash: &str) -> ZResult<usize> {
         |r| r.get(0),
     )?;
     let modern: i64 = conn.query_row(
-        "WITH RECURSIVE chain(hash, base, n) AS (
-                 SELECT hash, base_hash, 0 FROM objects
-                 WHERE hash = ?1 AND base_hash IS NOT NULL
+        "WITH RECURSIVE chain(id, base_id, n) AS (
+                 SELECT id, base_id, 0 FROM objects
+                 WHERE hash = ?1 AND base_id IS NOT NULL
                  UNION ALL
-                 SELECT o.hash, o.base_hash, chain.n + 1
-                 FROM objects o JOIN chain ON o.hash = chain.base
-                 WHERE o.base_hash IS NOT NULL AND chain.n < ?2
+                 SELECT o.id, o.base_id, chain.n + 1
+                 FROM objects o JOIN chain ON o.id = chain.base_id
+                 WHERE o.base_id IS NOT NULL AND chain.n < ?2
              )
              SELECT COALESCE(MAX(n) + 1, 0) FROM chain",
         params![hash, MAX_DELTA_DEPTH as i64],
@@ -507,6 +507,14 @@ pub fn put_object_against(conn: &Connection, content: &str, base: Option<&str>) 
     };
     // Track if this is a cross-file delta (auto-found base) vs same-file delta (provided base).
     let is_cross_file = base.is_none() && base_hash.is_some();
+    let base_id: Option<i64> = match &base_hash {
+        Some(b) => conn
+            .query_row("SELECT id FROM objects WHERE hash = ?1", params![b], |r| {
+                r.get(0)
+            })
+            .optional()?,
+        None => None,
+    };
 
     // Try a delta only when a base is offered and it is a different object.
     if let Some(base_hash) = base_hash {
@@ -559,9 +567,9 @@ pub fn put_object_against(conn: &Connection, content: &str, base: Option<&str>) 
                             // both. A store written before this still has `deltas` rows and the
                             // reader falls back to them.
                             conn.execute(
-                                "INSERT OR IGNORE INTO objects(hash, content, size, compressed, created_at, base_hash)
+                                "INSERT OR IGNORE INTO objects(hash, content, size, compressed, created_at, base_id)
                                  VALUES(?1, ?2, ?3, 1, ?4, ?5)",
-                                params![h, packed_delta, content.len() as i64, now(), base_hash],
+                                params![h, packed_delta, content.len() as i64, now(), base_id],
                             )?;
                             Ok(())
                         })();
@@ -585,16 +593,9 @@ pub fn put_object_against(conn: &Connection, content: &str, base: Option<&str>) 
     }
 
     conn.execute(
-        "INSERT OR IGNORE INTO objects(hash, content, size, compressed, created_at, base_hash)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            h,
-            blob,
-            content.len() as i64,
-            compressed,
-            now(),
-            None::<String>
-        ],
+        "INSERT OR IGNORE INTO objects(hash, content, size, compressed, created_at, base_id)
+         VALUES(?1, ?2, ?3, ?4, ?5, NULL)",
+        params![h, blob, content.len() as i64, compressed, now()],
     )?;
     Ok(h)
 }
@@ -647,8 +648,8 @@ pub(super) fn find_delta_base(conn: &Connection, content: &str) -> ZResult<Optio
         // without it the 24 newest rows were all deltas and every file outside their chain stored
         // whole. A cross-file delta points at a whole base (depth 1), which is also the shallowest
         // read.
-        "SELECT hash, size, base_hash FROM objects
-         WHERE size BETWEEN ?1 AND ?2 AND base_hash IS NULL
+        "SELECT hash, size FROM objects
+         WHERE size BETWEEN ?1 AND ?2 AND base_id IS NULL
          -- Second key so files written inside one second have a stable order. Without it SQLite
          -- returned whatever the index scan produced, and the same 1,000-file commit stored 883
          -- deltas on CI and 991 locally.
@@ -656,11 +657,7 @@ pub(super) fn find_delta_base(conn: &Connection, content: &str) -> ZResult<Optio
          LIMIT 24",
     )?;
     let candidates = stmt.query_map(params![size_min as i64, size_max as i64], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, Option<String>>(2)?,
-        ))
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
     })?;
 
     let target = content.as_bytes();
@@ -698,9 +695,6 @@ pub(super) fn find_delta_base(conn: &Connection, content: &str) -> ZResult<Optio
         // A candidate that got this far is worth the chain walk. A deep chain would make every later
         // read of the object built on it walk too, so it is not a base: a whole object is best, and
         // anything past a quarter of the cap costs more to read than the delta saves.
-        if c.2.is_some() && delta_depth(conn, &c.0)? > MAX_DELTA_DEPTH / 4 {
-            continue;
-        }
         considered += 1;
         // Only now is the body worth reading.
         let Some(cand) = get_object(conn, &c.0).ok() else {
@@ -724,16 +718,10 @@ pub(super) fn find_delta_base(conn: &Connection, content: &str) -> ZResult<Optio
         }
         // Prefer a depth-0 base, which keeps the chain shallow: it scores a tenth of the
         // shared length higher. Read from the row already in hand rather than a second query.
-        let score = shared + if c.2.is_none() { limit / 10 } else { 0 };
+        let score = shared + limit / 10;
         let best_score = best
             .as_ref()
-            .map(|(h, s)| {
-                *s + if base_is_depth_zero(conn, h) {
-                    limit / 10
-                } else {
-                    0
-                }
-            })
+            .map(|(_h, s)| *s + if true { limit / 10 } else { 0 })
             .unwrap_or(0);
         if score > best_score {
             best = Some((c.0, shared));
@@ -755,13 +743,13 @@ pub(super) fn find_delta_base(conn: &Connection, content: &str) -> ZResult<Optio
 /// gives no way to ask for the first bytes of the output without running the decoder. So this is
 /// cheaper than `get_object` for the raw case and the same for the compressed one; what it avoids
 /// is resolving a delta chain, which `get_object` does and a prefix comparison does not need.
-/// `content`, `compressed`, `length`, `base_hash` for one object.
-type PrefixRow = (Vec<u8>, i64, Option<i64>, Option<String>);
+/// `content`, `compressed`, `length`, `base_id` for one object.
+type PrefixRow = (Vec<u8>, i64, Option<i64>, Option<i64>);
 
 pub(super) fn object_prefix(conn: &Connection, hash: &str, n: usize) -> ZResult<Option<Vec<u8>>> {
     let row: Option<PrefixRow> = conn
         .query_row(
-            "SELECT content, compressed, length, base_hash FROM objects WHERE hash = ?1",
+            "SELECT content, compressed, length, base_id FROM objects WHERE hash = ?1",
             params![hash],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -792,16 +780,6 @@ pub(super) fn object_prefix(conn: &Connection, hash: &str, n: usize) -> ZResult<
     }
 }
 
-/// Whether this object is stored whole, which is what makes it a good delta base.
-pub(super) fn base_is_depth_zero(conn: &Connection, hash: &str) -> bool {
-    conn.query_row(
-        "SELECT base_hash IS NULL FROM objects WHERE hash = ?1",
-        params![hash],
-        |r| r.get(0),
-    )
-    .unwrap_or(false)
-}
-
 /// Length of the longest common prefix between two byte slices, up to `limit` bytes.
 ///
 /// This is a simple byte-wise comparison, not an LCS, because the shared prefix in
@@ -820,7 +798,7 @@ pub fn delta_stats(conn: &Connection) -> ZResult<(i64, i64)> {
     let count: i64 = conn
         .query_row(
             "SELECT (SELECT COUNT(*) FROM deltas)
-                  + (SELECT COUNT(*) FROM objects WHERE base_hash IS NOT NULL)",
+                  + (SELECT COUNT(*) FROM objects WHERE base_id IS NOT NULL)",
             [],
             |r| r.get(0),
         )
@@ -833,7 +811,7 @@ pub fn delta_stats(conn: &Connection) -> ZResult<(i64, i64)> {
          JOIN objects o ON o.hash = d.hash
          UNION ALL
          SELECT o.hash, LENGTH(o.content), o.size FROM objects o
-         WHERE o.base_hash IS NOT NULL",
+         WHERE o.base_id IS NOT NULL",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -946,13 +924,13 @@ fn get_object_at_depth(conn: &Connection, hash: &str, depth: usize) -> ZResult<S
     };
     if chain.is_empty() {
         let mut stmt = conn.prepare(
-            "WITH RECURSIVE walk(hash, base, payload, n) AS (
-                 SELECT hash, base_hash, content, 0 FROM objects
-                 WHERE hash = ?1 AND base_hash IS NOT NULL
+            "WITH RECURSIVE walk(hash, base_id, payload, n) AS (
+                 SELECT hash, base_id, content, 0 FROM objects
+                 WHERE hash = ?1 AND base_id IS NOT NULL
                  UNION ALL
-                 SELECT o.hash, o.base_hash, o.content, walk.n + 1
-                 FROM objects o JOIN walk ON o.hash = walk.base
-                 WHERE o.base_hash IS NOT NULL AND walk.n < ?2
+                 SELECT o.hash, o.base_id, o.content, walk.n + 1
+                 FROM objects o JOIN walk ON o.id = walk.base_id
+                 WHERE o.base_id IS NOT NULL AND walk.n < ?2
              )
              SELECT hash, payload FROM walk ORDER BY n DESC",
         )?;
@@ -976,7 +954,8 @@ fn get_object_at_depth(conn: &Connection, hash: &str, depth: usize) -> ZResult<S
         .optional()?
         .or_else(|| {
             conn.query_row(
-                "SELECT base_hash FROM objects WHERE hash = ?1 AND base_hash IS NOT NULL",
+                "SELECT b.hash FROM objects o JOIN objects b ON b.id = o.base_id
+                 WHERE o.hash = ?1 AND o.base_id IS NOT NULL",
                 params![deepest],
                 |r| r.get::<_, String>(0),
             )
@@ -1026,7 +1005,7 @@ pub fn get_object_bytes(conn: &Connection, hash: &str) -> ZResult<Vec<u8>> {
     // A delta is always line deltas over text; a binary object never has one.
     let delta: Option<i64> = conn
         .query_row(
-            "SELECT 1 FROM objects WHERE hash = ?1 AND base_hash IS NOT NULL
+            "SELECT 1 FROM objects WHERE hash = ?1 AND base_id IS NOT NULL
              UNION ALL SELECT 1 FROM deltas WHERE hash = ?1 LIMIT 1",
             params![hash],
             |r| r.get(0),

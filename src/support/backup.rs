@@ -1114,7 +1114,9 @@ mod tests {
 
         let dest = root.join("copy.bak");
         let report = backup(&conn, &dest).unwrap();
-        assert!(report.bytes > body.len() as u64 / 2);
+        // The body is periodic and compresses, so its size is not a proxy for the chunk bytes that
+        // must travel. The round trip below is the real check; this only rules out an empty file.
+        assert!(report.bytes > 4096);
 
         let copy = Connection::open(&dest).unwrap();
         assert_eq!(

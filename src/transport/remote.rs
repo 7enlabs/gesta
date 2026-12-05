@@ -837,7 +837,8 @@ fn stored_delta(
 ) -> ZResult<Option<(String, Vec<crate::store::delta::Op>)>> {
     let row: Option<(String, Vec<u8>)> = conn
         .query_row(
-            "SELECT base_hash, content FROM objects WHERE hash = ?1 AND base_hash IS NOT NULL
+            "SELECT b.hash, o.content FROM objects o JOIN objects b ON b.id = o.base_id
+             WHERE o.hash = ?1 AND o.base_id IS NOT NULL
              UNION ALL
              SELECT base, payload FROM deltas WHERE hash = ?1
              LIMIT 1",

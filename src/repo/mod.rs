@@ -667,6 +667,7 @@ fn blame_survives_a_line_inserted_in_the_middle() {
     }
 
     // Read the ranges back and expand them, which is what `blame` prints.
+    crate::repo::blame::ensure_blame(&conn, "f.txt").unwrap();
     let mut stmt = conn
         .prepare(
             "SELECT b.start_line, b.end_line, c.author FROM blame_ranges b

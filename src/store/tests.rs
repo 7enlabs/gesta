@@ -183,7 +183,7 @@ fn a_delta_that_cannot_be_recorded_leaves_no_half_written_object() {
     // The payload is in the object's own row now; the failure point is the insert whose
     // `base_hash` makes it a delta, not a row in a second table.
     conn.execute_batch(
-        "CREATE TRIGGER fail_delta BEFORE INSERT ON objects WHEN NEW.base_hash IS NOT NULL
+        "CREATE TRIGGER fail_delta BEFORE INSERT ON objects WHEN NEW.base_id IS NOT NULL
              BEGIN SELECT RAISE(ABORT, 'forced delta failure'); END",
     )
     .unwrap();
