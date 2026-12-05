@@ -1140,6 +1140,50 @@ fn cdc_chunk_offsets(data: &[u8]) -> Vec<(usize, usize)> {
 
 /// Store `bytes` using CDC chunking: each unique chunk goes into `chunks` once,
 /// and `file_chunks` records the ordered sequence for `object_hash`.
+/// Store one chunk once: in a file when the store has a root, in the row otherwise.
+///
+/// The file is the unit a local clone hardlinks, so a large body shared by two repositories costs
+/// its bytes once. The name is the hash of the uncompressed bytes; a compressed file keeps that name
+/// and the row's flag says how to read it.
+fn store_chunk(conn: &Connection, chunk_hash: &str, chunk_data: &[u8]) -> ZResult<()> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM chunks WHERE chunk_hash = ?1",
+            params![chunk_hash],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_some() {
+        return Ok(());
+    }
+    let packed = compress_bytes(chunk_data)?;
+    let compressed = packed.len() < chunk_data.len();
+    match db_root(conn) {
+        Some(root) => {
+            let stored: &[u8] = if compressed { &packed } else { chunk_data };
+            crate::store::chunks::write(&root, chunk_hash, stored)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO chunks(chunk_hash, chunk_data, chunk_size, compressed)
+                 VALUES(?1, x'', ?2, ?3)",
+                params![chunk_hash, chunk_data.len() as i64, compressed as i64],
+            )?;
+        }
+        None => {
+            let (blob, flag) = if compressed {
+                (packed, 1i64)
+            } else {
+                (chunk_data.to_vec(), 0i64)
+            };
+            conn.execute(
+                "INSERT OR IGNORE INTO chunks(chunk_hash, chunk_data, chunk_size, compressed)
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![chunk_hash, blob, chunk_data.len() as i64, flag],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn store_chunked_object(conn: &Connection, object_hash: &str, bytes: &[u8]) -> ZResult<()> {
     let offsets = cdc_chunk_offsets(bytes);
     for (chunk_index, (offset, length)) in offsets.iter().enumerate() {
@@ -1149,29 +1193,7 @@ fn store_chunked_object(conn: &Connection, object_hash: &str, bytes: &[u8]) -> Z
         // different chunks could share a name and one would be served for the other, and the
         // algorithm is not guaranteed stable across std versions, so a store was not portable.
         let chunk_hash = hash_bytes(chunk_data);
-        // Insert chunk if not present
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM chunks WHERE chunk_hash = ?1",
-                params![chunk_hash],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if exists.is_none() {
-            // A chunk is its own object: the name is the hash of the uncompressed bytes, so
-            // compression cannot change which chunks dedup against each other, and a chunk that
-            // would not shrink is stored as it arrived.
-            let packed = compress_bytes(chunk_data)?;
-            let (blob, compressed) = if packed.len() < chunk_data.len() {
-                (packed, 1i64)
-            } else {
-                (chunk_data.to_vec(), 0i64)
-            };
-            conn.execute(
-                "INSERT OR IGNORE INTO chunks(chunk_hash, chunk_data, chunk_size, compressed) VALUES(?1, ?2, ?3, ?4)",
-                params![chunk_hash, blob, *length as i64, compressed],
-            )?;
-        }
+        store_chunk(conn, &chunk_hash, chunk_data)?;
         // Record chunk in file_chunks
         conn.execute(
             "INSERT INTO file_chunks(object_hash, chunk_index, chunk_hash, chunk_offset, chunk_length) VALUES(?1, ?2, ?3, ?4, ?5)",
@@ -1238,25 +1260,7 @@ fn store_chunked_from_file(
         };
         let chunk_data = &window[..cut];
         let chunk_hash = hash_bytes(chunk_data);
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM chunks WHERE chunk_hash = ?1",
-                params![chunk_hash],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if exists.is_none() {
-            let packed = compress_bytes(chunk_data)?;
-            let (blob, compressed) = if packed.len() < chunk_data.len() {
-                (packed, 1i64)
-            } else {
-                (chunk_data.to_vec(), 0i64)
-            };
-            conn.execute(
-                "INSERT OR IGNORE INTO chunks(chunk_hash, chunk_data, chunk_size, compressed) VALUES(?1, ?2, ?3, ?4)",
-                params![chunk_hash, blob, cut as i64, compressed],
-            )?;
-        }
+        store_chunk(conn, &chunk_hash, chunk_data)?;
         conn.execute(
             "INSERT INTO file_chunks(object_hash, chunk_index, chunk_hash, chunk_offset, chunk_length) VALUES(?1, ?2, ?3, ?4, ?5)",
             params![object_hash, index, chunk_hash, offset as i64, cut as i64],
@@ -1287,10 +1291,28 @@ fn read_chunked_object(conn: &Connection, object_hash: &str) -> ZResult<Vec<u8>>
             .optional()?;
         match data {
             Some((d, compressed)) => {
-                let bytes = if compressed != 0 {
-                    decompress_bytes(&d)?
+                // An empty row means the bytes are in a chunk file: no chunk is zero bytes, so the
+                // two cases cannot be confused.
+                let stored = if d.is_empty() {
+                    let root = db_root(conn).ok_or_else(|| {
+                        bad(format!(
+                            "chunk {} for object {} lives in a file but this store has no root",
+                            chunk_hash, object_hash
+                        ))
+                    })?;
+                    crate::store::chunks::read(&root, &chunk_hash).ok_or_else(|| {
+                        bad(format!(
+                            "missing chunk file {} for object {}",
+                            chunk_hash, object_hash
+                        ))
+                    })?
                 } else {
                     d
+                };
+                let bytes = if compressed != 0 {
+                    decompress_bytes(&stored)?
+                } else {
+                    stored
                 };
                 out.extend_from_slice(&bytes);
             }

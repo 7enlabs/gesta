@@ -414,6 +414,50 @@ fn a_chunked_object_compresses_its_chunks_and_still_reads_back() {
 }
 
 #[test]
+fn a_chunked_object_keeps_its_chunks_in_files_beside_the_database() {
+    // The bytes used to live in `chunks.chunk_data`, which made a local clone copy them again with
+    // the database: a 64 MB binary came out as 136 MB. A file per chunk is what a hardlink can share.
+    let (conn, root) = gc_disk_repo("chunk-files");
+    let body: Vec<u8> = (0..(400 * 1024)).map(|i| (i * 37 + 11) as u8).collect();
+    let hash = put_object_bytes(&conn, &body).unwrap();
+    assert!(
+        object_is_chunked(&conn, &hash),
+        "the fixture must be chunked"
+    );
+
+    let in_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM chunks WHERE LENGTH(chunk_data) > 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(in_rows, 0, "chunk bytes must not be in the rows");
+    let files = walk_files(&crate::store::chunks::dir(&root));
+    assert!(!files.is_empty(), "no chunk files were written");
+    assert_eq!(get_object_bytes(&conn, &hash).unwrap(), body);
+
+    drop(conn);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            out.extend(walk_files(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[test]
 fn gc_reclaims_dead_sidecars_and_preserves_live_bytes() {
     let (conn, root) = gc_disk_repo("sidecars");
     let live = vec![7; sidecar::INLINE_LIMIT];

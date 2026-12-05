@@ -455,6 +455,41 @@ pub fn cmd_clone(
 
 /// Clone a local repository by copying the SQLite database and hardlinking sidecar objects.
 /// No bundle is built, so large objects are not duplicated on disk.
+/// Hardlink every file under one store directory into another, copying when the filesystem refuses.
+///
+/// The layout is two levels deep (`ab/cdef...`), so a loop over the top level sees directories, not
+/// files: the previous version tried to hardlink the directory itself and never shared a single
+/// object. Recursing is what makes the sharing real, and it is also what lets the same helper serve
+/// the chunk directory.
+fn hardlink_store_tree(from: &std::path::Path, to: &std::path::Path) -> ZResult<()> {
+    if !from.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let src = entry.path();
+        let rel = src
+            .strip_prefix(from)
+            .map_err(|e| bad(format!("bad store path: {e}")))?;
+        let dst = to.join(rel);
+        if src.is_dir() {
+            hardlink_store_tree(&src, &dst)?;
+            continue;
+        }
+        if let Some(p) = dst.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        if dst.exists() {
+            continue;
+        }
+        if std::fs::hard_link(&src, &dst).is_err() {
+            std::fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
 fn clone_local(url: &str, target: &Path, branch: Option<&str>, pin: Option<&str>) -> ZResult<()> {
     let remote_path = remote::resolve_remote(url);
     if !crate::repo_dir(&remote_path).is_dir() {
@@ -494,29 +529,13 @@ fn clone_local(url: &str, target: &Path, branch: Option<&str>, pin: Option<&str>
     // Hardlink sidecar objects: no data is copied, both repositories share the same
     // object files on disk. If either side later writes a new object, it goes to its
     // own path (write() creates a temp file and renames, never modifying in place).
-    let remote_objects = sidecar::dir(&remote_path);
-    let target_objects = sidecar::dir(target);
-    if remote_objects.is_dir() {
-        std::fs::create_dir_all(&target_objects)?;
-        for entry in std::fs::read_dir(&remote_objects)? {
-            let entry = entry?;
-            let src = entry.path();
-            let rel = src
-                .strip_prefix(&remote_objects)
-                .map_err(|e| bad(format!("bad sidecar path: {e}")))?;
-            let dst = target_objects.join(rel);
-            if let Some(p) = dst.parent() {
-                std::fs::create_dir_all(p)?;
-            }
-            if dst.exists() {
-                continue;
-            }
-            // Hardlink first; fall back to copy on filesystems that don't support it.
-            if std::fs::hard_link(&src, &dst).is_err() {
-                std::fs::copy(&src, &dst)?;
-            }
-        }
-    }
+    // Share the store's files instead of copying them: sidecar objects and chunk files are both
+    // content-addressed and immutable, which is exactly what a hardlink can share.
+    hardlink_store_tree(&sidecar::dir(&remote_path), &sidecar::dir(target))?;
+    hardlink_store_tree(
+        &crate::store::chunks::dir(&remote_path),
+        &crate::store::chunks::dir(target),
+    )?;
 
     // Open the copied database and fix up the remote entry.
     let conn = open_db(target)?;
@@ -538,7 +557,7 @@ fn clone_local(url: &str, target: &Path, branch: Option<&str>, pin: Option<&str>
     }
 
     println!(
-        "cloned {} into {} ({} file(s) on disk, hardlinked sidecar objects)",
+        "cloned {} into {} ({} file(s) on disk, hardlinked sidecar and chunk files)",
         url,
         target.display(),
         written

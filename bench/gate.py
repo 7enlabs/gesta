@@ -1256,6 +1256,20 @@ def main():
             f"push {pushed[0]} clone {cloned[0]} {(cloned[1] or '')[:120]}",
         )
 
+    if want("clone-dedup"):
+        # A local clone copies the database and hardlinks content-addressed files. Chunk bytes in
+        # rows made the copy duplicate a large body; this measures the unique bytes of both trees.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'clone_dedup.py')}",
+            cwd=ZF_DIR,
+            timeout=240,
+        )
+        record(
+            "a local clone shares the chunk files",
+            r[0] == 0 and "PASS" in r[1],
+            (r[1] or "")[-400:],
+        )
+
     if want("packfile"):
         # A repository after `git gc` holds no loose objects: everything is in a pack. An import
         # that only reads loose objects works on a repository nobody has used.

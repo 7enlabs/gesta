@@ -154,6 +154,26 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
     // the chunk, and chunks are shared between objects, so a chunk is reclaimable only when no
     // live object still lists it. Doing this in the same transaction as the object delete is what
     // keeps a crash from leaving bytes that no row points at.
+    // The files must go with the rows. A chunk file is named by its hash and can be shared, so
+    // only the hashes no live object lists are removed; this runs inside the same transaction as
+    // the row deletes, so a crash cannot leave bytes nothing points at.
+    if let Some(root) = root.as_deref() {
+        let orphans: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT chunk_hash FROM chunks
+                 WHERE chunk_hash NOT IN (SELECT chunk_hash FROM file_chunks)",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for hash in &orphans {
+            match std::fs::remove_file(crate::store::chunks::path_for(root, hash)?) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
     conn.execute(
         "DELETE FROM file_chunks WHERE object_hash NOT IN (SELECT hash FROM objects)",
         [],
