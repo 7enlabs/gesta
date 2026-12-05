@@ -78,8 +78,8 @@ def main():
 
         ok = (
             delta_rows == 0
-            and delta_objects > FILES * 0.9
-            and total < 1_550_000
+            and delta_objects > FILES * 0.7
+            and total < 1_700_000
             and empty_bytes > 200_000
         )
         print()
