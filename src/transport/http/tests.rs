@@ -994,6 +994,7 @@ fn unknown_route_is_404() {
         body: vec![],
         authorization: None,
         git_protocol: None,
+        body_file: None,
         _body_budget: None,
     };
     let resp = route(
@@ -1014,6 +1015,7 @@ fn wrong_method_on_a_known_path_is_405() {
         body: vec![],
         authorization: None,
         git_protocol: None,
+        body_file: None,
         _body_budget: None,
     };
     let resp = route(
@@ -1034,6 +1036,7 @@ fn health_needs_no_repository() {
         body: vec![],
         authorization: None,
         git_protocol: None,
+        body_file: None,
         _body_budget: None,
     };
     let resp = route(
@@ -1100,6 +1103,7 @@ fn force_releasing_another_clients_lfs_lock_needs_a_real_credential() {
         body: format!("{{\"lock\":{{\"id\":\"{}\"}},\"force\":true}}", lock_id).into_bytes(),
         authorization: None,
         git_protocol: None,
+        body_file: None,
         _body_budget: None,
     };
     // A server WITH tokens configured, because that is the case the refusal is about: there,
@@ -1164,6 +1168,7 @@ fn a_path_scoped_read_token_cannot_take_a_whole_repository() {
             body: Vec::new(),
             authorization: Some("Bearer scoped".to_string()),
             git_protocol: None,
+            body_file: None,
             _body_budget: None,
         };
         route(&dir, &req, &auth, None)
@@ -1194,6 +1199,7 @@ fn a_path_scoped_read_token_cannot_take_a_whole_repository() {
         body: Vec::new(),
         authorization: Some("Bearer wide".to_string()),
         git_protocol: None,
+        body_file: None,
         _body_budget: None,
     };
     let wide = route(&dir, &req, &auth, None);
@@ -1235,6 +1241,7 @@ fn the_owner_can_still_release_their_own_lock_without_force() {
         // notice the two disagreeing.
         authorization: Some("Basic b3duZXI6d2hhdGV2ZXI=".to_string()),
         git_protocol: None,
+        body_file: None,
         _body_budget: None,
     };
     let auth = crate::transport::auth::Auth::from_entries(&[]);
@@ -1356,6 +1363,7 @@ fn force_still_works_on_a_server_without_tokens() {
         body: format!("{{\"lock\":{{\"id\":\"{}\"}},\"force\":true}}", lock_id).into_bytes(),
         authorization: Some("Basic YWxpY2U6eA==".to_string()), // alice:x
         git_protocol: None,
+        body_file: None,
         _body_budget: None,
     };
     // `required` false: no tokens in the file, which is what `Auth::from_entries(&[])` builds.
@@ -1373,4 +1381,34 @@ fn force_still_works_on_a_server_without_tokens() {
         0
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_streamed_upload_body_is_written_to_a_file_not_held_in_memory() {
+    // `POST /v1/bundle/stream` is the route a large repository is pushed through. If the reader
+    // fills `body`, the server holds the whole upload in memory before parsing the first line, and
+    // a 5 GB push needs 5 GB of RAM. The body goes to a file instead.
+    let raw = b"POST /v1/bundle/stream?branch=main HTTP/1.1\r\nHost: x\r\n\
+Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    let mut input = std::io::Cursor::new(raw.to_vec());
+    let req = read_request_generic(&mut input).unwrap();
+    assert!(req.body.is_empty(), "the body must not be in memory");
+    let path = req.body_file.expect("the streamed body has a file");
+    assert_eq!(std::fs::read(&path).unwrap(), b"hello world");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_streamed_upload_with_content_length_is_written_to_a_file() {
+    let body = b"abc".repeat(1000);
+    let head = format!(
+        "POST /v1/bundle/stream HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut input = head.into_bytes();
+    input.extend_from_slice(&body);
+    let req = read_request_generic(&mut std::io::Cursor::new(input)).unwrap();
+    let path = req.body_file.expect("the streamed body has a file");
+    assert_eq!(std::fs::read(&path).unwrap(), body);
+    std::fs::remove_file(path).unwrap();
 }

@@ -1284,6 +1284,20 @@ def main():
             (r[1] or "")[-400:],
         )
 
+    if want("upload-memory"):
+        # The streaming upload route used to read the whole body into memory before parsing it.
+        # This pushes a 127 MB bundle and reads the receiving server's peak RSS from /proc.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'upload_memory.py')}",
+            cwd=ZF_DIR,
+            timeout=300,
+        )
+        record(
+            "a large upload stays out of the server's memory",
+            r[0] == 0 and "PASS" in r[1],
+            (r[1] or "")[-400:],
+        )
+
     if want("packfile"):
         # A repository after `git gc` holds no loose objects: everything is in a pack. An import
         # that only reads loose objects works on a repository nobody has used.

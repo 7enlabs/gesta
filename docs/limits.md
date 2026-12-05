@@ -83,6 +83,13 @@ at once peak at about 2 GB RSS rather than 3 GB:
   after                 peak RSS 2019 MB
 ```
 
+**Streamed uploads.** A body sent to `POST /v1/bundle/stream` is written to a temporary file as it
+arrives, so the 512 MB body cap and the 1 GiB in-flight budget do not apply to it; the guard is 64 GiB
+of disk, not RAM. `clone`, `pull` and `fetch` take the matching read route, `GET /v1/bundle/stream`, so
+the client writes the bundle straight to a file. Measured with a 126.9 MB bundle: the receiving server's
+peak RSS was **13.7 MB**, where holding the body would have cost at least its size. The temporary file is
+removed after the bundle is applied.
+
 **Disk.** Deleting a branch does not reclaim its objects: measured at 400 objects before and after,
 `fsck` consistent both times. A repository that creates and discards branches grows.
 

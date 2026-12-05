@@ -25,9 +25,43 @@ pub fn bundle_url(base: &str, branch: &str, have: &[String]) -> String {
 
 /// The bundle URL, optionally asking the server to cut the history to `depth` changesets.
 pub fn bundle_url_depth(base: &str, branch: &str, have: &[String], depth: Option<usize>) -> String {
+    bundle_url_with(base, branch, have, depth, false)
+}
+
+/// The streaming bundle URL, for a caller that writes the answer to a file.
+///
+/// `clone`, `pull` and `fetch` use it because the buffered route builds the whole bundle in memory
+/// on both sides. `delta_pull` keeps the buffered route: it asks for a range by name and reads the
+/// answer as one value.
+pub fn bundle_stream_url(base: &str, branch: &str, have: &[String]) -> String {
+    bundle_stream_url_depth(base, branch, have, None)
+}
+
+pub fn bundle_stream_url_depth(
+    base: &str,
+    branch: &str,
+    have: &[String],
+    depth: Option<usize>,
+) -> String {
+    bundle_url_with(base, branch, have, depth, true)
+}
+
+fn bundle_url_with(
+    base: &str,
+    branch: &str,
+    have: &[String],
+    depth: Option<usize>,
+    stream: bool,
+) -> String {
+    let endpoint = if stream {
+        "/v1/bundle/stream"
+    } else {
+        "/v1/bundle"
+    };
     let mut url = format!(
-        "{}/v1/bundle?branch={}",
+        "{}{}?branch={}",
         base.trim_end_matches('/'),
+        endpoint,
         url_encode(branch)
     );
     // The `have` list is an optimisation: it lets the server leave out changesets this store already
