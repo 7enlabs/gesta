@@ -1098,6 +1098,105 @@ pub enum ForgeCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Open, list or read a pull request on the forge
+    Pr {
+        #[command(subcommand)]
+        sub: ForgePrCmd,
+    },
+    /// Report the forge's CI checks for a commit or a pull request
+    Ci {
+        /// Repository URL, for example https://github.com/owner/repo
+        url: String,
+        /// Commit to report
+        #[arg(long)]
+        sha: Option<String>,
+        /// Pull request whose head commit to report
+        #[arg(long)]
+        pr: Option<i64>,
+        /// A token. Falls back to GESTA_FORGE_TOKEN.
+        #[arg(long)]
+        token: Option<String>,
+        /// REST base, for GitHub Enterprise or a test server
+        #[arg(long)]
+        api: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what the forge enforces on a branch
+    Protection {
+        /// Repository URL, for example https://github.com/owner/repo
+        url: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        /// A token. Falls back to GESTA_FORGE_TOKEN.
+        #[arg(long)]
+        token: Option<String>,
+        /// REST base, for GitHub Enterprise or a test server
+        #[arg(long)]
+        api: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// The pull request calls: one write, two reads.
+#[derive(Subcommand)]
+pub enum ForgePrCmd {
+    /// Open a pull request
+    Create {
+        /// Repository URL, for example https://github.com/owner/repo
+        url: String,
+        #[arg(long)]
+        title: String,
+        /// Branch the changes live on, as the forge knows it
+        #[arg(long)]
+        head: String,
+        #[arg(long, default_value = "main")]
+        base: String,
+        #[arg(long, default_value = "")]
+        body: String,
+        #[arg(long)]
+        draft: bool,
+        /// A token. Falls back to GESTA_FORGE_TOKEN.
+        #[arg(long)]
+        token: Option<String>,
+        /// REST base, for GitHub Enterprise or a test server
+        #[arg(long)]
+        api: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List pull requests
+    List {
+        /// Repository URL, for example https://github.com/owner/repo
+        url: String,
+        #[arg(long, default_value = "open")]
+        state: String,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        /// A token. Falls back to GESTA_FORGE_TOKEN.
+        #[arg(long)]
+        token: Option<String>,
+        /// REST base, for GitHub Enterprise or a test server
+        #[arg(long)]
+        api: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read one pull request
+    View {
+        /// Repository URL, for example https://github.com/owner/repo
+        url: String,
+        number: i64,
+        /// A token. Falls back to GESTA_FORGE_TOKEN.
+        #[arg(long)]
+        token: Option<String>,
+        /// REST base, for GitHub Enterprise or a test server
+        #[arg(long)]
+        api: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]

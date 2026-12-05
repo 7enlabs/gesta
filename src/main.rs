@@ -383,6 +383,27 @@ fn example_for(argv: &[String]) -> Option<&'static str> {
             "gesta forge push https://github.com/owner/repo main",
         ),
         ("forge pull", "gesta forge pull http://127.0.0.1:8787 main"),
+        (
+            "forge pr create",
+            "gesta forge pr create https://github.com/owner/repo --title \"what changed\" \
+             --head feature --base main",
+        ),
+        (
+            "forge pr list",
+            "gesta forge pr list https://github.com/owner/repo",
+        ),
+        (
+            "forge pr view",
+            "gesta forge pr view https://github.com/owner/repo 7",
+        ),
+        (
+            "forge ci",
+            "gesta forge ci https://github.com/owner/repo --sha 3f2a1c9",
+        ),
+        (
+            "forge protection",
+            "gesta forge protection https://github.com/owner/repo --branch main",
+        ),
         ("secret set", "gesta secret set s3.access_key"),
         ("secret remove", "gesta secret remove s3.access_key"),
         ("sub add", "gesta sub add vendor/lib"),
