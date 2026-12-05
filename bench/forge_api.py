@@ -13,6 +13,7 @@ Ten checks:
   the list is read and printed
   one pull request is read by number
   CI is success for a green commit, failure for a red one, pending while a check runs
+  an empty combined status does not turn a green commit pending, and a populated one still counts
   branch protection names its required checks, reviews and admin rule
   an unprotected branch is reported as such
   a 403 from the forge reaches the caller with the scope hint
@@ -96,12 +97,25 @@ class Handler(BaseHTTPRequestHandler):
                 {"name": "gate (linux)", "status": "completed", "conclusion": "success"},
                 {"name": "build (windows)", "status": "completed", "conclusion": "failure"},
             ]})
+        if path == "/repos/o/r/commits/legacy/check-runs":
+            return self._send(200, {"check_runs": []})
         if path == "/repos/o/r/commits/wait/check-runs":
             return self._send(200, {"check_runs": [
                 {"name": "gate (linux)", "status": "in_progress", "conclusion": None},
             ]})
+        if path == "/repos/o/r/commits/good/status":
+            # GitHub answers `pending` for a combined status with no statuses. The check runs are
+            # the evidence here, so a client that counts this answer reports pending for a green
+            # commit - which is what happened against the real API.
+            return self._send(200, {"state": "pending", "statuses": [], "total_count": 0})
+        if path == "/repos/o/r/commits/legacy/status":
+            return self._send(200, {
+                "state": "failure",
+                "statuses": [{"state": "failure", "context": "old-ci"}],
+                "total_count": 1,
+            })
         if path.endswith("/status"):
-            return self._send(200, {"state": "success", "statuses": []})
+            return self._send(200, {"state": "success", "statuses": [], "total_count": 0})
         if path == "/repos/o/r/branches/main/protection":
             return self._send(200, {
                 "required_status_checks": {"contexts": ["gate (linux)", "build (windows)"]},
@@ -166,6 +180,11 @@ def main():
         checks.append(("a running check is pending, exit 2",
                        r.returncode == 2 and "pending" in r.stdout,
                        f"rc={r.returncode} {r.stdout[:160]!r}"))
+
+        r = run(["forge", "ci", *base, "--sha", "legacy"])
+        checks.append(("a legacy commit status counts when it has statuses, exit 1",
+                       r.returncode == 1 and "failure" in r.stdout and "commit status: failure" in r.stdout,
+                       f"rc={r.returncode} {r.stdout[:180]!r}"))
 
         r = run(["forge", "protection", *base, "--branch", "main"])
         checks.append(("protection names its checks, reviews and admin rule",
