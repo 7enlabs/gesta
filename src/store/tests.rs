@@ -180,8 +180,10 @@ fn a_delta_that_cannot_be_recorded_leaves_no_half_written_object() {
         .collect();
     put_object(&conn, &base).unwrap();
 
+    // The payload is in the object's own row now; the failure point is the insert whose
+    // `base_hash` makes it a delta, not a row in a second table.
     conn.execute_batch(
-        "CREATE TRIGGER fail_delta BEFORE INSERT ON deltas
+        "CREATE TRIGGER fail_delta BEFORE INSERT ON objects WHEN NEW.base_hash IS NOT NULL
              BEGIN SELECT RAISE(ABORT, 'forced delta failure'); END",
     )
     .unwrap();
@@ -1542,7 +1544,7 @@ fn a_corrupt_delta_is_an_error_not_wrong_content() {
 
     // Corrupt the payload in place.
     conn.execute(
-        "UPDATE deltas SET payload = X'00' WHERE hash = ?1",
+        "UPDATE objects SET content = X'00' WHERE hash = ?1",
         params![h1],
     )
     .unwrap();

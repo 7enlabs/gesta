@@ -424,7 +424,7 @@ pub(super) fn delta_depth(conn: &Connection, hash: &str) -> ZResult<usize> {
     // search existed: the gate caught it on CI while the local machine was too noisy to show it.
     //
     // The cap is in the query, so a corrupt store with a cycle still terminates.
-    let depth: i64 = conn.query_row(
+    let legacy: i64 = conn.query_row(
         "WITH RECURSIVE chain(hash, base, n) AS (
                  SELECT hash, base, 0 FROM deltas WHERE hash = ?1
                  UNION ALL
@@ -436,7 +436,20 @@ pub(super) fn delta_depth(conn: &Connection, hash: &str) -> ZResult<usize> {
         params![hash, MAX_DELTA_DEPTH as i64],
         |r| r.get(0),
     )?;
-    Ok(depth as usize)
+    let modern: i64 = conn.query_row(
+        "WITH RECURSIVE chain(hash, base, n) AS (
+                 SELECT hash, base_hash, 0 FROM objects
+                 WHERE hash = ?1 AND base_hash IS NOT NULL
+                 UNION ALL
+                 SELECT o.hash, o.base_hash, chain.n + 1
+                 FROM objects o JOIN chain ON o.hash = chain.base
+                 WHERE o.base_hash IS NOT NULL AND chain.n < ?2
+             )
+             SELECT COALESCE(MAX(n) + 1, 0) FROM chain",
+        params![hash, MAX_DELTA_DEPTH as i64],
+        |r| r.get(0),
+    )?;
+    Ok(legacy.max(modern) as usize)
 }
 
 /// Delta chains are capped so that reading the newest version costs the same
@@ -539,15 +552,16 @@ pub fn put_object_against(conn: &Connection, content: &str, base: Option<&str>) 
                         // `set_branch_head` (#96).
                         conn.execute_batch("SAVEPOINT put_delta")?;
                         let wrote = (|| -> ZResult<()> {
+                            // The payload lives in the object's own row. It used to be a second row
+                            // in `deltas`, which stored the 64-byte hash and 64-byte base again and
+                            // its own index: 287 KB of a 1.65 MB store at 1,000 files, for 10 KB of
+                            // delta bytes. `base_hash` already names the base, so one row can say
+                            // both. A store written before this still has `deltas` rows and the
+                            // reader falls back to them.
                             conn.execute(
                                 "INSERT OR IGNORE INTO objects(hash, content, size, compressed, created_at, base_hash)
-                                 VALUES(?1, X'', ?2, 0, ?3, ?4)",
-                                params![h, content.len() as i64, now(), base_hash],
-                            )?;
-                            conn.execute(
-                                "INSERT OR REPLACE INTO deltas(hash, base, payload, created_at)
-                                 VALUES(?1, ?2, ?3, ?4)",
-                                params![h, base_hash, packed_delta, now()],
+                                 VALUES(?1, ?2, ?3, 1, ?4, ?5)",
+                                params![h, packed_delta, content.len() as i64, now(), base_hash],
                             )?;
                             Ok(())
                         })();
@@ -732,29 +746,27 @@ pub(super) fn find_delta_base(conn: &Connection, content: &str) -> ZResult<Optio
 /// gives no way to ask for the first bytes of the output without running the decoder. So this is
 /// cheaper than `get_object` for the raw case and the same for the compressed one; what it avoids
 /// is resolving a delta chain, which `get_object` does and a prefix comparison does not need.
+/// `content`, `compressed`, `length`, `base_hash` for one object.
+type PrefixRow = (Vec<u8>, i64, Option<i64>, Option<String>);
+
 pub(super) fn object_prefix(conn: &Connection, hash: &str, n: usize) -> ZResult<Option<Vec<u8>>> {
-    let row: Option<(Vec<u8>, i64, Option<i64>)> = conn
+    let row: Option<PrefixRow> = conn
         .query_row(
-            "SELECT content, compressed, length FROM objects WHERE hash = ?1",
+            "SELECT content, compressed, length, base_hash FROM objects WHERE hash = ?1",
             params![hash],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
     match row {
         None => Ok(None),
+        // A delta payload is line operations, not the body: cutting its first bytes would compare
+        // operations against text and find no shared prologue where there is a whole file.
+        Some((_, _, _, Some(_))) => Ok(None),
         // A body stored whole and uncompressed is its own prefix.
-        Some((blob, 0, _)) => Ok(Some(blob.into_iter().take(n).collect())),
+        Some((blob, 0, _, None)) => Ok(Some(blob.into_iter().take(n).collect())),
         // A body in a sidecar or a shared stream is not in `content`, so there is no prefix to cut
         // cheaply; refusing it as a candidate is correct and costs nothing.
-        Some((blob, _, Some(_))) => {
-            if blob.is_empty() {
-                return Ok(None);
-            }
-            match decompress_bytes(&blob) {
-                Ok(body) => Ok(Some(body.into_iter().take(n).collect())),
-                Err(_) => Ok(None),
-            }
-        }
+        Some((_, _, Some(_), None)) => Ok(None),
         // Compressed: inflate, then cut. This is the expensive path, and it is the one that made the
         // cost of a commit grow with the file: `long_history.py` appends a line per commit, so every
         // candidate in the size band is a body that grows with the history, and inflating all of
@@ -764,7 +776,7 @@ pub(super) fn object_prefix(conn: &Connection, hash: &str, n: usize) -> ZResult<
         // a growing file produces a body one line longer than the last. Those were written moments
         // ago and are still in the page cache; older siblings are both colder and share less. The
         // caller bounds the count for that reason, so this stays a bounded number of inflations.
-        Some((blob, _, None)) => match decompress_bytes(&blob) {
+        Some((blob, _, _, None)) => match decompress_bytes(&blob) {
             Ok(body) => Ok(Some(body.into_iter().take(n).collect())),
             Err(_) => Ok(None),
         },
@@ -795,15 +807,24 @@ pub(super) fn lcs_prefix_len(a: &[u8], b: &[u8], limit: usize) -> usize {
 }
 
 pub fn delta_stats(conn: &Connection) -> ZResult<(i64, i64)> {
+    // Two layouts: the legacy `deltas` table and the object row that carries the payload now.
     let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM deltas", [], |r| r.get(0))
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM deltas)
+                  + (SELECT COUNT(*) FROM objects WHERE base_hash IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )
         .unwrap_or(0);
     if count == 0 {
         return Ok((0, 0));
     }
     let mut stmt = conn.prepare(
         "SELECT d.hash, LENGTH(d.payload), o.size FROM deltas d
-         JOIN objects o ON o.hash = d.hash",
+         JOIN objects o ON o.hash = d.hash
+         UNION ALL
+         SELECT o.hash, LENGTH(o.content), o.size FROM objects o
+         WHERE o.base_hash IS NOT NULL",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -895,7 +916,10 @@ fn get_object_at_depth(conn: &Connection, hash: &str, depth: usize) -> ZResult<S
     // The hash is still checked, once per link, because it is the contract: a rebuild that does not
     // match means the store holds bytes it cannot vouch for, and that has to surface as corruption
     // rather than as wrong content. What changed is where the bytes come from, not what is checked.
-    let chain: Vec<(String, Vec<u8>)> = {
+    // A store written before the payload moved into `objects` keeps its chain in `deltas`; a new
+    // one keeps it in the object's own row, where `base_hash` already names the base. Read the old
+    // location first so an existing store needs no migration.
+    let mut chain: Vec<(String, Vec<u8>)> = {
         let mut stmt = conn.prepare(
             "WITH RECURSIVE walk(hash, base, payload, n) AS (
                  SELECT hash, base, payload, 0 FROM deltas WHERE hash = ?1
@@ -911,6 +935,23 @@ fn get_object_at_depth(conn: &Connection, hash: &str, depth: usize) -> ZResult<S
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
+    if chain.is_empty() {
+        let mut stmt = conn.prepare(
+            "WITH RECURSIVE walk(hash, base, payload, n) AS (
+                 SELECT hash, base_hash, content, 0 FROM objects
+                 WHERE hash = ?1 AND base_hash IS NOT NULL
+                 UNION ALL
+                 SELECT o.hash, o.base_hash, o.content, walk.n + 1
+                 FROM objects o JOIN walk ON o.hash = walk.base
+                 WHERE o.base_hash IS NOT NULL AND walk.n < ?2
+             )
+             SELECT hash, payload FROM walk ORDER BY n DESC",
+        )?;
+        let rows = stmt.query_map(params![hash, MAX_DELTA_DEPTH as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        chain = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    }
     let Some((deepest, _)) = chain.first() else {
         return read_whole(conn, hash);
     };
@@ -923,7 +964,17 @@ fn get_object_at_depth(conn: &Connection, hash: &str, depth: usize) -> ZResult<S
             params![deepest],
             |r| r.get::<_, String>(0),
         )
-        .optional()?;
+        .optional()?
+        .or_else(|| {
+            conn.query_row(
+                "SELECT base_hash FROM objects WHERE hash = ?1 AND base_hash IS NOT NULL",
+                params![deepest],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
     let mut body = match base_hash {
         Some(root) => get_object_at_depth(conn, &root, depth + 1)?,
         None => read_whole(conn, deepest)?,
@@ -965,9 +1016,12 @@ fn get_object_at_depth(conn: &Connection, hash: &str, depth: usize) -> ZResult<S
 pub fn get_object_bytes(conn: &Connection, hash: &str) -> ZResult<Vec<u8>> {
     // A delta is always line deltas over text; a binary object never has one.
     let delta: Option<i64> = conn
-        .query_row("SELECT 1 FROM deltas WHERE hash = ?1", params![hash], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT 1 FROM objects WHERE hash = ?1 AND base_hash IS NOT NULL
+             UNION ALL SELECT 1 FROM deltas WHERE hash = ?1 LIMIT 1",
+            params![hash],
+            |r| r.get(0),
+        )
         .optional()?;
     if delta.is_some() {
         let bytes = get_object(conn, hash)?.into_bytes();
