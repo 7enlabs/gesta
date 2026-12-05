@@ -368,6 +368,52 @@ fn put_legacy_sidecar(conn: &Connection, root: &std::path::Path, body: &[u8]) ->
 }
 
 #[test]
+fn a_chunked_object_compresses_its_chunks_and_still_reads_back() {
+    // Chunks used to be stored exactly as they arrived, so a 5 MB text file cost 5 MB inside the
+    // database even when zlib would have made it a tenth of that. The chunk's name is the hash of
+    // the uncompressed bytes, so compressing the stored form cannot change dedup.
+    let conn = mem_db();
+    let body: Vec<u8> = b"the same line of text, again and again\n"
+        .repeat(20_000)
+        .to_vec();
+    assert!(
+        body.len() > 64 * 1024,
+        "the fixture must cross the chunk threshold"
+    );
+    let hash = put_object_bytes(&conn, &body).unwrap();
+    assert!(
+        object_is_chunked(&conn, &hash),
+        "the fixture must be stored as chunks"
+    );
+
+    let (stored, original): (i64, i64) = conn
+        .query_row(
+            "SELECT COALESCE(SUM(LENGTH(c.chunk_data)), 0), COALESCE(SUM(c.chunk_size), 0)
+             FROM file_chunks fc JOIN chunks c ON c.chunk_hash = fc.chunk_hash
+             WHERE fc.object_hash = ?1",
+            params![hash],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        original as usize,
+        body.len(),
+        "chunk sizes must add up to the body"
+    );
+    assert!(
+        stored * 4 < original,
+        "compressible chunks must be stored compressed: {} stored for {} bytes",
+        stored,
+        original
+    );
+    assert_eq!(
+        get_object_bytes(&conn, &hash).unwrap(),
+        body,
+        "compressed chunks must decompress to the original body"
+    );
+}
+
+#[test]
 fn gc_reclaims_dead_sidecars_and_preserves_live_bytes() {
     let (conn, root) = gc_disk_repo("sidecars");
     let live = vec![7; sidecar::INLINE_LIMIT];

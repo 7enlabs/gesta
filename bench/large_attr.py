@@ -107,6 +107,28 @@ def main():
                        len(plain) == 1 and plain[0][1] == 0,
                        f"{[(r[1]) for r in plain]}"))
 
+        # The attribute has to reach git too: a body small enough to stay inline is still a pointer
+        # when a rule names it, or the export sends the bytes a client asked to fetch by oid.
+        git_dir = os.path.join(d, "as-git")
+        os.makedirs(git_dir, exist_ok=True)
+        subprocess.run(["git", "init", "--quiet", git_dir], check=True)
+        export = sh(["git", "export", git_dir], d)
+
+        def git_blob(path):
+            return subprocess.run(
+                ["git", "-C", git_dir, "cat-file", "-p", f"HEAD:{path}"],
+                capture_output=True,
+            ).stdout
+
+        big_blob = git_blob("p.big")
+        keep_blob = git_blob("q.keep")
+        checks.append(("the exported large-marked file is a pointer",
+                       export.returncode == 0
+                       and big_blob.startswith(b"version https://git-lfs.github.com/spec/v1"),
+                       f"rc={export.returncode} {big_blob[:50]!r}"))
+        checks.append(("the exported -large file is its own content",
+                       keep_blob == KEEP, f"{len(keep_blob)} bytes"))
+
     finally:
         shutil.rmtree(d, ignore_errors=True)
 

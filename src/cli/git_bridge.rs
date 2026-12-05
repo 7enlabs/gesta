@@ -704,7 +704,10 @@ fn export_into(conn: &Connection, repo: &Repo, branch: Option<&str>) -> ZResult<
     // Blob cache: identical file content written to git once, then reused across all changesets.
     // On a 100k-file tree where many files share content (binaries, generated files), this avoids
     // re-reading from the sidecar and re-writing to git for every duplicate.
-    let mut blob_cache: HashMap<Vec<u8>, String> = HashMap::new();
+    // Keyed by content and by whether the blob is a pointer: the same bytes at a `large` path and
+    // at a normal one must produce two different git objects, and a cache keyed by content alone
+    // would hand the second path the first one's answer.
+    let mut blob_cache: HashMap<(Vec<u8>, bool), String> = HashMap::new();
     // Tree cache: identical directory trees written to git once, then reused.
     // A changeset that modifies one file out of 100k reuses the unchanged subtrees.
     let mut tree_cache: HashMap<String, String> = HashMap::new();
@@ -853,12 +856,17 @@ fn write_tree_for(
     conn: &Connection,
     repo: &Repo,
     changeset: &str,
-    blob_cache: &mut HashMap<Vec<u8>, String>,
+    blob_cache: &mut HashMap<(Vec<u8>, bool), String>,
     tree_cache: &mut HashMap<String, String>,
 ) -> ZResult<String> {
     // Modes come back with the paths. Writing `100644` for everything was how a script marked
     // executable arrived in git as a file git would not run: the bytes matched and the mode did not.
     let files = crate::store::tree_at_with_mode(conn, changeset)?;
+    // Attributes decide what leaves as an LFS pointer, at any size. A body of 4 MiB or more is a
+    // pointer by size; a smaller one is a pointer when a `.gitattributes` rule says `large`, which
+    // is the direction a threshold cannot express.
+    let rules =
+        crate::store::db_root(conn).map(|root| crate::support::attributes::Rules::load(&root));
     // An empty tree is a legitimate state, not an error (#206). Refusing here meant one branch whose
     // head tree happened to be empty aborted the whole export, including every other branch that was
     // perfectly fine. git has an empty tree object and a commit can point at it, so the honest
@@ -914,14 +922,17 @@ fn write_tree_for(
         // with a message about encoding, which is how an export of a large binary failed with the
         // store's own hash as the error message.
         let body = store::get_object_bytes(conn, hash)?;
-        // Blob cache: identical content is written to git once, then reused.
-        let blob = if let Some(cached) = blob_cache.get(&body) {
+        let is_pointer = store::object_is_large(conn, hash)
+            || store::object_is_sidecar(conn, hash)
+            || rules
+                .as_ref()
+                .and_then(|r| r.lookup_large(path))
+                .unwrap_or(false);
+        // Blob cache: identical content and the same pointer decision is written once, then reused.
+        let blob = if let Some(cached) = blob_cache.get(&(body.clone(), is_pointer)) {
             cached.clone()
         } else {
-            // A pointer for a body that is large by size (chunked now) or that a rule sent to a
-            // sidecar while it was still small. Both are "too big or too deliberate to inline".
-            let b = match store::object_is_large(conn, hash) || store::object_is_sidecar(conn, hash)
-            {
+            let b = match is_pointer {
                 true => {
                     let pointer = crate::transport::lfs::Pointer {
                         oid: hash.clone(),
@@ -931,7 +942,7 @@ fn write_tree_for(
                 }
                 false => repo.write_object(Kind::Blob, &body)?,
             };
-            blob_cache.insert(body.clone(), b.clone());
+            blob_cache.insert((body.clone(), is_pointer), b.clone());
             b
         };
         let (dir, name) = match path.rsplit_once('/') {
