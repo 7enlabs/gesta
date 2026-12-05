@@ -18,29 +18,33 @@ Measured on a fresh repository with one changeset, then after `remote token add`
 Changesets, branches, tags, the working-tree cache and the blame index are in this SQLite file - 25
 tables. Bodies at or below **64 KiB** are rows, compressed when that saves bytes. Anything above it is
 split into content-defined chunks (4 KiB to 128 KiB, about 16 KiB on average) and stored once in
-`chunks` + `file_chunks`, with the object's row keeping only its name and size. The threshold is
+`chunks` + `file_chunks`, with the object's row keeping only its name and size. A chunk is
+zlib-compressed when that makes it smaller; its name is the hash of the uncompressed bytes, so
+compression never changes which chunks deduplicate against each other. The threshold is
 `CDC_THRESHOLD` in `src/store/objects.rs`.
 
 Chunking is why a binary edit is cheap. Measured on the release binary: a 3 MiB file with 4 KiB
-changed stored 140 KiB again; a 16 MiB file with 4 KiB changed stored 184 KiB again. Before this, the
+changed stored 28 KiB again; a 16 MiB file with 4 KiB changed stored 72 KiB again. Before this, the
 16 MiB case stored the whole 16 MiB, because anything at or above the old 4 MiB sidecar limit was
 copied whole.
 
-Measured, one store per size (bodies are compressible patterns, so these show the shape, not a ratio
-for photographs):
+Measured, one store per body (`gesta.db` size, `.gesta/objects/` empty):
 
 ```
-5 MB body                          db 404 KB; .gesta/objects/ empty
-5 MB and 16 MB bodies              db 592 KB; .gesta/objects/ empty
-20 distinct 5 MB bodies            db 3.3 MB; .gesta/objects/ empty
+5 MB of repeated text              db 283 KB  (0.05x the body)
+5 MB of random bytes               db 5.5 MB  (1.06x; one row and index entry per chunk)
+16 MB of random bytes              db 17.2 MB (1.02x)
 ```
+
+Incompressible data pays a few percent for the chunk rows. That is the price of the edit property
+above: changing 4 KiB of a 16 MB photo stores about 72 KiB, not the whole photo.
 
 `.gesta/objects/` still exists for two cases: a body at or below 64 KiB that a `.gitattributes` rule
 marks `large`, and stores written by versions that copied every body of 4 MiB or more to a file. Every
 reader goes through `get_object_bytes`, so both layouts are read the same way; `gc` reclaims both.
 
-`large` also makes a git export write an LFS pointer instead of the bytes. A body of 4 MiB or more is
-a pointer by size whether the rule names it or not.
+`large` also makes a git export write an LFS pointer instead of the bytes, at any size. A body of
+4 MiB or more is a pointer by size whether the rule names it or not.
 
 **A backup of the store is the directory, not the file.** An earlier version of this page said
 `gesta.db` alone was the whole repository. That was measured on a fixture whose files were all small,

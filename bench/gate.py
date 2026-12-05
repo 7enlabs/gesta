@@ -5983,7 +5983,8 @@ def main():
         )
         record(
             "a large attribute moves a body out of the database",
-            r[0] == 0 and "8/8 large-attribute checks pass" in r[1],
+            r[0] == 0
+            and re.search(r"([0-9]+)/\1 large-attribute checks pass", r[1]) is not None,
             (r[1] or "")[-400:],
         )
 

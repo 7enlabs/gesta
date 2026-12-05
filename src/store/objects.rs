@@ -1158,9 +1158,18 @@ fn store_chunked_object(conn: &Connection, object_hash: &str, bytes: &[u8]) -> Z
             )
             .optional()?;
         if exists.is_none() {
+            // A chunk is its own object: the name is the hash of the uncompressed bytes, so
+            // compression cannot change which chunks dedup against each other, and a chunk that
+            // would not shrink is stored as it arrived.
+            let packed = compress_bytes(chunk_data)?;
+            let (blob, compressed) = if packed.len() < chunk_data.len() {
+                (packed, 1i64)
+            } else {
+                (chunk_data.to_vec(), 0i64)
+            };
             conn.execute(
-                "INSERT OR IGNORE INTO chunks(chunk_hash, chunk_data, chunk_size) VALUES(?1, ?2, ?3)",
-                params![chunk_hash, chunk_data, *length as i64],
+                "INSERT OR IGNORE INTO chunks(chunk_hash, chunk_data, chunk_size, compressed) VALUES(?1, ?2, ?3, ?4)",
+                params![chunk_hash, blob, *length as i64, compressed],
             )?;
         }
         // Record chunk in file_chunks
@@ -1237,9 +1246,15 @@ fn store_chunked_from_file(
             )
             .optional()?;
         if exists.is_none() {
+            let packed = compress_bytes(chunk_data)?;
+            let (blob, compressed) = if packed.len() < chunk_data.len() {
+                (packed, 1i64)
+            } else {
+                (chunk_data.to_vec(), 0i64)
+            };
             conn.execute(
-                "INSERT OR IGNORE INTO chunks(chunk_hash, chunk_data, chunk_size) VALUES(?1, ?2, ?3)",
-                params![chunk_hash, chunk_data, cut as i64],
+                "INSERT OR IGNORE INTO chunks(chunk_hash, chunk_data, chunk_size, compressed) VALUES(?1, ?2, ?3, ?4)",
+                params![chunk_hash, blob, cut as i64, compressed],
             )?;
         }
         conn.execute(
@@ -1263,15 +1278,22 @@ fn read_chunked_object(conn: &Connection, object_hash: &str) -> ZResult<Vec<u8>>
     let mut out = Vec::new();
     for row in rows {
         let (chunk_hash, _chunk_length) = row?;
-        let data: Option<Vec<u8>> = conn
+        let data: Option<(Vec<u8>, i64)> = conn
             .query_row(
-                "SELECT chunk_data FROM chunks WHERE chunk_hash = ?1",
+                "SELECT chunk_data, compressed FROM chunks WHERE chunk_hash = ?1",
                 params![chunk_hash],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         match data {
-            Some(d) => out.extend_from_slice(&d),
+            Some((d, compressed)) => {
+                let bytes = if compressed != 0 {
+                    decompress_bytes(&d)?
+                } else {
+                    d
+                };
+                out.extend_from_slice(&bytes);
+            }
             None => {
                 return Err(format!("missing chunk {chunk_hash} for object {object_hash}").into())
             }

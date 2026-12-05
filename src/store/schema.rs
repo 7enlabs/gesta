@@ -424,7 +424,8 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
         CREATE TABLE IF NOT EXISTS chunks (
             chunk_hash TEXT PRIMARY KEY,
             chunk_data BLOB NOT NULL,
-            chunk_size INTEGER NOT NULL
+            chunk_size INTEGER NOT NULL,
+            compressed INTEGER NOT NULL DEFAULT 0
         );
         -- Maps a content-addressed object to its ordered chunk sequence. An object stored whole
         -- has no rows here; an object stored as chunks has one row per chunk in order.
@@ -666,6 +667,7 @@ pub fn migrate(conn: &Connection) -> ZResult<bool> {
         "cache_version",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
+    let _ = ensure_column(conn, "chunks", "compressed", "INTEGER NOT NULL DEFAULT 0")?;
     let _ = ensure_column(conn, "subrepos", "changeset_id", "TEXT")?;
     let _ = ensure_column(conn, "changeset_files", "mode", "TEXT")?;
     init_schema(conn)?;
