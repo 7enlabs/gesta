@@ -289,6 +289,9 @@ fn blame_through(
 pub fn cmd_blame(file: &str, ignore: &[String]) -> ZResult<()> {
     let (root, conn) = open_repo()?;
     let rel = normalise(file);
+    // An import records that blame is owed for its paths; the first reader pays for the file it
+    // asks about, not for the whole import.
+    crate::repo::blame::ensure_blame(&conn, &rel)?;
 
     // Following a revision through a rewrite is what keeps blame useful. A tree-wide reformat or a
     // rename of every symbol makes every line point at one changeset, which is true and useless:
@@ -494,6 +497,7 @@ pub fn cmd_log_json(
 pub fn cmd_blame_json(file: &str, ignore: &[String]) -> ZResult<()> {
     let (root, conn) = open_repo()?;
     let rel = normalise(file);
+    crate::repo::blame::ensure_blame(&conn, &rel)?;
     // Resolved the same way the text path resolves it, because the ignore list changes which
     // changeset a line is attributed to. Reading one path and letting the other skip the list is
     // how JSON and text blame end up naming different changesets for the same line.

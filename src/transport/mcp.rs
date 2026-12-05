@@ -715,6 +715,9 @@ fn tool_read_file(conn: &Connection, args: &Json) -> Result<Json, String> {
 
 fn tool_blame(conn: &Connection, args: &Json) -> Result<Json, String> {
     let path = arg_str(args, "path").ok_or("params: blame needs a path")?;
+    // The same contract as the CLI: a path whose blame an import left owed is built before the
+    // first answer, so the tool never reports "no blame data" for a committed file.
+    crate::repo::blame::ensure_blame(conn, &path).map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare(
             "SELECT b.start_line, b.end_line, b.changeset_id, c.author FROM blame_ranges b
