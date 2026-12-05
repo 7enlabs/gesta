@@ -32,13 +32,19 @@ pub fn dir(root: &Path) -> PathBuf {
 /// Path for one object, two levels deep so a directory with a hundred thousand entries does not
 /// become one directory with a hundred thousand entries.
 pub fn path_for(root: &Path, hash: &str) -> ZResult<PathBuf> {
+    path_in(&dir(root), hash)
+}
+
+/// The same layout under a directory the caller names. Chunk files use it too, which is why the
+/// validation lives here rather than in two implementations that could disagree.
+pub fn path_in(base: &Path, hash: &str) -> ZResult<PathBuf> {
     if hash.len() < 4 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(bad(format!(
             "{} is not an object name: a sidecar path built from it could leave the store",
             hash
         )));
     }
-    Ok(dir(root).join(&hash[..2]).join(&hash[2..]))
+    Ok(base.join(&hash[..2]).join(&hash[2..]))
 }
 
 /// Should this object live outside the database?
@@ -52,7 +58,13 @@ pub fn is_large(len: usize) -> bool {
 /// therefore has the whole object: a half-written file with an object's name is a corrupt object that
 /// looks present, which is the one outcome a store must not produce.
 pub fn write(root: &Path, hash: &str, bytes: &[u8]) -> ZResult<PathBuf> {
-    let to = path_for(root, hash)?;
+    write_in(&dir(root), hash, bytes)
+}
+
+/// Write one file under `base`, atomically. The caller decides whether `base` is the object sidecar
+/// directory or the chunk directory.
+pub fn write_in(base: &Path, hash: &str, bytes: &[u8]) -> ZResult<PathBuf> {
+    let to = path_in(base, hash)?;
     if to.exists() {
         return Ok(to);
     }
@@ -67,7 +79,12 @@ pub fn write(root: &Path, hash: &str, bytes: &[u8]) -> ZResult<PathBuf> {
 
 /// Read one object's bytes, or `None` when no sidecar holds it.
 pub fn read(root: &Path, hash: &str) -> Option<Vec<u8>> {
-    let p = path_for(root, hash).ok()?;
+    read_in(&dir(root), hash)
+}
+
+/// Read one file under `base`, or `None` when it is absent or unreadable.
+pub fn read_in(base: &Path, hash: &str) -> Option<Vec<u8>> {
+    let p = path_in(base, hash).ok()?;
     std::fs::read(p).ok()
 }
 

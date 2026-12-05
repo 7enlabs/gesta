@@ -160,6 +160,7 @@ pub fn backup(conn: &Connection, dest: &std::path::Path) -> ZResult<BackupReport
     // before it reads the row, so the flag has to be cleared as well as the body written.
     // The flag is an INTEGER NOT NULL DEFAULT 0, not a nullable column.
     fold_sidecars_in(conn, &staged)?;
+    fold_chunk_files_in(conn, &staged)?;
 
     // The backup API writes a database without WAL settings, so the result opens as a clean store.
     let check = Connection::open(&staged)?;
@@ -181,6 +182,45 @@ pub fn backup(conn: &Connection, dest: &std::path::Path) -> ZResult<BackupReport
         branches: after.branches,
         tags: after.tags,
     })
+}
+
+/// Copy every chunk file into the database copy at `staged`.
+///
+/// A backup is one file by contract, so chunk bytes cannot stay outside it. They are written into
+/// `chunks.chunk_data` exactly as the file holds them, and the row keeps its `compressed` flag, so a
+/// restored store reads them through the same path as a legacy inline chunk.
+fn fold_chunk_files_in(conn: &Connection, staged: &std::path::Path) -> ZResult<usize> {
+    let Some(root) = crate::store::db_root(conn) else {
+        return Ok(0);
+    };
+    let rows: Vec<String> = {
+        let mut stmt =
+            conn.prepare("SELECT chunk_hash FROM chunks WHERE LENGTH(chunk_data) = 0")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut out = Connection::open(staged)?;
+    let tx = out.transaction()?;
+    let mut folded = 0usize;
+    for hash in &rows {
+        let Some(bytes) = crate::store::chunks::read(&root, hash) else {
+            return Err(bad_err(format!(
+                "chunk {} is named by the database but has no file beside it; the backup would \
+                 restore a store that cannot read that object",
+                hash
+            )));
+        };
+        tx.execute(
+            "UPDATE chunks SET chunk_data = ?1 WHERE chunk_hash = ?2",
+            rusqlite::params![bytes, hash],
+        )?;
+        folded += 1;
+    }
+    tx.commit()?;
+    Ok(folded)
 }
 
 /// Copy every object that lives in a sidecar file into the database copy at `staged`.
@@ -1053,6 +1093,40 @@ mod tests {
     ///
     /// Reverting `fold_sidecars_in` makes this fail on the body comparison, and `verify` fails first
     /// with `MISSING object`.
+    #[test]
+    fn a_backup_carries_the_chunk_files_of_a_large_object() {
+        // A backup is one file. Chunk bytes live in files beside the database, so a copy that took
+        // only the database would restore a store whose large objects cannot be reconstructed.
+        let root = std::env::temp_dir().join(format!("gesta-backup-chunks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".gesta")).unwrap();
+        let conn = crate::store::open_db(&root).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+
+        let body: Vec<u8> = (0..(300 * 1024)).map(|i| (i * 53 + 7) as u8).collect();
+        let hash = crate::store::put_object_bytes(&conn, &body).unwrap();
+        assert!(
+            crate::store::object_is_chunked(&conn, &hash),
+            "the fixture must be stored as chunks"
+        );
+        let chunk_files = crate::store::chunks::dir(&root);
+        assert!(chunk_files.is_dir(), "the fixture must have chunk files");
+
+        let dest = root.join("copy.bak");
+        let report = backup(&conn, &dest).unwrap();
+        assert!(report.bytes > body.len() as u64 / 2);
+
+        let copy = Connection::open(&dest).unwrap();
+        assert_eq!(
+            crate::store::get_object_bytes(&copy, &hash).unwrap(),
+            body,
+            "the backup holds the row but not the chunks"
+        );
+        drop(copy);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_backup_carries_the_body_of_an_object_that_lives_in_a_sidecar() {
         let root =

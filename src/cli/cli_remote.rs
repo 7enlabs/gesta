@@ -637,6 +637,24 @@ pub fn cmd_fsck(prune: bool, worktree: bool, verify: bool) -> ZResult<()> {
         println!("MISSING chunk {} for object {}", chunk, object);
         problems += 1;
     }
+    // A chunk row whose bytes live in a file is only half the object: the file has to be there.
+    // The row is present, so the though-pass above cannot answer this, and a read would fail only
+    // when someone asked for the object.
+    let file_backed: Vec<String> = {
+        let mut stmt =
+            conn.prepare("SELECT chunk_hash FROM chunks WHERE LENGTH(chunk_data) = 0")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for chunk in &file_backed {
+        if !crate::store::chunks::holds(&root, chunk) {
+            println!(
+                "MISSING chunk file {} has no file beside the database",
+                chunk
+            );
+            problems += 1;
+        }
+    }
 
     // Every parent must exist.
     let parents: Vec<(String, Option<String>, Option<String>)> = {

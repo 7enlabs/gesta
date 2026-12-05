@@ -92,12 +92,14 @@ def main():
         chunk_hash = conn.execute(
             "SELECT chunk_hash FROM file_chunks WHERE object_hash = ? LIMIT 1", (want,)
         ).fetchone()[0]
-        conn.execute("DELETE FROM chunks WHERE chunk_hash = ?", (chunk_hash,))
-        conn.commit()
+        # The new risk is the file, not the row: chunk bytes live in `.gesta/chunks/`, and a row
+        # whose file is gone is an object that cannot be reconstructed.
+        chunk_file = os.path.join(d, ".gesta", "chunks", chunk_hash[:2], chunk_hash[2:])
         conn.close()
+        os.remove(chunk_file)
         broken = sh(f"{ZF} fsck", d)
         catches_missing = broken[0] != 0 and (
-            "missing chunk" in broken[1].lower() or "MISSING" in broken[1]
+            "missing chunk file" in broken[1].lower() or "MISSING" in broken[1]
         )
 
         checks = [
@@ -106,7 +108,7 @@ def main():
             ("reading it returns the same bytes", same_bytes),
             ("a small file beside it still reads", small_ok),
             ("fsck accepts the repository", ok_fsck),
-            ("fsck reports an object whose chunk is gone", catches_missing),
+            ("fsck reports an object whose chunk file is gone", catches_missing),
         ]
         for name, ok in checks:
             print(("  [PASS] " if ok else "  [FAIL] ") + name)
