@@ -1312,6 +1312,20 @@ def main():
             (r[1] or "")[-400:],
         )
 
+    if want("storage-breakdown"):
+        # A tree of 1,000 small files: the delta payload must be in the object row, not a second
+        # table. This is where the next storage change gets chosen from.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'storage_breakdown.py')}",
+            cwd=ZF_DIR,
+            timeout=180,
+        )
+        record(
+            "the delta payload lives in the object row",
+            r[0] == 0 and "PASS" in r[1],
+            (r[1] or "")[-500:],
+        )
+
     if want("packfile"):
         # A repository after `git gc` holds no loose objects: everything is in a pack. An import
         # that only reads loose objects works on a repository nobody has used.

@@ -76,7 +76,14 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
     // Only live deltas keep their bases. Read the edges once and walk to a fixed point;
     // inserting before queueing also bounds a malformed cycle.
     let bases: std::collections::HashMap<String, String> = {
-        let mut stmt = conn.prepare("SELECT hash, base FROM deltas")?;
+        // Both layouts: a store written before the payload moved into `objects` keeps the edges in
+        // `deltas`, a new one keeps them in `objects.base_hash`. gc that read one would collect a
+        // base still referenced by the other.
+        let mut stmt = conn.prepare(
+            "SELECT hash, base FROM deltas
+             UNION ALL
+             SELECT hash, base_hash FROM objects WHERE base_hash IS NOT NULL",
+        )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect::<rusqlite::Result<_>>()?
     };

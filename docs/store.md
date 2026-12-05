@@ -89,6 +89,28 @@ backup that leaves the machine. `gesta remote token` manages it; nothing else sh
 Each hook is a file the tool runs. `gesta hook install` writes one atomically - a temp file in the same
 directory, then a rename - so a reader sees the old program or the new one, never half of either.
 
+## Where a small-file tree spends its bytes
+
+A tree of 1,000 six-kilobyte files that share a 200-line prologue stores its content as **991 delta
+objects** and 10 KB of delta payload. The database is 1.42 MB, and almost none of it is content:
+
+```
+empty schema                254 KB
+objects (bodies + deltas)   225 KB
+changeset_files             115 KB
+file_versions               110 KB
+worktree_cache              102 KB
+branch_tree                  94 KB
+three 64-hex hash indexes    78 KB each
+```
+
+The gap against git (7.1x on this tree) is schema density, not missing deltas: a 64-character hash is
+stored in `objects`, `file_versions`, `changeset_files` (twice), `branch_tree`, `worktree_cache` and
+the delta edge, and every table carries its own B-tree pages. The delta payload used to be a second
+`deltas` row with the hash and base repeated and its own index - 287 KB of that 1.65 MB tree. It now
+lives in the object's own row under `base_hash`, which is where the base was already named. Closing the
+rest needs binary object ids and a packed metadata format, not another index.
+
 ## What to back up
 
 - **The repository**: the whole `.gesta/` directory. New stores keep every body in `gesta.db`, but an
