@@ -1,18 +1,43 @@
 # Why packing small objects did not help
 
-A tree of 1000 tiny files costs git between **4.0x and 8.1x** in disk on the current build, depending
+A tree of 1000 tiny files costs git between **3.8x and 5.4x** in disk on the current build, depending
 entirely on how much the files share. All three figures below are measured after each store's own
 compaction: this tool vacuumed, git packed.
 
 | Tree, 1000 files, distinct contents | gesta | git | ratio |
 |---|---|---|---|
-| every file different, nothing shared | 1,163,402 | 284,431 | **4.09x** |
-| every file has the same 200-line prologue | 1,638,538 | 198,844 | **8.24x** |
-| small JSON, same shape, different values | 1,142,922 | 260,183 | **4.39x** |
+| every file different, nothing shared | 1,073,290 | 284,431 | **3.77x** |
+| every file has the same 200-line prologue | 1,073,290 | 198,843 | **5.40x** |
+| small JSON, same shape, different values | 1,044,618 | 260,183 | **4.01x** |
 
-Re-measured on the current build; the figures move by a few percent between runs because `gc` and
-git's packing both depend on how much the files happen to share. Earlier runs of this same bench read
-4.02x, 8.14x and 4.31x, and that is measurement noise rather than a change in behaviour.
+The figures move by a few percent between runs because `gc` and git's packing both depend on how much
+the files happen to share. Before object ids the same three shapes measured 4.97x, 7.11x and 5.32x.
+
+## Object ids: the metadata stopped repeating the name
+
+The largest cost was not the object bodies. It was the 64-character hash repeated in every reference
+row: `file_versions`, `changeset_files` (twice on a modified path) and `branch_tree`. At 1,000 files
+that was 224 KB of names and 144 KB of indexes over them.
+
+Those tables now store an 8-byte `hash_id` in a `*_bin` table. A view joins `objects` and returns the
+same columns and the same hex name every caller already read, and INSTEAD OF triggers resolve the name
+on write, so no query in the tree changed. `objects` gained `id INTEGER PRIMARY KEY` with `hash`
+UNIQUE, so VACUUM preserves the id.
+
+Two edge cases kept the old surface honest:
+
+- A name with no object row (a synthetic hash in a test, or a damaged backup) goes to
+  `dangling_names` with a negative id, so the view still returns the string and `fsck` still calls it
+  missing.
+- Deleting a referenced object writes `object_tombstones(id, hash)` from an AFTER DELETE trigger.
+  The name survives the deletion long enough for `fsck` and `backup --verify` to report
+  `MISSING object <hash>` instead of a bare NULL. `gc` only leaves a tombstone when a reference
+  exists, so a healthy repository has none.
+
+The measuring script is `bench/storage_real.py`; the gate step is `storage-cost`.
+
+The rest of this file is the history of the attempts that came before, kept because the failed
+packing experiment is still the reason the next idea has to be measured.
 
 The shared-prologue case is the worst, and it is worth understanding why rather than treating it as
 noise. git finds the 200 shared lines once and stores a delta for each file against the previous one.
@@ -112,6 +137,10 @@ A real fix is fewer rows, not smaller ones. Two candidates, neither implemented:
 Both are schema changes and both lose a capability. Neither has been done. The ratio in this
 section was measured on small files before the blame table was rewritten as ranges; see the next
 section, and `docs/git-parity.md` for the figure on a real tree (2.3x against a packed git).
+
+The first half of candidate 2 landed as object ids: the hash is no longer repeated in the three
+reference tables. What remains is SQLite's per-row header and the path string, which is why the
+shared case is still 5.4x rather than 2x.
 
 ## The one place a cross-file delta would pay, measured
 

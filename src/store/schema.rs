@@ -190,7 +190,10 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS objects (
-            hash       TEXT PRIMARY KEY,
+            -- The reference every other table stores. `hash` stays the name for git and for sidecar
+            -- files; repeating 64 characters in every row was most of the metadata.
+            id         INTEGER PRIMARY KEY,
+            hash       TEXT NOT NULL UNIQUE,
             content    BLOB NOT NULL,
             size       INTEGER NOT NULL,
             compressed INTEGER NOT NULL DEFAULT 1,
@@ -210,6 +213,27 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             -- older than the object that points to it, and the depth is capped by MAX_DELTA_DEPTH.
             base_hash  TEXT
         );
+        -- A name a changeset mentions but no object row holds. A healthy store has no rows here; a
+        -- corrupted backup or a test that writes a synthetic hash does. The reference tables give
+        -- such a name a negative id so the view can still return the string and `fsck` can report it.
+        CREATE TABLE IF NOT EXISTS dangling_names (
+            entry_id INTEGER PRIMARY KEY,
+            hash     TEXT NOT NULL UNIQUE
+        );
+        -- A referenced object that was deleted. The id keeps its name, so a damaged store reports
+        -- "MISSING object <hash>" instead of a bare NULL, and gc leaves no row for an object nothing
+        -- names (the trigger checks the reference tables first).
+        CREATE TABLE IF NOT EXISTS object_tombstones (
+            id   INTEGER PRIMARY KEY,
+            hash TEXT NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS objects_tombstone AFTER DELETE ON objects BEGIN
+            INSERT OR REPLACE INTO object_tombstones(id, hash)
+            SELECT OLD.id, OLD.hash
+             WHERE EXISTS (SELECT 1 FROM file_versions_bin WHERE hash_id = OLD.id)
+                OR EXISTS (SELECT 1 FROM changeset_files_bin WHERE old_id = OLD.id OR new_id = OLD.id)
+                OR EXISTS (SELECT 1 FROM branch_tree_bin WHERE hash_id = OLD.id);
+        END;
         -- One compressed stream holding several objects, so the compressor can see across them.
         -- A zlib stream cannot, and the shared vocabulary in source files is most of what it costs.
         CREATE TABLE IF NOT EXISTS object_groups (
@@ -251,18 +275,72 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             -- backfilled; readers treat NULL as "unknown" and fall back to the plain walk.
             generation INTEGER
         );
-        CREATE TABLE IF NOT EXISTS changeset_files (
+        CREATE TABLE IF NOT EXISTS changeset_files_bin (
+            rowid        INTEGER PRIMARY KEY,
             changeset_id TEXT NOT NULL,
             path         TEXT NOT NULL,
-            old_hash     TEXT,
-            new_hash     TEXT,
-            -- The git mode this path carried: 100644, 100755 for a file with the executable bit, or
-            -- 120000 for a symlink. Null means 100644, which is what every row written before the
-            -- column existed is. Without it a round trip through git turns every executable into a
-            -- plain file while all the bytes still match.
+            old_id       INTEGER,
+            new_id       INTEGER,
+            -- The git mode this path carried: 100644, 100755, or 120000 for a symlink. Null means
+            -- 100644.
             mode         TEXT,
-            PRIMARY KEY (changeset_id, path)
+            UNIQUE (changeset_id, path)
         );
+        CREATE INDEX IF NOT EXISTS idx_cf_path ON changeset_files_bin(path);
+        CREATE INDEX IF NOT EXISTS idx_cf_new ON changeset_files_bin(new_id);
+        CREATE INDEX IF NOT EXISTS idx_cf_old ON changeset_files_bin(old_id);
+        CREATE VIEW IF NOT EXISTS changeset_files AS
+            SELECT cf.rowid AS rowid, cf.changeset_id AS changeset_id, cf.path AS path,
+                   COALESCE(old.hash, oldt.hash, oldd.hash) AS old_hash,
+                   COALESCE(new.hash, newt.hash, newd.hash) AS new_hash, cf.mode AS mode
+            FROM changeset_files_bin cf
+            LEFT JOIN objects old ON old.id = cf.old_id
+            LEFT JOIN object_tombstones oldt ON oldt.id = cf.old_id
+            LEFT JOIN dangling_names oldd ON oldd.entry_id = -cf.old_id
+            LEFT JOIN objects new ON new.id = cf.new_id
+            LEFT JOIN object_tombstones newt ON newt.id = cf.new_id
+            LEFT JOIN dangling_names newd ON newd.entry_id = -cf.new_id;
+        CREATE TRIGGER IF NOT EXISTS changeset_files_insert INSTEAD OF INSERT ON changeset_files BEGIN
+            INSERT INTO dangling_names(hash)
+                SELECT NEW.old_hash WHERE NEW.old_hash IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.old_hash)
+                ON CONFLICT(hash) DO NOTHING;
+            INSERT INTO dangling_names(hash)
+                SELECT NEW.new_hash WHERE NEW.new_hash IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.new_hash)
+                ON CONFLICT(hash) DO NOTHING;
+            INSERT OR REPLACE INTO changeset_files_bin(changeset_id, path, old_id, new_id, mode)
+            VALUES (NEW.changeset_id, NEW.path,
+                    CASE WHEN NEW.old_hash IS NULL THEN NULL ELSE
+                      COALESCE((SELECT id FROM objects WHERE hash = NEW.old_hash),
+                               -(SELECT entry_id FROM dangling_names WHERE hash = NEW.old_hash)) END,
+                    CASE WHEN NEW.new_hash IS NULL THEN NULL ELSE
+                      COALESCE((SELECT id FROM objects WHERE hash = NEW.new_hash),
+                               -(SELECT entry_id FROM dangling_names WHERE hash = NEW.new_hash)) END,
+                    NEW.mode);
+        END;
+        CREATE TRIGGER IF NOT EXISTS changeset_files_delete INSTEAD OF DELETE ON changeset_files BEGIN
+            DELETE FROM changeset_files_bin WHERE changeset_id = OLD.changeset_id AND path = OLD.path;
+        END;
+        CREATE TRIGGER IF NOT EXISTS changeset_files_update INSTEAD OF UPDATE ON changeset_files BEGIN
+            INSERT INTO dangling_names(hash)
+                SELECT NEW.old_hash WHERE NEW.old_hash IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.old_hash)
+                ON CONFLICT(hash) DO NOTHING;
+            INSERT INTO dangling_names(hash)
+                SELECT NEW.new_hash WHERE NEW.new_hash IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.new_hash)
+                ON CONFLICT(hash) DO NOTHING;
+            UPDATE changeset_files_bin
+               SET old_id = CASE WHEN NEW.old_hash IS NULL THEN NULL ELSE
+                      COALESCE((SELECT id FROM objects WHERE hash = NEW.old_hash),
+                               -(SELECT entry_id FROM dangling_names WHERE hash = NEW.old_hash)) END,
+                   new_id = CASE WHEN NEW.new_hash IS NULL THEN NULL ELSE
+                      COALESCE((SELECT id FROM objects WHERE hash = NEW.new_hash),
+                               -(SELECT entry_id FROM dangling_names WHERE hash = NEW.new_hash)) END,
+                   mode = NEW.mode
+             WHERE changeset_id = OLD.changeset_id AND path = OLD.path;
+        END;
         -- A git-lfs lock: one path held by one owner until it is released. git-lfs uses these so two
         -- people do not edit the same binary at once, and the format is a table rather than a file so
         -- that a lock survives a backup and a restore, which is what the drill in bench/backup_remote.py
@@ -274,14 +352,49 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             refname    TEXT,
             locked_at  INTEGER NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS file_versions (
+        -- The row is (path, version, object id). The view joins `objects` back to the name so every
+        -- caller reads the columns it always read; the triggers resolve a name on write.
+        CREATE TABLE IF NOT EXISTS file_versions_bin (
             path         TEXT NOT NULL,
             version      INTEGER NOT NULL,
-            hash         TEXT NOT NULL,
+            hash_id      INTEGER NOT NULL,
             changeset_id TEXT NOT NULL,
             created_at   INTEGER NOT NULL,
             PRIMARY KEY (path, version)
         );
+        CREATE INDEX IF NOT EXISTS idx_fv_hash ON file_versions_bin(hash_id);
+        CREATE INDEX IF NOT EXISTS idx_fv_cs ON file_versions_bin(changeset_id);
+        CREATE VIEW IF NOT EXISTS file_versions AS
+            SELECT fv.rowid AS rowid, fv.path AS path, fv.version AS version,
+                   COALESCE(o.hash, t.hash, d.hash) AS hash, fv.changeset_id AS changeset_id,
+                   fv.created_at AS created_at
+            FROM file_versions_bin fv
+            LEFT JOIN objects o ON o.id = fv.hash_id
+            LEFT JOIN object_tombstones t ON t.id = fv.hash_id
+            LEFT JOIN dangling_names d ON d.entry_id = -fv.hash_id;
+        CREATE TRIGGER IF NOT EXISTS file_versions_insert INSTEAD OF INSERT ON file_versions BEGIN
+            INSERT INTO dangling_names(hash)
+                SELECT NEW.hash WHERE NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.hash)
+                ON CONFLICT(hash) DO NOTHING;
+            INSERT OR REPLACE INTO file_versions_bin(path, version, hash_id, changeset_id, created_at)
+            VALUES (NEW.path, NEW.version,
+                    COALESCE((SELECT id FROM objects WHERE hash = NEW.hash),
+                             -(SELECT entry_id FROM dangling_names WHERE hash = NEW.hash)),
+                    NEW.changeset_id, NEW.created_at);
+        END;
+        CREATE TRIGGER IF NOT EXISTS file_versions_delete INSTEAD OF DELETE ON file_versions BEGIN
+            DELETE FROM file_versions_bin WHERE path = OLD.path AND version = OLD.version;
+        END;
+        CREATE TRIGGER IF NOT EXISTS file_versions_update INSTEAD OF UPDATE ON file_versions BEGIN
+            INSERT INTO dangling_names(hash)
+                SELECT NEW.hash WHERE NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.hash)
+                ON CONFLICT(hash) DO NOTHING;
+            UPDATE file_versions_bin
+               SET hash_id = COALESCE((SELECT id FROM objects WHERE hash = NEW.hash),
+                                      -(SELECT entry_id FROM dangling_names WHERE hash = NEW.hash)),
+                   changeset_id = NEW.changeset_id, created_at = NEW.created_at
+             WHERE path = OLD.path AND version = OLD.version;
+        END;
         -- Blame is stored as ranges, not as one row per line.
         --
         -- A row per line repeats the changeset, the author and the timestamp for every line of
@@ -394,29 +507,53 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_cf_changeset ON changeset_files(changeset_id);
         -- Which changesets touched a path. `rename_history` asks this to find the changeset that
         -- moved a file, and the table has one row per file per changeset, so without an index the
         -- question scans every file of every commit ever made. `EXPLAIN QUERY PLAN` said exactly
         -- that: `SCAN changeset_files`. The table's primary key is (changeset_id, path), so a
         -- lookup by path alone cannot use it.
-        CREATE INDEX IF NOT EXISTS idx_cf_path ON changeset_files(path);
         -- The orphan sweep asks "is this object named by any changeset file" once per object, on both
         -- columns. Without these it was a full scan of `changeset_files` per object: measured on 5,000
         -- objects, 492 ms for the query - and on 20,000, 8,561 ms, which was the whole cost of `fsck`.
         -- With them, 1 ms. It is the most-run query in `gc` and in the cheap half of `fsck`.
-        CREATE INDEX IF NOT EXISTS idx_cf_new ON changeset_files(new_hash);
-        CREATE INDEX IF NOT EXISTS idx_cf_old ON changeset_files(old_hash);
         -- The committed tree of each branch, kept up to date as changesets land.
         -- Rebuilding it from the whole history costs about 2 ms on a 2000 file
         -- repository and `status` needs it on every run. `fsck` compares this
         -- table against a rebuild, so a drift is detectable rather than silent.
-        CREATE TABLE IF NOT EXISTS branch_tree (
-            branch TEXT NOT NULL,
-            path   TEXT NOT NULL,
-            hash   TEXT NOT NULL,
-            PRIMARY KEY (branch, path)
+        CREATE TABLE IF NOT EXISTS branch_tree_bin (
+            rowid   INTEGER PRIMARY KEY,
+            branch  TEXT NOT NULL,
+            path    TEXT NOT NULL,
+            hash_id INTEGER NOT NULL,
+            UNIQUE (branch, path)
         );
+        CREATE VIEW IF NOT EXISTS branch_tree AS
+            SELECT bt.rowid AS rowid, bt.branch AS branch, bt.path AS path,
+                   COALESCE(o.hash, t.hash, d.hash) AS hash
+            FROM branch_tree_bin bt
+            LEFT JOIN objects o ON o.id = bt.hash_id
+            LEFT JOIN object_tombstones t ON t.id = bt.hash_id
+            LEFT JOIN dangling_names d ON d.entry_id = -bt.hash_id;
+        CREATE TRIGGER IF NOT EXISTS branch_tree_insert INSTEAD OF INSERT ON branch_tree BEGIN
+            INSERT INTO dangling_names(hash)
+                SELECT NEW.hash WHERE NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.hash)
+                ON CONFLICT(hash) DO NOTHING;
+            INSERT OR REPLACE INTO branch_tree_bin(branch, path, hash_id)
+            VALUES (NEW.branch, NEW.path,
+                    COALESCE((SELECT id FROM objects WHERE hash = NEW.hash),
+                             -(SELECT entry_id FROM dangling_names WHERE hash = NEW.hash)));
+        END;
+        CREATE TRIGGER IF NOT EXISTS branch_tree_delete INSTEAD OF DELETE ON branch_tree BEGIN
+            DELETE FROM branch_tree_bin WHERE branch = OLD.branch AND path = OLD.path;
+        END;
+        CREATE TRIGGER IF NOT EXISTS branch_tree_update INSTEAD OF UPDATE ON branch_tree BEGIN
+            INSERT INTO dangling_names(hash)
+                SELECT NEW.hash WHERE NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.hash)
+                ON CONFLICT(hash) DO NOTHING;
+            UPDATE branch_tree_bin SET hash_id = COALESCE((SELECT id FROM objects WHERE hash = NEW.hash),
+                                      -(SELECT entry_id FROM dangling_names WHERE hash = NEW.hash))
+             WHERE branch = OLD.branch AND path = OLD.path;
+        END;
         -- Content-defined chunks for cross-file deduplication. A large object is split into
         -- variable-size chunks by a rolling hash; each unique chunk is stored once and every
         -- object that contains it references it here. Two files that share a region (even if
@@ -440,14 +577,11 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_file_chunks_object ON file_chunks(object_hash);
         CREATE INDEX IF NOT EXISTS idx_file_chunks_chunk ON file_chunks(chunk_hash);
-        CREATE INDEX IF NOT EXISTS idx_fv_path ON file_versions(path);
-        CREATE INDEX IF NOT EXISTS idx_fv_hash ON file_versions(hash);
         -- The latest version of a path, and the one before it, are asked for on every commit that
         -- touches the file. An index on `path` alone cannot answer `ORDER BY version DESC LIMIT 1`
         -- without reading every version of that path and sorting them, so the cost of a commit grew
         -- with the history of the file. Measured on a 10000 commit history: 11.6 ms per lookup,
         -- 10015 rows read, for the one row the caller asked for.
-        CREATE INDEX IF NOT EXISTS idx_fv_path_version ON file_versions(path, version DESC);
         CREATE INDEX IF NOT EXISTS idx_cs_status ON changesets(status, created_at);
         CREATE INDEX IF NOT EXISTS idx_cs_parent ON changesets(parent);
         -- Choosing a delta base asks for the objects closest in size to a new one, so the
@@ -670,6 +804,10 @@ pub fn migrate(conn: &Connection) -> ZResult<bool> {
     let _ = ensure_column(conn, "chunks", "compressed", "INTEGER NOT NULL DEFAULT 0")?;
     let _ = ensure_column(conn, "subrepos", "changeset_id", "TEXT")?;
     let _ = ensure_column(conn, "changeset_files", "mode", "TEXT")?;
+    // Before init_schema: on an old store the tables are still tables, and init_schema's INSTEAD OF
+    // triggers are only legal on the views the upgrade creates. Every column the conversion reads
+    // (`mode`) is added above this line.
+    super::object_ids::upgrade(conn)?;
     init_schema(conn)?;
     // Stamped last: a database reaching this line has the full shape, so the next open can skip the
     // body. Writing it before init_schema would leave a database that claims the current shape while

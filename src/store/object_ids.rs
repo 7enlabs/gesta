@@ -1,0 +1,318 @@
+//! Object ids: reference an object by an integer instead of repeating its 64-character name.
+//!
+//! `objects.hash` is the name, and it has to stay text for git interop and for sidecar file names.
+//! Every table that points at an object repeated that 64-byte string: `file_versions`,
+//! `changeset_files` (twice on a modified path), `branch_tree`. At 1,000 small files that was 224 KB
+//! of names and 144 KB of indexes over them - most of what made the store 7x git.
+//!
+//! An integer is 8 bytes and its index is a fraction of the size. The tables keep their names and
+//! columns for every reader: the real row lives in a `_bin` table with `hash_id`, and a view joins
+//! `objects` back to the hex name. INSERT/UPDATE/DELETE triggers resolve the name to an id, so the
+//! callers that write these tables did not change.
+//!
+//! A name with no object row is not discarded: a corrupted backup and a synthetic hash in a test both
+//! need the string back. `dangling_names` holds those names and the reference stores their negative
+//! id, so the view returns the name and `fsck` can still call it missing.
+
+use rusqlite::Connection;
+
+use crate::ZResult;
+
+fn object_type(conn: &Connection, name: &str) -> ZResult<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row(
+            "SELECT type FROM sqlite_master WHERE name = ?1",
+            rusqlite::params![name],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?)
+}
+
+fn columns(conn: &Connection, table: &str) -> ZResult<Vec<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table))?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Convert a database to object ids. Returns whether anything changed.
+pub fn upgrade(conn: &Connection) -> ZResult<bool> {
+    conn.execute_batch("SAVEPOINT object_ids")?;
+    let outcome = (|| -> ZResult<bool> {
+        let mut changed = false;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS dangling_names (
+                entry_id INTEGER PRIMARY KEY,
+                hash     TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE IF NOT EXISTS object_tombstones (
+                id   INTEGER PRIMARY KEY,
+                hash TEXT NOT NULL
+            );
+            "#,
+        )?;
+        if !columns(conn, "objects")?.iter().any(|c| c == "id") {
+            conn.execute_batch(
+                r#"
+                ALTER TABLE objects RENAME TO objects_old;
+                CREATE TABLE objects (
+                    id         INTEGER PRIMARY KEY,
+                    hash       TEXT NOT NULL UNIQUE,
+                    content    BLOB NOT NULL,
+                    size       INTEGER NOT NULL,
+                    compressed INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL,
+                    group_id   INTEGER,
+                    offset     INTEGER,
+                    length     INTEGER,
+                    sidecar    INTEGER NOT NULL DEFAULT 0,
+                    base_hash  TEXT
+                );
+                INSERT INTO objects(hash, content, size, compressed, created_at, group_id, offset, length, sidecar, base_hash)
+                    SELECT hash, content, size, compressed, created_at, group_id, offset, length, sidecar, base_hash
+                    FROM objects_old;
+                DROP TABLE objects_old;
+                "#,
+            )?;
+            changed = true;
+        }
+
+        if object_type(conn, "file_versions")?.as_deref() == Some("table") {
+            conn.execute_batch(
+                r#"
+                DROP INDEX IF EXISTS idx_fv_path;
+                DROP INDEX IF EXISTS idx_fv_hash;
+                DROP INDEX IF EXISTS idx_fv_path_version;
+                INSERT OR IGNORE INTO dangling_names(hash)
+                    SELECT DISTINCT hash FROM file_versions WHERE hash NOT IN (SELECT hash FROM objects);
+                ALTER TABLE file_versions RENAME TO file_versions_old;
+                CREATE TABLE file_versions_bin (
+                    path         TEXT NOT NULL,
+                    version      INTEGER NOT NULL,
+                    hash_id      INTEGER NOT NULL,
+                    changeset_id TEXT NOT NULL,
+                    created_at   INTEGER NOT NULL,
+                    PRIMARY KEY (path, version)
+                );
+                INSERT INTO file_versions_bin(path, version, hash_id, changeset_id, created_at)
+                    SELECT fv.path, fv.version,
+                           COALESCE((SELECT id FROM objects WHERE hash = fv.hash),
+                                    -(SELECT entry_id FROM dangling_names WHERE hash = fv.hash)),
+                           fv.changeset_id, fv.created_at
+                    FROM file_versions_old fv;
+                DROP TABLE file_versions_old;
+                CREATE INDEX idx_fv_hash ON file_versions_bin(hash_id);
+                CREATE INDEX idx_fv_cs ON file_versions_bin(changeset_id);
+                CREATE VIEW file_versions AS
+                    SELECT fv.rowid AS rowid, fv.path AS path, fv.version AS version,
+                           COALESCE(o.hash, t.hash, d.hash) AS hash, fv.changeset_id AS changeset_id,
+                           fv.created_at AS created_at
+                    FROM file_versions_bin fv
+                    LEFT JOIN objects o ON o.id = fv.hash_id
+                    LEFT JOIN object_tombstones t ON t.id = fv.hash_id
+                    LEFT JOIN dangling_names d ON d.entry_id = -fv.hash_id;
+                CREATE TRIGGER file_versions_insert INSTEAD OF INSERT ON file_versions BEGIN
+                    INSERT INTO dangling_names(hash)
+                        SELECT NEW.hash WHERE NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.hash)
+                        ON CONFLICT(hash) DO NOTHING;
+                    INSERT OR REPLACE INTO file_versions_bin(path, version, hash_id, changeset_id, created_at)
+                    VALUES (NEW.path, NEW.version,
+                            COALESCE((SELECT id FROM objects WHERE hash = NEW.hash),
+                                     -(SELECT entry_id FROM dangling_names WHERE hash = NEW.hash)),
+                            NEW.changeset_id, NEW.created_at);
+                END;
+                CREATE TRIGGER file_versions_delete INSTEAD OF DELETE ON file_versions BEGIN
+                    DELETE FROM file_versions_bin WHERE path = OLD.path AND version = OLD.version;
+                END;
+                CREATE TRIGGER file_versions_update INSTEAD OF UPDATE ON file_versions BEGIN
+                    INSERT INTO dangling_names(hash)
+                        SELECT NEW.hash WHERE NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.hash)
+                        ON CONFLICT(hash) DO NOTHING;
+                    UPDATE file_versions_bin
+                       SET hash_id = COALESCE((SELECT id FROM objects WHERE hash = NEW.hash),
+                                              -(SELECT entry_id FROM dangling_names WHERE hash = NEW.hash)),
+                           changeset_id = NEW.changeset_id, created_at = NEW.created_at
+                     WHERE path = OLD.path AND version = OLD.version;
+                END;
+                "#,
+            )?;
+            changed = true;
+        }
+
+        if object_type(conn, "changeset_files")?.as_deref() == Some("table") {
+            let has_mode = columns(conn, "changeset_files")?
+                .iter()
+                .any(|c| c == "mode");
+            let mode_select = if has_mode { "cf.mode" } else { "NULL" };
+            conn.execute_batch(&format!(
+                r#"
+                DROP INDEX IF EXISTS idx_cf_changeset;
+                DROP INDEX IF EXISTS idx_cf_path;
+                DROP INDEX IF EXISTS idx_cf_new;
+                DROP INDEX IF EXISTS idx_cf_old;
+                INSERT OR IGNORE INTO dangling_names(hash)
+                    SELECT DISTINCT old_hash FROM changeset_files
+                     WHERE old_hash IS NOT NULL AND old_hash NOT IN (SELECT hash FROM objects);
+                INSERT OR IGNORE INTO dangling_names(hash)
+                    SELECT DISTINCT new_hash FROM changeset_files
+                     WHERE new_hash IS NOT NULL AND new_hash NOT IN (SELECT hash FROM objects);
+                ALTER TABLE changeset_files RENAME TO changeset_files_old;
+                CREATE TABLE changeset_files_bin (
+                    rowid        INTEGER PRIMARY KEY,
+                    changeset_id TEXT NOT NULL,
+                    path         TEXT NOT NULL,
+                    old_id       INTEGER,
+                    new_id       INTEGER,
+                    mode         TEXT,
+                    UNIQUE (changeset_id, path)
+                );
+                INSERT INTO changeset_files_bin(changeset_id, path, old_id, new_id, mode)
+                    SELECT cf.changeset_id, cf.path,
+                           CASE WHEN cf.old_hash IS NULL THEN NULL ELSE
+                             COALESCE((SELECT id FROM objects WHERE hash = cf.old_hash),
+                                      -(SELECT entry_id FROM dangling_names WHERE hash = cf.old_hash)) END,
+                           CASE WHEN cf.new_hash IS NULL THEN NULL ELSE
+                             COALESCE((SELECT id FROM objects WHERE hash = cf.new_hash),
+                                      -(SELECT entry_id FROM dangling_names WHERE hash = cf.new_hash)) END,
+                           {mode_select}
+                    FROM changeset_files_old cf;
+                DROP TABLE changeset_files_old;
+                CREATE INDEX idx_cf_path ON changeset_files_bin(path);
+                CREATE INDEX idx_cf_new ON changeset_files_bin(new_id);
+                CREATE INDEX idx_cf_old ON changeset_files_bin(old_id);
+                CREATE VIEW changeset_files AS
+                    SELECT cf.rowid AS rowid, cf.changeset_id AS changeset_id, cf.path AS path,
+                           COALESCE(old.hash, oldt.hash, oldd.hash) AS old_hash,
+                           COALESCE(new.hash, newt.hash, newd.hash) AS new_hash, cf.mode AS mode
+                    FROM changeset_files_bin cf
+                    LEFT JOIN objects old ON old.id = cf.old_id
+                    LEFT JOIN object_tombstones oldt ON oldt.id = cf.old_id
+                    LEFT JOIN dangling_names oldd ON oldd.entry_id = -cf.old_id
+                    LEFT JOIN objects new ON new.id = cf.new_id
+                    LEFT JOIN object_tombstones newt ON newt.id = cf.new_id
+                    LEFT JOIN dangling_names newd ON newd.entry_id = -cf.new_id;
+                CREATE TRIGGER changeset_files_insert INSTEAD OF INSERT ON changeset_files BEGIN
+                    INSERT INTO dangling_names(hash)
+                        SELECT NEW.old_hash WHERE NEW.old_hash IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.old_hash)
+                        ON CONFLICT(hash) DO NOTHING;
+                    INSERT INTO dangling_names(hash)
+                        SELECT NEW.new_hash WHERE NEW.new_hash IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.new_hash)
+                        ON CONFLICT(hash) DO NOTHING;
+                    INSERT OR REPLACE INTO changeset_files_bin(changeset_id, path, old_id, new_id, mode)
+                    VALUES (NEW.changeset_id, NEW.path,
+                            CASE WHEN NEW.old_hash IS NULL THEN NULL ELSE
+                              COALESCE((SELECT id FROM objects WHERE hash = NEW.old_hash),
+                                       -(SELECT entry_id FROM dangling_names WHERE hash = NEW.old_hash)) END,
+                            CASE WHEN NEW.new_hash IS NULL THEN NULL ELSE
+                              COALESCE((SELECT id FROM objects WHERE hash = NEW.new_hash),
+                                       -(SELECT entry_id FROM dangling_names WHERE hash = NEW.new_hash)) END,
+                            NEW.mode);
+                END;
+                CREATE TRIGGER changeset_files_delete INSTEAD OF DELETE ON changeset_files BEGIN
+                    DELETE FROM changeset_files_bin
+                     WHERE changeset_id = OLD.changeset_id AND path = OLD.path;
+                END;
+                CREATE TRIGGER changeset_files_update INSTEAD OF UPDATE ON changeset_files BEGIN
+                    INSERT INTO dangling_names(hash)
+                        SELECT NEW.old_hash WHERE NEW.old_hash IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.old_hash)
+                        ON CONFLICT(hash) DO NOTHING;
+                    INSERT INTO dangling_names(hash)
+                        SELECT NEW.new_hash WHERE NEW.new_hash IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.new_hash)
+                        ON CONFLICT(hash) DO NOTHING;
+                    UPDATE changeset_files_bin
+                       SET old_id = CASE WHEN NEW.old_hash IS NULL THEN NULL ELSE
+                              COALESCE((SELECT id FROM objects WHERE hash = NEW.old_hash),
+                                       -(SELECT entry_id FROM dangling_names WHERE hash = NEW.old_hash)) END,
+                           new_id = CASE WHEN NEW.new_hash IS NULL THEN NULL ELSE
+                              COALESCE((SELECT id FROM objects WHERE hash = NEW.new_hash),
+                                       -(SELECT entry_id FROM dangling_names WHERE hash = NEW.new_hash)) END,
+                           mode = NEW.mode
+                     WHERE changeset_id = OLD.changeset_id AND path = OLD.path;
+                END;
+                "#,
+                mode_select = mode_select
+            ))?;
+            changed = true;
+        }
+
+        if object_type(conn, "branch_tree")?.as_deref() == Some("table") {
+            conn.execute_batch(
+                r#"
+                INSERT OR IGNORE INTO dangling_names(hash)
+                    SELECT DISTINCT hash FROM branch_tree WHERE hash NOT IN (SELECT hash FROM objects);
+                ALTER TABLE branch_tree RENAME TO branch_tree_old;
+                CREATE TABLE branch_tree_bin (
+                    rowid    INTEGER PRIMARY KEY,
+                    branch   TEXT NOT NULL,
+                    path     TEXT NOT NULL,
+                    hash_id  INTEGER NOT NULL,
+                    UNIQUE (branch, path)
+                );
+                INSERT INTO branch_tree_bin(branch, path, hash_id)
+                    SELECT bt.branch, bt.path,
+                           COALESCE((SELECT id FROM objects WHERE hash = bt.hash),
+                                    -(SELECT entry_id FROM dangling_names WHERE hash = bt.hash))
+                    FROM branch_tree_old bt;
+                DROP TABLE branch_tree_old;
+                CREATE VIEW branch_tree AS
+                    SELECT bt.rowid AS rowid, bt.branch AS branch, bt.path AS path,
+                           COALESCE(o.hash, t.hash, d.hash) AS hash
+                    FROM branch_tree_bin bt
+                    LEFT JOIN objects o ON o.id = bt.hash_id
+                    LEFT JOIN object_tombstones t ON t.id = bt.hash_id
+                    LEFT JOIN dangling_names d ON d.entry_id = -bt.hash_id;
+                CREATE TRIGGER branch_tree_insert INSTEAD OF INSERT ON branch_tree BEGIN
+                    INSERT INTO dangling_names(hash)
+                        SELECT NEW.hash WHERE NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.hash)
+                        ON CONFLICT(hash) DO NOTHING;
+                    INSERT OR REPLACE INTO branch_tree_bin(branch, path, hash_id)
+                    VALUES (NEW.branch, NEW.path,
+                            COALESCE((SELECT id FROM objects WHERE hash = NEW.hash),
+                                     -(SELECT entry_id FROM dangling_names WHERE hash = NEW.hash)));
+                END;
+                CREATE TRIGGER branch_tree_delete INSTEAD OF DELETE ON branch_tree BEGIN
+                    DELETE FROM branch_tree_bin WHERE branch = OLD.branch AND path = OLD.path;
+                END;
+                CREATE TRIGGER branch_tree_update INSTEAD OF UPDATE ON branch_tree BEGIN
+                    INSERT INTO dangling_names(hash)
+                        SELECT NEW.hash WHERE NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.hash)
+                        ON CONFLICT(hash) DO NOTHING;
+                    UPDATE branch_tree_bin
+                       SET hash_id = COALESCE((SELECT id FROM objects WHERE hash = NEW.hash),
+                                              -(SELECT entry_id FROM dangling_names WHERE hash = NEW.hash))
+                     WHERE branch = OLD.branch AND path = OLD.path;
+                END;
+                "#,
+            )?;
+            changed = true;
+        }
+        conn.execute_batch(
+            r#"
+            CREATE TRIGGER IF NOT EXISTS objects_tombstone AFTER DELETE ON objects BEGIN
+                INSERT OR REPLACE INTO object_tombstones(id, hash)
+                SELECT OLD.id, OLD.hash
+                 WHERE EXISTS (SELECT 1 FROM file_versions_bin WHERE hash_id = OLD.id)
+                    OR EXISTS (SELECT 1 FROM changeset_files_bin WHERE old_id = OLD.id OR new_id = OLD.id)
+                    OR EXISTS (SELECT 1 FROM branch_tree_bin WHERE hash_id = OLD.id);
+            END;
+            "#,
+        )?;
+        Ok(changed)
+    })();
+    match outcome {
+        Ok(changed) => {
+            conn.execute_batch("RELEASE object_ids")?;
+            Ok(changed)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO object_ids");
+            let _ = conn.execute_batch("RELEASE object_ids");
+            Err(e)
+        }
+    }
+}

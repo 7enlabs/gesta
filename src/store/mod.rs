@@ -47,7 +47,7 @@ pub fn db_path(root: &Path) -> PathBuf {
 /// stamped with an older value runs the migration body once; one stamped with this value skips it.
 /// Forgetting to bump it does not corrupt anything, but a repository created by an older build keeps
 /// paying the migration cost on every open.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 pub fn open_db(root: &Path) -> ZResult<Connection> {
     let conn = Connection::open(db_path(root))?;
@@ -314,6 +314,7 @@ pub fn object_count(conn: &Connection) -> ZResult<i64> {
 ///
 // Garbage collection: moved to `store/gc.rs` (#379). Re-exported so `store::gc` keeps working.
 mod gc;
+mod object_ids;
 pub use gc::*;
 
 /// Every path a changeset's tree holds, with its hash, sorted by path.
