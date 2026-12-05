@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Does a large file leave the database, come back byte for byte, and survive a fsck?
+"""Does a large file leave its row, come back byte for byte, and survive a fsck?
 
-The claim has two halves and both are measured: the row stops holding the bytes, and every reader
-still returns them. A storage change that is invisible to callers and moves the bytes is the whole
-point; one that moves them and loses a read is a data loss bug with a nice name.
+Large bodies are content-defined chunks now: the object's row keeps the name and size, and the bytes
+live in `chunks` + `file_chunks`. The claim has two halves and both are measured: the row stops holding
+the bytes, and every reader still returns them. A storage change that is invisible to callers and moves
+the bytes is the whole point; one that moves them and loses a read is a data loss bug with a nice name.
 """
 import hashlib
 import os
@@ -55,23 +56,27 @@ def main():
         cs = m.group(1) if m else ""
         sh(f"{ZF} changeset commit {cs}", d)
 
-        # The bytes are beside the database.
+        # The bytes are out of the row, in chunks, and nothing was copied beside the database.
         sidecar_dir = os.path.join(d, ".gesta", "objects")
         files = []
         for root, _dirs, names in os.walk(sidecar_dir):
             for n in names:
                 files.append(os.path.join(root, n))
-        moved_out = len(files) == 1
+        moved_out = len(files) == 0
 
-        # The row no longer carries the body.
+        # The row no longer carries the body, and the body is a chunked object.
         import sqlite3
 
         conn = sqlite3.connect(os.path.join(d, ".gesta", "gesta.db"))
-        flag, length = conn.execute(
-            "SELECT sidecar, LENGTH(content) FROM objects WHERE size >= ?", (INLINE_LIMIT,)
+        flag, length, recorded = conn.execute(
+            "SELECT sidecar, LENGTH(content), size FROM objects WHERE size >= ?", (INLINE_LIMIT,)
         ).fetchone()
-        row_is_pointer = flag == 1 and length == 0
-        conn.close()
+        chunk_count = conn.execute(
+            "SELECT COUNT(*) FROM file_chunks WHERE object_hash = ?", (want,)
+        ).fetchone()[0]
+        row_is_pointer = (
+            flag == 0 and length == 0 and recorded == len(body) and chunk_count > 0
+        )
 
         # Reading it back gives the same bytes. `show` writes the file's content, so its output is
         # compared by hash rather than by remembering a substring of binary.
@@ -82,19 +87,26 @@ def main():
         rc2, got2 = sh(f"{ZF} show main:small.txt", d)
         small_ok = rc2 == 0 and "small" in got2
 
-        # fsck accepts it, and catches a sidecar object whose file went missing.
+        # fsck accepts it, and catches a chunk that is gone: the object cannot be reconstructed.
         ok_fsck = sh(f"{ZF} fsck", d)[0] == 0
-        os.remove(files[0])
+        chunk_hash = conn.execute(
+            "SELECT chunk_hash FROM file_chunks WHERE object_hash = ? LIMIT 1", (want,)
+        ).fetchone()[0]
+        conn.execute("DELETE FROM chunks WHERE chunk_hash = ?", (chunk_hash,))
+        conn.commit()
+        conn.close()
         broken = sh(f"{ZF} fsck", d)
-        catches_missing = broken[0] != 0 and "MISSING" in broken[1]
+        catches_missing = broken[0] != 0 and (
+            "missing chunk" in broken[1].lower() or "MISSING" in broken[1]
+        )
 
         checks = [
-            ("the large object left the database", moved_out),
-            ("its row is a pointer and not the bytes", row_is_pointer),
+            ("the large object left its row", moved_out),
+            ("its row keeps the name and size, and the body is chunks", row_is_pointer),
             ("reading it returns the same bytes", same_bytes),
             ("a small file beside it still reads", small_ok),
             ("fsck accepts the repository", ok_fsck),
-            ("fsck reports a sidecar object whose file is gone", catches_missing),
+            ("fsck reports an object whose chunk is gone", catches_missing),
         ]
         for name, ok in checks:
             print(("  [PASS] " if ok else "  [FAIL] ") + name)

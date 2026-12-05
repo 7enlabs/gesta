@@ -96,10 +96,12 @@ def main():
                 r["read_ok"],
             )
         )
-    medium = next(r for r in results if r["label"] == "3MiB")
-    ok = medium["growth_bytes"] < medium["file_bytes"] // 2 and medium["read_ok"]
+    # Both sizes are above the 64 KiB chunking threshold, so both must store only the touched chunks.
+    ok = all(
+        r["growth_bytes"] < r["file_bytes"] // 2 and r["read_ok"] for r in results
+    )
     print()
-    print("PASS" if ok else "FAIL", "the 3 MiB edit stored less than half the file again")
+    print("PASS" if ok else "FAIL", "each edit stored less than half the file again")
     return 0 if ok else 1
 
 

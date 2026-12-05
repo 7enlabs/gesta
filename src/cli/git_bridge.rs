@@ -918,7 +918,10 @@ fn write_tree_for(
         let blob = if let Some(cached) = blob_cache.get(&body) {
             cached.clone()
         } else {
-            let b = match store::object_is_sidecar(conn, hash) {
+            // A pointer for a body that is large by size (chunked now) or that a rule sent to a
+            // sidecar while it was still small. Both are "too big or too deliberate to inline".
+            let b = match store::object_is_large(conn, hash) || store::object_is_sidecar(conn, hash)
+            {
                 true => {
                     let pointer = crate::transport::lfs::Pointer {
                         oid: hash.clone(),

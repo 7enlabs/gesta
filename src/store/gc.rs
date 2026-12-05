@@ -150,6 +150,19 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
         [],
     )?;
 
+    // Chunks outlive their object unless something sweeps them: `file_chunks` names the object and
+    // the chunk, and chunks are shared between objects, so a chunk is reclaimable only when no
+    // live object still lists it. Doing this in the same transaction as the object delete is what
+    // keeps a crash from leaving bytes that no row points at.
+    conn.execute(
+        "DELETE FROM file_chunks WHERE object_hash NOT IN (SELECT hash FROM objects)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM chunks WHERE chunk_hash NOT IN (SELECT chunk_hash FROM file_chunks)",
+        [],
+    )?;
+
     // Partial groups retain their compressed stream and offsets; only a group with no remaining
     // members can be reclaimed without rewriting live objects.
     conn.execute(

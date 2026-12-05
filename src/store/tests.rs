@@ -274,10 +274,14 @@ fn storing_a_large_file_from_disk_round_trips_and_keeps_the_body_out_of_the_row(
         "the recorded size was not the body's"
     );
     assert_eq!(
-            sidecar,
-            Some(1),
-            "a 5 MB body was not sent to a sidecar, so it was held in the row this path exists to keep free"
-        );
+        sidecar,
+        Some(0),
+        "a 5 MB body was still marked sidecar after large bodies moved to chunks"
+    );
+    assert!(
+        object_is_chunked(&conn, &hash),
+        "a 5 MB body must be stored as chunks, or a small edit stores it whole again"
+    );
     drop(conn);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -346,13 +350,30 @@ fn gc_disk_repo(label: &str) -> (Connection, PathBuf) {
     (conn, root)
 }
 
+/// A legacy sidecar object, written the way stores did before large bodies were chunked.
+///
+/// The sidecar layout still has to be read, collected and backed up: existing stores hold these rows.
+/// Fixtures that exercise that path build the row here rather than through `put_object_bytes`, which
+/// now chunks a large body instead of writing a file beside the database.
+fn put_legacy_sidecar(conn: &Connection, root: &std::path::Path, body: &[u8]) -> String {
+    let hash = hash_bytes(body);
+    sidecar::write(root, &hash, body).unwrap();
+    conn.execute(
+        "INSERT INTO objects(hash, content, size, compressed, created_at, sidecar)
+         VALUES(?1, x'', ?2, 0, CAST(strftime('%s','now') AS INTEGER), 1)",
+        params![hash, body.len() as i64],
+    )
+    .unwrap();
+    hash
+}
+
 #[test]
 fn gc_reclaims_dead_sidecars_and_preserves_live_bytes() {
     let (conn, root) = gc_disk_repo("sidecars");
     let live = vec![7; sidecar::INLINE_LIMIT];
     let dead = vec![9; sidecar::INLINE_LIMIT];
-    let kept = put_object_bytes(&conn, &live).unwrap();
-    let removed = put_object_bytes(&conn, &dead).unwrap();
+    let kept = put_legacy_sidecar(&conn, &root, &live);
+    let removed = put_legacy_sidecar(&conn, &root, &dead);
     conn.execute(
         "INSERT INTO snapshot_objects(path, hash) VALUES('live.bin', ?1)",
         params![kept],
@@ -371,7 +392,7 @@ fn gc_reclaims_dead_sidecars_and_preserves_live_bytes() {
 #[test]
 fn gc_accepts_missing_dead_sidecars_but_reports_removal_errors() {
     let (conn, root) = gc_disk_repo("sidecar-errors");
-    let hash = put_object_bytes(&conn, &vec![3; sidecar::INLINE_LIMIT]).unwrap();
+    let hash = put_legacy_sidecar(&conn, &root, &vec![3; sidecar::INLINE_LIMIT]);
     let path = sidecar::path_for(&root, &hash).unwrap();
     std::fs::remove_file(&path).unwrap();
     // A directory at the object path fails removal on Linux and Windows, even as root.
@@ -393,7 +414,7 @@ fn gc_accepts_missing_dead_sidecars_but_reports_removal_errors() {
 fn gc_waits_for_a_writer_before_deleting_sidecars() {
     let (conn, root) = gc_disk_repo("writer");
     let body = vec![5; sidecar::INLINE_LIMIT];
-    let hash = put_object_bytes(&conn, &body).unwrap();
+    let hash = put_legacy_sidecar(&conn, &root, &body);
     let writer = open_db(&root).unwrap();
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
     writer
@@ -1453,7 +1474,7 @@ fn a_sidecar_object_whose_file_is_gone_is_an_error_not_an_empty_object() {
     let body: Vec<u8> = (0..(crate::store::sidecar::INLINE_LIMIT + 1024))
         .map(|i| (i % 251) as u8)
         .collect();
-    let hash = put_object_bytes(&conn, &body).unwrap();
+    let hash = put_legacy_sidecar(&conn, &d, &body);
     // The object reads correctly while its file exists.
     assert_eq!(get_object_bytes(&conn, &hash).unwrap(), body);
 
@@ -1748,7 +1769,7 @@ fn both_readers_agree_that_a_missing_sidecar_is_corruption() {
     let body: Vec<u8> = (0..(crate::store::sidecar::INLINE_LIMIT + 1024))
         .map(|i| (i % 251) as u8)
         .collect();
-    let hash = put_object_bytes(&conn, &body).unwrap();
+    let hash = put_legacy_sidecar(&conn, &d, &body);
     assert!(
         object_is_sidecar(&conn, &hash),
         "the fixture must be a sidecar object"

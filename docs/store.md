@@ -7,34 +7,44 @@ Measured on a fresh repository with one changeset, then after `remote token add`
 
 ```
 .gesta/gesta.db      244 KB   the repository's index: objects, changesets, branches, tags
-.gesta/objects/              objects of 4 MiB or more, one file each
+.gesta/objects/              bodies a `.gitattributes` rule sends to a file (and old stores)
 .gesta/audit.log       4 KB   what the tool was asked to do
 .gesta/auth          0600     tokens for remotes, once one is added
 .gesta/hooks/                hook scripts, once one is installed
 ```
 
-## `gesta.db` holds the index, and objects below 4 MiB
+## `gesta.db` holds the index and every body above 64 KiB
 
 Changesets, branches, tags, the working-tree cache and the blame index are in this SQLite file - 25
-tables. Small objects are in it too, as rows; anything at or above **4 MiB** is written beside it in
-`.gesta/objects/`, one file per object, with the row keeping the name and size. That limit is
-`INLINE_LIMIT` in `src/store/sidecar.rs`.
+tables. Bodies at or below **64 KiB** are rows, compressed when that saves bytes. Anything above it is
+split into content-defined chunks (4 KiB to 128 KiB, about 16 KiB on average) and stored once in
+`chunks` + `file_chunks`, with the object's row keeping only its name and size. The threshold is
+`CDC_THRESHOLD` in `src/store/objects.rs`.
 
-Measured, one store per size:
+Chunking is why a binary edit is cheap. Measured on the release binary: a 3 MiB file with 4 KiB
+changed stored 140 KiB again; a 16 MiB file with 4 KiB changed stored 184 KiB again. Before this, the
+16 MiB case stored the whole 16 MiB, because anything at or above the old 4 MiB sidecar limit was
+copied whole.
+
+Measured, one store per size (bodies are compressible patterns, so these show the shape, not a ratio
+for photographs):
 
 ```
-1 KB, 64 KB, 100 KB, 1 MB, 4 MB    db only; .gesta/objects/ holds no files
-5 MB, 8 MB, 16 MB                  .gesta/objects/ holds one file each; db stays about 0.2 MB
-20 objects of 5 MB                 .gesta/objects/ 95 MB; db 0.2 MB
+5 MB body                          db 404 KB; .gesta/objects/ empty
+5 MB and 16 MB bodies              db 592 KB; .gesta/objects/ empty
+20 distinct 5 MB bodies            db 3.3 MB; .gesta/objects/ empty
 ```
 
-An attribute rule overrides the threshold in both directions: `large` sends a small body out, `-large`
-keeps a big one in. So `.gesta/objects/` is not "the big store" and `gesta.db` is not "the small one";
-the rule decides, and the default is 4 MiB.
+`.gesta/objects/` still exists for two cases: a body at or below 64 KiB that a `.gitattributes` rule
+marks `large`, and stores written by versions that copied every body of 4 MiB or more to a file. Every
+reader goes through `get_object_bytes`, so both layouts are read the same way; `gc` reclaims both.
+
+`large` also makes a git export write an LFS pointer instead of the bytes. A body of 4 MiB or more is
+a pointer by size whether the rule names it or not.
 
 **A backup of the store is the directory, not the file.** An earlier version of this page said
 `gesta.db` alone was the whole repository. That was measured on a fixture whose files were all small,
-and it is wrong for any repository holding a file of 4 MiB or more.
+and it is wrong for any repository written by an older version holding a sidecar object.
 
 The tables that matter most:
 
@@ -70,8 +80,8 @@ directory, then a rename - so a reader sees the old program or the new one, neve
 
 ## What to back up
 
-- **The repository**: the whole `.gesta/` directory. `gesta.db` alone loses every object of 4 MiB or
-  more, which in a repository of images or archives is all of its content.
+- **The repository**: the whole `.gesta/` directory. New stores keep every body in `gesta.db`, but an
+  older store keeps bodies of 4 MiB or more in `.gesta/objects/`; copying the file alone loses them.
 - **What a reader needs to reproduce it**: `audit.log` adds the sequence of operations.
 - **Never into a shared backup**: `auth`.
 

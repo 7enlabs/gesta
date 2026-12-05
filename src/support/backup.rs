@@ -1067,7 +1067,16 @@ mod tests {
         let body: Vec<u8> = (0..(crate::store::sidecar::INLINE_LIMIT + 4096))
             .map(|i| (i * 37 + 11) as u8)
             .collect();
-        let hash = crate::store::put_object_bytes(&conn, &body).unwrap();
+        // A legacy sidecar row, built directly: large bodies are chunked now, and this test is
+        // about the layout that already exists in stores, not about how a new one is written.
+        let hash = crate::store::hash_bytes(&body);
+        crate::store::sidecar::write(&root, &hash, &body).unwrap();
+        conn.execute(
+            "INSERT INTO objects(hash, content, size, compressed, created_at, sidecar)
+             VALUES(?1, x'', ?2, 0, CAST(strftime('%s','now') AS INTEGER), 1)",
+            rusqlite::params![hash, body.len() as i64],
+        )
+        .unwrap();
         // The object must actually be outside the database, or this test proves nothing.
         assert!(
             crate::store::sidecar::holds(&root, &hash),

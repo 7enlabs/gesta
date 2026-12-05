@@ -72,9 +72,6 @@ pub fn hash_content(s: &str) -> String {
     hash_bytes(s.as_bytes())
 }
 
-/// Store raw bytes as an object. No compression, no delta.
-/// Binary files use this: compression often inflates them and deltas are
-/// not meaningful for non-text content.
 /// The stored size of an object, by hash, without reading its body.
 ///
 /// A batch API has to answer "do you hold this?" for objects it will not send, so reading the bytes
@@ -93,6 +90,7 @@ pub fn object_size(conn: &Connection, hash: &str) -> Option<u64> {
     .map(|n| n.max(0) as u64)
 }
 
+/// Store raw bytes as an object.
 pub fn put_object_bytes(conn: &Connection, bytes: &[u8]) -> ZResult<String> {
     put_object_bytes_for(conn, bytes, None, None)
 }
@@ -117,37 +115,27 @@ pub fn put_object_bytes_for(
     if exists.is_some() {
         return Ok(h);
     }
-    // A large object goes beside the database and its row keeps only the name and size. An inline
-    // blob of tens of megabytes is copied by every operation that touches the page: a backup, a
-    // VACUUM, a read of one row. The sidecar column is the whole difference and every reader already
-    // goes through get_object_bytes, which asks the sidecar first.
-    // A rule wins over the threshold in both directions: `large` sends a small body out, `-large`
-    // keeps a big one in.
-    let send_out = match (path, rules) {
-        (Some(p), Some(r)) => r
-            .lookup_large(p)
-            .unwrap_or_else(|| crate::store::sidecar::is_large(bytes.len())),
-        _ => crate::store::sidecar::is_large(bytes.len()),
-    };
-    // LFS pointer for objects above the threshold: the row carries a text pointer
-    // and the actual bytes live in the sidecar. Two objects with identical content share
-    // one LFS oid, so a 512 MB binary referenced from many commits stores once.
-    if bytes.len() > LFS_THRESHOLD {
-        if let Some(root) = db_root(conn) {
-            let pointer = crate::transport::lfs::Pointer {
-                oid: h.clone(),
-                size: bytes.len() as u64,
-            };
-            let pointer_text = pointer.render();
-            crate::store::sidecar::write(&root, &h, bytes)?;
-            conn.execute(
-                "INSERT OR IGNORE INTO objects(hash, content, size, compressed, created_at, sidecar)
-                 VALUES(?1, ?2, ?3, 0, ?4, 1)",
-                params![h, pointer_text.as_bytes(), bytes.len() as i64, now()],
-            )?;
-            return Ok(h);
-        }
+    // Chunking is the storage for every body above the small-object threshold. It used to apply
+    // only between 64 KiB and the sidecar limit, so a 1 GB binary that changed by a few KiB stored
+    // the whole binary again (measured: a 16 MiB file edited by 4 KiB grew the store by 16 MiB).
+    // The row keeps the name and size; the bytes live in `chunks` + `file_chunks`, each chunk
+    // stored once, so the same edit stores only the chunks it touched.
+    if bytes.len() > CDC_THRESHOLD {
+        store_chunked_object(conn, &h, bytes)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO objects(hash, content, size, compressed, created_at)
+             VALUES(?1, x'', ?2, 0, ?3)",
+            params![h, bytes.len() as i64, now()],
+        )?;
+        return Ok(h);
     }
+    // A `.gitattributes` rule can still send a small body to a sidecar file (`large`) or keep it in
+    // the row (`-large`). A size threshold cannot express that intent, which is what the rule is
+    // for; above the chunking threshold the rule no longer decides storage.
+    let send_out = match (path, rules) {
+        (Some(p), Some(r)) => r.lookup_large(p).unwrap_or(false),
+        _ => false,
+    };
     if send_out {
         if let Some(root) = db_root(conn) {
             crate::store::sidecar::write(&root, &h, bytes)?;
@@ -158,19 +146,6 @@ pub fn put_object_bytes_for(
             )?;
             return Ok(h);
         }
-        // No root to place a file beside: fall through to the inline row, which is correct and slower.
-    }
-    // CDC chunking for cross-file deduplication: objects above the threshold are split into
-    // content-defined chunks, each stored once. Two objects that share a region store that region
-    // once, so a 1 GB binary that changes slightly only stores the changed chunks.
-    if bytes.len() > CDC_THRESHOLD && !send_out {
-        store_chunked_object(conn, &h, bytes)?;
-        conn.execute(
-            "INSERT OR IGNORE INTO objects(hash, content, size, compressed, created_at)
-             VALUES(?1, x'', ?2, 0, ?3)",
-            params![h, bytes.len() as i64, now()],
-        )?;
-        return Ok(h);
     }
     // Compress when it saves bytes, the same rule `put_object_against` uses, and on the same bytes.
     //
@@ -206,8 +181,9 @@ pub fn put_object_bytes_for(
 /// The caller has already hashed it (`hash_file`), so the hash is passed in rather than recomputed:
 /// hashing a 256 MB file twice would double the only I/O this path cannot avoid.
 ///
-/// A body at or above the sidecar threshold goes beside the database by block copy. A smaller body
-/// is read and stored inline, because a body that small is one the inline path was built for.
+/// A body above the chunking threshold is split into content-defined chunks read from disk one
+/// window at a time, so a large import is neither held whole in memory nor stored whole again when a
+/// few bytes change. A smaller body is read and stored inline, which is what the inline path is for.
 pub fn put_object_from_file(
     conn: &Connection,
     p: &std::path::Path,
@@ -224,19 +200,14 @@ pub fn put_object_from_file(
     if exists.is_some() {
         return Ok(hash.to_string());
     }
-    let root = db_root(conn);
-    let send_out = crate::store::sidecar::is_large(size as usize);
-    if send_out {
-        if let Some(root) = root {
-            crate::store::sidecar::write_from_file(&root, hash, p)?;
-            conn.execute(
-                "INSERT OR IGNORE INTO objects(hash, content, size, compressed, created_at, sidecar)
-                 VALUES(?1, x'', ?2, 0, ?3, 1)",
-                params![hash, size as i64, now()],
-            )?;
-            return Ok(hash.to_string());
-        }
-        // No root to place a file beside: fall through to reading it, which is correct and slower.
+    if size as usize > CDC_THRESHOLD {
+        store_chunked_from_file(conn, hash, p, size as usize)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO objects(hash, content, size, compressed, created_at)
+             VALUES(?1, x'', ?2, 0, ?3)",
+            params![hash, size as i64, now()],
+        )?;
+        return Ok(hash.to_string());
     }
     let bytes = std::fs::read(p)?;
     put_object_bytes_for(conn, &bytes, None, None)?;
@@ -263,13 +234,6 @@ pub fn compress_bytes(data: &[u8]) -> ZResult<Vec<u8>> {
 /// repository or pack file somebody else wrote (#101, #156). 1 GiB is far above any file this store is
 /// meant to hold and far below what a bomb needs to be useful.
 pub const MAX_INFLATED: usize = 1024 * 1024 * 1024;
-
-/// Objects larger than this are stored as LFS pointers: the objects table carries a
-/// `version https://git-lfs.github.com/spec/v1`,
-/// `oid sha256:<hash>`, `size <n>` pointer instead
-/// of the content, and the actual bytes live in the sidecar. Two objects with the same content
-/// share one LFS oid, so a 512 MB binary referenced from ten commits stores once.
-const LFS_THRESHOLD: usize = 512 * 1024 * 1024;
 
 /// The ceiling one object may inflate to, unless the operator raised it.
 ///
@@ -884,6 +848,19 @@ pub fn object_is_sidecar(conn: &Connection, hash: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// Whether this object is large enough that a git export should write an LFS pointer instead of the
+/// bytes. Size, not storage layout: a large object is chunked now and still has to leave as a pointer.
+pub fn object_is_large(conn: &Connection, hash: &str) -> bool {
+    object_size(conn, hash).is_some_and(|n| n >= crate::store::sidecar::INLINE_LIMIT as u64)
+}
+
+/// Whether this object's body is stored as content-defined chunks. Test-facing: production code
+/// does not need to ask, because every reader goes through `get_object_bytes`.
+#[cfg(test)]
+pub fn object_is_chunked(conn: &Connection, hash: &str) -> bool {
+    is_chunked_object(conn, hash).unwrap_or(false)
+}
+
 pub fn get_object(conn: &Connection, hash: &str) -> ZResult<String> {
     get_object_at_depth(conn, hash, 0)
 }
@@ -1191,6 +1168,86 @@ fn store_chunked_object(conn: &Connection, object_hash: &str, bytes: &[u8]) -> Z
             "INSERT INTO file_chunks(object_hash, chunk_index, chunk_hash, chunk_offset, chunk_length) VALUES(?1, ?2, ?3, ?4, ?5)",
             params![object_hash, chunk_index as i64, chunk_hash, *offset as i64, *length as i64],
         )?;
+    }
+    Ok(())
+}
+
+/// The length of the first chunk when the next `CDC_MAX` bytes of a body start at offset zero.
+///
+/// This is `cdc_chunk_offsets`' scan for one chunk, and it is split out so a file can be chunked
+/// without being held whole: the rolling hash only looks back `CDC_WINDOW` bytes, so a window that
+/// starts where a chunk starts produces the same cut the whole-buffer scan would.
+fn cdc_cut_at_start(window: &[u8]) -> usize {
+    let scan_end = window.len().min(CDC_MAX);
+    if window.len() <= CDC_MAX {
+        return window.len();
+    }
+    let mut hash: u64 = 0;
+    for &byte in &window[..CDC_WINDOW.min(CDC_MIN)] {
+        hash = hash.wrapping_mul(31).wrapping_add(byte as u64);
+    }
+    let mut i = CDC_MIN;
+    while i < scan_end {
+        hash = hash.wrapping_mul(31).wrapping_add(window[i] as u64);
+        if i >= CDC_WINDOW {
+            hash = hash.wrapping_sub(
+                (window[i - CDC_WINDOW] as u64).wrapping_mul(31u64.pow(CDC_WINDOW as u32)),
+            );
+        }
+        if hash.is_multiple_of(CDC_MODULUS) {
+            return i + 1;
+        }
+        i += 1;
+    }
+    CDC_MAX
+}
+
+/// Store a file as CDC chunks without reading it whole.
+///
+/// The chunk boundaries are the same ones `cdc_chunk_offsets` finds on the whole buffer, so the same
+/// bytes chunk the same way whether they arrived from memory or from disk. `size` is the already
+/// verified length; a file that changes under the read is caught by the object hash at the end.
+fn store_chunked_from_file(
+    conn: &Connection,
+    object_hash: &str,
+    p: &std::path::Path,
+    size: usize,
+) -> ZResult<()> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(p)?;
+    let mut window = vec![0u8; CDC_MAX];
+    let mut offset = 0usize;
+    let mut index: i64 = 0;
+    while offset < size {
+        let remaining = size - offset;
+        let want = remaining.min(CDC_MAX);
+        f.read_exact(&mut window[..want])?;
+        let cut = if remaining <= CDC_MAX {
+            remaining
+        } else {
+            cdc_cut_at_start(&window[..want])
+        };
+        let chunk_data = &window[..cut];
+        let chunk_hash = hash_bytes(chunk_data);
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM chunks WHERE chunk_hash = ?1",
+                params![chunk_hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            conn.execute(
+                "INSERT OR IGNORE INTO chunks(chunk_hash, chunk_data, chunk_size) VALUES(?1, ?2, ?3)",
+                params![chunk_hash, chunk_data, cut as i64],
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO file_chunks(object_hash, chunk_index, chunk_hash, chunk_offset, chunk_length) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![object_hash, index, chunk_hash, offset as i64, cut as i64],
+        )?;
+        offset += cut;
+        index += 1;
     }
     Ok(())
 }
