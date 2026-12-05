@@ -818,6 +818,36 @@ mod tests {
     }
 
     #[test]
+    fn a_pack_added_after_the_repository_was_opened_is_still_read() {
+        // The pack list is cached for the life of a Repo. git's gc packs loose objects and rewrites
+        // the pack directory while an import is running, so a pack can appear after the list was
+        // taken; an object in it was reported as missing even though git could read it.
+        let dir = std::env::temp_dir().join(format!("gesta-late-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("objects").join("pack")).unwrap();
+        std::fs::create_dir_all(dir.join("refs")).unwrap();
+
+        let repo = crate::store::gitobj::Repo::open(&dir).unwrap();
+        // Force the lazy list to be built while the directory holds no pack.
+        assert!(
+            repo.read_object(&"0".repeat(40)).is_err(),
+            "a hash that names nothing must not resolve"
+        );
+
+        let body: &[u8] = b"an object packed after the repository was opened\n";
+        let packdir = dir.join("objects").join("pack");
+        let _ = write_padded_pack(&packdir, body, 0);
+
+        let got = repo
+            .read_object(&blob_name(body))
+            .expect("the object is in a pack that appeared after the list was taken");
+        assert_eq!(got.body, body.to_vec(), "the wrong body came back");
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn reading_one_object_does_not_load_the_whole_pack() {
         // `Pack::read` called `fs::read` on the whole pack for every object, so one small object in
         // a large pack cost the pack's size in memory, and importing N objects cost it N times.

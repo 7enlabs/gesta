@@ -383,7 +383,14 @@ impl Repo {
             // repository impossible.
             return self.read_packed(hash);
         }
-        let packed = std::fs::read(&path)?;
+        // gc removes a loose object after packing it, and it can do that between the exists()
+        // check above and this read. A NotFound here is the object having moved into a pack, not a
+        // damaged repository, so ask the packs before reporting anything.
+        let packed = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return self.read_packed(hash),
+            Err(e) => return Err(e.into()),
+        };
         // Capped while inflating (#278). `read_to_end` had no ceiling, so a zlib bomb placed as a
         // loose object grew until RAM ran out; the declared-size check below only ran after the whole
         // stream was already in memory, which is exactly the work a bomb wants done. Loose objects are
@@ -437,35 +444,72 @@ impl Repo {
     }
 
     /// Read an object out of whichever pack holds it.
+    ///
+    /// The list is cached, but not forever: a pack can appear or be replaced while an import runs.
+    /// git's automatic gc packs loose objects and rewrites the pack directory, and an import that
+    /// took its list before that happened reported an object as missing when git could read it from
+    /// the new pack. On a miss, list the directory once more and try that list before answering.
     fn read_packed(&self, hash: &str) -> ZResult<Object> {
-        let packs = self.packs();
-        for pack in packs {
-            if let Some(found) = pack.read(hash)? {
-                let kind = match found.kind {
-                    crate::store::packfile::Kind::Commit => Kind::Commit,
-                    crate::store::packfile::Kind::Tree => Kind::Tree,
-                    crate::store::packfile::Kind::Blob => Kind::Blob,
-                    crate::store::packfile::Kind::Tag => Kind::Tag,
-                    // A resolved object is never a delta: the reader hands back the base's kind.
-                    crate::store::packfile::Kind::OfsDelta
-                    | crate::store::packfile::Kind::RefDelta => {
-                        return Err(bad(format!("object {} resolved to a delta", hash)))
-                    }
-                };
-                return Ok(Object {
-                    kind,
-                    body: found.data,
-                });
-            }
+        let cached = self.read_from_packs(self.packs(), hash);
+        if let Ok(Some(found)) = cached {
+            return Ok(found);
         }
+        let refreshed = crate::store::packfile::Pack::open_all(&self.git_dir).unwrap_or_default();
+        if let Ok(Some(found)) = self.read_from_packs(&refreshed, hash) {
+            return Ok(found);
+        }
+        // A stale pack whose file gc removed can error instead of answering "not here". That error
+        // is worth reporting only when the refreshed list also failed to find the object.
+        cached?;
         Err(Box::new(crate::support::error::Error::new(
             crate::support::error::Code::NotFound,
             format!(
                 "object {} is in neither a loose object nor a packfile here ({} pack(s) searched)",
                 hash,
-                packs.len()
+                refreshed.len()
             ),
         )))
+    }
+
+    /// Search one pack list. A single unreadable pack does not stop the search: gc may have removed
+    /// it, and another pack in the same list can still hold the object.
+    fn read_from_packs(
+        &self,
+        packs: &[crate::store::packfile::Pack],
+        hash: &str,
+    ) -> ZResult<Option<Object>> {
+        let mut first_error = None;
+        for pack in packs {
+            match pack.read(hash) {
+                Ok(Some(found)) => {
+                    let kind = match found.kind {
+                        crate::store::packfile::Kind::Commit => Kind::Commit,
+                        crate::store::packfile::Kind::Tree => Kind::Tree,
+                        crate::store::packfile::Kind::Blob => Kind::Blob,
+                        crate::store::packfile::Kind::Tag => Kind::Tag,
+                        // A resolved object is never a delta: the reader hands back the base's kind.
+                        crate::store::packfile::Kind::OfsDelta
+                        | crate::store::packfile::Kind::RefDelta => {
+                            return Err(bad(format!("object {} resolved to a delta", hash)))
+                        }
+                    };
+                    return Ok(Some(Object {
+                        kind,
+                        body: found.data,
+                    }));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(None),
+        }
     }
 
     /// Write a ref, creating it if needed.
