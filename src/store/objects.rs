@@ -641,9 +641,18 @@ pub(super) fn find_delta_base(conn: &Connection, content: &str) -> ZResult<Optio
     let size_min = target_len.saturating_sub(slack);
     let size_max = target_len + slack;
     let mut stmt = conn.prepare(
+        // Only a whole object is a candidate. A delta's `content` is line operations now, so
+        // `object_prefix` returns none for it: probing its first bytes would compare operations
+        // against text. Asking for `base_hash IS NULL` means the window always holds usable bases -
+        // without it the 24 newest rows were all deltas and every file outside their chain stored
+        // whole. A cross-file delta points at a whole base (depth 1), which is also the shallowest
+        // read.
         "SELECT hash, size, base_hash FROM objects
-         WHERE size BETWEEN ?1 AND ?2
-         ORDER BY created_at DESC
+         WHERE size BETWEEN ?1 AND ?2 AND base_hash IS NULL
+         -- Second key so files written inside one second have a stable order. Without it SQLite
+         -- returned whatever the index scan produced, and the same 1,000-file commit stored 883
+         -- deltas on CI and 991 locally.
+         ORDER BY created_at DESC, rowid DESC
          LIMIT 24",
     )?;
     let candidates = stmt.query_map(params![size_min as i64, size_max as i64], |r| {
