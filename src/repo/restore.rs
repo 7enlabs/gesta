@@ -68,6 +68,11 @@ pub fn restore_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult
         if let Ok(md) = std::fs::symlink_metadata(&target) {
             if md.file_type().is_symlink() {
                 std::fs::remove_file(&target)?;
+            } else if super::diff::already_holds(&target, &content) {
+                // The bytes already match. Rewriting them changes the mtime and makes a pull look
+                // like it touched every file; `materialise` has skipped this for years and checkout
+                // did not. The count is writes, not files examined.
+                continue;
             }
         }
         // `write_safe` rather than `fs::write`: the final component was handled just above, but a

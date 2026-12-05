@@ -2738,6 +2738,20 @@ def main():
             f"clean={clean_ok} missing={caught_missing} user={user_ok} edited={caught_edit}",
         )
 
+    if want("restore-mtime"):
+        # A pull that merges one file used to give every file a fresh mtime. This measures the
+        # filesystem result, not a write counter, because a counter can say zero while mtime moved.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'restore_mtime.py')}",
+            cwd=ZF_DIR,
+            timeout=300,
+        )
+        record(
+            "a clean restore writes nothing and a changed file is written",
+            r[0] == 0 and "2/2 restore mtime checks pass" in r[1],
+            (r[1] or "")[-500:],
+        )
+
     if want("paths"):
         # Every path that arrives from a client must be refused when it escapes
         # the repository: this is the one defect that turns a remote write into

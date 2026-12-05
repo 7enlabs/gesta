@@ -49,14 +49,14 @@ with it - because a switch that only works in one direction is worse than none.
 Since this was found, `clean --ignored` refuses to delete into a convention directory unless you name a
 path inside it - but the commit side still skips them, and naming a path does not help there.
 
-**You expect `pull` to leave untouched files alone.** `materialise` skips a file whose bytes are already
-on disk, so a pull with nothing new writes nothing. A pull that actually merges still touches every
-file in the tree: measured on 200 files, 200/200 ended with fresh mtimes while 199 of them had identical
-content.
+**You expect `pull` to leave untouched files alone.** Both `materialise` and `restore_worktree` skip a
+path whose bytes already match, so a pull with nothing new writes nothing and a merge writes only the
+paths whose content changed. Measured on 200 files: `restore .` on a clean tree reports `0 file(s)`
+written; before this change it rewrote all 200 and gave every one a fresh mtime.
 
-**You need a fetch that does not touch the working tree.** `gesta remote pull` is the only path; there is
-no `fetch` that updates remote-tracking state and leaves the checkout alone. `git fetch` is the tool for
-that today.
+**You need a fetch that does not touch the working tree.** `gesta remote fetch` downloads a branch
+without writing the checkout; `gesta remote pull` is the path that fetches and merges. `git fetch` is
+still the tool when you need its remote-tracking refs and every git remote shape.
 
 ## Costs, measured
 
@@ -96,9 +96,12 @@ The changesets no branch, tag, remote ref, pending snapshot, bisect or rebase ca
 before the object sweep. The one cost: `undo` cannot restore that branch afterwards, and it says so
 instead of writing a head with no changeset behind it.
 
-**Speed at 100,000 files.** `status` spends about 300 ms of real work against a 150 ms budget: scan 142
-ms, `tree_at` 81 ms, `committed_tree` 33 ms. `rebuild_blame` takes 628 s, 93% of it during import.
-`serve` handles bundles on one connection at a time.
+**Speed at 100,000 files.** `status` measured a 224.5 ms median against a 150 ms budget on 06/12, with
+121.7 ms reading the stored tree and 24.5 ms walking and comparing (`bench/status_breakdown.py
+--files 100000`). It is faster than the 300 ms this page used to quote, and still about 2.8x git without
+the watcher. Import no longer rebuilds all blame: `bench/import_lazy_blame.py` imports 2,000 files x 12
+commits in 4.0 s, and the first `blame` of one file takes 0.04 s. `serve` handles bundles on one
+connection at a time.
 
 **Tokens.** Driving gesta costs about 1.14x the tokens of driving git for the same three tasks, 6 attempts
 each, every one solved; on the attempts that never hit an empty reply it is 0.68x. The row used to read
@@ -140,17 +143,13 @@ which is why the sidecar directory is smaller than the tree it holds.
 
 ### The wall, and its two names
 
-Cloning that store back out does not work with the built-in ceilings:
-
-```
-remote clone, defaults            fails  a compressed object inflates past 1073741824 bytes
-GESTA_MAX_INFLATED_BYTES=4GiB     fails  decompressing this object would hold more than 2147483648 bytes
-both raised (4 GiB / 6 GiB)     141.2 s  2,302 MB destination, 97,391 files, 1 changeset
-```
-
-Neither refusal is about corruption, and both are worded as though it were: the first is the 1 GiB
-per-object ceiling, the second the 2 GiB budget shared by every inflation in flight. A bundle carrying a
-large repository's whole history is one compression stream, so a legitimate clone trips both.
+This section was measured before the streaming read route landed. The route now writes the bundle to a
+temporary file instead of holding the response in memory, so the 512 MB body cap and the 1 GiB
+in-flight budget do not apply to `clone`, `pull` or `fetch`. The per-object inflation ceiling still
+applies while the bundle is applied: a repository much past two gigabytes can still need
+`GESTA_MAX_INFLATED_BYTES` and `GESTA_MAX_INFLATED_TOTAL_BYTES` raised. The end-to-end clone of the
+kernel store has not been re-measured after that change, so the old 141 s figure is no longer quoted as
+current.
 
 Both are now readable from the environment and named in the message:
 
@@ -188,8 +187,9 @@ Three things worth knowing before pointing this at a media repository:
 - **Incompressible content is stored at its own size.** 1.0 GB in, 1.0 GB out. The text pages of this
   document show 7x compression; a video file gets none, and a store sized by "text compresses well"
   will be wrong by that factor.
-- **A clone costs the store plus the worktree.** 1 GB of content became 2.1 GB on disk, because the
-  clone copies the objects and then materialises the files. There is no hardlink or shared-object
-  path in `remote clone` yet.
+- **A clone still materialises the worktree.** A local clone hardlinks `.gesta/objects/` and
+  `.gesta/chunks/`, so the store is shared rather than copied (measured: a 16 MiB store cloned to
+  17.3 MB total, 1.02x), but writing the working tree still costs its content. A 1 GB tree therefore
+  shows roughly the store plus one worktree in a byte count, even when the store blocks are shared.
 - **Identical files are stored once.** A separate run of 100 files holding *the same* 10 MB blob stored
   10.8 MB, not 1 GB: the object store deduplicates by content hash, and the saving is exact.

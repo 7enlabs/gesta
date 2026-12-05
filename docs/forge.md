@@ -121,8 +121,8 @@ question is what a git client reads, not what this client believes it sent.
 - **No force push.** The command carries the old id the remote advertised, so a non-fast-forward
   update is refused by the remote. Sending `--force` is not implemented, and adding it means sending
   the old id the client *wants*, which is a different decision from reading the one the remote gave.
-- **No fetch from a forge.** This pushes. Bringing a GitHub repository down still uses the remote
-  bundle protocol or `git clone`.
+- **Fetch has its own command.** `gesta forge pull` fetches a branch from a forge that speaks this
+  tool's bundle route or git's smart HTTP protocol; `forge push` is the write side.
 - **Only github.com is verified.** GitLab and Gitea take the same request shape with a different URL
   path and, for GitLab, `oauth2` as the username paired with the token; those are parameters here
   rather than assumptions, but no push has been run against either. The three defects found against

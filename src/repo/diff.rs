@@ -218,7 +218,7 @@ pub(super) fn target_inside(root: &Path, path: &str) -> ZResult<std::path::PathB
 /// The size check is a `stat` and skips the read for the common case of a file that changed. The bytes
 /// decide the rest, because an attribute rule can turn stored LF into CRLF: comparing the object hash
 /// against the file on disk would refuse to skip a file that is already exactly right.
-fn already_holds(target: &Path, content: &[u8]) -> bool {
+pub(super) fn already_holds(target: &Path, content: &[u8]) -> bool {
     match fs::metadata(target) {
         Ok(meta) if meta.is_file() && meta.len() == content.len() as u64 => {
             match fs::read(target) {
