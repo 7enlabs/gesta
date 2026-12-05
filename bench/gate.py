@@ -1270,6 +1270,20 @@ def main():
             (r[1] or "")[-400:],
         )
 
+    if want("import-lazy-blame"):
+        # A deep import used to end with rebuild_all_blame: 447 s of a 480 s import at 20k files.
+        # The import now records the paths owed, and the first blame builds one path.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'import_lazy_blame.py')}",
+            cwd=ZF_DIR,
+            timeout=300,
+        )
+        record(
+            "a deep import defers blame to the first reader",
+            r[0] == 0 and "PASS" in r[1],
+            (r[1] or "")[-400:],
+        )
+
     if want("packfile"):
         # A repository after `git gc` holds no loose objects: everything is in a pack. An import
         # that only reads loose objects works on a repository nobody has used.

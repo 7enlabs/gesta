@@ -338,6 +338,51 @@ fn recompute_blame_at(
 ///
 /// `history` worked on imported repositories and `blame` did not, because only one of them reads
 /// `file_versions`. The lines a reader wants attributed were never computed.
+/// The state key that says one path's blame has not been built yet.
+fn pending_key(path: &str) -> String {
+    format!("blame_pending:{path}")
+}
+
+/// Mark every path that has a version as needing a blame rebuild.
+///
+/// A deep import used to finish with `rebuild_all_blame`, which walks every path's whole version
+/// chain: 20,000 files over 20 commits spent 447 seconds there, 93% of the import. The rows are
+/// derived data, and a reader only ever asks about one path, so the import records that the work is
+/// owed and the answer is built when the question is asked. This is not the old lazy blame that
+/// answered "never committed": `ensure_blame` runs before any reader, so the first `blame` on a file
+/// pays for that file and answers.
+pub fn mark_blame_pending(conn: &Connection) -> ZResult<usize> {
+    let paths: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT DISTINCT path FROM file_versions")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    // One transaction, so ten thousand markers cost one commit rather than ten thousand.
+    conn.execute_batch("SAVEPOINT blame_pending")?;
+    for path in &paths {
+        crate::store::set_state(conn, &pending_key(path), "1")?;
+    }
+    conn.execute_batch("RELEASE blame_pending")?;
+    Ok(paths.len())
+}
+
+/// Build a path's blame if an import left it owed, then answer from the rows.
+///
+/// Every command that reads `blame_ranges` calls this first. A path with no file version has no
+/// pending marker, so "never committed" still means exactly that.
+pub fn ensure_blame(conn: &Connection, path: &str) -> ZResult<()> {
+    let key = pending_key(path);
+    if crate::store::get_state(conn, &key)?.is_none() {
+        return Ok(());
+    }
+    rebuild_blame_chain(conn, path)?;
+    conn.execute("DELETE FROM repo_state WHERE key = ?1", params![key])?;
+    Ok(())
+}
+
 pub fn rebuild_all_blame(conn: &Connection) -> ZResult<usize> {
     let paths: Vec<String> = {
         let mut stmt = conn.prepare("SELECT DISTINCT path FROM file_versions ORDER BY path")?;
@@ -366,6 +411,11 @@ pub fn rebuild_all_blame(conn: &Connection) -> ZResult<usize> {
     for p in &paths {
         rebuild_blame_chain_with(conn, p, &mut deleted_by_changeset)?;
     }
+    // A full rebuild has just built every path the markers name, so they are paid.
+    conn.execute(
+        "DELETE FROM repo_state WHERE key LIKE 'blame_pending:%'",
+        [],
+    )?;
     Ok(paths.len())
 }
 

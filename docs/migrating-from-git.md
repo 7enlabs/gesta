@@ -89,5 +89,7 @@ archive it.
 ## If the import is large
 
 `git import` reads the git repository; the time is proportional to its history. A 100,000-commit import
-was measured at 7.2 s after the batch fixes, and `rebuild_blame` accounts for most of the rest - it is
-reported in `docs/speed.md`. Start with a copy, not the original, so a failed import costs nothing.
+was measured at 7.2 s after the batch fixes. Blame no longer runs at the end: the import records the
+paths whose blame is owed, and the first `blame` of a path builds that path (measured 6.5 s to 4.0 s
+for 2,000 files over 12 commits, with the first `blame` at 0.04 s). Start with a copy, not the
+original, so a failed import costs nothing.

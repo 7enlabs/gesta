@@ -469,11 +469,13 @@ fn import_with(
     }
 
     // `history` reads `file_versions` and worked on imported repositories; `blame` reads
-    // `blame_ranges`, and this path never wrote them. Without the rebuild, `blame` answered
-    // "never committed" for every file an import brought in, which is the defect this exists to
-    // prevent. It is derived data, so it is built here rather than left for the reader to trigger.
-    if let Err(e) = crate::repo::rebuild_all_blame(conn) {
-        eprintln!("blame rebuild after this import failed: {}", e);
+    // `blame_ranges`, and this path never wrote them. A full rebuild here answered that, and also
+    // made a deep import wait on work nobody had asked for: 447 seconds of a 480 second import.
+    // The paths are marked owed instead, and `ensure_blame` builds one before any reader answers.
+    // This keeps the property the rebuild was added for - `blame` after an import answers - while
+    // making the import finish when its own work is done.
+    if let Err(e) = crate::repo::blame::mark_blame_pending(conn) {
+        eprintln!("recording pending blame after this import failed: {}", e);
     }
     Ok(out)
 }

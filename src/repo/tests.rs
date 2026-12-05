@@ -849,6 +849,55 @@ fn commit_creates_versions_head_and_blame() {
 }
 
 #[test]
+fn a_pending_import_builds_one_path_when_that_path_is_read() {
+    // Import used to rebuild every path at the end: 447 seconds on 20,000 files over 20 commits.
+    // The markers say the work is owed, and the first reader of a path pays for that path only.
+    let conn = mem_db();
+    commit_as(&conn, "c1", "dave", "f.txt", "A\nB\n");
+    commit_as(&conn, "c2", "dave", "g.txt", "X\nY\n");
+    conn.execute("DELETE FROM blame_ranges", []).unwrap();
+
+    assert_eq!(crate::repo::blame::mark_blame_pending(&conn).unwrap(), 2);
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM blame_ranges", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        rows, 0,
+        "an import must not build blame it was not asked for"
+    );
+
+    crate::repo::blame::ensure_blame(&conn, "f.txt").unwrap();
+    assert_eq!(authors(&conn, "f.txt"), vec!["dave", "dave"]);
+    let g_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM blame_ranges WHERE path = 'g.txt'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(g_rows, 0, "reading f.txt must not build g.txt");
+
+    crate::repo::blame::ensure_blame(&conn, "g.txt").unwrap();
+    assert_eq!(authors(&conn, "g.txt"), vec!["dave", "dave"]);
+}
+
+#[test]
+fn a_pending_marker_for_a_path_with_no_history_does_not_invent_blame() {
+    let conn = mem_db();
+    commit_as(&conn, "c1", "dave", "f.txt", "A\n");
+    crate::repo::blame::mark_blame_pending(&conn).unwrap();
+    crate::repo::blame::ensure_blame(&conn, "never.txt").unwrap();
+    let rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM blame_ranges WHERE path = 'never.txt'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[test]
 fn commit_is_idempotent() {
     let conn = mem_db();
     commit_files(&conn, "cs1", "m", &[("f.txt", "x\n")]);
