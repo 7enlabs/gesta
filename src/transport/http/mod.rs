@@ -29,6 +29,28 @@ use crate::{bad, ZResult};
 /// Refuse bodies larger than this rather than reading until memory runs out.
 const MAX_BODY: usize = 512 * 1024 * 1024;
 
+/// The most a streamed upload may write to disk. This is a disk guard, not a memory one: the body
+/// never sits in memory, so the reason to cap it is that a repository copy has to fit somewhere.
+const MAX_STREAM_BODY: u64 = 64 * 1024 * 1024 * 1024;
+
+/// A path no other upload shares. The process id separates servers and the counter separates
+/// connections in one process; the clock keeps a reused pid from finding an old file.
+fn upload_temp_path() -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "gesta-upload-{}-{}-{}.bundle",
+        std::process::id(),
+        nanos,
+        n
+    ))
+}
+
 /// The most a whole response may occupy, headers included. The body cap plus room for a head that
 /// names the body, so a server cannot exhaust the client with a head alone.
 const MAX_RESPONSE: usize = MAX_BODY + 64 * 1024;
@@ -614,6 +636,89 @@ fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, v)| v.trim().parse().ok())
         .unwrap_or(0);
+    let is_chunked = head_text
+        .split("\r\n")
+        .filter_map(|l| l.split_once(':'))
+        .any(|(k, v)| {
+            k.eq_ignore_ascii_case("transfer-encoding") && v.trim().eq_ignore_ascii_case("chunked")
+        });
+
+    // A streamed upload goes to a file as it arrives. Every other route keeps its body in memory,
+    // where the size cap and the in-flight budget apply; this route exists because those two were
+    // the reason a 5 GB repository could not be pushed at all.
+    if method == "POST" && path == "/v1/bundle/stream" {
+        if !is_chunked && want as u64 > MAX_STREAM_BODY {
+            return Err(bad(format!(
+                "an upload of {:.0} MB is larger than the {} GB this server accepts",
+                want as f64 / (1024.0 * 1024.0),
+                MAX_STREAM_BODY / (1024 * 1024 * 1024)
+            )));
+        }
+        let file_path = upload_temp_path();
+        // The body is repository content: readable by the user running the server and nobody else.
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = std::io::BufWriter::new(
+            options
+                .open(&file_path)
+                .map_err(|e| bad(format!("cannot create an upload file: {e}")))?,
+        );
+        // Bytes read with the headers belong to the body. The buffered path keeps them in `body`;
+        // a chunked reader built on the socket alone would drop them.
+        let rest = buf[head_end..].to_vec();
+        let written = if is_chunked {
+            let source = std::io::Cursor::new(rest).chain(stream);
+            let reader = ChunkedReader::new(source);
+            std::io::copy(&mut reader.take(MAX_STREAM_BODY + 1), &mut file)
+                .map_err(|e| bad(format!("chunked request body: {e}")))?
+        } else {
+            let mut left = want;
+            let head = rest.len().min(left);
+            file.write_all(&rest[..head])
+                .map_err(|e| bad(format!("cannot write an upload: {e}")))?;
+            left -= head;
+            let mut written = head as u64;
+            let mut chunk = [0u8; 64 * 1024];
+            while left > 0 {
+                let n = stream.read(&mut chunk)?;
+                if n == 0 {
+                    let _ = fs::remove_file(&file_path);
+                    return Err(bad("connection closed mid-body"));
+                }
+                let take = n.min(left);
+                file.write_all(&chunk[..take])
+                    .map_err(|e| bad(format!("cannot write an upload: {e}")))?;
+                left -= take;
+                written += take as u64;
+            }
+            written
+        };
+        file.flush()?;
+        drop(file);
+        if written > MAX_STREAM_BODY {
+            let _ = fs::remove_file(&file_path);
+            return Err(bad(format!(
+                "an upload is larger than the {} GB this server accepts",
+                MAX_STREAM_BODY / (1024 * 1024 * 1024)
+            )));
+        }
+        return Ok(Request {
+            method,
+            path,
+            query,
+            body: Vec::new(),
+            body_file: Some(file_path),
+            authorization,
+            git_protocol,
+            _body_budget: None,
+        });
+    }
+
     if want > MAX_BODY {
         return Err(bad(format!(
             "a request body of {:.0} MB is larger than the {:.0} MB this server accepts, because the \
@@ -625,8 +730,8 @@ fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
 
     // Held for as long as this body lives, so the total across connections is what the budget
     // measures. `want` is bounded by MAX_BODY above, so the claim cannot be larger than that.
-    // Held to the end of this function on purpose: the guard gives the bytes back when the body is
-    // no longer in memory, which is when this reader's result has been handed on.
+    // Held to the end of this function on purpose: the guard gives the bytes back when the body
+    // is no longer in memory, which is when this reader's result has been handed on.
     let reservation = match reserve_body_bytes(want) {
         Some(r) => r,
         None => {
@@ -640,15 +745,6 @@ fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
     };
 
     let mut body = buf[head_end..].to_vec();
-
-    // Chunked transfer encoding: read body via ChunkedReader instead of Content-Length
-    let is_chunked = head_text
-        .split("\r\n")
-        .filter_map(|l| l.split_once(':'))
-        .any(|(k, v)| {
-            k.eq_ignore_ascii_case("transfer-encoding") && v.trim().eq_ignore_ascii_case("chunked")
-        });
-
     if is_chunked {
         body = read_chunked_body(stream)?;
     } else {
@@ -667,6 +763,7 @@ fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
         path,
         query,
         body,
+        body_file: None,
         authorization,
         git_protocol,
         _body_budget: Some(reservation),

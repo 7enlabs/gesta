@@ -1265,7 +1265,7 @@ pub(super) fn pull_http(
         std::env::temp_dir().join(format!("gesta-bundle-{}-{}", std::process::id(), branch));
     let _ = std::fs::remove_file(&bundle_tmp);
     http::download_bundle_to_file(
-        &http::bundle_url(base, branch, &have),
+        &http::bundle_stream_url(base, branch, &have),
         token.as_deref(),
         pin.as_deref(),
         &bundle_tmp,
@@ -1341,7 +1341,7 @@ pub fn cmd_remote_fetch(remote_name: &str, branch: &str) -> ZResult<()> {
         std::env::temp_dir().join(format!("gesta-bundle-{}-{}", std::process::id(), branch));
     let _ = std::fs::remove_file(&bundle_tmp);
     http::download_bundle_to_file(
-        &http::bundle_url(&base, branch, &have),
+        &http::bundle_stream_url(&base, branch, &have),
         token.as_deref(),
         pin.as_deref(),
         &bundle_tmp,
@@ -1438,7 +1438,7 @@ pub(super) fn clone_http(
         std::env::temp_dir().join(format!("gesta-bundle-{}-{}", std::process::id(), branch));
     let _ = std::fs::remove_file(&bundle_tmp);
     http::download_bundle_to_file(
-        &http::bundle_url_depth(base, &branch, &[], depth),
+        &http::bundle_stream_url_depth(base, &branch, &[], depth),
         token,
         pin,
         &bundle_tmp,

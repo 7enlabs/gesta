@@ -52,6 +52,12 @@ pub struct Request {
     pub path: String,
     pub query: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Where a streamed upload body was written, when the route takes one.
+    ///
+    /// `POST /v1/bundle/stream` used to fill `body`, which meant a 5 GB upload held 5 GB in memory
+    /// before the first line was parsed. The reader writes it to a file instead and the handler reads
+    /// that file; the field is `None` for every buffered route.
+    pub body_file: Option<std::path::PathBuf>,
     /// Raw `Authorization` header value, if the client sent one.
     pub authorization: Option<String>,
     /// Raw `Git-Protocol` header value. A v2 client sends `version=2` on every request,
@@ -535,11 +541,7 @@ impl<W: std::io::Write> ChunkedWriter<W> {
 
     pub fn finish(&mut self) -> std::io::Result<()> {
         // Write final chunk (0 length)
-        self.inner.write_all(
-            b"0
-
-",
-        )?;
+        self.inner.write_all(b"0\r\n\r\n")?;
         self.inner.flush()
     }
 }
@@ -549,17 +551,10 @@ impl<W: std::io::Write> std::io::Write for ChunkedWriter<W> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let size_hex = format!(
-            "{:x}
-",
-            buf.len()
-        );
+        let size_hex = format!("{:x}\r\n", buf.len());
         self.inner.write_all(size_hex.as_bytes())?;
         self.inner.write_all(buf)?;
-        self.inner.write_all(
-            b"
-",
-        )?;
+        self.inner.write_all(b"\r\n")?;
         Ok(buf.len())
     }
 
@@ -592,62 +587,78 @@ impl<R: std::io::Read> ChunkedReader<R> {
     /// Read exactly one chunk's worth of data, returning the body bytes
     /// without the chunk-size header or trailing CRLF. Returns Ok(None) when
     /// the terminating 0-length chunk is reached.
+    /// Read the next chunk of the body, or `None` at the terminating zero chunk.
+    ///
+    /// The chunk size line and the chunk data are two different reads. The first version parsed the
+    /// size and then asked for another size line, so the data was parsed as a size: a body larger
+    /// than one chunk either stopped early or hung. The state is `remaining_in_chunk` here, and the
+    /// data is read straight from the inner stream.
     pub fn read_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
         if self.done {
             return Ok(None);
         }
-
-        loop {
-            // If we have buffered data remaining in the current chunk, return it
-            if self.remaining_in_chunk > 0 && self.chunk_buffer_pos < self.chunk_buffer.len() {
-                let end =
-                    (self.chunk_buffer_pos + self.remaining_in_chunk).min(self.chunk_buffer.len());
-                let data = self.chunk_buffer[self.chunk_buffer_pos..end].to_vec();
-                self.chunk_buffer_pos = end;
-                self.remaining_in_chunk -= data.len();
-                if self.remaining_in_chunk == 0 {
-                    // Chunk fully consumed, skip trailing CRLF
-                    self.skip_crlf()?;
-                    self.chunk_buffer.clear();
-                    self.chunk_buffer_pos = 0;
-                }
-                return Ok(Some(data));
-            }
-
-            // Need to read a new chunk size line
-            self.chunk_buffer.clear();
-            self.chunk_buffer_pos = 0;
-            self.read_line()?;
-
-            if self.chunk_buffer.is_empty() {
-                continue;
-            }
-
-            let line = String::from_utf8_lossy(&self.chunk_buffer);
-            let size_str = line.split(';').next().unwrap_or("").trim();
-            let size = usize::from_str_radix(size_str, 16).unwrap_or(0);
-
-            if size == 0 {
-                // Final chunk - consume trailers until empty line
-                self.done = true;
-                self.read_trailers()?;
-                return Ok(None);
-            }
-
-            self.remaining_in_chunk = size;
+        if self.remaining_in_chunk == 0 && !self.next_chunk_size()? {
+            return Ok(None);
         }
+        let want = self.remaining_in_chunk.min(64 * 1024);
+        let mut out = vec![0u8; want];
+        let mut filled = 0;
+        while filled < want {
+            let n = self.inner.read(&mut out[filled..])?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "chunked body ended inside a chunk",
+                ));
+            }
+            filled += n;
+        }
+        self.remaining_in_chunk -= filled;
+        if self.remaining_in_chunk == 0 {
+            self.skip_crlf()?;
+        }
+        Ok(Some(out))
     }
 
-    fn read_line(&mut self) -> std::io::Result<()> {
+    /// Read the size line of the next chunk. `false` means the terminating zero chunk arrived.
+    fn next_chunk_size(&mut self) -> std::io::Result<bool> {
+        self.chunk_buffer.clear();
+        self.chunk_buffer_pos = 0;
+        if self.read_line()? == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "chunked body ended before its terminating chunk",
+            ));
+        }
+        let line = String::from_utf8_lossy(&self.chunk_buffer);
+        let size_str = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_str, 16).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("chunk size {:?} is not hexadecimal", size_str),
+            )
+        })?;
+        if size == 0 {
+            self.done = true;
+            self.read_trailers()?;
+            return Ok(false);
+        }
+        self.remaining_in_chunk = size;
+        Ok(true)
+    }
+
+    fn read_line(&mut self) -> std::io::Result<usize> {
         let mut byte = [0u8; 1];
+        let mut read = 0usize;
         loop {
             let n = self.inner.read(&mut byte)?;
             if n == 0 {
-                return Ok(());
+                return Ok(read);
             }
+            read += 1;
             self.chunk_buffer.push(byte[0]);
             if byte[0] == b'\n' {
-                return Ok(());
+                return Ok(read);
             }
         }
     }
@@ -670,12 +681,10 @@ impl<R: std::io::Read> ChunkedReader<R> {
         // Read trailers until empty line
         loop {
             self.chunk_buffer.clear();
-            self.read_line()?;
-            if self.chunk_buffer.is_empty()
-                || self.chunk_buffer
-                    == b"
-"
-            {
+            if self.read_line()? == 0 {
+                break;
+            }
+            if self.chunk_buffer == b"\r\n" || self.chunk_buffer == b"\n" {
                 break;
             }
         }
@@ -694,53 +703,24 @@ impl<R: std::io::Read> ChunkedReader<R> {
 
 impl<R: std::io::Read> std::io::Read for ChunkedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.done {
+        if self.done || buf.is_empty() {
             return Ok(0);
         }
-
-        let mut total = 0;
-        while total < buf.len() {
-            if self.chunk_buffer_pos < self.chunk_buffer.len() {
-                let available = self.chunk_buffer.len() - self.chunk_buffer_pos;
-                let to_copy = available
-                    .min(buf.len() - total)
-                    .min(self.remaining_in_chunk);
-                buf[total..total + to_copy].copy_from_slice(
-                    &self.chunk_buffer[self.chunk_buffer_pos..self.chunk_buffer_pos + to_copy],
-                );
-                self.chunk_buffer_pos += to_copy;
-                self.remaining_in_chunk -= to_copy;
-                total += to_copy;
-                if self.remaining_in_chunk == 0 {
-                    self.skip_crlf()?;
-                    self.chunk_buffer.clear();
-                    self.chunk_buffer_pos = 0;
-                }
-                continue;
-            }
-
-            // Need to read next chunk size
-            self.chunk_buffer.clear();
-            self.chunk_buffer_pos = 0;
-            self.read_line()?;
-
-            if self.chunk_buffer.is_empty() {
-                continue;
-            }
-
-            let line = String::from_utf8_lossy(&self.chunk_buffer);
-            let size_str = line.split(';').next().unwrap_or("").trim();
-            let size = usize::from_str_radix(size_str, 16).unwrap_or(0);
-
-            if size == 0 {
-                self.done = true;
-                self.read_trailers()?;
-                break;
-            }
-
-            self.remaining_in_chunk = size;
+        if self.remaining_in_chunk == 0 && !self.next_chunk_size()? {
+            return Ok(0);
         }
-
-        Ok(total)
+        let want = self.remaining_in_chunk.min(buf.len());
+        let n = self.inner.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "chunked body ended inside a chunk",
+            ));
+        }
+        self.remaining_in_chunk -= n;
+        if self.remaining_in_chunk == 0 {
+            self.skip_crlf()?;
+        }
+        Ok(n)
     }
 }

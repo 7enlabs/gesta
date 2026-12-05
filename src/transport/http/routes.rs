@@ -3,7 +3,6 @@ use super::handlers::{
     receive_bundle, receive_bundle_stream, ChangeErr,
 };
 use super::*;
-use crate::repo::rebuild_all_blame;
 
 /// What a whole-repository read returns as its refusal, worded once.
 const PATH_SCOPED_WHOLE_REPO_MESSAGE: &str = "this token is scoped to particular paths, and this \
@@ -1001,38 +1000,55 @@ pub fn route(
             let branch = req.param("branch").unwrap_or("main");
             match receive_bundle(root, branch, &req.body, &who, grant.as_ref()) {
                 Ok(msg) => {
-                    let root_bg = root.to_path_buf();
-                    std::thread::spawn(move || {
-                        if let Ok(conn) = crate::store::open_db(&root_bg) {
-                            let _ = rebuild_all_blame(&conn);
+                    // A push brings history the same way an import does, so the blame it owes is
+                    // recorded rather than rebuilt here: the reader builds the path it asks about.
+                    if let Ok(conn) = crate::store::open_db(root) {
+                        if let Err(e) = crate::repo::blame::mark_blame_pending(&conn) {
+                            eprintln!("recording pending blame after this push failed: {}", e);
                         }
-                    });
+                    }
                     Response::ok_text(msg)
                 }
                 Err(ApplyError::Rejected(msg)) => Response::error(409, "Conflict", msg),
                 Err(ApplyError::Other(e)) => Response::error(400, "Bad Request", e.to_string()),
             }
         }
-        // Streaming bundle upload for large repositories (>512 MiB)
-        // mod.rs reads chunked transfer encoding bodies without the Content-Length cap,
-        // so any size can be uploaded. req.body holds the full decoded body here;
-        // for multi-GB bundles this would stream directly to a temp file.
+        // Streaming bundle upload. The reader wrote the body to a file, so this decodes from disk
+        // and nothing in the request is held whole in memory. A body that arrived buffered (a test,
+        // or a caller of an older build) still decodes from `req.body`.
         ("POST", "/v1/bundle/stream") => {
             let branch = req.param("branch").unwrap_or("main");
-            match receive_bundle_stream(
-                root,
-                branch,
-                std::io::Cursor::new(&req.body),
-                &who,
-                grant.as_ref(),
-            ) {
+            let result = match &req.body_file {
+                Some(path) => match std::fs::File::open(path) {
+                    Ok(file) => {
+                        let r = receive_bundle_stream(root, branch, file, &who, grant.as_ref());
+                        let _ = std::fs::remove_file(path);
+                        r
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(path);
+                        return Response::error(
+                            500,
+                            "Internal Server Error",
+                            format!("cannot read the uploaded body: {}", e),
+                        );
+                    }
+                },
+                None => receive_bundle_stream(
+                    root,
+                    branch,
+                    std::io::Cursor::new(&req.body),
+                    &who,
+                    grant.as_ref(),
+                ),
+            };
+            match result {
                 Ok(msg) => {
-                    let root_bg = root.to_path_buf();
-                    std::thread::spawn(move || {
-                        if let Ok(conn) = crate::store::open_db(&root_bg) {
-                            let _ = rebuild_all_blame(&conn);
+                    if let Ok(conn) = crate::store::open_db(root) {
+                        if let Err(e) = crate::repo::blame::mark_blame_pending(&conn) {
+                            eprintln!("recording pending blame after this push failed: {}", e);
                         }
-                    });
+                    }
                     Response::ok_text(msg)
                 }
                 Err(ApplyError::Rejected(msg)) => Response::error(409, "Conflict", msg),
