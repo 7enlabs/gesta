@@ -29,6 +29,18 @@ fn object_type(conn: &Connection, name: &str) -> ZResult<Option<String>> {
         .optional()?)
 }
 
+fn column_type(conn: &Connection, table: &str, column: &str) -> ZResult<Option<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table))?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+    for row in rows {
+        let (name, kind) = row?;
+        if name == column {
+            return Ok(Some(kind));
+        }
+    }
+    Ok(None)
+}
+
 fn columns(conn: &Connection, table: &str) -> ZResult<Vec<String>> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table))?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -67,12 +79,53 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                     offset     INTEGER,
                     length     INTEGER,
                     sidecar    INTEGER NOT NULL DEFAULT 0,
-                    base_hash  TEXT
+                    base_id    INTEGER
                 );
-                INSERT INTO objects(hash, content, size, compressed, created_at, group_id, offset, length, sidecar, base_hash)
-                    SELECT hash, content, size, compressed, created_at, group_id, offset, length, sidecar, base_hash
+                INSERT INTO objects(hash, content, size, compressed, created_at, group_id, offset, length, sidecar)
+                    SELECT hash, content, size, compressed, created_at, group_id, offset, length, sidecar
                     FROM objects_old;
+                UPDATE objects
+                   SET base_id = (SELECT b.id FROM objects b
+                                   WHERE b.hash = (SELECT o.base_hash FROM objects_old o
+                                                    WHERE o.hash = objects.hash));
                 DROP TABLE objects_old;
+                "#,
+            )?;
+            changed = true;
+        }
+
+        // The stat cache is disposable, and its hash changed from the 64-character name to 32 bytes.
+        // Dropping it is cheaper than a copy and costs one re-scan; the values would be rejected by
+        // the reader anyway.
+        if columns(conn, "objects")?.iter().any(|c| c == "base_hash") {
+            // `migrate` adds `base_id` before this runs, so only the old column is still there.
+            if !columns(conn, "objects")?.iter().any(|c| c == "base_id") {
+                conn.execute_batch("ALTER TABLE objects ADD COLUMN base_id INTEGER")?;
+            }
+            conn.execute_batch(
+                r#"
+                UPDATE objects AS o
+                   SET base_id = (SELECT b.id FROM objects b WHERE b.hash = o.base_hash)
+                 WHERE o.base_id IS NULL;
+                ALTER TABLE objects DROP COLUMN base_hash;
+                "#,
+            )?;
+            changed = true;
+        }
+
+        if object_type(conn, "worktree_cache")?.as_deref() == Some("table")
+            && column_type(conn, "worktree_cache", "hash")?.as_deref() != Some("BLOB")
+        {
+            conn.execute_batch(
+                r#"
+                DROP TABLE worktree_cache;
+                CREATE TABLE worktree_cache (
+                    path          TEXT PRIMARY KEY,
+                    mtime         INTEGER NOT NULL,
+                    size          INTEGER NOT NULL,
+                    hash          BLOB NOT NULL,
+                    cache_version INTEGER NOT NULL DEFAULT 0
+                ) WITHOUT ROWID;
                 "#,
             )?;
             changed = true;
@@ -103,7 +156,6 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                     FROM file_versions_old fv;
                 DROP TABLE file_versions_old;
                 CREATE INDEX idx_fv_hash ON file_versions_bin(hash_id);
-                CREATE INDEX idx_fv_cs ON file_versions_bin(changeset_id);
                 CREATE VIEW file_versions AS
                     SELECT fv.rowid AS rowid, fv.path AS path, fv.version AS version,
                            COALESCE(o.hash, t.hash, d.hash) AS hash, fv.changeset_id AS changeset_id,
@@ -175,12 +227,12 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                            CASE WHEN cf.new_hash IS NULL THEN NULL ELSE
                              COALESCE((SELECT id FROM objects WHERE hash = cf.new_hash),
                                       -(SELECT entry_id FROM dangling_names WHERE hash = cf.new_hash)) END,
-                           {mode_select}
+                           CASE WHEN {mode_select} = '100644' THEN NULL ELSE {mode_select} END
                     FROM changeset_files_old cf;
                 DROP TABLE changeset_files_old;
                 CREATE INDEX idx_cf_path ON changeset_files_bin(path);
                 CREATE INDEX idx_cf_new ON changeset_files_bin(new_id);
-                CREATE INDEX idx_cf_old ON changeset_files_bin(old_id);
+                CREATE INDEX idx_cf_old ON changeset_files_bin(old_id) WHERE old_id IS NOT NULL;
                 CREATE VIEW changeset_files AS
                     SELECT cf.rowid AS rowid, cf.changeset_id AS changeset_id, cf.path AS path,
                            COALESCE(old.hash, oldt.hash, oldd.hash) AS old_hash,
@@ -209,7 +261,7 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                             CASE WHEN NEW.new_hash IS NULL THEN NULL ELSE
                               COALESCE((SELECT id FROM objects WHERE hash = NEW.new_hash),
                                        -(SELECT entry_id FROM dangling_names WHERE hash = NEW.new_hash)) END,
-                            NEW.mode);
+                            CASE WHEN NEW.mode = '100644' THEN NULL ELSE NEW.mode END);
                 END;
                 CREATE TRIGGER changeset_files_delete INSTEAD OF DELETE ON changeset_files BEGIN
                     DELETE FROM changeset_files_bin
@@ -231,7 +283,7 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                            new_id = CASE WHEN NEW.new_hash IS NULL THEN NULL ELSE
                               COALESCE((SELECT id FROM objects WHERE hash = NEW.new_hash),
                                        -(SELECT entry_id FROM dangling_names WHERE hash = NEW.new_hash)) END,
-                           mode = NEW.mode
+                           mode = CASE WHEN NEW.mode = '100644' THEN NULL ELSE NEW.mode END
                      WHERE changeset_id = OLD.changeset_id AND path = OLD.path;
                 END;
                 "#,
@@ -247,12 +299,11 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                     SELECT DISTINCT hash FROM branch_tree WHERE hash NOT IN (SELECT hash FROM objects);
                 ALTER TABLE branch_tree RENAME TO branch_tree_old;
                 CREATE TABLE branch_tree_bin (
-                    rowid    INTEGER PRIMARY KEY,
                     branch   TEXT NOT NULL,
                     path     TEXT NOT NULL,
                     hash_id  INTEGER NOT NULL,
-                    UNIQUE (branch, path)
-                );
+                    PRIMARY KEY (branch, path)
+                ) WITHOUT ROWID;
                 INSERT INTO branch_tree_bin(branch, path, hash_id)
                     SELECT bt.branch, bt.path,
                            COALESCE((SELECT id FROM objects WHERE hash = bt.hash),
@@ -260,7 +311,7 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                     FROM branch_tree_old bt;
                 DROP TABLE branch_tree_old;
                 CREATE VIEW branch_tree AS
-                    SELECT bt.rowid AS rowid, bt.branch AS branch, bt.path AS path,
+                    SELECT bt.branch AS branch, bt.path AS path,
                            COALESCE(o.hash, t.hash, d.hash) AS hash
                     FROM branch_tree_bin bt
                     LEFT JOIN objects o ON o.id = bt.hash_id

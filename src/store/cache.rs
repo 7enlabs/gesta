@@ -185,7 +185,7 @@ pub fn scan_with_dirty(
                                                  cache_version = excluded.cache_version",
             )?;
             for (rel, m, sz, h) in &pending {
-                stmt.execute(params![rel, m, sz, h, CACHE_VERSION])?;
+                stmt.execute(params![rel, m, sz, cache_hash(h), CACHE_VERSION])?;
             }
             let mut del = tx.prepare(
                 "DELETE FROM worktree_cache
@@ -439,7 +439,7 @@ pub fn scan_with_cache_opts(
                                                  cache_version = excluded.cache_version",
             )?;
             for (rel, m, sz, h) in &pending_writes {
-                stmt.execute(params![rel, m, sz, h, CACHE_VERSION])?;
+                stmt.execute(params![rel, m, sz, cache_hash(h), CACHE_VERSION])?;
             }
         }
         tx.commit()?;
@@ -541,6 +541,12 @@ pub(crate) fn cached_hash_if_unchanged<S: std::hash::BuildHasher>(
     Some(ch.clone())
 }
 
+fn cache_hash(hash: &str) -> Vec<u8> {
+    // The cache carries 32 bytes instead of the 64-character name. A name that is not valid hex
+    // cannot come from `hash_content`, so an empty value only makes the row a cache miss.
+    hex::decode(hash).unwrap_or_default()
+}
+
 pub(crate) fn load_cache(conn: &Connection) -> ZResult<FxHashMap<String, (i64, i64, String)>> {
     // Reserving matters here: the map holds one entry per file and growing it by doubling rehashes
     // every string it already holds. The count is a cheap query on a table that is already in page
@@ -556,7 +562,7 @@ pub(crate) fn load_cache(conn: &Connection) -> ZResult<FxHashMap<String, (i64, i
             r.get::<_, String>(0)?,
             r.get::<_, i64>(1)?,
             r.get::<_, i64>(2)?,
-            r.get::<_, String>(3)?,
+            hex::encode(r.get::<_, Vec<u8>>(3)?),
         ))
     })?;
     for r in rows {
@@ -638,7 +644,13 @@ pub fn remember(conn: &Connection, root: &Path, rel: &str, hash: &str) -> ZResul
                                          size = excluded.size,
                                          hash = excluded.hash,
                                          cache_version = excluded.cache_version",
-        params![rel, mtime, meta.len() as i64, hash, CACHE_VERSION],
+        params![
+            rel,
+            mtime,
+            meta.len() as i64,
+            cache_hash(hash),
+            CACHE_VERSION
+        ],
     )?;
     Ok(())
 }
@@ -655,7 +667,7 @@ mod tests {
         let conn = mem_db();
         conn.execute_batch(
             "INSERT INTO worktree_cache(path, mtime, size, hash) VALUES
-             ('stale.txt', 0, 1, 'old'), ('keep.bin', 0, 1, 'binary');",
+             ('stale.txt', 0, 1, X'00'), ('keep.bin', 0, 1, X'01');",
         )
         .unwrap();
         let files = vec![ScannedFile {

@@ -6055,11 +6055,11 @@ def main():
             timeout=900,
         )
         # Each shape recorded, so the documented range cannot drift from the build in either direction.
-        # The recorded figures after object ids: distinct 3.77x, shared 5.40x, json 4.01x. A shape
-        # that climbs past the ceiling means the schema changed shape; one that falls means the
-        # document is stale.
+        # The recorded figures after 512-byte pages, WITHOUT ROWID keys and base ids: distinct
+        # 2.50x, shared 3.07x, json 2.72x. A shape that climbs past the ceiling means the schema
+        # changed shape; one that falls means the document is stale.
         found = dict(re.findall(r"^(distinct|shared|json)\s+[\d,]+\s+[\d,]+\s+([\d.]+)x", r[1], re.M))
-        ceil = {"distinct": 4.2, "shared": 6.0, "json": 4.4}
+        ceil = {"distinct": 2.8, "shared": 3.2, "json": 3.0}
         ok = r[0] == 0 and len(found) == 3
         detail = []
         for shape, limit in ceil.items():

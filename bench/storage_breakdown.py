@@ -6,7 +6,7 @@
 to be chosen from the table sizes rather than guessed.
 
 It also pins the change that moved the delta payload out of the `deltas` table and into the object's
-own row: `deltas` must be empty and the delta objects must be counted by `base_hash`.
+own row: `deltas` must be empty and the delta objects must be counted by `base_id`.
 
 Run: python3 bench/storage_breakdown.py
 """
@@ -59,7 +59,7 @@ def main():
         ).fetchall()
         delta_rows = conn.execute("SELECT COUNT(*) FROM deltas").fetchone()[0]
         delta_objects = conn.execute(
-            "SELECT COUNT(*) FROM objects WHERE base_hash IS NOT NULL"
+            "SELECT COUNT(*) FROM objects WHERE base_id IS NOT NULL"
         ).fetchone()[0]
         conn.close()
 
@@ -80,7 +80,9 @@ def main():
             delta_rows == 0
             and delta_objects > FILES * 0.7
             and total < 1_700_000
-            and empty_bytes > 200_000
+            # 512-byte pages made the empty schema 51 KB; the old floor asserted the page size,
+            # not that a repository has a schema at all.
+            and empty_bytes > 20_000
         )
         print()
         print("PASS" if ok else "FAIL", "the delta payload lives in the object row")

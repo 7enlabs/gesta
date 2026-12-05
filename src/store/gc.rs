@@ -215,7 +215,8 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
         let mut stmt = conn.prepare(
             "SELECT hash, base FROM deltas
              UNION ALL
-             SELECT hash, base_hash FROM objects WHERE base_hash IS NOT NULL",
+             SELECT o.hash, b.hash FROM objects o JOIN objects b ON b.id = o.base_id
+             WHERE o.base_id IS NOT NULL",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect::<rusqlite::Result<_>>()?

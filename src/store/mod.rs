@@ -47,12 +47,17 @@ pub fn db_path(root: &Path) -> PathBuf {
 /// stamped with an older value runs the migration body once; one stamped with this value skips it.
 /// Forgetting to bump it does not corrupt anything, but a repository created by an older build keeps
 /// paying the migration cost on every open.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 pub fn open_db(root: &Path) -> ZResult<Connection> {
     let conn = Connection::open(db_path(root))?;
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL;
+        // Before WAL: a page size chosen after the database has a journal is ignored. 512 is the
+        // smallest SQLite offers and the cheapest for a store whose rows are small: thirty mostly
+        // empty tables cost 120 KB at 4096 and 15 KB at 512. Existing databases keep their page size;
+        // the pragma is a no-op on them.
+        "PRAGMA page_size=512;
+         PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
          PRAGMA foreign_keys=ON;
          PRAGMA busy_timeout=30000;",

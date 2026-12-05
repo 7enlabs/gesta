@@ -133,7 +133,7 @@ pub fn signed_payload_v3(
 /// unordered list would verify or not depending on how the rows came back.
 pub fn files_of(conn: &rusqlite::Connection, id: &str) -> ZResult<Vec<SignedFile>> {
     let mut stmt = conn.prepare(
-        "SELECT path, old_hash, new_hash, mode FROM changeset_files WHERE changeset_id = ?1 ORDER BY path",
+        "SELECT path, old_hash, new_hash, COALESCE(mode, '100644') FROM changeset_files WHERE changeset_id = ?1 ORDER BY path",
     )?;
     let rows = stmt.query_map(rusqlite::params![id], |r| {
         Ok((

@@ -207,11 +207,10 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             -- row is copied by every operation that touches the page, so past the threshold it is a
             -- file with a row that names it.
             sidecar    INTEGER NOT NULL DEFAULT 0,
-            -- The base of a delta chain: the object this one is a delta against. NULL means stored whole.
-            -- A chain is built when a new file shares a large prefix with an existing object; the newest
-            -- object stores the delta and points to the base. A chain has no cycles because every base is
-            -- older than the object that points to it, and the depth is capped by MAX_DELTA_DEPTH.
-            base_hash  TEXT
+            -- The base of a delta chain: the `id` of the object this one is a delta against. NULL means
+            -- stored whole. A hash here was 64 bytes on every delta; an integer is 8 and resolves in the
+            -- same table.
+            base_id    INTEGER
         );
         -- A name a changeset mentions but no object row holds. A healthy store has no rows here; a
         -- corrupted backup or a test that writes a synthetic hash does. The reference tables give
@@ -288,7 +287,7 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_cf_path ON changeset_files_bin(path);
         CREATE INDEX IF NOT EXISTS idx_cf_new ON changeset_files_bin(new_id);
-        CREATE INDEX IF NOT EXISTS idx_cf_old ON changeset_files_bin(old_id);
+        CREATE INDEX IF NOT EXISTS idx_cf_old ON changeset_files_bin(old_id) WHERE old_id IS NOT NULL;
         CREATE VIEW IF NOT EXISTS changeset_files AS
             SELECT cf.rowid AS rowid, cf.changeset_id AS changeset_id, cf.path AS path,
                    COALESCE(old.hash, oldt.hash, oldd.hash) AS old_hash,
@@ -317,7 +316,7 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
                     CASE WHEN NEW.new_hash IS NULL THEN NULL ELSE
                       COALESCE((SELECT id FROM objects WHERE hash = NEW.new_hash),
                                -(SELECT entry_id FROM dangling_names WHERE hash = NEW.new_hash)) END,
-                    NEW.mode);
+                    CASE WHEN NEW.mode = '100644' THEN NULL ELSE NEW.mode END);
         END;
         CREATE TRIGGER IF NOT EXISTS changeset_files_delete INSTEAD OF DELETE ON changeset_files BEGIN
             DELETE FROM changeset_files_bin WHERE changeset_id = OLD.changeset_id AND path = OLD.path;
@@ -361,11 +360,10 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             changeset_id TEXT NOT NULL,
             created_at   INTEGER NOT NULL,
             PRIMARY KEY (path, version)
-        );
+        ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS idx_fv_hash ON file_versions_bin(hash_id);
-        CREATE INDEX IF NOT EXISTS idx_fv_cs ON file_versions_bin(changeset_id);
         CREATE VIEW IF NOT EXISTS file_versions AS
-            SELECT fv.rowid AS rowid, fv.path AS path, fv.version AS version,
+            SELECT fv.path AS path, fv.version AS version,
                    COALESCE(o.hash, t.hash, d.hash) AS hash, fv.changeset_id AS changeset_id,
                    fv.created_at AS created_at
             FROM file_versions_bin fv
@@ -411,8 +409,7 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             end_line     INTEGER NOT NULL,
             changeset_id TEXT NOT NULL,
             PRIMARY KEY (path, start_line)
-        );
-        CREATE INDEX IF NOT EXISTS idx_blame_ranges_cs ON blame_ranges(changeset_id);
+        ) WITHOUT ROWID;
         -- No working_copy table: committed content already lives in `objects`
         -- and duplicating it doubled disk usage for nothing.
         CREATE TABLE IF NOT EXISTS branches (
@@ -476,7 +473,7 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             path  TEXT PRIMARY KEY,
             mtime INTEGER NOT NULL,
             size  INTEGER NOT NULL,
-            hash  TEXT NOT NULL,
+            hash  BLOB NOT NULL,
             -- Which rule produced this row. A cached hash is a claim that a byte sequence hashes to
             -- it; change how the hash is computed (line endings, normalisation) and every existing row
             -- is a claim about a rule that no longer applies.
@@ -487,7 +484,7 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             -- one. Default 0 marks rows written before this column existed; those are discarded rather
             -- than trusted.
             cache_version INTEGER NOT NULL DEFAULT 0
-        );
+        ) WITHOUT ROWID;
         -- Changesets whose parent was deliberately left out of a shallow clone. A
         -- row here turns "missing parent" into "boundary", which is the difference
         -- between a partial history and a damaged one.
@@ -521,14 +518,13 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
         -- repository and `status` needs it on every run. `fsck` compares this
         -- table against a rebuild, so a drift is detectable rather than silent.
         CREATE TABLE IF NOT EXISTS branch_tree_bin (
-            rowid   INTEGER PRIMARY KEY,
             branch  TEXT NOT NULL,
             path    TEXT NOT NULL,
             hash_id INTEGER NOT NULL,
-            UNIQUE (branch, path)
-        );
+            PRIMARY KEY (branch, path)
+        ) WITHOUT ROWID;
         CREATE VIEW IF NOT EXISTS branch_tree AS
-            SELECT bt.rowid AS rowid, bt.branch AS branch, bt.path AS path,
+            SELECT bt.branch AS branch, bt.path AS path,
                    COALESCE(o.hash, t.hash, d.hash) AS hash
             FROM branch_tree_bin bt
             LEFT JOIN objects o ON o.id = bt.hash_id
@@ -592,7 +588,7 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
         -- `(size, created_at)` serves both halves of the base search: the range on size and the
         -- recent-first order within it. `objects` is a WITHOUT ROWID table keyed by hash, so there
         -- is no rowid to order by; `created_at` is the column that says when the body was written.
-        CREATE INDEX IF NOT EXISTS idx_objects_size_recent ON objects(size, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_objects_size_recent ON objects(size, created_at DESC) WHERE base_id IS NULL;
         "#,
     )?;
 
@@ -715,7 +711,7 @@ pub fn migrate(conn: &Connection) -> ZResult<bool> {
     // A chain is built when a new file shares a large prefix with an existing object; the newest
     // object stores the delta and points to the base. A chain has no cycles because every base is
     // older than the object that points to it, and the depth is capped by MAX_DELTA_DEPTH.
-    let _ = ensure_column(conn, "objects", "base_hash", "TEXT")?;
+    let _ = ensure_column(conn, "objects", "base_id", "INTEGER")?;
     // Added after `changesets` shipped, so a repository that predates it needs the column and
     // every existing row backfilled. NULL is the marker for "not yet computed": a reader that
     // sees it falls back to the plain walk rather than trusting a number that is not there.
