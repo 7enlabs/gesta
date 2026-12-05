@@ -655,8 +655,17 @@ fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
             )));
         }
         let file_path = upload_temp_path();
+        // The body is repository content: readable by the user running the server and nobody else.
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
         let mut file = std::io::BufWriter::new(
-            fs::File::create(&file_path)
+            options
+                .open(&file_path)
                 .map_err(|e| bad(format!("cannot create an upload file: {e}")))?,
         );
         // Bytes read with the headers belong to the body. The buffered path keeps them in `body`;
