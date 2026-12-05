@@ -218,7 +218,7 @@ fn checkout(conn: &Connection, root: &Path, changeset: &str) -> ZResult<usize> {
             let Ok(target) = crate::repo::target_inside(root, &path) else {
                 continue;
             };
-            if target.is_file() {
+            if crate::support::paths::is_removable_entry(&target) {
                 std::fs::remove_file(&target)?;
             }
         }

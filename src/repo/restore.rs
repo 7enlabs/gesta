@@ -8,17 +8,17 @@ use super::*;
 /// leaves the old files behind as "untracked", and a later merge into the empty branch sees them
 /// as uncommitted edits and refuses.
 pub fn restore_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<(usize, usize)> {
-    let head = match branch_head(conn, branch)? {
-        Some(h) => h,
-        None => return Ok((0, 0)),
-    };
-
-    // The tree at `head` is the newest version of every path reachable from it,
-    // not just the paths that `head` itself touched. Reading file_versions for
-    // the head changeset alone loses every file added by an earlier changeset.
+    // An empty branch is a tree with no paths, not a reason to return before the removal loop.
+    // The early return left every tracked file on disk when a checkout moved to an empty branch,
+    // and `status` then reported them as new files.
     //
-    // With modes, because the write below has to know whether a path is a symlink (#334).
-    let files = crate::store::tree_at_with_mode(conn, &head)?;
+    // The tree at `head` is the newest version of every path reachable from it, not just the paths
+    // that `head` itself touched. Reading file_versions for the head changeset alone loses every
+    // file added by an earlier changeset.
+    let files = match branch_head(conn, branch)? {
+        Some(head) => crate::store::tree_at_with_mode(conn, &head)?,
+        None => Vec::new(),
+    };
 
     let attrs = crate::support::attributes::Rules::load(root);
     let mut written = 0usize;
@@ -82,16 +82,25 @@ pub fn restore_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult
     // Tracked on an older changeset but gone from this one: delete it.
     let present: std::collections::HashSet<&String> = files.iter().map(|(p, _, _)| p).collect();
     let mut removed = 0usize;
-    let mut all_stmt = conn.prepare("SELECT DISTINCT path FROM file_versions")?;
-    let all: Vec<String> = all_stmt
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // The same rule as `materialise`: remove what this checkout held, not every path any branch
+    // ever held. Otherwise a `restore .` on `main` deletes an untracked file whose name appears only
+    // in another branch's history.
+    let all: Vec<String> = match super::diff::disk_paths(conn, branch)? {
+        Some(paths) => paths.into_iter().collect(),
+        None => {
+            let mut all_stmt = conn.prepare("SELECT DISTINCT path FROM file_versions")?;
+            let rows: Vec<String> = all_stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        }
+    };
     for path in all {
         if !present.contains(&path) {
             let Ok(target) = target_inside(root, &path) else {
                 continue;
             };
-            if target.is_file() {
+            if crate::support::paths::is_removable_entry(&target) {
                 fs::remove_file(&target)?;
                 removed += 1;
             }
@@ -149,7 +158,7 @@ pub fn restore_at_changeset(conn: &Connection, root: &Path, changeset: &str) -> 
         let Ok(target) = target_inside(root, &path) else {
             continue;
         };
-        if target.is_file() {
+        if crate::support::paths::is_removable_entry(&target) {
             fs::remove_file(&target)?;
         }
     }

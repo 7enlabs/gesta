@@ -436,7 +436,7 @@ pub fn save_paths(
                 None => {
                     // Not in the head, so it was new: the stash holds it and the tree should not.
                     let target = root.join(rel);
-                    if target.is_file() {
+                    if crate::support::paths::is_removable_entry(&target) {
                         std::fs::remove_file(&target)?;
                     }
                 }
@@ -451,7 +451,7 @@ pub fn save_paths(
     // new. Deleting them here is safe because the content is already stored.
     for rel in d.added.iter().filter(|p| keep(p)) {
         let target = root.join(rel);
-        if target.is_file() {
+        if crate::support::paths::is_removable_entry(&target) {
             std::fs::remove_file(&target)?;
         }
     }
@@ -641,7 +641,7 @@ pub fn pop(
                     // it removes the path again. Restoring the file instead would silently undo the
                     // deletion the user asked to keep.
                     None => {
-                        if target.is_file() {
+                        if crate::support::paths::is_removable_entry(&target) {
                             std::fs::remove_file(&target)?;
                         }
                     }

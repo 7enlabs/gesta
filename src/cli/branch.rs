@@ -166,28 +166,86 @@ pub fn branch_switch(
 ) -> ZResult<BranchSwitched> {
     let previous = crate::store::current_branch(conn).ok();
     let target = branch_head(conn, name)?;
-    // If target is empty, remove everything tracked by the branch we are leaving.
-    // Doing this BEFORE set_state so `previous` is still the old branch.
-    if target.is_none() {
-        if let Some(prev) = &previous {
-            if prev != name {
-                if let Ok(Some(head)) = crate::store::branch_head(conn, prev) {
-                    if let Ok(files) = crate::store::tree_at(conn, &head) {
-                        for (path, _hash) in files {
-                            // Inline target_inside: repo-relative path joined with root
-                            if crate::support::paths::is_repo_relative(&path) {
-                                let target_path = root.join(&path);
-                                if target_path.exists() {
-                                    let _ = fs::remove_file(&target_path);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+
+    // Switching to the branch already checked out is a no-op. The old path went through
+    // `restore_worktree`, which rewrites the tree from the head and silently discarded every
+    // uncommitted edit in the working tree.
+    if previous.as_deref() == Some(name) {
+        return Ok(BranchSwitched {
+            current: name.to_string(),
+            previous,
+            head: target,
+            written: 0,
+            removed: 0,
+        });
+    }
+
+    // Refuse before touching the disk when the switch would overwrite or remove a path the user
+    // changed. `git checkout` does the same; the old path wrote the target tree over an untracked
+    // file and reported success, which loses that file with no copy anywhere.
+    let current_tree: std::collections::HashSet<String> = match &previous {
+        Some(branch) => match branch_head(conn, branch)? {
+            Some(head) => crate::store::tree_at(conn, &head)?
+                .into_iter()
+                .map(|(path, _hash)| path)
+                .collect(),
+            None => Default::default(),
+        },
+        None => Default::default(),
+    };
+    let target_tree: std::collections::HashSet<String> = match &target {
+        Some(head) => crate::store::tree_at(conn, head)?
+            .into_iter()
+            .map(|(path, _hash)| path)
+            .collect(),
+        None => Default::default(),
+    };
+    let landing = match &previous {
+        Some(branch) => repo::diff_worktree(conn, root, branch)?,
+        None => return Err(bad("no current branch: run `gesta init` first".to_string())),
+    };
+    let mut risky: Vec<String> = Vec::new();
+    for path in landing.added {
+        if target_tree.contains(&path) {
+            risky.push(path);
         }
     }
+    for path in landing.modified {
+        if current_tree.contains(&path) || target_tree.contains(&path) {
+            risky.push(path);
+        }
+    }
+    for path in landing.deleted {
+        if target_tree.contains(&path) {
+            risky.push(path);
+        }
+    }
+    risky.sort();
+    risky.dedup();
+    if !risky.is_empty() {
+        let shown: Vec<String> = risky.iter().take(5).cloned().collect();
+        let more = if risky.len() > shown.len() {
+            format!(" and {} more", risky.len() - shown.len())
+        } else {
+            String::new()
+        };
+        return Err(bad(format!(
+            "refusing to switch to {}: uncommitted changes to {}{} would be overwritten or removed. \
+             Commit them, stash them, or run `gesta restore .` to discard them first.",
+            name,
+            shown.join(", "),
+            more
+        )));
+    }
+
     set_state(conn, "current_branch", name)?;
+    // The disk still holds the previous branch's tree at this point. Record that as the target
+    // branch's checkout, so the removal step knows what this checkout actually held rather than
+    // treating every path in every branch as fair game.
+    if let Some(prev) = &previous {
+        let previous_head = crate::store::branch_head(conn, prev)?.unwrap_or_default();
+        set_state(conn, &format!("checkout_head:{}", name), &previous_head)?;
+    }
     // Switching branches must make the working tree match the new head, or the
     // next status would report every file as modified.
     let (written, removed) = repo::restore_worktree(conn, root, name)?;
@@ -986,6 +1044,43 @@ mod tests {
             "the source branch must be recorded"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_switch_refuses_to_overwrite_an_untracked_file() {
+        // `b.txt` exists only on `side`. On `main` the user has an untracked file at the same path.
+        // Switching used to write the side blob over it and report success; the user's bytes were
+        // gone with no copy anywhere.
+        let dir = a_repo("switch-untracked");
+        let conn = crate::store::open_db(&dir).unwrap();
+        first_commit(&conn, &dir, "A\n");
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('side','c1',1,'main')",
+            [],
+        )
+        .unwrap();
+        crate::store::set_state(&conn, "current_branch", "side").unwrap();
+        std::fs::write(dir.join("b.txt"), "SIDE\n").unwrap();
+        let side = create_changeset(&conn, &dir, "side", "t").unwrap().unwrap();
+        commit_one(&conn, &side.id).unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+        crate::store::refresh_branch_tree(&conn, "main").unwrap();
+        crate::store::refresh_branch_tree(&conn, "side").unwrap();
+        std::fs::write(dir.join("b.txt"), "USER DATA\n").unwrap();
+
+        let err = match branch_switch(&conn, &dir, "side") {
+            Ok(_) => panic!("the switch must refuse"),
+            Err(e) => e,
+        };
+        assert!(
+            format!("{err}").contains("uncommitted changes"),
+            "the refusal must say why: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+            "USER DATA\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

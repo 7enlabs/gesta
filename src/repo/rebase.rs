@@ -493,6 +493,12 @@ pub fn abort(conn: &Connection, root: &Path) -> ZResult<String> {
             "no rebase in progress: there is nothing to abort",
         ))
     })?;
+    // `start` moves the rebased branch and writes its tree to disk but leaves `current_branch` where
+    // it was, so a rebase of another branch left the two disagreeing. Abort finishes that switch:
+    // the rebased branch is the one whose tree the caller has been looking at since the stop, so it
+    // becomes current and its pre-rebase tree is restored. Restoring the old current branch instead
+    // left every path modified and the next rebase refused to start.
+    crate::store::set_state(conn, "current_branch", &s.branch)?;
     match &s.original_head {
         Some(h) => {
             crate::store::set_branch_head(conn, &s.branch, h)?;
@@ -500,6 +506,16 @@ pub fn abort(conn: &Connection, root: &Path) -> ZResult<String> {
         }
         None => {
             crate::store::clear_branch_head(conn, &s.branch)?;
+            repo::restore_worktree(conn, root, &s.branch)?;
+        }
+    }
+    // A stopped replay writes the other side beside each conflicting path. They are part of the
+    // stopped state, not the branch, so abort has to remove them or `status` keeps showing new files.
+    for path in &s.conflicts {
+        if let Ok(target) = repo::target_inside(root, &format!("{}.theirs", path)) {
+            if crate::support::paths::is_removable_entry(&target) {
+                std::fs::remove_file(&target)?;
+            }
         }
     }
     clear(conn)?;
@@ -814,6 +830,10 @@ mod tests {
             std::fs::read_to_string(d.join("f.txt")).unwrap(),
             "a\nSIDE\nc\n",
             "the working tree follows the restored head"
+        );
+        assert!(
+            !d.join("f.txt.theirs").exists(),
+            "abort must remove the other side it wrote for the stopped pick"
         );
 
         let _ = std::fs::remove_dir_all(&d);
