@@ -13,7 +13,9 @@
 //! `begin` holds the lock for the whole apply; the watcher blocks for that moment rather than the
 //! reader losing a path.
 
-use std::path::{Path, PathBuf};
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
+use std::path::Path;
 
 use crate::ZResult;
 
@@ -22,6 +24,7 @@ mod platform {
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::io::AsRawFd;
+    use std::path::PathBuf;
 
     /// One inotify watch, keyed by the descriptor the kernel gave us.
     struct Watch {
