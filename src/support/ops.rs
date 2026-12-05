@@ -114,6 +114,38 @@ impl RepoSnapshot {
     }
 
     pub fn restore(&self, conn: &Connection) -> ZResult<()> {
+        // A branch whose unique history was reclaimed after it was deleted cannot come back. Writing
+        // the head anyway produced a branch that pointed at no changeset: `undo` reported success and
+        // `fsck` then found the damage. Refusing keeps the repository consistent and says why.
+        for (name, head, _) in &self.branches {
+            if let Some(h) = head {
+                let exists: Option<i64> = conn
+                    .query_row("SELECT 1 FROM changesets WHERE id = ?1", params![h], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                if exists.is_none() {
+                    return Err(bad(format!(
+                        "cannot undo: branch {} points at {}, whose history gc reclaimed after the \
+                         branch was deleted; that operation can no longer be undone",
+                        name, h
+                    )));
+                }
+            }
+        }
+        for (name, cs, _) in &self.tags {
+            let exists: Option<i64> = conn
+                .query_row("SELECT 1 FROM changesets WHERE id = ?1", params![cs], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if exists.is_none() {
+                return Err(bad(format!(
+                    "cannot undo: tag {} points at {}, whose history gc reclaimed",
+                    name, cs
+                )));
+            }
+        }
         for (name, head, from_branch) in &self.branches {
             conn.execute(
                 "INSERT INTO branches(name, head, created_at, from_branch) VALUES(?1, ?2, ?3, ?4)
@@ -755,6 +787,35 @@ mod tests {
     }
 
     #[test]
+    fn restore_refuses_a_branch_whose_history_was_reclaimed() {
+        // A branch delete reclaims the commits the branch alone held. Undo used to write the old
+        // head anyway, producing a branch that pointed at no changeset; this refuses instead.
+        let conn = mem_db();
+        let snapshot = RepoSnapshot {
+            branches: vec![("feat".to_string(), Some("gone".to_string()), None)],
+            current_branch: "main".to_string(),
+            tags: Vec::new(),
+        };
+        let err = snapshot
+            .restore(&conn)
+            .expect_err("a head whose changeset is gone must not be written");
+        assert!(
+            err.to_string().contains("reclaimed"),
+            "the refusal must say what happened: {err}"
+        );
+        let feat: Option<String> = conn
+            .query_row("SELECT name FROM branches WHERE name='feat'", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .unwrap();
+        assert!(
+            feat.is_none(),
+            "the refused restore must not create the branch"
+        );
+    }
+
+    #[test]
     fn undo_without_operations_is_an_error() {
         let conn = mem_db();
         let dir = std::env::temp_dir().join(format!("gesta-undoerr-{}", std::process::id()));
@@ -1216,6 +1277,14 @@ mod tests {
         conn.execute(
             "INSERT OR IGNORE INTO branches(name, head, created_at, from_branch)
              VALUES('main', NULL, 0, NULL), ('dev', NULL, 0, 'main')",
+            [],
+        )
+        .unwrap();
+        // The tag must name a changeset that exists: `restore` refuses a snapshot whose refs point
+        // at reclaimed history, which is what a dangling tag is.
+        conn.execute(
+            "INSERT INTO changesets(id, message, author, created_at, status)
+             VALUES('cs1', 'base', 't', 0, 'committed')",
             [],
         )
         .unwrap();

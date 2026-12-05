@@ -90,8 +90,11 @@ the client writes the bundle straight to a file. Measured with a 126.9 MB bundle
 peak RSS was **13.7 MB**, where holding the body would have cost at least its size. The temporary file is
 removed after the bundle is applied.
 
-**Disk.** Deleting a branch does not reclaim its objects: measured at 400 objects before and after,
-`fsck` consistent both times. A repository that creates and discards branches grows.
+**Disk.** Deleting a branch reclaims the history only that branch held. Measured with an 8 MB body on
+its own branch: `.gesta` went from **16.3 MiB to 0.3 MiB**, chunk files from 64 to 0, `fsck` consistent.
+The changesets no branch, tag, remote ref, pending snapshot, bisect or rebase can reach are deleted
+before the object sweep. The one cost: `undo` cannot restore that branch afterwards, and it says so
+instead of writing a head with no changeset behind it.
 
 **Speed at 100,000 files.** `status` spends about 300 ms of real work against a 150 ms budget: scan 142
 ms, `tree_at` 81 ms, `committed_tree` 33 ms. `rebuild_blame` takes 628 s, 93% of it during import.

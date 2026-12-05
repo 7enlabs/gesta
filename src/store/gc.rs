@@ -1,5 +1,138 @@
 use super::*;
 
+/// Delete history no reference can reach, so the object sweep after it can reclaim the bodies.
+///
+/// `gc` treats every committed changeset as reachable. That is the conservative right answer for a
+/// bare sweep - a changeset row is history someone may still want - but it means deleting a branch
+/// reclaims nothing: the commits it pointed at are still rows, and `gc` keeps every object their trees
+/// name. This walks the refs that can make a changeset live (branch heads, tags, remote refs, pending
+/// work, an in-progress bisect or rebase, a shallow boundary) through the parent links, and deletes the
+/// rows for everything else.
+///
+/// Called by `branch delete` before `gc`. The rows that go with a changeset - its file list, its file
+/// versions, its approvals and the blame it owns - go in the same transaction, so no reader sees a
+/// version whose changeset is gone.
+pub fn prune_unreachable_history(conn: &Connection) -> ZResult<u64> {
+    let all: std::collections::HashMap<String, (Option<String>, Option<String>)> = {
+        let mut stmt = conn.prepare("SELECT id, parent, parent2 FROM changesets")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ),
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    if all.is_empty() {
+        return Ok(0);
+    }
+
+    let mut roots: Vec<String> = Vec::new();
+    let push = |conn: &Connection, sql: &str, roots: &mut Vec<String>| -> ZResult<()> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| r.get::<_, Option<String>>(0))?;
+        for row in rows {
+            if let Some(id) = row? {
+                roots.push(id);
+            }
+        }
+        Ok(())
+    };
+    push(
+        conn,
+        "SELECT head FROM branches WHERE head IS NOT NULL",
+        &mut roots,
+    )?;
+    push(conn, "SELECT changeset_id FROM tags", &mut roots)?;
+    push(conn, "SELECT changeset_id FROM remote_refs", &mut roots)?;
+    // Pending work is uncommitted but stored; deleting it would destroy a snapshot nobody asked to
+    // lose.
+    push(
+        conn,
+        "SELECT id FROM changesets WHERE status = 'pending'",
+        &mut roots,
+    )?;
+    if table_exists(conn, "shallow_roots")? {
+        push(conn, "SELECT changeset_id FROM shallow_roots", &mut roots)?;
+    }
+    if table_exists(conn, "bisect")? {
+        push(conn, "SELECT good FROM bisect", &mut roots)?;
+        push(conn, "SELECT bad FROM bisect", &mut roots)?;
+        push(conn, "SELECT current FROM bisect", &mut roots)?;
+    }
+    if table_exists(conn, "rebase")? {
+        push(conn, "SELECT onto FROM rebase", &mut roots)?;
+        push(conn, "SELECT current FROM rebase", &mut roots)?;
+        push(conn, "SELECT original_head FROM rebase", &mut roots)?;
+    }
+
+    let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut stack = roots;
+    while let Some(id) = stack.pop() {
+        if !live.insert(id.clone()) {
+            continue;
+        }
+        if let Some((p1, p2)) = all.get(&id) {
+            if let Some(p) = p1 {
+                stack.push(p.clone());
+            }
+            if let Some(p) = p2 {
+                stack.push(p.clone());
+            }
+        }
+    }
+
+    let dead: Vec<String> = all
+        .keys()
+        .filter(|id| !live.contains(*id))
+        .cloned()
+        .collect();
+    if dead.is_empty() {
+        return Ok(0);
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let count = dead.len() as u64;
+    // SQLite's bound parameter limit is 999 in older builds; 400 leaves room for the statement's
+    // own parameters and keeps the number of statements small.
+    for chunk in dead.chunks(400) {
+        let marks = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let params = rusqlite::params_from_iter(chunk.iter());
+        tx.execute(
+            &format!("DELETE FROM approvals WHERE changeset_id IN ({})", marks),
+            params.clone(),
+        )?;
+        tx.execute(
+            &format!("DELETE FROM blame_ranges WHERE changeset_id IN ({})", marks),
+            params.clone(),
+        )?;
+        tx.execute(
+            &format!(
+                "DELETE FROM changeset_files WHERE changeset_id IN ({})",
+                marks
+            ),
+            params.clone(),
+        )?;
+        tx.execute(
+            &format!(
+                "DELETE FROM file_versions WHERE changeset_id IN ({})",
+                marks
+            ),
+            params.clone(),
+        )?;
+        tx.execute(
+            &format!("DELETE FROM changesets WHERE id IN ({})", marks),
+            params,
+        )?;
+    }
+    tx.commit()?;
+    Ok(count)
+}
+
 /// An object is reachable when it belongs to a committed or pending tree, a stash, a branch head,
 /// or a shallow snapshot, or is a transitive base of a reachable delta. External git packfiles are
 /// separate from this store; a `git gc` on an export handles them.
@@ -164,16 +297,23 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
     // The files must go with the rows. A chunk file is named by its hash and can be shared, so
     // only the hashes no live object lists are removed; this runs inside the same transaction as
     // the row deletes, so a crash cannot leave bytes nothing points at.
+    // The rows that name a dead object go first, or every chunk still looks referenced and no file
+    // is removed. That order was wrong: `gc` deleted the object, saw `file_chunks` still naming it,
+    // removed the rows after the sweep, and left the bytes on disk forever.
+    conn.execute(
+        "DELETE FROM file_chunks WHERE object_hash NOT IN (SELECT hash FROM objects)",
+        [],
+    )?;
+    let orphaned_chunks: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT chunk_hash FROM chunks
+             WHERE chunk_hash NOT IN (SELECT chunk_hash FROM file_chunks)",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
     if let Some(root) = root.as_deref() {
-        let orphans: Vec<String> = {
-            let mut stmt = conn.prepare(
-                "SELECT chunk_hash FROM chunks
-                 WHERE chunk_hash NOT IN (SELECT chunk_hash FROM file_chunks)",
-            )?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for hash in &orphans {
+        for hash in &orphaned_chunks {
             match std::fs::remove_file(crate::store::chunks::path_for(root, hash)?) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -182,13 +322,15 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
         }
     }
     conn.execute(
-        "DELETE FROM file_chunks WHERE object_hash NOT IN (SELECT hash FROM objects)",
-        [],
-    )?;
-    conn.execute(
         "DELETE FROM chunks WHERE chunk_hash NOT IN (SELECT chunk_hash FROM file_chunks)",
         [],
     )?;
+    // A store that ran the old order has files with no `chunks` row left. The rows cannot name them,
+    // so the only way to find them is the directory: a file whose name is not in `chunks` is bytes
+    // nothing can read.
+    if let Some(root) = root.as_deref() {
+        sweep_orphan_chunk_files(conn, root)?;
+    }
 
     // Partial groups retain their compressed stream and offsets; only a group with no remaining
     // members can be reclaimed without rewriting live objects.
@@ -209,6 +351,55 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
     //
     // Removing unreachable rows still needs the caller to vacuum, and `cmd_gc` does.
     Ok(deleted)
+}
+
+/// Remove chunk files the database does not name.
+///
+/// The per-row sweep above can only remove files whose `chunks` row exists. A store that ran the old
+/// order lost the rows and kept the bytes, and then nothing could name them. This walks the directory
+/// and asks the table about each file; it runs only from `gc`, so the cost is paid when a sweep was
+/// asked for.
+fn sweep_orphan_chunk_files(conn: &Connection, root: &Path) -> ZResult<()> {
+    fn walk(conn: &Connection, dir: &Path, base: &Path) -> ZResult<()> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Ok(());
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                walk(conn, &path, base)?;
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(base) else {
+                continue;
+            };
+            let mut hash = String::new();
+            for part in rel.components() {
+                hash.push_str(&part.as_os_str().to_string_lossy());
+            }
+            let known: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM chunks WHERE chunk_hash = ?1",
+                    rusqlite::params![&hash],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if known.is_none() {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(())
+    }
+    walk(
+        conn,
+        &crate::store::chunks::dir(root),
+        &crate::store::chunks::dir(root),
+    )
 }
 
 #[cfg(test)]
