@@ -72,6 +72,157 @@ pub struct ScanResult {
     pub skipped_dirs: Vec<String>,
 }
 
+/// Hash one path whose stat the journal says may have changed, with the same rules the full scan
+/// applies: a text file goes through its attribute plan, a binary or symlink through the streaming
+/// path. `Err` is the reason it could not be read.
+fn dirty_file_hash(
+    rel: &str,
+    meta: &std::fs::Metadata,
+    attrs: &crate::support::attributes::Rules,
+    root: &Path,
+) -> Result<String, String> {
+    let plan = crate::support::attributes::plan_for(attrs, rel);
+    let path = root.join(rel);
+    match read_file(&path) {
+        ReadOutcome::Text(content) => {
+            if plan.normalise && !meta.file_type().is_symlink() {
+                match String::from_utf8(plan.stored(content.as_bytes())) {
+                    Ok(s) => Ok(hash_content(&s)),
+                    Err(_) => Ok(hash_content(&content)),
+                }
+            } else {
+                Ok(hash_content(&content))
+            }
+        }
+        ReadOutcome::Binary => {
+            let link = std::fs::symlink_metadata(&path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            if link {
+                crate::store::walk::read_bytes(&path)
+                    .map(|bytes| crate::store::hash_bytes(&bytes))
+                    .map_err(|e| e.to_string())
+            } else {
+                crate::store::hash_file(&path).map_err(|e| e.to_string())
+            }
+        }
+        ReadOutcome::Unreadable(e) => Err(e.to_string()),
+    }
+}
+
+/// A scan that only looks at the paths a watcher named.
+///
+/// The cache is the full tree from the last scan; a dirty path is re-stated and re-hashed, a path that
+/// vanished is dropped with its children. `None` means the answer cannot be trusted from the journal
+/// alone - a directory event, whose children may have been created before its watch was added - and
+/// the caller must do the full scan.
+///
+/// This is the path a running `gesta watch` enables: `status` reads 100,000 cache rows and the couple
+/// of paths that changed, instead of walking and stating the tree.
+pub fn scan_with_dirty(
+    conn: &Connection,
+    root: &Path,
+    rules: &IgnoreRules,
+    attrs: &crate::support::attributes::Rules,
+    dirty: &[String],
+) -> ZResult<Option<ScanResult>> {
+    let mut known: FxHashMap<String, (i64, i64, String)> = load_cache(conn)?;
+    let mut pending: Vec<(String, i64, i64, String)> = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
+    let mut unreadable: Vec<String> = Vec::new();
+    let mut rehashed = 0usize;
+
+    for rel in dirty {
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.split('/').any(|c| c == ".." || c == ".gesta")
+        {
+            return Ok(None);
+        }
+        let abs = root.join(rel);
+        let meta = match std::fs::symlink_metadata(&abs) {
+            Ok(m) => m,
+            Err(_) => {
+                removed.push(rel.clone());
+                continue;
+            }
+        };
+        if meta.is_dir() {
+            // A directory's children are not in the journal: the watch was added when the directory
+            // appeared, and files created in that same burst can predate it. One full scan is the
+            // honest answer, and it is what a new directory costs.
+            return Ok(None);
+        }
+        if rules.is_ignored(rel, false) {
+            continue;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
+        let size = meta.len() as i64;
+        match dirty_file_hash(rel, &meta, attrs, root) {
+            Ok(hash) => {
+                known.insert(rel.clone(), (mtime, size, hash.clone()));
+                pending.push((rel.clone(), mtime, size, hash));
+                rehashed += 1;
+            }
+            Err(e) => unreadable.push(format!("{}: {}", rel, e)),
+        }
+    }
+
+    if !pending.is_empty() || !removed.is_empty() {
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO worktree_cache(path, mtime, size, hash, cache_version)
+                 VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(path) DO UPDATE SET mtime = excluded.mtime,
+                                                 size = excluded.size,
+                                                 hash = excluded.hash,
+                                                 cache_version = excluded.cache_version",
+            )?;
+            for (rel, m, sz, h) in &pending {
+                stmt.execute(params![rel, m, sz, h, CACHE_VERSION])?;
+            }
+            let mut del = tx.prepare(
+                "DELETE FROM worktree_cache
+                 WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'",
+            )?;
+            for rel in &removed {
+                del.execute(params![rel])?;
+            }
+        }
+        tx.commit()?;
+    }
+    for rel in &removed {
+        known.remove(rel);
+        let prefix = format!("{}/", rel);
+        known.retain(|k, _| !k.starts_with(&prefix));
+    }
+
+    let mut files: Vec<ScannedFile> = known
+        .into_iter()
+        .map(|(rel, (_, _, hash))| ScannedFile {
+            rel,
+            hash,
+            content: String::new(),
+            mode: String::new(),
+        })
+        .collect();
+    files.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));
+    let cached = files.len().saturating_sub(rehashed);
+    Ok(Some(ScanResult {
+        files,
+        rehashed,
+        unreadable,
+        cached,
+        skipped_dirs: Vec::new(),
+    }))
+}
+
 /// The rule that produced the hashes in `worktree_cache`.
 ///
 /// Bump this when the hash algorithm changes in any way - content normalisation, line endings, the

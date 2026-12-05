@@ -584,6 +584,10 @@ pub enum Cmd {
         #[arg(long)]
         key: Option<String>,
     },
+    /// Watch the working tree and record changed paths, so `status` can skip the walk
+    ///
+    /// Runs in the foreground until interrupted. Linux only: it uses inotify.
+    Watch,
     /// Present a branch as a read-only drive or directory, without checking it out
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Mount {

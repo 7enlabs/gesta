@@ -779,6 +779,48 @@ fn missing_object_is_an_error_not_empty_string() {
 }
 
 #[test]
+fn a_dirty_scan_updates_only_the_paths_it_was_given() {
+    // The fast path a running watcher enables: the cache is the tree, the journal is what changed.
+    // A deleted path must leave the cache with its children, or the next full scan would resurrect it.
+    let (conn, root) = gc_disk_repo("dirty-scan");
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    std::fs::write(root.join("b.txt"), "two\n").unwrap();
+    std::fs::write(root.join("c.txt"), "three\n").unwrap();
+    let rules = crate::store::walk::IgnoreRules::new(Vec::new());
+    let attrs = crate::support::attributes::Rules::load(&root);
+
+    let first =
+        crate::store::cache::scan_with_cache_opts(&conn, &root, &rules, &attrs, false).unwrap();
+    assert_eq!(first.files.len(), 3);
+
+    std::fs::write(root.join("a.txt"), "one changed\n").unwrap();
+    std::fs::remove_file(root.join("b.txt")).unwrap();
+    std::fs::write(root.join("d.txt"), "four\n").unwrap();
+
+    let dirty = [
+        "a.txt".to_string(),
+        "b.txt".to_string(),
+        "d.txt".to_string(),
+    ];
+    let scan = crate::store::cache::scan_with_dirty(&conn, &root, &rules, &attrs, &dirty)
+        .unwrap()
+        .expect("a file-only batch must not need the full walk");
+    let paths: Vec<&str> = scan.files.iter().map(|f| f.rel.as_str()).collect();
+    assert_eq!(paths, vec!["a.txt", "c.txt", "d.txt"]);
+    assert_eq!(scan.rehashed, 2, "a.txt and d.txt were re-hashed");
+
+    let cached: i64 = conn
+        .query_row("SELECT COUNT(*) FROM worktree_cache", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(cached, 3, "b.txt must leave the cache");
+    let a = scan.files.iter().find(|f| f.rel == "a.txt").unwrap();
+    assert_eq!(a.hash, crate::store::hash_content("one changed\n"));
+
+    drop(conn);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn repo_state_upsert() {
     let conn = mem_db();
     set_state(&conn, "current_branch", "main").unwrap();
