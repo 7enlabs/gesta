@@ -144,9 +144,10 @@ GESTA_FORGE_TOKEN=... gesta forge ci https://github.com/owner/repo --pr 7
 GESTA_FORGE_TOKEN=... gesta forge protection https://github.com/owner/repo --branch main
 ```
 
-- `--api <base>` points the client at GitHub Enterprise or a test server. GitHub is what is
-  implemented; a URL on another host without `--api` is refused rather than guessed at, because
-  GitLab and Gitea answer different shapes at different paths.
+- `--api <base>` points the client at GitHub Enterprise, a self-hosted GitLab or a test server.
+  `github.com` and `gitlab.com` are recognised by host; any other host needs `--api`, because Gitea
+  answers a different shape at a different path. GitLab identifies a project as
+  `/projects/<owner>%2F<repo>`; PRs are `/merge_requests`, and CI reads the commit-status rows.
 - The token comes from `GESTA_FORGE_TOKEN` or `--token`. It is required for every call, including a
   public repository, and it is never printed or stored by these commands.
 - `pr create` needs a head branch the forge already knows; push first with `gesta forge push`.
@@ -154,8 +155,10 @@ GESTA_FORGE_TOKEN=... gesta forge protection https://github.com/owner/repo --bra
   through the older endpoint must not report "no checks". The shell code is the verdict: **0** pass
   or no checks, **1** red, **2** still running. `--json` carries the same fields.
 - `protection` reports the required checks, required review count and whether the rule applies to
-  admins. A branch with no protection answers "not protected" and exits 0; it is an answer, not an
-  error.
+  admins. GitLab's protected-branch endpoint does not expose required checks in the same shape, so
+  this client reports the protection bit and leaves those fields empty there.
+- GitLab CI rows map `failed`/`canceled` to red, `running`/`pending` to still-running, and `success`
+  to green. A branch with no protection answers "not protected" and exits 0.
 
 ### When the forge refuses
 

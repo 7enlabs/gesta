@@ -18,6 +18,13 @@ use crate::support::json::{self, Json};
 use crate::transport::http::request_with_headers;
 use crate::{bad, ZResult};
 
+/// Which forge speaks the API. GitHub and GitLab differ in paths, payload names and status shapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForgeKind {
+    GitHub,
+    GitLab,
+}
+
 /// Which repository on which API, and how to address it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoRef {
@@ -25,6 +32,7 @@ pub struct RepoRef {
     pub name: String,
     /// API base without a trailing slash, for example `https://api.github.com`.
     pub api: String,
+    pub kind: ForgeKind,
 }
 
 impl RepoRef {
@@ -33,7 +41,11 @@ impl RepoRef {
     }
 
     fn path(&self, suffix: &str) -> String {
-        format!("/repos/{}/{}{}", self.owner, self.name, suffix)
+        match self.kind {
+            ForgeKind::GitHub => format!("/repos/{}/{}{}", self.owner, self.name, suffix),
+            // GitLab identifies a project by its URL-encoded path, not two path segments.
+            ForgeKind::GitLab => format!("/projects/{}%2F{}{}", self.owner, self.name, suffix),
+        }
     }
 }
 
@@ -78,20 +90,30 @@ pub fn parse_repo(url: &str, api: Option<&str>) -> ZResult<RepoRef> {
     if owner.is_empty() || name.is_empty() {
         return Err(bad(format!("{} does not name owner/repo", url)));
     }
+    let kind = match host.as_deref() {
+        Some("gitlab.com") => ForgeKind::GitLab,
+        _ => ForgeKind::GitHub,
+    };
     let api = match api {
         Some(a) => a.trim_end_matches('/').to_string(),
-        None => match host.as_deref() {
-            Some("github.com") | None => "https://api.github.com".to_string(),
-            Some(other) => {
+        None => match (host.as_deref(), kind) {
+            (Some("gitlab.com"), ForgeKind::GitLab) => "https://gitlab.com/api/v4".to_string(),
+            (Some("github.com"), _) | (None, _) => "https://api.github.com".to_string(),
+            (Some(other), _) => {
                 return Err(bad(format!(
-                    "{} is not GitHub. This client implements GitHub's REST API; pass --api with \
-                     the REST base for an Enterprise or test server",
+                    "{} is not a known forge. This client implements GitHub and gitlab.com; \
+                     pass --api with the REST base for an Enterprise, GitLab or test server",
                     other
                 )))
             }
         },
     };
-    Ok(RepoRef { owner, name, api })
+    Ok(RepoRef {
+        owner,
+        name,
+        api,
+        kind,
+    })
 }
 
 /// One HTTP call to the API, already authenticated.
@@ -113,16 +135,30 @@ impl Api {
         let url = format!("{}{}", self.repo.api, path);
         let mut headers = vec![
             (
-                "Authorization".to_string(),
-                format!("Bearer {}", self.token),
+                if self.repo.kind == ForgeKind::GitLab {
+                    "PRIVATE-TOKEN".to_string()
+                } else {
+                    "Authorization".to_string()
+                },
+                if self.repo.kind == ForgeKind::GitLab {
+                    self.token.clone()
+                } else {
+                    format!("Bearer {}", self.token)
+                },
             ),
             (
                 "Accept".to_string(),
-                "application/vnd.github+json".to_string(),
+                if self.repo.kind == ForgeKind::GitLab {
+                    "application/json".to_string()
+                } else {
+                    "application/vnd.github+json".to_string()
+                },
             ),
-            ("X-GitHub-Api-Version".to_string(), "2022-11-28".to_string()),
             ("User-Agent".to_string(), "gesta".to_string()),
         ];
+        if self.repo.kind == ForgeKind::GitHub {
+            headers.push(("X-GitHub-Api-Version".to_string(), "2022-11-28".to_string()));
+        }
         if body.is_some() {
             headers.push(("Content-Type".to_string(), "application/json".to_string()));
         }
@@ -172,22 +208,60 @@ impl Api {
         body: &str,
         draft: bool,
     ) -> ZResult<Pull> {
-        let payload = Json::obj(vec![
-            ("title", Json::str(title)),
-            ("head", Json::str(head)),
-            ("base", Json::str(base)),
-            ("body", Json::str(body)),
-            ("draft", Json::Bool(draft)),
-        ])
-        .render();
-        let v = self.call_json("POST", &self.repo.path("/pulls"), Some(&payload))?;
-        Pull::parse(&v)
-            .ok_or_else(|| bad("the forge accepted the pull request but did not describe it"))
+        let (path, payload) = match self.repo.kind {
+            ForgeKind::GitHub => (
+                self.repo.path("/pulls"),
+                Json::obj(vec![
+                    ("title", Json::str(title)),
+                    ("head", Json::str(head)),
+                    ("base", Json::str(base)),
+                    ("body", Json::str(body)),
+                    ("draft", Json::Bool(draft)),
+                ])
+                .render(),
+            ),
+            ForgeKind::GitLab => {
+                let title = if draft && !title.to_ascii_lowercase().starts_with("draft:") {
+                    format!("Draft: {}", title)
+                } else {
+                    title.to_string()
+                };
+                (
+                    self.repo.path("/merge_requests"),
+                    Json::obj(vec![
+                        ("title", Json::str(title)),
+                        ("source_branch", Json::str(head)),
+                        ("target_branch", Json::str(base)),
+                        ("description", Json::str(body)),
+                    ])
+                    .render(),
+                )
+            }
+        };
+        let v = self.call_json("POST", &path, Some(&payload))?;
+        let parsed = match self.repo.kind {
+            ForgeKind::GitHub => Pull::parse(&v),
+            ForgeKind::GitLab => Pull::parse_gitlab(&v),
+        };
+        parsed.ok_or_else(|| bad("the forge accepted the pull request but did not describe it"))
     }
 
     pub fn pr_list(&self, state: &str, limit: usize) -> ZResult<Vec<Pull>> {
+        let state = match self.repo.kind {
+            ForgeKind::GitLab => match state {
+                "open" => "opened",
+                "closed" => "closed",
+                _ => "all",
+            },
+            ForgeKind::GitHub => state,
+        };
         let path = self.repo.path(&format!(
-            "/pulls?state={}&per_page={}",
+            "{}?state={}&per_page={}",
+            if self.repo.kind == ForgeKind::GitLab {
+                "/merge_requests"
+            } else {
+                "/pulls"
+            },
             state,
             limit.clamp(1, 100)
         ));
@@ -199,17 +273,48 @@ impl Api {
                     "the forge answered the pull request list with something that is not a list",
                 )),
             };
-        Ok(items.iter().filter_map(Pull::parse).collect())
+        Ok(items
+            .iter()
+            .filter_map(|v| match self.repo.kind {
+                ForgeKind::GitHub => Pull::parse(v),
+                ForgeKind::GitLab => Pull::parse_gitlab(v),
+            })
+            .collect())
     }
 
     pub fn pr_view(&self, number: i64) -> ZResult<Pull> {
-        let v = self.call_json("GET", &self.repo.path(&format!("/pulls/{}", number)), None)?;
-        Pull::parse(&v).ok_or_else(|| bad(format!("pull request {} could not be read", number)))
+        let path = self.repo.path(&match self.repo.kind {
+            ForgeKind::GitHub => format!("/pulls/{}", number),
+            ForgeKind::GitLab => format!("/merge_requests/{}", number),
+        });
+        let v = self.call_json("GET", &path, None)?;
+        let parsed = match self.repo.kind {
+            ForgeKind::GitHub => Pull::parse(&v),
+            ForgeKind::GitLab => Pull::parse_gitlab(&v),
+        };
+        parsed.ok_or_else(|| bad(format!("pull request {} could not be read", number)))
     }
 
     // ---- CI ----
 
     pub fn ci_status(&self, sha: &str) -> ZResult<CiReport> {
+        if self.repo.kind == ForgeKind::GitLab {
+            let path = self.repo.path(&format!(
+                "/repository/commits/{}/statuses?per_page=100",
+                sha
+            ));
+            let v = self.call_json("GET", &path, None)?;
+            let items = match v {
+                Json::Arr(items) => items,
+                _ => {
+                    return Err(bad(
+                        "GitLab answered the commit statuses with something that is not a list",
+                    ))
+                }
+            };
+            let checks = items.iter().map(Check::parse_gitlab).collect();
+            return Ok(CiReport::build(sha, checks, None));
+        }
         let checks_path = self
             .repo
             .path(&format!("/commits/{}/check-runs?per_page=100", sha));
@@ -250,6 +355,30 @@ impl Api {
     // ---- protection ----
 
     pub fn protection(&self, branch: &str) -> ZResult<Protection> {
+        if self.repo.kind == ForgeKind::GitLab {
+            let name = branch.replace('/', "%2F");
+            let path = self.repo.path(&format!("/protected_branches/{}", name));
+            let (status, raw) = self.call("GET", &path, None)?;
+            if status == 404 {
+                return Ok(Protection {
+                    branch: branch.to_string(),
+                    protected: false,
+                    required_checks: Vec::new(),
+                    required_reviews: 0,
+                    enforce_admins: false,
+                });
+            }
+            if !(200..300).contains(&status) {
+                let _ = self.json_of(status, "GET", &path, &raw)?;
+            }
+            return Ok(Protection {
+                branch: branch.to_string(),
+                protected: true,
+                required_checks: Vec::new(),
+                required_reviews: 0,
+                enforce_admins: false,
+            });
+        }
         let path = self.repo.path(&format!("/branches/{}/protection", branch));
         let (status, raw) = self.call("GET", &path, None)?;
         if status == 404 {
@@ -331,6 +460,48 @@ impl Pull {
             mergeable: json::field(v, "mergeable").and_then(json::as_bool),
         })
     }
+
+    /// GitLab calls the number `iid`, puts the branch names at the top level, and reports
+    /// mergeability as `merge_status` rather than a boolean.
+    pub fn parse_gitlab(v: &Json) -> Option<Pull> {
+        Some(Pull {
+            number: json::field(v, "iid")
+                .or_else(|| json::field(v, "number"))
+                .and_then(json::as_i64)?,
+            title: json::field(v, "title")
+                .and_then(json::as_str)
+                .unwrap_or("")
+                .to_string(),
+            state: json::field(v, "state")
+                .and_then(json::as_str)
+                .unwrap_or("")
+                .to_string(),
+            draft: json::field(v, "draft")
+                .and_then(json::as_bool)
+                .unwrap_or(false),
+            html_url: json::field(v, "web_url")
+                .and_then(json::as_str)
+                .unwrap_or("")
+                .to_string(),
+            head: json::field(v, "source_branch")
+                .and_then(json::as_str)
+                .unwrap_or("")
+                .to_string(),
+            base: json::field(v, "target_branch")
+                .and_then(json::as_str)
+                .unwrap_or("")
+                .to_string(),
+            head_sha: json::field(v, "sha")
+                .and_then(json::as_str)
+                .unwrap_or("")
+                .to_string(),
+            mergeable: match json::field(v, "merge_status").and_then(json::as_str) {
+                Some("can_be_merged") => Some(true),
+                Some("cannot_be_merged") => Some(false),
+                _ => None,
+            },
+        })
+    }
 }
 
 /// One check run.
@@ -357,6 +528,33 @@ impl Check {
                 .and_then(json::as_str)
                 .map(str::to_string),
             details_url: json::field(v, "details_url")
+                .and_then(json::as_str)
+                .map(str::to_string),
+        }
+    }
+
+    /// GitLab's commit-status rows use `name`, `status` and `target_url`; `failed` and `canceled`
+    /// are terminal failures, while `running`/`pending` are still in flight.
+    fn parse_gitlab(v: &Json) -> Check {
+        let status = json::field(v, "status")
+            .and_then(json::as_str)
+            .unwrap_or("unknown");
+        let (status, conclusion) = match status {
+            "success" => ("completed", Some("success".to_string())),
+            "failed" => ("completed", Some("failure".to_string())),
+            "canceled" => ("completed", Some("cancelled".to_string())),
+            "skipped" => ("completed", Some("skipped".to_string())),
+            "running" => ("in_progress", None),
+            other => (other, None),
+        };
+        Check {
+            name: json::field(v, "name")
+                .and_then(json::as_str)
+                .unwrap_or("(unnamed)")
+                .to_string(),
+            status: status.to_string(),
+            conclusion,
+            details_url: json::field(v, "target_url")
                 .and_then(json::as_str)
                 .map(str::to_string),
         }
@@ -522,11 +720,47 @@ mod tests {
     }
 
     #[test]
+    fn gitlab_is_addressed_by_its_project_path_and_api() {
+        let r = parse_repo("https://gitlab.com/o/r", None).unwrap();
+        assert_eq!(r.kind, ForgeKind::GitLab);
+        assert_eq!(r.api, "https://gitlab.com/api/v4");
+        assert_eq!(r.path("/merge_requests"), "/projects/o%2Fr/merge_requests");
+    }
+
+    #[test]
     fn another_host_without_an_api_override_is_refused_rather_than_guessed() {
-        let e = parse_repo("https://gitlab.com/o/r", None)
+        let e = parse_repo("https://example.test/o/r", None)
             .unwrap_err()
             .to_string();
-        assert!(e.contains("not GitHub"), "{e}");
+        assert!(e.contains("not a known forge"), "{e}");
+    }
+
+    #[test]
+    fn a_gitlab_pull_request_reads_iid_source_and_target() {
+        let v = json::parse(
+            r#"{"iid":9,"title":"Draft: Add it","state":"opened","draft":true,
+                "web_url":"https://gitlab.com/o/r/-/merge_requests/9",
+                "source_branch":"feature","target_branch":"main","sha":"def456",
+                "merge_status":"cannot_be_merged"}"#,
+        )
+        .unwrap();
+        let pr = Pull::parse_gitlab(&v).unwrap();
+        assert_eq!(pr.number, 9);
+        assert_eq!(pr.head, "feature");
+        assert_eq!(pr.base, "main");
+        assert_eq!(pr.head_sha, "def456");
+        assert_eq!(pr.mergeable, Some(false));
+    }
+
+    #[test]
+    fn a_gitlab_failed_status_is_a_failure() {
+        let v = json::parse(
+            r#"{"name":"rspec","status":"failed","target_url":"https://gitlab.com/job/1"}"#,
+        )
+        .unwrap();
+        let c = Check::parse_gitlab(&v);
+        assert_eq!(c.status, "completed");
+        assert_eq!(c.conclusion.as_deref(), Some("failure"));
     }
 
     #[test]
