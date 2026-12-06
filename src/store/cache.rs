@@ -245,7 +245,19 @@ pub fn scan_with_cache(
     rules: &IgnoreRules,
     attrs: &crate::support::attributes::Rules,
 ) -> ZResult<ScanResult> {
-    scan_with_cache_opts(conn, root, rules, attrs, false)
+    scan_with_cache_paths(conn, root, rules, attrs, &[])
+}
+
+/// Scan with explicit paths, so a path inside a convention directory can be reached without turning
+/// convention traversal on for the whole tree.
+pub fn scan_with_cache_paths(
+    conn: &Connection,
+    root: &Path,
+    rules: &IgnoreRules,
+    attrs: &crate::support::attributes::Rules,
+    paths: &[String],
+) -> ZResult<ScanResult> {
+    scan_with_cache_opts_paths(conn, root, rules, attrs, false, paths)
 }
 
 /// The same scan, told whether to descend into convention directories.
@@ -258,6 +270,17 @@ pub fn scan_with_cache_opts(
     rules: &IgnoreRules,
     attrs: &crate::support::attributes::Rules,
     descend_conventions: bool,
+) -> ZResult<ScanResult> {
+    scan_with_cache_opts_paths(conn, root, rules, attrs, descend_conventions, &[])
+}
+
+fn scan_with_cache_opts_paths(
+    conn: &Connection,
+    root: &Path,
+    rules: &IgnoreRules,
+    attrs: &crate::support::attributes::Rules,
+    descend_conventions: bool,
+    descend_paths: &[String],
 ) -> ZResult<ScanResult> {
     let t_all0 = std::time::Instant::now();
     let t_load0 = std::time::Instant::now();
@@ -304,8 +327,10 @@ pub fn scan_with_cache_opts(
         descend_conventions || crate::repo_dir(root).join("track-conventions").exists();
     let (walked, skipped_dirs) = if descend_conventions {
         crate::store::walk::scan_files_all(root, rules, &excluded)?
-    } else {
+    } else if descend_paths.is_empty() {
         crate::store::walk::scan_files_counting_skips(root, rules, &excluded)?
+    } else {
+        crate::store::walk::scan_files_counting_skips_scoped(root, rules, &excluded, descend_paths)?
     };
     let known: FxHashMap<String, (i64, i64, String)> = match cache_loader {
         Some(handle) => match handle.join() {
