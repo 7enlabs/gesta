@@ -1522,7 +1522,6 @@ pub(super) fn clone_http(
 /// that file the server only binds to loopback, so an open port with no
 /// password is never the accidental default.
 /// Watch the working tree and record changed paths for `status`.
-#[cfg(target_os = "linux")]
 pub fn cmd_watch() -> ZResult<()> {
     let (root, conn) = open_repo()?;
     let rules = crate::repo::load_ignore_rules(&root, &conn)?;
@@ -1540,13 +1539,6 @@ pub fn cmd_watch() -> ZResult<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn cmd_watch() -> ZResult<()> {
-    Err(bad(
-        "`gesta watch` needs Linux inotify; this build has no filesystem watcher".to_string(),
-    ))
 }
 
 pub fn cmd_serve(

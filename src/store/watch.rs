@@ -13,17 +13,246 @@
 //! `begin` holds the lock for the whole apply; the watcher blocks for that moment rather than the
 //! reader losing a path.
 
-#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
-
-use std::path::Path;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::collections::HashMap;
+use std::io::Read;
+#[cfg(not(target_os = "linux"))]
+use std::io::Write;
+use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "linux"))]
+use std::time::Duration;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::time::UNIX_EPOCH;
 
 use crate::ZResult;
 
+/// Directories whose contents `status` never reads are not watched either: the journal would fill
+/// with paths the scan then drops.
+fn skipped(name: &str) -> bool {
+    matches!(
+        name,
+        ".gesta" | ".git" | "target" | "build" | "dist" | "node_modules" | "vendor"
+    )
+}
+
+#[cfg(unix)]
+fn lock_exclusive(f: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn lock_exclusive_nonblocking(f: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unlock(f: &std::fs::File) {
+    use std::os::unix::io::AsRawFd;
+    unsafe {
+        libc::flock(f.as_raw_fd(), libc::LOCK_UN);
+    }
+}
+
+/// The Windows half of the journal lock. `flock` does not exist there, and `create_new` on a lock
+/// path is not enough: the watcher holds the lock for its whole life while readers take it for
+/// milliseconds, so the OS has to own the arbitration. Three kernel32 calls are cheaper to review
+/// than a dependency that wraps the same calls.
+#[cfg(windows)]
+mod win_lock {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            handle: *mut c_void,
+            flags: u32,
+            reserved: u32,
+            low: u32,
+            high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn UnlockFileEx(
+            handle: *mut c_void,
+            reserved: u32,
+            low: u32,
+            high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+
+    fn blank() -> Overlapped {
+        // SAFETY: `Overlapped` is a plain C struct; every field accepts an all-zero bit pattern
+        // (integers and a null pointer), which is also what the API documents for a fresh lock.
+        unsafe { std::mem::zeroed() }
+    }
+
+    pub fn lock(f: &std::fs::File, wait: bool) -> io::Result<()> {
+        let mut ov = blank();
+        let mut flags = LOCKFILE_EXCLUSIVE_LOCK;
+        if !wait {
+            flags |= LOCKFILE_FAIL_IMMEDIATELY;
+        }
+        // SAFETY: the handle comes from a live `File`, and `ov` outlives the call. The byte range
+        // starts at zero and covers the whole file.
+        let ok = unsafe { LockFileEx(f.as_raw_handle(), flags, 0, u32::MAX, u32::MAX, &mut ov) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn unlock(f: &std::fs::File) {
+        let mut ov = blank();
+        // SAFETY: same handle and stack-lived `Overlapped` as `lock`; the return value is
+        // deliberately ignored because dropping the journal must not turn into a panic.
+        unsafe {
+            UnlockFileEx(f.as_raw_handle(), 0, u32::MAX, u32::MAX, &mut ov);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn lock_exclusive(f: &std::fs::File) -> std::io::Result<()> {
+    win_lock::lock(f, true)
+}
+
+#[cfg(windows)]
+fn lock_exclusive_nonblocking(f: &std::fs::File) -> std::io::Result<()> {
+    win_lock::lock(f, false)
+}
+
+#[cfg(windows)]
+fn unlock(f: &std::fs::File) {
+    win_lock::unlock(f);
+}
+
+#[cfg(not(any(unix, windows)))]
+fn lock_exclusive(_f: &std::fs::File) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "no file locking on this platform",
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn lock_exclusive_nonblocking(f: &std::fs::File) -> std::io::Result<()> {
+    lock_exclusive(f)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn unlock(_f: &std::fs::File) {}
+
+/// A file's identity for the polling watcher. Size catches truncation even when the clock has not
+/// moved; mtime catches same-size edits. This is a change detector, never a content hash.
+#[cfg(any(not(target_os = "linux"), test))]
+type Snapshot = HashMap<String, (u64, u64)>;
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn stamp(md: &std::fs::Metadata) -> (u64, u64) {
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| {
+            d.as_secs()
+                .saturating_mul(1_000_000_000)
+                .saturating_add(u64::from(d.subsec_nanos()))
+        })
+        .unwrap_or(0);
+    (mtime, md.len())
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn walk_snapshot(dir: &Path, rel: &str, out: &mut Snapshot) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if skipped(&name) {
+            continue;
+        }
+        let child = if rel.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}/{}", rel, name)
+        };
+        let file_type = match entry.file_type() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        if file_type.is_dir() {
+            walk_snapshot(&entry.path(), &child, out)?;
+        } else {
+            let md = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            out.insert(child, stamp(&md));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn snapshot(root: &Path) -> std::io::Result<Snapshot> {
+    let mut out = HashMap::new();
+    walk_snapshot(root, "", &mut out)?;
+    Ok(out)
+}
+
+/// Paths whose stamp changed or that disappeared. A mass change becomes the journal's `!` marker
+/// because replaying ten thousand individual paths costs more than one full scan.
+#[cfg(any(not(target_os = "linux"), test))]
+fn changed_snapshot(old: &Snapshot, new: &Snapshot) -> Vec<String> {
+    const MAX_PATHS: usize = 10_000;
+    let mut out = Vec::new();
+    for (path, stamp) in new {
+        if old.get(path) != Some(stamp) {
+            out.push(path.clone());
+        }
+    }
+    for path in old.keys() {
+        if !new.contains_key(path) {
+            out.push(path.clone());
+        }
+    }
+    out.sort();
+    out.dedup();
+    if out.len() > MAX_PATHS {
+        vec!["!".to_string()]
+    } else {
+        out
+    }
+}
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
-    use std::io::{Read, Write};
-    use std::os::unix::io::AsRawFd;
+    use std::io::Write;
     use std::path::PathBuf;
 
     /// One inotify watch, keyed by the descriptor the kernel gave us.
@@ -52,28 +281,6 @@ mod platform {
         }
     }
 
-    fn lock_exclusive(f: &std::fs::File) -> std::io::Result<()> {
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    fn unlock(f: &std::fs::File) {
-        unsafe {
-            libc::flock(f.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-
-    /// Directories whose contents `status` never reads are not watched either: the journal would fill
-    /// with paths the scan then drops.
-    fn skipped(name: &str) -> bool {
-        matches!(
-            name,
-            ".gesta" | ".git" | "target" | "build" | "dist" | "node_modules" | "vendor"
-        )
-    }
-
     impl Watcher {
         pub fn start(root: &Path) -> ZResult<Watcher> {
             let dir = crate::repo_dir(root).join("watch");
@@ -84,7 +291,7 @@ mod platform {
                 .create(true)
                 .truncate(false)
                 .open(dir.join("lock"))?;
-            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if lock_exclusive_nonblocking(&lock).is_err() {
                 return Err(crate::bad(
                     "another `gesta watch` is already running in this repository".to_string(),
                 ));
@@ -262,99 +469,278 @@ mod platform {
             .map(|name| name.trim() == "gesta")
             .unwrap_or(false)
     }
+}
 
-    /// A batch of dirty paths, holding the journal lock until `finish`.
-    pub struct DirtyBatch {
+#[cfg(not(target_os = "linux"))]
+mod platform {
+    use super::*;
+
+    /// How often the polling watcher reads the tree. `status` is useful only if the journal is
+    /// fresher than the walk it replaces; one second is the point where a 100,000-file tree costs
+    /// roughly a tenth of one core and a change is visible before the next command.
+    const POLL_MS: u64 = 1_000;
+
+    /// Windows and macOS have no inotify. This watcher polls stats and records paths, keeping the
+    /// same journal, lock and `pump` contract as the Linux one. It deliberately does not read file
+    /// contents: the journal is a hint list, and `status` still hashes what it applies.
+    pub struct Watcher {
+        root: PathBuf,
+        snapshot: Snapshot,
         journal: std::fs::File,
-        offset_file: PathBuf,
-        pub paths: Vec<String>,
-        pub all: bool,
+        _lock: std::fs::File,
+        pid_file: PathBuf,
     }
 
-    impl DirtyBatch {
-        pub fn begin(root: &Path) -> ZResult<Option<DirtyBatch>> {
-            if !pid_alive(root) {
-                return Ok(None);
-            }
+    impl Drop for Watcher {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.pid_file);
+            let _ = std::fs::remove_file(crate::repo_dir(&self.root).join("watch/ready"));
+        }
+    }
+
+    impl Watcher {
+        pub fn start(root: &Path) -> ZResult<Watcher> {
             let dir = crate::repo_dir(root).join("watch");
+            std::fs::create_dir_all(&dir)?;
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(dir.join("lock"))?;
+            if lock_exclusive_nonblocking(&lock).is_err() {
+                return Err(crate::bad(
+                    "another `gesta watch` is already running in this repository".to_string(),
+                ));
+            }
             let journal = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
+                .create(true)
+                .truncate(true)
                 .open(dir.join("journal"))?;
-            lock_exclusive(&journal)?;
-            let offset_path = dir.join("offset");
-            let offset: u64 = std::fs::read_to_string(&offset_path)
-                .ok()
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(0);
-            let len = journal.metadata()?.len();
-            if offset > len {
-                return Ok(Some(DirtyBatch {
-                    journal,
-                    offset_file: offset_path,
-                    paths: Vec::new(),
-                    all: true,
-                }));
-            }
-            let mut f = &journal;
-            use std::io::Seek;
-            f.seek(std::io::SeekFrom::Start(offset))?;
-            let mut text = String::new();
-            f.read_to_string(&mut text)?;
-            let mut paths = Vec::new();
-            let mut all = false;
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                if line == "!" {
-                    all = true;
-                } else {
-                    paths.push(line.to_string());
-                }
-            }
-            paths.sort();
-            paths.dedup();
-            Ok(Some(DirtyBatch {
+            std::fs::write(dir.join("offset"), "0")?;
+            let snapshot = snapshot(root)?;
+            Ok(Watcher {
+                root: root.to_path_buf(),
+                snapshot,
                 journal,
-                offset_file: offset_path,
-                paths,
-                all,
-            }))
+                _lock: lock,
+                pid_file: dir.join("pid"),
+            })
         }
 
-        /// The cache is current, so the events can go. Offset first: a crash between the two
-        /// replays the batch, and replaying is idempotent; the other order would drop it.
-        pub fn finish(self) -> ZResult<()> {
-            std::fs::write(&self.offset_file, "0")?;
-            self.journal.set_len(0)?;
+        fn append(&mut self, path: &str) {
+            if path.is_empty() || path.split('/').any(skipped) {
+                return;
+            }
+            let _ = lock_exclusive(&self.journal);
+            let _ = writeln!(self.journal, "{}", path);
+            let _ = self.journal.flush();
             unlock(&self.journal);
+        }
+
+        /// A negative timeout blocks for one poll interval, zero scans immediately. The loop in
+        /// `cmd_watch` treats a returned error as "stop watching", so a broken tree is reported
+        /// instead of spinning on it forever.
+        pub fn pump(&mut self, timeout_ms: i32) -> std::io::Result<usize> {
+            let wait = if timeout_ms < 0 {
+                POLL_MS
+            } else {
+                (timeout_ms as u64).min(POLL_MS)
+            };
+            if wait > 0 {
+                std::thread::sleep(Duration::from_millis(wait));
+            }
+            let next = snapshot(&self.root)?;
+            let changed = changed_snapshot(&self.snapshot, &next);
+            self.snapshot = next;
+            let count = changed.len();
+            for path in changed {
+                self.append(&path);
+            }
+            Ok(count)
+        }
+
+        pub fn ready(&mut self) -> ZResult<()> {
+            let dir = crate::repo_dir(&self.root).join("watch");
+            std::fs::write(dir.join("pid"), std::process::id().to_string())?;
+            std::fs::write(dir.join("ready"), "1")?;
             Ok(())
+        }
+    }
+
+    pub fn pid_alive(root: &Path) -> bool {
+        let dir = crate::repo_dir(root).join("watch");
+        if !dir.join("ready").exists() {
+            return false;
+        }
+        let Ok(text) = std::fs::read_to_string(dir.join("pid")) else {
+            return false;
+        };
+        let Ok(pid) = text.trim().parse::<u32>() else {
+            return false;
+        };
+
+        #[cfg(windows)]
+        {
+            let Ok(out) = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+                .output()
+            else {
+                return false;
+            };
+            let text = String::from_utf8_lossy(&out.stdout);
+            let needle = pid.to_string();
+            text.lines().any(|line| {
+                let mut fields = line.split(',');
+                let image = fields.next().unwrap_or("").trim_matches('"');
+                let got = fields.next().unwrap_or("").trim_matches('"');
+                image.eq_ignore_ascii_case("gesta.exe") && got == needle
+            })
+        }
+
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            if unsafe { libc::kill(pid as i32, 0) } != 0 {
+                return false;
+            }
+            let Ok(out) = std::process::Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "comm="])
+                .output()
+            else {
+                return false;
+            };
+            return String::from_utf8_lossy(&out.stdout).contains("gesta");
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = pid;
+            false
         }
     }
 }
 
-#[cfg(target_os = "linux")]
-pub use platform::{DirtyBatch, Watcher};
+pub use platform::{pid_alive, Watcher};
 
-#[cfg(not(target_os = "linux"))]
-pub fn pid_alive(_root: &Path) -> bool {
-    false
-}
-
-#[cfg(not(target_os = "linux"))]
+/// A batch of dirty paths, holding the journal lock until `finish`.
 pub struct DirtyBatch {
+    journal: std::fs::File,
+    offset_file: PathBuf,
     pub paths: Vec<String>,
     pub all: bool,
 }
 
-#[cfg(not(target_os = "linux"))]
 impl DirtyBatch {
-    pub fn begin(_root: &Path) -> ZResult<Option<DirtyBatch>> {
-        Ok(None)
+    pub fn begin(root: &Path) -> ZResult<Option<DirtyBatch>> {
+        if !pid_alive(root) {
+            return Ok(None);
+        }
+        let dir = crate::repo_dir(root).join("watch");
+        let journal = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("journal"))?;
+        lock_exclusive(&journal)?;
+        let offset_path = dir.join("offset");
+        let offset: u64 = std::fs::read_to_string(&offset_path)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        let len = journal.metadata()?.len();
+        if offset > len {
+            return Ok(Some(DirtyBatch {
+                journal,
+                offset_file: offset_path,
+                paths: Vec::new(),
+                all: true,
+            }));
+        }
+        let mut f = &journal;
+        use std::io::Seek;
+        f.seek(std::io::SeekFrom::Start(offset))?;
+        let mut text = String::new();
+        f.read_to_string(&mut text)?;
+        let mut paths = Vec::new();
+        let mut all = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line == "!" {
+                all = true;
+            } else {
+                paths.push(line.to_string());
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        Ok(Some(DirtyBatch {
+            journal,
+            offset_file: offset_path,
+            paths,
+            all,
+        }))
     }
+
+    /// The cache is current, so the events can go. Offset first: a crash between the two
+    /// replays the batch, and replaying is idempotent; the other order would drop it.
     pub fn finish(self) -> ZResult<()> {
+        std::fs::write(&self.offset_file, "0")?;
+        self.journal.set_len(0)?;
+        unlock(&self.journal);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_polling_delta_names_changed_and_deleted_paths() {
+        let mut old = Snapshot::new();
+        old.insert("same.txt".to_string(), (1, 10));
+        old.insert("edit.txt".to_string(), (1, 10));
+        old.insert("gone.txt".to_string(), (1, 10));
+        let mut new = Snapshot::new();
+        new.insert("same.txt".to_string(), (1, 10));
+        new.insert("edit.txt".to_string(), (2, 10));
+        new.insert("new.txt".to_string(), (3, 10));
+        assert_eq!(
+            changed_snapshot(&old, &new),
+            vec![
+                "edit.txt".to_string(),
+                "gone.txt".to_string(),
+                "new.txt".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mass_change_becomes_one_full_scan_marker() {
+        let old = Snapshot::new();
+        let mut new = Snapshot::new();
+        for i in 0..10_001 {
+            new.insert(format!("f{i}"), (1, 1));
+        }
+        assert_eq!(changed_snapshot(&old, &new), vec!["!".to_string()]);
+    }
+    #[test]
+    fn a_polling_snapshot_sees_a_new_and_a_removed_file() {
+        let dir = std::env::temp_dir().join(format!("gesta-watch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        let first = snapshot(&dir).unwrap();
+        std::fs::write(dir.join("b.txt"), b"b").unwrap();
+        let second = snapshot(&dir).unwrap();
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        let third = snapshot(&dir).unwrap();
+        assert_eq!(changed_snapshot(&first, &second), vec!["b.txt".to_string()]);
+        assert_eq!(changed_snapshot(&second, &third), vec!["a.txt".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
