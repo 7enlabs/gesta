@@ -179,8 +179,12 @@ The two that matter in practice:
 and JSON body the client sends, the three CI verdicts and their exit codes, protection, an
 unprotected branch, a 403, and the refusal when no token is set.
 
-GitLab, Gitea and Gitee have also been exercised against public services without a repository write:
-`gitea.com/gitea/act_runner` served its pull list, one pull, and its commit-status rows; a Gitea
-protection read without admin correctly surfaced 403. `gitee.com/oschina/git-osc` served pull 14 and
-its check-runs through `/api/v5`. The GitLab token available here could read neither `/user` nor a
-project, so GitLab remains fixture-tested rather than live-tested.
+All four providers have been exercised live. Read-only checks: `gitea.com/gitea/act_runner` served
+its pull list, one pull, and its commit-status rows; a Gitea protection read without admin correctly
+surfaced 403. `gitee.com/oschina/git-osc` served pull 14 and its check-runs through `/api/v5`.
+
+Write checks ran against throwaway private repositories: `zenreview/gesta-forge-test` on gitlab.com
+(push without `.git`, then `pr create`, list, view, ci and protection) and
+`z3nn/gesta-forge-test` on gitee.com (`pr create`, list, view, ci and protection). The hosted GitLab
+git endpoint needs `.git`; `Endpoint::new` adds it when the URL is extensionless, so the caller does
+not have to.
