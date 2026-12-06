@@ -51,5 +51,20 @@ fn an_explicit_convention_path_is_committed_and_other_conventions_stay_out() {
         "an unrelated convention directory was committed: {text}"
     );
 
+    let status = Command::new(bin())
+        .arg("status")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        !status_text.contains("deleted ("),
+        "a tracked convention file was reported deleted: {status_text}"
+    );
+    assert!(
+        status_text.contains("working tree clean"),
+        "status is not clean: {status_text}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

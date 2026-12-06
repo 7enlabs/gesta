@@ -47,10 +47,32 @@ pub fn create_changeset_scoped(
     author: &str,
     paths: &[String],
 ) -> ZResult<Option<NewChangeset>> {
-    let wanted: Vec<String> = paths
-        .iter()
-        .map(|p| p.trim_start_matches("./").replace('\\', "/"))
-        .collect();
+    let mut wanted: Vec<String> = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let mut p = raw.trim().replace('\\', "/");
+        p = p.trim_start_matches("./").trim_end_matches('/').to_string();
+        if p.is_empty() {
+            continue;
+        }
+        if std::path::Path::new(&p).is_absolute() {
+            let root_text = root.to_string_lossy().replace('\\', "/");
+            let root_text = root_text.trim_end_matches('/');
+            if p == root_text {
+                p.clear();
+            } else if let Some(rest) = p.strip_prefix(&(root_text.to_string() + "/")) {
+                p = rest.trim_end_matches('/').to_string();
+            } else {
+                return Err(bad(format!(
+                    "path {} is outside the repository {}",
+                    raw,
+                    root.display()
+                )));
+            }
+        }
+        if !p.is_empty() {
+            wanted.push(p);
+        }
+    }
     let in_scope = |rel: &str| -> bool {
         if wanted.is_empty() {
             return true;

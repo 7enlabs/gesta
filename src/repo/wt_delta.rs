@@ -130,7 +130,7 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
     // When a watcher is running, the journal says which paths changed and the cache answers the
     // rest. A directory event or an overflow says the journal cannot answer, and the full scan runs.
     let dirty = crate::store::watch::DirtyBatch::begin(root)?;
-    let scanned = match &dirty {
+    let mut scanned = match &dirty {
         Some(batch) if !batch.all => {
             match crate::store::cache::scan_with_dirty(conn, root, &rules, &attrs, &batch.paths)? {
                 Some(scan) => scan,
@@ -151,6 +151,31 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
         },
         None => committed_tree_sorted(conn, branch)?,
     };
+    // A branch may track a path inside a convention directory. The default walk skips that directory,
+    // so the path would land in `missing` and be reported as deleted even though it is on disk
+    // (#712). If the committed tree names any path under a skipped directory, redo the scan with those
+    // directories explicitly opened; the second walk is paid only by repositories that track one.
+    if !scanned.skipped_dirs.is_empty() {
+        let skipped = scanned.skipped_dirs.clone();
+        let tracked_dirs: Vec<String> = skipped
+            .iter()
+            .filter(|dir| {
+                committed
+                    .iter()
+                    .any(|(path, _)| path == *dir || path.starts_with(&((*dir).clone() + "/")))
+            })
+            .cloned()
+            .collect();
+        if !tracked_dirs.is_empty() {
+            scanned = crate::store::cache::scan_with_cache_paths(
+                conn,
+                root,
+                &rules,
+                &attrs,
+                &tracked_dirs,
+            )?;
+        }
+    }
     let ms_committed = t_ms0.elapsed().as_millis();
     let ms_scan = t_scan0.elapsed().as_millis();
     if std::env::var_os("GESTA_PROFILE").is_some() {
