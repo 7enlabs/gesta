@@ -1171,7 +1171,8 @@ fn cdc_chunk_offsets(data: &[u8]) -> Vec<(usize, usize)> {
             hash = hash.wrapping_mul(31).wrapping_add(data[i] as u64);
             if i >= CDC_WINDOW {
                 hash = hash.wrapping_sub(
-                    (data[i - CDC_WINDOW] as u64).wrapping_mul(31u64.pow(CDC_WINDOW as u32)),
+                    (data[i - CDC_WINDOW] as u64)
+                        .wrapping_mul(31u64.wrapping_pow(CDC_WINDOW as u32)),
                 );
             }
             if hash.is_multiple_of(CDC_MODULUS) {
@@ -1270,7 +1271,7 @@ fn cdc_cut_at_start(window: &[u8]) -> usize {
         hash = hash.wrapping_mul(31).wrapping_add(window[i] as u64);
         if i >= CDC_WINDOW {
             hash = hash.wrapping_sub(
-                (window[i - CDC_WINDOW] as u64).wrapping_mul(31u64.pow(CDC_WINDOW as u32)),
+                (window[i - CDC_WINDOW] as u64).wrapping_mul(31u64.wrapping_pow(CDC_WINDOW as u32)),
             );
         }
         if hash.is_multiple_of(CDC_MODULUS) {

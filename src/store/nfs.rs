@@ -33,7 +33,6 @@ const NFS_PROG: u32 = 100003;
 const NFS_VERS: u32 = 3;
 /// The mount protocol, whose only job here is to hand back the root file handle.
 const MOUNT_PROG: u32 = 100005;
-const MOUNT_VERS: u32 = 3;
 
 const AUTH_NULL: u32 = 0;
 const AUTH_UNIX: u32 = 1;
@@ -41,10 +40,7 @@ const AUTH_UNIX: u32 = 1;
 // NFSv3 status codes, the ones this server can answer.
 const NFS3_OK: u32 = 0;
 const NFS3ERR_NOENT: u32 = 2;
-const NFS3ERR_IO: u32 = 5;
-const NFS3ERR_ACCES: u32 = 13;
 const NFS3ERR_NOTDIR: u32 = 20;
-const NFS3ERR_INVAL: u32 = 22;
 const NFS3ERR_ROFS: u32 = 30;
 const NFS3ERR_NOTSUPP: u32 = 10004;
 

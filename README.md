@@ -86,7 +86,7 @@ gesta blame src/main.rs
 | `git import <path>` | Read a git repository into this one, no git binary needed |
 | `git export <path>` | Write a git repository that git reads, same commit ids |
 | `git push <remote>` | Send branches to any git remote through the git binary |
-| `git pull <remote>` | Fetch branches from a git remote and import what is new |
+| `git pull <remote> [--pulls N]` | Fetch branches and, with `--pulls N`, the newest N pull heads |
 | `forge pull <url> [branch]` | Fetch a branch and its tags from a git host, without the git binary |
 | `gc` | Remove unreachable objects and vacuum the database |
 | `brief [--json] [--fix] [--stash]` | Where the session stands, and `--fix` does the safe part |
@@ -354,6 +354,7 @@ gesta git export ../git-export             # a repository git reads
 gesta git export ../git-export --branch main
 gesta git push git@github.com:me/project   # send to any git remote
 gesta git pull https://github.com/me/project  # bring back what is new
+gesta git pull https://github.com/me/project --pulls 1  # bring PR 1's head in as pull/1
 ```
 
 ```sh

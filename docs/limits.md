@@ -24,9 +24,9 @@ jquery/jquery   5,286 of 5,465 refs are refs/pull/*  (97%)  325 KB
 
 The numbers in this paragraph used to read "177 of 245 refs, 89 KB", which matched neither repository
 when it was checked. A count in prose rots when the next pull request opens, so the shape is what is
-claimed here and the exact figures are dated. `git import --pulls N` takes N pull refs as branches when
-a caller asks for them; fetching a PR for review without pushing is still not a workflow gesta
-supports.
+claimed here and the exact figures are dated. `git import --pulls N` reads N pull refs from a git
+directory, and `git pull <remote> --pulls N` fetches the newest N `refs/pull/*/head` from a remote as
+branches named `pull/<n>`. There is no merge button behind that branch: it is read-only review material.
 
 **Your repository lives under `build/`, `dist/`, `target/`, `node_modules/`, `.venv/`, `venv/` or
 `__pycache__/` and you need those files versioned.** The walk steps over those directories as

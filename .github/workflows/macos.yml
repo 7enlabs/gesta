@@ -2,17 +2,11 @@ name: macos
 
 # macOS is built by `release.yml` on a tag, in two targets, and that build has been green.
 #
-# It is NOT a per-pull-request job, and the reason is measured rather than assumed. Added to
-# `gate.yml`, the job never received a runner: on PR #612 it sat queued from 09:42:21 and was cancelled
-# at 09:57:24 with an empty `runner_name` and no steps executed, and on the run after it stayed queued
-# for more than ten minutes while the Linux and Windows jobs finished. A required check that cannot get
-# a machine blocks every change, which is worse than a platform tested on a schedule.
-#
-# So the platform is covered on its own clock:
-#
-# - every night, which catches a darwin-only regression within a day,
-# - on demand, before a release,
-# - and on the tag itself through `release.yml`, which builds and runs the binary.
+# Every pull request gets a macOS build and test on `macos-15-intel`, the label that actually
+# answered here. The scheduled job keeps the full matrix on its own clock, and `release.yml` builds
+# the shipped targets on a tag. The earlier attempt to add `macos-latest` to the PR gate queued and
+# was cancelled; the Intel runner is the one that answered on the first try (see the measurement
+# below), so the PR job names it rather than the floating label.
 #
 # Measured on 03/12: the arm64 pool (`macos-latest`, `macos-13`) queued and was then cancelled with an
 # empty `runner_name` on five dispatches, while `macos-15-intel` answered on the first try and found
@@ -20,9 +14,13 @@ name: macos
 # Intel labels and fails nothing if only one of them ever gets a machine.
 
 on:
+  pull_request:
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -31,6 +29,7 @@ env:
 jobs:
   test:
     name: test (macos)
+    if: github.event_name != 'pull_request'
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -51,10 +50,35 @@ jobs:
       - name: Lint
         run: cargo clippy --release --all-targets -- -D warnings
 
+  pull-request:
+    name: test (macos pr)
+    if: github.event_name == 'pull_request'
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
+          sw_vers
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Lint
+        run: cargo clippy --release --all-targets -- -D warnings
+
   # The NFS mount, on a real Mac. `test` above builds and lints; this one runs the command a user
   # runs, under sudo because `mount_nfs` needs root.
   mount:
     name: mount (${{ matrix.os }})
+    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:

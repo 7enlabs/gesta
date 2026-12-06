@@ -47,10 +47,34 @@ pub fn create_changeset_scoped(
     author: &str,
     paths: &[String],
 ) -> ZResult<Option<NewChangeset>> {
-    let wanted: Vec<String> = paths
-        .iter()
-        .map(|p| p.trim_start_matches("./").replace('\\', "/"))
-        .collect();
+    let mut wanted: Vec<String> = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let mut p = raw.trim().replace('\\', "/");
+        p = p.trim_start_matches("./").trim_end_matches('/').to_string();
+        if p.is_empty() {
+            continue;
+        }
+        if std::path::Path::new(&p).is_absolute() {
+            // macOS has `/var -> /private/var`; the repository root reported by the OS is the
+            // canonical one while the caller typed the path through the symlink. Canonicalise both
+            // sides before comparing, rather than calling a path inside the repository "outside".
+            let abs = std::fs::canonicalize(&p).unwrap_or_else(|_| std::path::PathBuf::from(&p));
+            let root_abs = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            match abs.strip_prefix(&root_abs) {
+                Ok(rest) => p = rest.to_string_lossy().replace('\\', "/"),
+                Err(_) => {
+                    return Err(bad(format!(
+                        "path {} is outside the repository {}",
+                        raw,
+                        root.display()
+                    )))
+                }
+            }
+        }
+        if !p.is_empty() {
+            wanted.push(p);
+        }
+    }
     let in_scope = |rel: &str| -> bool {
         if wanted.is_empty() {
             return true;

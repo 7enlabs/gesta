@@ -14,9 +14,9 @@ pub fn cmd_git_push(remote: &str, branch: Option<&str>) -> ZResult<()> {
 }
 
 /// Fetch from a git remote and import what arrived.
-pub fn cmd_git_pull(remote: &str, prefix: Option<&str>) -> ZResult<()> {
+pub fn cmd_git_pull(remote: &str, prefix: Option<&str>, pulls: usize) -> ZResult<()> {
     let (_root, conn) = open_repo()?;
-    let got = crate::cli::git_bridge::pull_from_git_remote(&conn, remote, prefix)?;
+    let got = crate::cli::git_bridge::pull_from_git_remote(&conn, remote, prefix, pulls)?;
     println!(
         "imported {} commit(s), {} already present",
         got.commits, got.skipped

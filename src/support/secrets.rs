@@ -209,12 +209,12 @@ pub(crate) fn derive_key(passphrase: &str, salt: &[u8]) -> [u8; 32] {
     // attacker who already has the file.
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, salt);
     let tag = ring::hmac::sign(&key, passphrase.as_bytes());
-    let mut out = [0u8; 32];
-    out.copy_from_slice(tag.as_ref());
-    out
+    tag.as_ref()
+        .try_into()
+        .expect("HMAC-SHA256 always produces 32 bytes")
 }
 
-fn random_bytes(n: usize) -> ZResult<Vec<u8>> {
+pub(crate) fn random_bytes(n: usize) -> ZResult<Vec<u8>> {
     let mut buf = vec![0u8; n];
     SystemRandom::new()
         .fill(&mut buf)
