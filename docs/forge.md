@@ -161,8 +161,9 @@ GESTA_FORGE_TOKEN=... gesta forge protection https://github.com/owner/repo --bra
   needs repository admin, and a 403 is an error rather than "not protected".
 - GitLab CI rows map `failed`/`canceled` to red, `running`/`pending` to still-running, and `success`
   to green. Gitea's commit statuses use `context`, map `failure`/`error` to red and
-  `pending`/`running` to still-running. A branch with no protection answers "not protected" and
-  exits 0.
+  `pending`/`running` to still-running. Gitee exposes check-runs at
+  `/repos/<owner>/<repo>/commits/<sha>/check-runs`. A branch with no protection answers "not
+  protected" and exits 0.
 
 ### When the forge refuses
 
@@ -178,7 +179,8 @@ The two that matter in practice:
 and JSON body the client sends, the three CI verdicts and their exit codes, protection, an
 unprotected branch, a 403, and the refusal when no token is set.
 
-GitLab and Gitea have also been exercised against their public services without a repository write:
+GitLab, Gitea and Gitee have also been exercised against public services without a repository write:
 `gitea.com/gitea/act_runner` served its pull list, one pull, and its commit-status rows; a Gitea
-protection read without admin correctly surfaced 403. The GitLab token available here could read
-neither `/user` nor a project, so GitLab remains fixture-tested rather than live-tested.
+protection read without admin correctly surfaced 403. `gitee.com/oschina/git-osc` served pull 14 and
+its check-runs through `/api/v5`. The GitLab token available here could read neither `/user` nor a
+project, so GitLab remains fixture-tested rather than live-tested.
