@@ -622,7 +622,21 @@ pub fn scan_files_counting_skips(
     rules: &IgnoreRules,
     exclude: &[String],
 ) -> std::io::Result<Walked> {
-    scan_files_inner(root, rules, exclude, false)
+    scan_files_inner(root, rules, exclude, false, &[])
+}
+
+/// The same walk, but descend into a convention directory when an explicit path names it.
+///
+/// `changeset create --path build/Makefile` has named a file inside a convention directory; skipping
+/// the directory makes the path match nothing. Only the named convention is entered, so a path under
+/// `build/` does not also read `target/` or `node_modules/`.
+pub fn scan_files_counting_skips_scoped(
+    root: &Path,
+    rules: &IgnoreRules,
+    exclude: &[String],
+    descend_paths: &[String],
+) -> std::io::Result<Walked> {
+    scan_files_inner(root, rules, exclude, false, descend_paths)
 }
 
 /// Every file, including the ones inside convention directories.
@@ -636,7 +650,7 @@ pub fn scan_files_all(
     rules: &IgnoreRules,
     exclude: &[String],
 ) -> std::io::Result<Walked> {
-    scan_files_inner(root, rules, exclude, true)
+    scan_files_inner(root, rules, exclude, true, &[])
 }
 
 fn scan_files_inner(
@@ -644,6 +658,7 @@ fn scan_files_inner(
     rules: &IgnoreRules,
     exclude: &[String],
     descend_conventions: bool,
+    descend_paths: &[String],
 ) -> std::io::Result<Walked> {
     // Two phases, because they cost different things and only one of them parallelises. Readdir is
     // one call per directory and the walk is already cheap; stat is one syscall per file and on this
@@ -692,17 +707,23 @@ fn scan_files_inner(
             // every scan with no warning - a file the user asked to track and never could.
             let is_convention = CONVENTION_DIRS.contains(&name.as_ref());
             let is_vcs = SKIP_DIRS.contains(&name.as_ref()) && !is_convention;
-            // A convention directory is walked when the caller asked for everything; a VCS
-            // directory never is, on any call, because it is not content under any name.
-            if ftype.is_dir() && (is_vcs || (is_convention && !descend_conventions)) {
+            // A convention directory is walked when the caller asked for everything, or when an
+            // explicit path names a file inside it. A VCS directory never is, on any call, because it
+            // is not content under any name.
+            let dir_rel = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{}/{}", prefix, name)
+            };
+            let named = descend_paths.iter().any(|p| {
+                let p = p.trim_start_matches("./").trim_end_matches('/');
+                p == dir_rel || p.starts_with(&(dir_rel.clone() + "/"))
+            });
+            if ftype.is_dir() && (is_vcs || (is_convention && !descend_conventions && !named)) {
                 // The VCS directories are never content, so they are not worth mentioning. The rest
                 // are named so a caller can say "I did not look in build/".
                 if is_convention {
-                    skipped_dirs.push(if prefix.is_empty() {
-                        name.to_string()
-                    } else {
-                        format!("{}/{}", prefix, name)
-                    });
+                    skipped_dirs.push(dir_rel);
                 }
                 continue;
             }

@@ -71,7 +71,7 @@ pub fn create_changeset_scoped(
     let committed = committed_tree(conn, &branch)?;
 
     let attrs = crate::support::attributes::Rules::load(root);
-    let scanned = crate::store::cache::scan_with_cache(conn, root, &rules, &attrs)?;
+    let scanned = crate::store::cache::scan_with_cache_paths(conn, root, &rules, &attrs, &wanted)?;
     if let Some(first) = scanned.unreadable.first() {
         return Err(bad(format!(
             "cannot read {} ({} more)",

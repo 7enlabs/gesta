@@ -30,8 +30,8 @@ supports.
 
 **Your repository lives under `build/`, `dist/`, `target/`, `node_modules/`, `.venv/`, `venv/` or
 `__pycache__/` and you need those files versioned.** The walk steps over those directories as
-conventions. A hand-written file that lives in one of them is never committed, and `status` answers
-"working tree clean":
+conventions. A default commit skips a hand-written file that lives in one of them, and `status`
+answers "working tree clean":
 
 ```
 $ mkdir -p build && echo '# a real source file' > build/Makefile
@@ -47,7 +47,9 @@ with it - because a switch that only works in one direction is worse than none.
 
 
 Since this was found, `clean --ignored` refuses to delete into a convention directory unless you name a
-path inside it - but the commit side still skips them, and naming a path does not help there.
+path inside it. `changeset create --path build/Makefile` now descends into that one convention
+directory, so an explicit path is committed; a path is not a request to scan every convention, and
+`target/` or `node_modules/` stay out unless named.
 
 **You expect `pull` to leave untouched files alone.** Both `materialise` and `restore_worktree` skip a
 path whose bytes already match, so a pull with nothing new writes nothing and a merge writes only the
