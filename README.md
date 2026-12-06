@@ -333,6 +333,10 @@ Merge is real three way. It computes the merge base, applies both sides, writes 
 
 Text output is for a person reading a terminal. Anything that parses results should use `--json` or the MCP server, not scrape lines: a message containing a space or a quote would break a scraper, and a JSON parser does not care.
 
+Every command also accepts the global `--quiet`, which suppresses stdout for the whole process while
+leaving errors on stderr and the exit code unchanged. `--quiet` and `--json` are mutually exclusive: a
+caller that wants a document must not also ask for silence.
+
 ## Working with git repositories
 
 A git repository can be read into this one and written back out, without calling the git

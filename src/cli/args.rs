@@ -20,8 +20,11 @@ use clap::{Parser, Subcommand};
 #[command(name = "gesta", version, about = "Source control for AI agents")]
 pub struct Cli {
     /// Print machine-readable JSON instead of text
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "quiet")]
     pub json: bool,
+    /// Suppress stdout entirely; errors still go to stderr
+    #[arg(long, global = true)]
+    pub quiet: bool,
     #[command(subcommand)]
     pub cmd: Cmd,
 }

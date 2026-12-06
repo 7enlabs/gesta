@@ -464,6 +464,15 @@ fn example_for(argv: &[String]) -> Option<&'static str> {
 }
 
 fn run() -> ZResult<()> {
+    // `--quiet` is a descriptor-level promise, so it has to be in force before clap can print help or
+    // usage on stdout. Scan the raw arguments once; a command that later sees the parsed flag uses the
+    // same setting, and a `--quiet` that clap rejects still gets its error on stderr.
+    let raw_args: Vec<String> = std::env::args().collect();
+    let quiet = raw_args.iter().any(|a| a == "--quiet");
+    let json = raw_args.iter().any(|a| a == "--json");
+    if quiet && !json {
+        crate::support::quiet::silence_stdout()?;
+    }
     // `try_parse` rather than `parse`, so the missing-argument message can carry one line the
     // parser does not write: what the command is for and an example of it filled in. clap already
     // prints `Usage: gesta changeset create <MESSAGE>`, which names the shape to a reader who knows
@@ -573,6 +582,7 @@ fn run() -> ZResult<()> {
         }
     };
     let json = cli.json;
+    let _quiet = cli.quiet;
     cli::JSON_REQUESTED.store(json, std::sync::atomic::Ordering::Relaxed);
     // A command with a side effect must refuse `--json` BEFORE it runs, not after.
     //
