@@ -24,6 +24,7 @@ pub enum ForgeKind {
     GitHub,
     GitLab,
     Gitea,
+    Gitee,
 }
 
 /// Which repository on which API, and how to address it.
@@ -43,7 +44,7 @@ impl RepoRef {
 
     fn path(&self, suffix: &str) -> String {
         match self.kind {
-            ForgeKind::GitHub | ForgeKind::Gitea => {
+            ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::Gitee => {
                 format!("/repos/{}/{}{}", self.owner, self.name, suffix)
             }
             // GitLab identifies a project by its URL-encoded path, not two path segments.
@@ -96,6 +97,7 @@ pub fn parse_repo(url: &str, api: Option<&str>) -> ZResult<RepoRef> {
     let kind = match host.as_deref() {
         Some("gitlab.com") => ForgeKind::GitLab,
         Some("gitea.com") => ForgeKind::Gitea,
+        Some("gitee.com") => ForgeKind::Gitee,
         _ => ForgeKind::GitHub,
     };
     let api = match api {
@@ -103,11 +105,12 @@ pub fn parse_repo(url: &str, api: Option<&str>) -> ZResult<RepoRef> {
         None => match (host.as_deref(), kind) {
             (Some("gitlab.com"), ForgeKind::GitLab) => "https://gitlab.com/api/v4".to_string(),
             (Some("gitea.com"), ForgeKind::Gitea) => "https://gitea.com/api/v1".to_string(),
+            (Some("gitee.com"), ForgeKind::Gitee) => "https://gitee.com/api/v5".to_string(),
             (Some("github.com"), _) | (None, _) => "https://api.github.com".to_string(),
             (Some(other), _) => {
                 return Err(bad(format!(
-                    "{} is not a known forge. This client implements GitHub and gitlab.com; \
-                     pass --api with the REST base for an Enterprise, GitLab or test server",
+                    "{} is not a known forge. This client implements GitHub, gitlab.com, gitea.com \
+                     and gitee.com; pass --api with the REST base for another host",
                     other
                 )))
             }
@@ -140,7 +143,7 @@ impl Api {
         let url = format!("{}{}", self.repo.api, path);
         let (auth_name, auth_value, accept) = match self.repo.kind {
             ForgeKind::GitLab => ("PRIVATE-TOKEN", self.token.clone(), "application/json"),
-            ForgeKind::Gitea => (
+            ForgeKind::Gitea | ForgeKind::Gitee => (
                 "Authorization",
                 format!("token {}", self.token),
                 "application/json",
@@ -209,7 +212,7 @@ impl Api {
         draft: bool,
     ) -> ZResult<Pull> {
         let (path, payload) = match self.repo.kind {
-            ForgeKind::GitHub | ForgeKind::Gitea => (
+            ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::Gitee => (
                 self.repo.path("/pulls"),
                 Json::obj(vec![
                     ("title", Json::str(title)),
@@ -240,7 +243,7 @@ impl Api {
         };
         let v = self.call_json("POST", &path, Some(&payload))?;
         let parsed = match self.repo.kind {
-            ForgeKind::GitHub | ForgeKind::Gitea => Pull::parse(&v),
+            ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::Gitee => Pull::parse(&v),
             ForgeKind::GitLab => Pull::parse_gitlab(&v),
         };
         parsed.ok_or_else(|| bad("the forge accepted the pull request but did not describe it"))
@@ -253,7 +256,7 @@ impl Api {
                 "closed" => "closed",
                 _ => "all",
             },
-            ForgeKind::GitHub | ForgeKind::Gitea => state,
+            ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::Gitee => state,
         };
         let path = self.repo.path(&format!(
             "{}?state={}&per_page={}",
@@ -276,7 +279,7 @@ impl Api {
         Ok(items
             .iter()
             .filter_map(|v| match self.repo.kind {
-                ForgeKind::GitHub | ForgeKind::Gitea => Pull::parse(v),
+                ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::Gitee => Pull::parse(v),
                 ForgeKind::GitLab => Pull::parse_gitlab(v),
             })
             .collect())
@@ -284,12 +287,14 @@ impl Api {
 
     pub fn pr_view(&self, number: i64) -> ZResult<Pull> {
         let path = self.repo.path(&match self.repo.kind {
-            ForgeKind::GitHub | ForgeKind::Gitea => format!("/pulls/{}", number),
+            ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::Gitee => {
+                format!("/pulls/{}", number)
+            }
             ForgeKind::GitLab => format!("/merge_requests/{}", number),
         });
         let v = self.call_json("GET", &path, None)?;
         let parsed = match self.repo.kind {
-            ForgeKind::GitHub | ForgeKind::Gitea => Pull::parse(&v),
+            ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::Gitee => Pull::parse(&v),
             ForgeKind::GitLab => Pull::parse_gitlab(&v),
         };
         parsed.ok_or_else(|| bad(format!("pull request {} could not be read", number)))
@@ -298,6 +303,19 @@ impl Api {
     // ---- CI ----
 
     pub fn ci_status(&self, sha: &str) -> ZResult<CiReport> {
+        if self.repo.kind == ForgeKind::Gitee {
+            let path = self
+                .repo
+                .path(&format!("/commits/{}/check-runs?per_page=100", sha));
+            let v = self.call_json("GET", &path, None)?;
+            let mut checks = Vec::new();
+            if let Some(Json::Arr(items)) = json::field(&v, "check_runs") {
+                for item in items {
+                    checks.push(Check::parse(item));
+                }
+            }
+            return Ok(CiReport::build(sha, checks, None));
+        }
         if self.repo.kind == ForgeKind::Gitea {
             let path = self
                 .repo
@@ -439,6 +457,10 @@ fn denial_hint(status: u16, method: &str, kind: ForgeKind) -> &'static str {
         (ForgeKind::GitLab, 403) => {
             ". The GitLab token lacks the scope this call needs: `read_api`/`api` and access to the \
                 project, or a project access token with the matching role."
+        }
+        (ForgeKind::Gitee, 403) => {
+            ". The Gitee token lacks the scope or repository role this call needs; check the token \
+                on gitee.com and the repository's member permissions."
         }
         (_, 401) => ". The token is missing, expired, or not the one this host accepts.",
         (_, 403) => {
@@ -878,6 +900,14 @@ mod tests {
         assert!(p.protected);
         assert_eq!(p.required_checks, vec!["gate", "build"]);
         assert_eq!(p.required_reviews, 2);
+    }
+
+    #[test]
+    fn gitee_is_addressed_by_its_v5_api_and_repo_path() {
+        let r = parse_repo("https://gitee.com/o/r", None).unwrap();
+        assert_eq!(r.kind, ForgeKind::Gitee);
+        assert_eq!(r.api, "https://gitee.com/api/v5");
+        assert_eq!(r.path("/pulls"), "/repos/o/r/pulls");
     }
 
     #[test]
