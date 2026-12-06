@@ -448,7 +448,7 @@ mod tests {
             .unwrap();
         // The body of `z.txt` is gone, so the checkout dies on it after writing `a.txt`.
         conn.execute(
-            "DELETE FROM objects WHERE hash = ?1",
+            "DELETE FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
             rusqlite::params![broken],
         )
         .unwrap();

@@ -784,7 +784,7 @@ mod tests {
 
         // Replace the bytes, keeping the row's hash. This is what an attacker or a bad disk does.
         conn.execute(
-            "UPDATE objects SET content = ?2 WHERE hash = ?1",
+            "UPDATE objects SET content = ?2 WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
             rusqlite::params![hash, b"ALTERED".to_vec()],
         )
         .unwrap();

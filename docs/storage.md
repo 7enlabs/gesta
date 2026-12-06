@@ -1,14 +1,14 @@
 # Why packing small objects did not help
 
-A tree of 1000 tiny files costs git between **2.4x and 2.9x** in disk on the current build, depending
+A tree of 1000 tiny files costs git between **2.2x and 2.6x** in disk on the current build, depending
 entirely on how much the files share. All three figures below are measured after each store's own
 compaction: this tool vacuumed, git packed.
 
 | Tree, 1000 files, distinct contents | gesta | git | ratio |
 |---|---|---|---|
-| every file different, nothing shared | 675,978 | 284,431 | **2.38x** |
-| every file has the same 200-line prologue | 575,626 | 198,843 | **2.89x** |
-| small JSON, same shape, different values | 673,418 | 260,183 | **2.59x** |
+| every file different, nothing shared | 617,610 | 284,431 | **2.17x** |
+| every file has the same 200-line prologue | 517,258 | 198,843 | **2.60x** |
+| small JSON, same shape, different values | 615,050 | 260,183 | **2.36x** |
 
 The figures move by a few percent between runs because `gc` and git's packing both depend on how much
 the files happen to share. Before object ids the same three shapes measured 4.97x, 7.11x and 5.32x;
@@ -35,7 +35,7 @@ Two edge cases kept the old surface honest:
   `MISSING object <hash>` instead of a bare NULL. `gc` only leaves a tombstone when a reference
   exists, so a healthy repository has none.
 
-Four more changes took it from 5.40x to 2.89x on the shared tree:
+Five more changes took it from 5.40x to 2.60x on the shared tree:
 
 - `PRAGMA page_size=512` before the first write. Thirty mostly empty tables cost 4 KB each at the
   default 4096; at 512 the empty schema is 51 KB instead of 205 KB. `status` also got faster: smaller
@@ -49,8 +49,12 @@ Four more changes took it from 5.40x to 2.89x on the shared tree:
 - The `UNIQUE (changeset_id, path)` autoindex on `changeset_files_bin` is gone. The write path is an
   INSTEAD OF trigger on the view, so it deletes the previous row for the pair before inserting; the
   uniqueness rule does not need a second B-tree. It was 69 KB at 1,000 files (7% of the database),
-  and one path string per changed file per changeset at monorepo size. Existing v3 stores are rebuilt
-  once on open and `gc` vacuums the pages afterwards.
+  and one path string per changed file per changeset at monorepo size.
+- The 64-character unique index on `objects.hash` is now a 16-byte prefix index. The full name stays
+  in the row and every lookup checks it after the index narrows the search; the prefix index was
+  50 KB against the old 171 KB at 1,000 files. Two distinct hashes would have to share 128 bits to
+  collide in the index, and the full-name check still decides the row.
+- Existing v3 and v4 stores are rebuilt once on open and `gc` vacuums the pages afterwards.
 
 The measuring script is `bench/storage_real.py`; the gate step is `storage-cost`.
 

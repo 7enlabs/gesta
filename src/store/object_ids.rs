@@ -70,7 +70,8 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                 ALTER TABLE objects RENAME TO objects_old;
                 CREATE TABLE objects (
                     id         INTEGER PRIMARY KEY,
-                    hash       TEXT NOT NULL UNIQUE,
+                    hash       TEXT NOT NULL,
+                    hash_prefix BLOB GENERATED ALWAYS AS (unhex(substr(hash, 1, 32))) VIRTUAL,
                     content    BLOB NOT NULL,
                     size       INTEGER NOT NULL,
                     compressed INTEGER NOT NULL DEFAULT 1,
@@ -81,6 +82,7 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                     sidecar    INTEGER NOT NULL DEFAULT 0,
                     base_id    INTEGER
                 );
+                CREATE UNIQUE INDEX idx_objects_hash_prefix ON objects(hash_prefix);
                 INSERT INTO objects(hash, content, size, compressed, created_at, group_id, offset, length, sidecar)
                     SELECT hash, content, size, compressed, created_at, group_id, offset, length, sidecar
                     FROM objects_old;
@@ -150,7 +152,7 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                 );
                 INSERT INTO file_versions_bin(path, version, hash_id, changeset_id, created_at)
                     SELECT fv.path, fv.version,
-                           COALESCE((SELECT id FROM objects WHERE hash = fv.hash),
+                           COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(fv.hash, 1, 32)) AND hash = fv.hash),
                                     -(SELECT entry_id FROM dangling_names WHERE hash = fv.hash)),
                            fv.changeset_id, fv.created_at
                     FROM file_versions_old fv;
@@ -166,11 +168,11 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                     LEFT JOIN dangling_names d ON d.entry_id = -fv.hash_id;
                 CREATE TRIGGER file_versions_insert INSTEAD OF INSERT ON file_versions BEGIN
                     INSERT INTO dangling_names(hash)
-                        SELECT NEW.hash WHERE NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.hash)
+                        SELECT NEW.hash WHERE NOT EXISTS (SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(NEW.hash, 1, 32)) AND hash = NEW.hash)
                         ON CONFLICT(hash) DO NOTHING;
                     INSERT OR REPLACE INTO file_versions_bin(path, version, hash_id, changeset_id, created_at)
                     VALUES (NEW.path, NEW.version,
-                            COALESCE((SELECT id FROM objects WHERE hash = NEW.hash),
+                            COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(NEW.hash, 1, 32)) AND hash = NEW.hash),
                                      -(SELECT entry_id FROM dangling_names WHERE hash = NEW.hash)),
                             NEW.changeset_id, NEW.created_at);
                 END;
@@ -179,10 +181,10 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                 END;
                 CREATE TRIGGER file_versions_update INSTEAD OF UPDATE ON file_versions BEGIN
                     INSERT INTO dangling_names(hash)
-                        SELECT NEW.hash WHERE NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.hash)
+                        SELECT NEW.hash WHERE NOT EXISTS (SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(NEW.hash, 1, 32)) AND hash = NEW.hash)
                         ON CONFLICT(hash) DO NOTHING;
                     UPDATE file_versions_bin
-                       SET hash_id = COALESCE((SELECT id FROM objects WHERE hash = NEW.hash),
+                       SET hash_id = COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(NEW.hash, 1, 32)) AND hash = NEW.hash),
                                               -(SELECT entry_id FROM dangling_names WHERE hash = NEW.hash)),
                            changeset_id = NEW.changeset_id, created_at = NEW.created_at
                      WHERE path = OLD.path AND version = OLD.version;
@@ -221,10 +223,10 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                 INSERT INTO changeset_files_bin(changeset_id, path, old_id, new_id, mode)
                     SELECT cf.changeset_id, cf.path,
                            CASE WHEN cf.old_hash IS NULL THEN NULL ELSE
-                             COALESCE((SELECT id FROM objects WHERE hash = cf.old_hash),
+                             COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(cf.old_hash, 1, 32)) AND hash = cf.old_hash),
                                       -(SELECT entry_id FROM dangling_names WHERE hash = cf.old_hash)) END,
                            CASE WHEN cf.new_hash IS NULL THEN NULL ELSE
-                             COALESCE((SELECT id FROM objects WHERE hash = cf.new_hash),
+                             COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(cf.new_hash, 1, 32)) AND hash = cf.new_hash),
                                       -(SELECT entry_id FROM dangling_names WHERE hash = cf.new_hash)) END,
                            CASE WHEN {mode_select} = '100644' THEN NULL ELSE {mode_select} END
                     FROM changeset_files_old cf;
@@ -246,20 +248,20 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                 CREATE TRIGGER changeset_files_insert INSTEAD OF INSERT ON changeset_files BEGIN
                     INSERT INTO dangling_names(hash)
                         SELECT NEW.old_hash WHERE NEW.old_hash IS NOT NULL
-                        AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.old_hash)
+                        AND NOT EXISTS (SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(NEW.old_hash, 1, 32)) AND hash = NEW.old_hash)
                         ON CONFLICT(hash) DO NOTHING;
                     INSERT INTO dangling_names(hash)
                         SELECT NEW.new_hash WHERE NEW.new_hash IS NOT NULL
-                        AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.new_hash)
+                        AND NOT EXISTS (SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(NEW.new_hash, 1, 32)) AND hash = NEW.new_hash)
                         ON CONFLICT(hash) DO NOTHING;
                     DELETE FROM changeset_files_bin WHERE changeset_id = NEW.changeset_id AND path = NEW.path;
                     INSERT INTO changeset_files_bin(changeset_id, path, old_id, new_id, mode)
                     VALUES (NEW.changeset_id, NEW.path,
                             CASE WHEN NEW.old_hash IS NULL THEN NULL ELSE
-                              COALESCE((SELECT id FROM objects WHERE hash = NEW.old_hash),
+                              COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(NEW.old_hash, 1, 32)) AND hash = NEW.old_hash),
                                        -(SELECT entry_id FROM dangling_names WHERE hash = NEW.old_hash)) END,
                             CASE WHEN NEW.new_hash IS NULL THEN NULL ELSE
-                              COALESCE((SELECT id FROM objects WHERE hash = NEW.new_hash),
+                              COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(NEW.new_hash, 1, 32)) AND hash = NEW.new_hash),
                                        -(SELECT entry_id FROM dangling_names WHERE hash = NEW.new_hash)) END,
                             CASE WHEN NEW.mode = '100644' THEN NULL ELSE NEW.mode END);
                 END;
@@ -270,18 +272,18 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                 CREATE TRIGGER changeset_files_update INSTEAD OF UPDATE ON changeset_files BEGIN
                     INSERT INTO dangling_names(hash)
                         SELECT NEW.old_hash WHERE NEW.old_hash IS NOT NULL
-                        AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.old_hash)
+                        AND NOT EXISTS (SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(NEW.old_hash, 1, 32)) AND hash = NEW.old_hash)
                         ON CONFLICT(hash) DO NOTHING;
                     INSERT INTO dangling_names(hash)
                         SELECT NEW.new_hash WHERE NEW.new_hash IS NOT NULL
-                        AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.new_hash)
+                        AND NOT EXISTS (SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(NEW.new_hash, 1, 32)) AND hash = NEW.new_hash)
                         ON CONFLICT(hash) DO NOTHING;
                     UPDATE changeset_files_bin
                        SET old_id = CASE WHEN NEW.old_hash IS NULL THEN NULL ELSE
-                              COALESCE((SELECT id FROM objects WHERE hash = NEW.old_hash),
+                              COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(NEW.old_hash, 1, 32)) AND hash = NEW.old_hash),
                                        -(SELECT entry_id FROM dangling_names WHERE hash = NEW.old_hash)) END,
                            new_id = CASE WHEN NEW.new_hash IS NULL THEN NULL ELSE
-                              COALESCE((SELECT id FROM objects WHERE hash = NEW.new_hash),
+                              COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(NEW.new_hash, 1, 32)) AND hash = NEW.new_hash),
                                        -(SELECT entry_id FROM dangling_names WHERE hash = NEW.new_hash)) END,
                            mode = CASE WHEN NEW.mode = '100644' THEN NULL ELSE NEW.mode END
                      WHERE changeset_id = OLD.changeset_id AND path = OLD.path;
@@ -306,7 +308,7 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                 ) WITHOUT ROWID;
                 INSERT INTO branch_tree_bin(branch, path, hash_id)
                     SELECT bt.branch, bt.path,
-                           COALESCE((SELECT id FROM objects WHERE hash = bt.hash),
+                           COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(bt.hash, 1, 32)) AND hash = bt.hash),
                                     -(SELECT entry_id FROM dangling_names WHERE hash = bt.hash))
                     FROM branch_tree_old bt;
                 DROP TABLE branch_tree_old;
@@ -319,11 +321,11 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                     LEFT JOIN dangling_names d ON d.entry_id = -bt.hash_id;
                 CREATE TRIGGER branch_tree_insert INSTEAD OF INSERT ON branch_tree BEGIN
                     INSERT INTO dangling_names(hash)
-                        SELECT NEW.hash WHERE NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.hash)
+                        SELECT NEW.hash WHERE NOT EXISTS (SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(NEW.hash, 1, 32)) AND hash = NEW.hash)
                         ON CONFLICT(hash) DO NOTHING;
                     INSERT OR REPLACE INTO branch_tree_bin(branch, path, hash_id)
                     VALUES (NEW.branch, NEW.path,
-                            COALESCE((SELECT id FROM objects WHERE hash = NEW.hash),
+                            COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(NEW.hash, 1, 32)) AND hash = NEW.hash),
                                      -(SELECT entry_id FROM dangling_names WHERE hash = NEW.hash)));
                 END;
                 CREATE TRIGGER branch_tree_delete INSTEAD OF DELETE ON branch_tree BEGIN
@@ -331,10 +333,10 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                 END;
                 CREATE TRIGGER branch_tree_update INSTEAD OF UPDATE ON branch_tree BEGIN
                     INSERT INTO dangling_names(hash)
-                        SELECT NEW.hash WHERE NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.hash)
+                        SELECT NEW.hash WHERE NOT EXISTS (SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(NEW.hash, 1, 32)) AND hash = NEW.hash)
                         ON CONFLICT(hash) DO NOTHING;
                     UPDATE branch_tree_bin
-                       SET hash_id = COALESCE((SELECT id FROM objects WHERE hash = NEW.hash),
+                       SET hash_id = COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(NEW.hash, 1, 32)) AND hash = NEW.hash),
                                               -(SELECT entry_id FROM dangling_names WHERE hash = NEW.hash))
                      WHERE branch = OLD.branch AND path = OLD.path;
                 END;
@@ -431,20 +433,20 @@ pub fn compact_changeset_files(conn: &Connection) -> ZResult<bool> {
             CREATE TRIGGER changeset_files_insert INSTEAD OF INSERT ON changeset_files BEGIN
                 INSERT INTO dangling_names(hash)
                     SELECT NEW.old_hash WHERE NEW.old_hash IS NOT NULL
-                    AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.old_hash)
+                    AND NOT EXISTS (SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(NEW.old_hash, 1, 32)) AND hash = NEW.old_hash)
                     ON CONFLICT(hash) DO NOTHING;
                 INSERT INTO dangling_names(hash)
                     SELECT NEW.new_hash WHERE NEW.new_hash IS NOT NULL
-                    AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.new_hash)
+                    AND NOT EXISTS (SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(NEW.new_hash, 1, 32)) AND hash = NEW.new_hash)
                     ON CONFLICT(hash) DO NOTHING;
                 DELETE FROM changeset_files_bin WHERE changeset_id = NEW.changeset_id AND path = NEW.path;
                 INSERT INTO changeset_files_bin(changeset_id, path, old_id, new_id, mode)
                 VALUES (NEW.changeset_id, NEW.path,
                         CASE WHEN NEW.old_hash IS NULL THEN NULL ELSE
-                          COALESCE((SELECT id FROM objects WHERE hash = NEW.old_hash),
+                          COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(NEW.old_hash, 1, 32)) AND hash = NEW.old_hash),
                                    -(SELECT entry_id FROM dangling_names WHERE hash = NEW.old_hash)) END,
                         CASE WHEN NEW.new_hash IS NULL THEN NULL ELSE
-                          COALESCE((SELECT id FROM objects WHERE hash = NEW.new_hash),
+                          COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(NEW.new_hash, 1, 32)) AND hash = NEW.new_hash),
                                    -(SELECT entry_id FROM dangling_names WHERE hash = NEW.new_hash)) END,
                         CASE WHEN NEW.mode = '100644' THEN NULL ELSE NEW.mode END);
             END;
@@ -454,18 +456,18 @@ pub fn compact_changeset_files(conn: &Connection) -> ZResult<bool> {
             CREATE TRIGGER changeset_files_update INSTEAD OF UPDATE ON changeset_files BEGIN
                 INSERT INTO dangling_names(hash)
                     SELECT NEW.old_hash WHERE NEW.old_hash IS NOT NULL
-                    AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.old_hash)
+                    AND NOT EXISTS (SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(NEW.old_hash, 1, 32)) AND hash = NEW.old_hash)
                     ON CONFLICT(hash) DO NOTHING;
                 INSERT INTO dangling_names(hash)
                     SELECT NEW.new_hash WHERE NEW.new_hash IS NOT NULL
-                    AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.new_hash)
+                    AND NOT EXISTS (SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(NEW.new_hash, 1, 32)) AND hash = NEW.new_hash)
                     ON CONFLICT(hash) DO NOTHING;
                 UPDATE changeset_files_bin
                    SET old_id = CASE WHEN NEW.old_hash IS NULL THEN NULL ELSE
-                          COALESCE((SELECT id FROM objects WHERE hash = NEW.old_hash),
+                          COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(NEW.old_hash, 1, 32)) AND hash = NEW.old_hash),
                                    -(SELECT entry_id FROM dangling_names WHERE hash = NEW.old_hash)) END,
                        new_id = CASE WHEN NEW.new_hash IS NULL THEN NULL ELSE
-                          COALESCE((SELECT id FROM objects WHERE hash = NEW.new_hash),
+                          COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(NEW.new_hash, 1, 32)) AND hash = NEW.new_hash),
                                    -(SELECT entry_id FROM dangling_names WHERE hash = NEW.new_hash)) END,
                        mode = NEW.mode
                  WHERE changeset_id = OLD.changeset_id AND path = OLD.path;
@@ -482,6 +484,84 @@ pub fn compact_changeset_files(conn: &Connection) -> ZResult<bool> {
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK TO compact_changeset_files");
             let _ = conn.execute_batch("RELEASE compact_changeset_files");
+            Err(e)
+        }
+    }
+}
+
+/// Replace the 64-character unique index on `objects.hash` with a 16-byte prefix index.
+///
+/// The full name stays in the row and every lookup checks it; the index only narrows the search.
+/// SQLite cannot drop a UNIQUE constraint's autoindex, so this rebuilds the table once. The views
+/// and triggers that name `objects` are dropped here and recreated by `init_schema` immediately
+/// after the migration; leaving them in place would make the table rename rewrite their SQL.
+pub fn upgrade_hash_prefix(conn: &Connection) -> ZResult<bool> {
+    use rusqlite::OptionalExtension;
+    if object_type(conn, "objects")?.as_deref() != Some("table") {
+        return Ok(false);
+    }
+    // `PRAGMA table_info` omits generated columns, so ask the stored CREATE TABLE text.
+    let has_prefix: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'objects'
+             AND sql LIKE '%hash_prefix%' LIMIT 1",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if has_prefix {
+        return Ok(false);
+    }
+    conn.execute_batch("SAVEPOINT upgrade_hash_prefix")?;
+    let outcome = (|| -> ZResult<()> {
+        conn.execute_batch(
+            r#"
+            DROP TRIGGER IF EXISTS objects_tombstone;
+            DROP VIEW IF EXISTS file_versions;
+            DROP VIEW IF EXISTS changeset_files;
+            DROP VIEW IF EXISTS branch_tree;
+            DROP TRIGGER IF EXISTS file_versions_insert;
+            DROP TRIGGER IF EXISTS file_versions_delete;
+            DROP TRIGGER IF EXISTS file_versions_update;
+            DROP TRIGGER IF EXISTS changeset_files_insert;
+            DROP TRIGGER IF EXISTS changeset_files_delete;
+            DROP TRIGGER IF EXISTS changeset_files_update;
+            DROP TRIGGER IF EXISTS branch_tree_insert;
+            DROP TRIGGER IF EXISTS branch_tree_delete;
+            DROP TRIGGER IF EXISTS branch_tree_update;
+            ALTER TABLE objects RENAME TO objects_old;
+            CREATE TABLE objects (
+                id          INTEGER PRIMARY KEY,
+                hash        TEXT NOT NULL,
+                hash_prefix BLOB GENERATED ALWAYS AS (unhex(substr(hash, 1, 32))) VIRTUAL,
+                content     BLOB NOT NULL,
+                size        INTEGER NOT NULL,
+                compressed  INTEGER NOT NULL DEFAULT 1,
+                created_at  INTEGER NOT NULL,
+                group_id    INTEGER,
+                offset      INTEGER,
+                length      INTEGER,
+                sidecar     INTEGER NOT NULL DEFAULT 0,
+                base_id     INTEGER
+            );
+            INSERT INTO objects(id, hash, content, size, compressed, created_at, group_id, offset, length, sidecar, base_id)
+                SELECT id, hash, content, size, compressed, created_at, group_id, offset, length, sidecar, base_id
+                FROM objects_old;
+            DROP TABLE objects_old;
+            CREATE UNIQUE INDEX idx_objects_hash_prefix ON objects(hash_prefix);
+            "#,
+        )?;
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => {
+            conn.execute_batch("RELEASE upgrade_hash_prefix")?;
+            Ok(true)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO upgrade_hash_prefix");
+            let _ = conn.execute_batch("RELEASE upgrade_hash_prefix");
             Err(e)
         }
     }

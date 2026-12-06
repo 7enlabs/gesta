@@ -252,7 +252,7 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
                 }
             }
             conn.execute(
-                "DELETE FROM objects WHERE hash = ?1",
+                "DELETE FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
                 rusqlite::params![&hash],
             )?;
             // The `deltas` row goes with it (#276).

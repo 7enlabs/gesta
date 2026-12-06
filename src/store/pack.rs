@@ -85,7 +85,7 @@ fn seal(conn: &Connection, members: &[Member]) -> ZResult<i64> {
         // The body leaves the row. Keeping it would store every grouped object twice, and the file
         // grew by exactly that much when this line only set the offsets.
         conn.execute(
-            "UPDATE objects SET group_id = ?1, offset = ?2, length = ?3, content = x'' WHERE hash = ?4",
+            "UPDATE objects SET group_id = ?1, offset = ?2, length = ?3, content = x'' WHERE hash_prefix = unhex(substr(?4, 1, 32)) AND hash = ?4",
             params![group, offset as i64, length as i64, hash],
         )?;
     }
@@ -133,7 +133,7 @@ pub fn read(conn: &Connection, group: i64, offset: u64, length: u64) -> ZResult<
 pub fn placement(conn: &Connection, hash: &str) -> ZResult<Placement> {
     let row: Option<(Option<i64>, Option<i64>, Option<i64>)> = conn
         .query_row(
-            "SELECT group_id, offset, length FROM objects WHERE hash = ?1",
+            "SELECT group_id, offset, length FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
             params![hash],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )

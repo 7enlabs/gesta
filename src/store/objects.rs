@@ -80,7 +80,7 @@ pub fn hash_content(s: &str) -> String {
 pub fn object_size(conn: &Connection, hash: &str) -> Option<u64> {
     use rusqlite::OptionalExtension;
     conn.query_row(
-        "SELECT size FROM objects WHERE hash = ?1",
+        "SELECT size FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
         rusqlite::params![hash],
         |r| r.get::<_, i64>(0),
     )
@@ -108,9 +108,11 @@ pub fn put_object_bytes_for(
 ) -> ZResult<String> {
     let h = hash_bytes(bytes);
     let exists: Option<i64> = conn
-        .query_row("SELECT 1 FROM objects WHERE hash = ?1", params![h], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
+            params![h],
+            |r| r.get(0),
+        )
         .optional()?;
     if exists.is_some() {
         return Ok(h);
@@ -192,7 +194,7 @@ pub fn put_object_from_file(
 ) -> ZResult<String> {
     let exists: Option<i64> = conn
         .query_row(
-            "SELECT 1 FROM objects WHERE hash = ?1",
+            "SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
             params![hash],
             |r| r.get(0),
         )
@@ -439,7 +441,7 @@ pub(super) fn delta_depth(conn: &Connection, hash: &str) -> ZResult<usize> {
     let modern: i64 = conn.query_row(
         "WITH RECURSIVE chain(id, base_id, n) AS (
                  SELECT id, base_id, 0 FROM objects
-                 WHERE hash = ?1 AND base_id IS NOT NULL
+                 WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1 AND base_id IS NOT NULL
                  UNION ALL
                  SELECT o.id, o.base_id, chain.n + 1
                  FROM objects o JOIN chain ON o.id = chain.base_id
@@ -478,9 +480,11 @@ const MAX_PROBE_ATTEMPTS: usize = 6;
 pub fn put_object_against(conn: &Connection, content: &str, base: Option<&str>) -> ZResult<String> {
     let h = hash_content(content);
     let exists: Option<i64> = conn
-        .query_row("SELECT 1 FROM objects WHERE hash = ?1", params![h], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
+            params![h],
+            |r| r.get(0),
+        )
         .optional()?;
     if exists.is_some() {
         return Ok(h);
@@ -509,9 +513,11 @@ pub fn put_object_against(conn: &Connection, content: &str, base: Option<&str>) 
     let is_cross_file = base.is_none() && base_hash.is_some();
     let base_id: Option<i64> = match &base_hash {
         Some(b) => conn
-            .query_row("SELECT id FROM objects WHERE hash = ?1", params![b], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT id FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
+                params![b],
+                |r| r.get(0),
+            )
             .optional()?,
         None => None,
     };
@@ -749,7 +755,7 @@ type PrefixRow = (Vec<u8>, i64, Option<i64>, Option<i64>);
 pub(super) fn object_prefix(conn: &Connection, hash: &str, n: usize) -> ZResult<Option<Vec<u8>>> {
     let row: Option<PrefixRow> = conn
         .query_row(
-            "SELECT content, compressed, length, base_id FROM objects WHERE hash = ?1",
+            "SELECT content, compressed, length, base_id FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
             params![hash],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -848,7 +854,7 @@ pub fn root_of(conn: &Connection) -> Option<std::path::PathBuf> {
 /// large one in.
 pub fn object_is_sidecar(conn: &Connection, hash: &str) -> bool {
     conn.query_row(
-        "SELECT sidecar FROM objects WHERE hash = ?1",
+        "SELECT sidecar FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
         params![hash],
         |r| r.get::<_, i64>(0),
     )
@@ -926,7 +932,7 @@ fn get_object_at_depth(conn: &Connection, hash: &str, depth: usize) -> ZResult<S
         let mut stmt = conn.prepare(
             "WITH RECURSIVE walk(hash, base_id, payload, n) AS (
                  SELECT hash, base_id, content, 0 FROM objects
-                 WHERE hash = ?1 AND base_id IS NOT NULL
+                 WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1 AND base_id IS NOT NULL
                  UNION ALL
                  SELECT o.hash, o.base_id, o.content, walk.n + 1
                  FROM objects o JOIN walk ON o.id = walk.base_id
@@ -955,7 +961,7 @@ fn get_object_at_depth(conn: &Connection, hash: &str, depth: usize) -> ZResult<S
         .or_else(|| {
             conn.query_row(
                 "SELECT b.hash FROM objects o JOIN objects b ON b.id = o.base_id
-                 WHERE o.hash = ?1 AND o.base_id IS NOT NULL",
+                 WHERE o.hash_prefix = unhex(substr(?1, 1, 32)) AND o.hash = ?1 AND o.base_id IS NOT NULL",
                 params![deepest],
                 |r| r.get::<_, String>(0),
             )
@@ -1005,7 +1011,7 @@ pub fn get_object_bytes(conn: &Connection, hash: &str) -> ZResult<Vec<u8>> {
     // A delta is always line deltas over text; a binary object never has one.
     let delta: Option<i64> = conn
         .query_row(
-            "SELECT 1 FROM objects WHERE hash = ?1 AND base_id IS NOT NULL
+            "SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1 AND base_id IS NOT NULL
              UNION ALL SELECT 1 FROM deltas WHERE hash = ?1 LIMIT 1",
             params![hash],
             |r| r.get(0),
@@ -1044,7 +1050,7 @@ pub fn get_object_bytes(conn: &Connection, hash: &str) -> ZResult<Vec<u8>> {
     }
     let row: Option<(Vec<u8>, i64, i64)> = conn
         .query_row(
-            "SELECT content, compressed, sidecar FROM objects WHERE hash = ?1",
+            "SELECT content, compressed, sidecar FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
             params![hash],
             |r| {
                 Ok((

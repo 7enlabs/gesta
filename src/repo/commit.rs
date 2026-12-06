@@ -455,7 +455,7 @@ mod tests {
 
         let stored: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM objects WHERE hash = ?1",
+                "SELECT COUNT(*) FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
                 rusqlite::params![EMPTY_BLOB],
                 |r| r.get(0),
             )
@@ -505,7 +505,7 @@ mod tests {
         let (stored, referenced): (i64, i64) = conn
             .query_row(
                 "SELECT
-                   (SELECT COUNT(*) FROM objects WHERE hash = ?1),
+                   (SELECT COUNT(*) FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1),
                    (SELECT COUNT(*) FROM changeset_files WHERE new_hash = ?1)",
                 rusqlite::params![EMPTY_BLOB],
                 |r| Ok((r.get(0)?, r.get(1)?)),
