@@ -494,7 +494,7 @@ pub enum Cmd {
         #[command(subcommand)]
         sub: RemoteCmd,
     },
-    /// Push to a forge (GitHub, GitLab, Gitea) without the git binary
+    /// Push to a forge (GitHub, GitLab, Gitea, Gitee) without the git binary
     Forge {
         #[command(subcommand)]
         sub: ForgeCmd,
@@ -1051,7 +1051,7 @@ pub enum ForgeCmd {
     /// Fetch a branch from a remote, whether it speaks this tool's bundle route or Git's protocol
     ///
     /// It asks for `/v1/bundle` first, and speaks `git-upload-pack` when that route is not there. So
-    /// it reads from another gesta server and from any Git host - GitHub, GitLab, Gitea, a bare
+    /// it reads from another gesta server and from any Git host - GitHub, GitLab, Gitea, Gitee, a bare
     /// repository behind nginx - and the caller does not have to know which is on the other end.
     ///
     /// Tags come with the branch. A tag whose commit is not an ancestor of the fetched branch does
@@ -1095,7 +1095,7 @@ pub enum ForgeCmd {
         /// A token with write access. Falls back to GESTA_FORGE_TOKEN.
         #[arg(long)]
         token: Option<String>,
-        /// The username paired with the token. GitHub and Gitea ignore it; GitLab wants oauth2.
+        /// The username paired with the token. GitHub, Gitea and Gitee ignore it; GitLab wants oauth2.
         #[arg(long, default_value = "x-access-token")]
         user: String,
         /// Print the result as JSON
