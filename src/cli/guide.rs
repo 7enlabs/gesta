@@ -36,6 +36,23 @@ pub fn print_guide() {
     print!("{}", GUIDE);
 }
 
+/// The same guide as a JSON document, for `--json`.
+///
+/// `--json` is global; before this the guide printed its text and returned 0 even with the flag, so
+/// a caller parsing stdout got prose. The array preserves the curated order and the line text.
+pub fn guide_document() -> crate::support::json::Json {
+    let lines: Vec<crate::support::json::Json> = GUIDE
+        .lines()
+        .map(|line| crate::support::json::Json::str(line.to_string()))
+        .collect();
+    crate::cli::jsonutil::envelope("commands", lines)
+}
+
+/// Print the guide as one JSON document.
+pub fn print_guide_json() {
+    crate::cli::jsonutil::emit(guide_document());
+}
+
 #[cfg(test)]
 mod tests {
     use super::GUIDE;
@@ -71,6 +88,18 @@ mod tests {
             checked >= 10,
             "the guide must name the everyday commands, found {}",
             checked
+        );
+    }
+
+    #[test]
+    fn the_json_guide_is_a_document_with_the_same_lines() {
+        let doc = super::guide_document();
+        let text = doc.render();
+        assert!(text.starts_with("{\"commands\":"), "not an object: {text}");
+        assert!(text.contains("gesta status"), "the guide text is missing");
+        assert!(
+            text.contains(&format!("\"count\":{}", super::GUIDE.lines().count())),
+            "the count does not match the lines: {text}"
         );
     }
 

@@ -29,8 +29,8 @@ parse yet - a nested enum (`Cmd::Remote { cmd: RemoteCmd::Push { .. } }`) rather
 | `describe` | Name a changeset after the nearest tag, the way `git describe` does | `src/cli/cmd_history.rs` |
 | `archive` | Write a revision out as a tar archive, the way `git archive` does | `src/cli/archive.rs` |
 | `git` | Import from or export to a git repository, without calling git | `(not found)` |
-| `guide` | Everything a session needs before its first edit, in one call The everyday commands on one screen, for a caller that pays for every token it reads | `src/cli/guide.rs` |
-| `brief` |  | `src/cli/review.rs` |
+| `guide` | Everything a session needs before its first edit, in one call | `src/cli/guide.rs` |
+| `brief` | Show a compact repository snapshot, and what needs attention before the next edit | `src/cli/review.rs` |
 | `grep` | Search the working tree, or every version in the history | `src/cli/review.rs` |
 | `checkout` | Write files back to disk from a changeset | `src/cli/tree.rs` |
 | `restore` | Discard uncommitted changes (like git restore) | `src/cli/tree.rs` |

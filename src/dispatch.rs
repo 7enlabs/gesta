@@ -54,7 +54,11 @@ pub fn has_json_form(cmd: &Cmd) -> bool {
 pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
     match cmd {
         Cmd::Guide => {
-            cli::guide::print_guide();
+            if json {
+                cli::guide::print_guide_json();
+            } else {
+                cli::guide::print_guide();
+            }
             Ok(())
         }
         Cmd::Commit { message, author } => {
