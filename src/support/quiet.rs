@@ -30,7 +30,7 @@ pub fn silence_stdout() -> io::Result<()> {
     {
         use std::os::windows::io::AsRawHandle;
         let null = std::fs::OpenOptions::new().write(true).open("NUL")?;
-        let handle = null.as_raw_handle() as *mut core::ffi::c_void;
+        let handle = null.as_raw_handle();
         const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
         #[link(name = "kernel32")]
         unsafe extern "system" {
