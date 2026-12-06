@@ -250,11 +250,40 @@ pub(super) fn fetch_bundle_with_depth(
 
 /// Stream a bundle to a writer using chunked transfer encoding.
 /// This avoids building the entire bundle in memory at once.
+/// Drop the first `offset` bytes of a stream.
+///
+/// A resumed download asks for a byte offset instead of a second full bundle. The bundle is still
+/// generated from the store, so the server does not keep a partial response on disk; skipping at
+/// the writer costs one comparison per chunk and makes a retry cost the missing bytes, not the
+/// whole repository.
+struct SkipWriter<'a, W: std::io::Write + ?Sized> {
+    inner: &'a mut W,
+    remaining: u64,
+}
+
+impl<W: std::io::Write + ?Sized> std::io::Write for SkipWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.remaining >= buf.len() as u64 {
+            self.remaining -= buf.len() as u64;
+            return Ok(buf.len());
+        }
+        let start = self.remaining as usize;
+        self.remaining = 0;
+        self.inner.write_all(&buf[start..])?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 pub(super) fn fetch_bundle_stream<W: std::io::Write + ?Sized>(
     root: &Path,
     branch: &str,
     have: &HashSet<String>,
     depth: Option<usize>,
+    offset: u64,
     writer: &mut W,
 ) -> ZResult<Option<()>> {
     let conn = open_db(root)?;
@@ -263,7 +292,17 @@ pub(super) fn fetch_bundle_stream<W: std::io::Write + ?Sized>(
         return Ok(None);
     }
     let bundle = remote::build_bundle_with_depth(&conn, branch, have, depth)?;
-    bundle.write_to(writer)?;
+    let mut skip = SkipWriter {
+        inner: writer,
+        remaining: offset,
+    };
+    bundle.write_to(&mut skip)?;
+    if skip.remaining > 0 {
+        return Err(bad(format!(
+            "the requested offset {} is past the end of the bundle",
+            offset
+        )));
+    }
     Ok(Some(()))
 }
 

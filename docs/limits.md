@@ -164,10 +164,11 @@ its own store, which is the case measured above.
 
 ### What is still not done
 
-Ten gigabytes was not measured. The wall is now a number that can be moved rather than an unexplained
-refusal, but a clone of that size still arrives as one bundle in one response, and the honest fix is to
-send it in parts. Until then, a repository much past two gigabytes will need the ceilings raised to
-match its size, and enough memory to hold the decompressed bundle.
+Ten gigabytes was not measured. A clone still arrives as one bundle in one response, but a response
+that dies halfway now resumes: the server accepts `offset=` and regenerates the bundle from that byte,
+and the client keeps the partial file. `bench/resume_bundle.py` drops the first response after one
+complete chunk and clones 400 files through the retry. A repository much past two gigabytes still needs
+the ceilings raised to match its size, and enough memory to hold the decompressed bundle.
 
 ## A gigabyte of binaries
 
