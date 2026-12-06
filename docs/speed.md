@@ -356,9 +356,10 @@ asked on that run:
 ### A watcher removes the walk
 
 `gesta watch` records changed paths in `.gesta/watch/journal` and does not hash them. Linux uses
-inotify; Windows and macOS poll stats once a second and write the same journal, so `status` takes the
-same shortcut on all three platforms. Polling trades a small idle cost for working without a native
-event API; it is not an inotify emulation and does not see a change until the next poll.
+inotify; Windows and macOS use `notify` (ReadDirectoryChangesW and FSEvents) and write the same
+journal, so `status` takes the same shortcut on all three platforms. A directory create, delete or
+rename is recorded as `!` and forces one full scan, because the files inside it cannot be named
+reliably from the event alone.
 `status`, `status --json` and `diff` read that journal when the watcher is alive, re-state and re-hash
 only those paths, and answer the rest from `worktree_cache`. The journal is append-only and shared
 through an OS file lock (`flock` on Unix, `LockFileEx` on Windows); the offset moves only after the
