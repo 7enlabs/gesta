@@ -15,6 +15,9 @@ on:
     paths: ["src/store/nfs.rs", ".github/workflows/nfs.yml", "src/cli/cmd_repo.rs"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   mount:
     name: mount (nfs)
