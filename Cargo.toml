@@ -69,7 +69,7 @@ libc = "0.2"
 # Native filesystem events on Windows and macOS. Linux uses inotify directly, so
 # the crate is not built there and does not add a dependency to the Linux binary.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-notify = "6"
+notify = "9"
 
 # The filesystem driver `gesta mount` uses. Each one only builds on its own platform: listing either
 # unconditionally makes the other platform's build fail in a dependency its code path never reaches.
