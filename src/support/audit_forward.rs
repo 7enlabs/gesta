@@ -233,6 +233,12 @@ fn resolve_with_deadline(
     addr: String,
     limit: std::time::Duration,
 ) -> Result<std::net::SocketAddr, String> {
+    // A zero limit means no wait at all, so it must not even hand the name to the resolver: on
+    // Windows `getaddrinfo` answers NXDOMAIN in well under a millisecond, and that answer would race
+    // the deadline and make a no-wait call report a resolver error (#494 follow-up).
+    if limit.is_zero() {
+        return Err(format!("resolve {}: no answer within {:?}", addr, limit));
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     // A full queue means the resolver is already behind. Reporting that is better than blocking the
     // caller past its own deadline, and the caller turns it into a dropped event either way.

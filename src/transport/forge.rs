@@ -46,8 +46,15 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub fn new(base: impl Into<String>) -> Self {
+        let mut base = base.into().trim_end_matches('/').to_string();
+        // gitlab.com answers a smart-HTTP POST to the extensionless web URL with 422 HTML instead of
+        // the receive-pack service. Git itself always appends `.git`; do the same for the hosted
+        // GitLab so `forge push https://gitlab.com/o/r` works without the caller knowing this.
+        if base.starts_with("https://gitlab.com/") && !base.ends_with(".git") {
+            base.push_str(".git");
+        }
         Self {
-            base: base.into().trim_end_matches('/').to_string(),
+            base,
             token: None,
             user: "x-access-token".to_string(),
         }
@@ -638,6 +645,22 @@ fn bad(msg: String) -> Box<Error> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_hosted_gitlab_git_url_gets_its_git_suffix_once() {
+        assert_eq!(
+            super::Endpoint::new("https://gitlab.com/o/r").base,
+            "https://gitlab.com/o/r.git"
+        );
+        assert_eq!(
+            super::Endpoint::new("https://gitlab.com/o/r.git").base,
+            "https://gitlab.com/o/r.git"
+        );
+        assert_eq!(
+            super::Endpoint::new("https://github.com/o/r").base,
+            "https://github.com/o/r"
+        );
+    }
+
     use super::*;
     use crate::transport::gitserver::{flush, pkt_line};
 
