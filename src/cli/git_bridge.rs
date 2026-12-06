@@ -1252,6 +1252,7 @@ pub fn pull_from_git_remote(
     conn: &Connection,
     remote: &str,
     prefix: Option<&str>,
+    pulls: usize,
 ) -> ZResult<Imported> {
     let staging = std::env::temp_dir().join(format!("gesta-git-pull-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
@@ -1297,6 +1298,10 @@ pub fn pull_from_git_remote(
         )));
     }
 
+    if pulls > 0 {
+        fetch_pull_refs(&staging, remote, pulls)?;
+    }
+
     // `fetch` writes packfiles and an import reads loose objects, so the packs are taken apart
     // first. `git unpack-objects` reads one pack per invocation from stdin, and a repository
     // fetched with several refs can hold more than one, so each pack gets its own run. Piping
@@ -1311,6 +1316,75 @@ pub fn pull_from_git_remote(
     let got = import_with(conn, &staging, prefix, MoveBranches::FollowRemote, 0);
     let _ = std::fs::remove_dir_all(&staging);
     got
+}
+
+/// Fetch the newest `n` pull refs from a git remote into `pull/<n>` branches in the staging repo.
+///
+/// A refspec for `refs/pull/*/head` would download every pull request a large repository has ever
+/// had. Ask the remote which ones exist, sort the numbers, and name only the newest N in one fetch.
+/// `refs/pull/N/merge` is not fetched: it is the forge's synthetic merge commit, not the PR head, and
+/// importing it would make the branch look like the author's work when it is not.
+fn fetch_pull_refs(staging: &Path, remote: &str, n: usize) -> ZResult<()> {
+    let listed = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(staging)
+        .args(["ls-remote", "--refs", remote, "refs/pull/*/head"])
+        .output()
+        .map_err(|e| {
+            Box::new(crate::support::error::Error::new(
+                crate::support::error::Code::Remote,
+                format!("cannot run git to list pull refs: {}", e),
+            ))
+        })?;
+    if !listed.status.success() {
+        return Err(Box::new(crate::support::error::Error::new(
+            crate::support::error::Code::Remote,
+            format!(
+                "git ls-remote failed while looking for pull refs: {}",
+                String::from_utf8_lossy(&listed.stderr).trim()
+            ),
+        )));
+    }
+    let mut found: Vec<(u64, String)> = String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (_, name) = line.split_once('\t')?;
+            let number = name
+                .strip_prefix("refs/pull/")?
+                .strip_suffix("/head")?
+                .parse::<u64>()
+                .ok()?;
+            Some((number, name.to_string()))
+        })
+        .collect();
+    found.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    found.truncate(n);
+    if found.is_empty() {
+        return Ok(());
+    }
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("--git-dir")
+        .arg(staging)
+        .args(["fetch", "-q", remote]);
+    for (number, name) in &found {
+        cmd.arg(format!("+{}:refs/heads/pull/{}", name, number));
+    }
+    let fetched = cmd.output().map_err(|e| {
+        Box::new(crate::support::error::Error::new(
+            crate::support::error::Code::Remote,
+            format!("cannot run git to fetch pull refs: {}", e),
+        ))
+    })?;
+    if !fetched.status.success() {
+        return Err(Box::new(crate::support::error::Error::new(
+            crate::support::error::Code::Remote,
+            format!(
+                "git fetch of pull refs failed: {}",
+                String::from_utf8_lossy(&fetched.stderr).trim()
+            ),
+        )));
+    }
+    Ok(())
 }
 
 /// Point a remote's HEAD at `main` when it points at nothing.
