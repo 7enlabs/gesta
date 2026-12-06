@@ -282,8 +282,7 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             new_id       INTEGER,
             -- The git mode this path carried: 100644, 100755, or 120000 for a symlink. Null means
             -- 100644.
-            mode         TEXT,
-            UNIQUE (changeset_id, path)
+            mode         TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_cf_path ON changeset_files_bin(path);
         CREATE INDEX IF NOT EXISTS idx_cf_new ON changeset_files_bin(new_id);
@@ -308,7 +307,8 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
                 SELECT NEW.new_hash WHERE NEW.new_hash IS NOT NULL
                 AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.new_hash)
                 ON CONFLICT(hash) DO NOTHING;
-            INSERT OR REPLACE INTO changeset_files_bin(changeset_id, path, old_id, new_id, mode)
+            DELETE FROM changeset_files_bin WHERE changeset_id = NEW.changeset_id AND path = NEW.path;
+            INSERT INTO changeset_files_bin(changeset_id, path, old_id, new_id, mode)
             VALUES (NEW.changeset_id, NEW.path,
                     CASE WHEN NEW.old_hash IS NULL THEN NULL ELSE
                       COALESCE((SELECT id FROM objects WHERE hash = NEW.old_hash),
@@ -804,6 +804,7 @@ pub fn migrate(conn: &Connection) -> ZResult<bool> {
     // triggers are only legal on the views the upgrade creates. Every column the conversion reads
     // (`mode`) is added above this line.
     super::object_ids::upgrade(conn)?;
+    super::object_ids::compact_changeset_files(conn)?;
     init_schema(conn)?;
     // Stamped last: a database reaching this line has the full shape, so the next open can skip the
     // body. Writing it before init_schema would leave a database that claims the current shape while

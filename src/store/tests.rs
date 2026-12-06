@@ -2066,3 +2066,32 @@ fn an_old_store_gains_object_ids_without_losing_a_name() {
         "a second open must not convert again"
     );
 }
+
+#[test]
+fn changeset_files_deduplicates_without_a_unique_autoindex() {
+    // The view's INSERT trigger deletes the previous row for the pair. Without that, removing the
+    // UNIQUE constraint would let a later write duplicate a path within one changeset.
+    let conn = mem_db();
+    let hash = "a".repeat(64);
+    let insert =
+        "INSERT INTO changeset_files(changeset_id, path, new_hash) VALUES ('cs1', 'a.txt', ?1)";
+    conn.execute(insert, rusqlite::params![hash]).unwrap();
+    conn.execute(insert, rusqlite::params![hash]).unwrap();
+    let rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM changeset_files WHERE changeset_id = 'cs1' AND path = 'a.txt'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 1, "a repeated write must replace, not duplicate");
+    let autoindex: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index'
+             AND tbl_name = 'changeset_files_bin' AND sql IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(autoindex, 0, "the pair must not pay for a UNIQUE autoindex");
+}
