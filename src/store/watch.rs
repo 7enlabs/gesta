@@ -592,12 +592,12 @@ mod platform {
             };
             let text = String::from_utf8_lossy(&out.stdout);
             let needle = pid.to_string();
-            return text.lines().any(|line| {
+            text.lines().any(|line| {
                 let mut fields = line.split(',');
                 let image = fields.next().unwrap_or("").trim_matches('"');
                 let got = fields.next().unwrap_or("").trim_matches('"');
                 image.eq_ignore_ascii_case("gesta.exe") && got == needle
-            });
+            })
         }
 
         #[cfg(all(unix, not(target_os = "linux")))]
