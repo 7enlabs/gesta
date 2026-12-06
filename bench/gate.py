@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlparse
 
 # A port nobody is using. Asking the kernel and letting go races with anything else that asks in
 # the same window, so the caller binds immediately; a stop check that reused a port in use would
@@ -3242,11 +3243,15 @@ def main():
         # Keep a Changelog's shape, enforced rather than described. The file claimed to follow the
         # convention for a long time while using freeform headings, and nothing checked the claim.
         STANDARD = {"Added", "Changed", "Deprecated", "Removed", "Fixed", "Security"}
+        links = {
+            urlparse(url).hostname
+            for url in _re.findall(r"https?://[^\s)]+", body)
+        }
         record(
             "the changelog names the convention and the versioning it follows",
-            "keepachangelog.com" in body and "semver.org" in body,
+            "keepachangelog.com" in links and "semver.org" in links,
             "header names both"
-            if "keepachangelog.com" in body and "semver.org" in body
+            if "keepachangelog.com" in links and "semver.org" in links
             else "header does not name both",
         )
 
