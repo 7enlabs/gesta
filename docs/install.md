@@ -3,7 +3,7 @@
 PowerShell 5.1 runs on every Windows 10 and 11 machine, so the second installer is written for
 it rather than for the newer shell, which many machines do not have.
 
-    irm https://raw.githubusercontent.com/zencli/gesta/main/install.ps1 | iex
+    irm https://raw.githubusercontent.com/7enlabs/gesta/main/install.ps1 | iex
 
 ## What it does
 
@@ -40,7 +40,7 @@ checks the three separately before it builds, and reports which one is missing:
 
 ```
 $env:GESTA_CHECK = '1'
-irm https://raw.githubusercontent.com/zencli/gesta/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/7enlabs/gesta/main/install.ps1 | iex
 
 Checking what this machine has. Nothing will be changed.
 

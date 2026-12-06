@@ -335,15 +335,57 @@ impl<T: std::io::Read + std::io::Write> ReadWrite for T {}
 /// Download a bundle via streaming (`Transfer-Encoding: chunked`) directly to a file,
 /// without holding the whole body in memory. No `MAX_BODY` cap applies to the streamed body.
 /// The server must answer `GET <url>` with `Transfer-Encoding: chunked` (e.g. `/v1/bundle/stream`).
+/// Download a streaming bundle, resuming from the bytes already on disk when a transfer dies.
+///
+/// The server regenerates the bundle and skips the offset, so a retry pays for the missing bytes
+/// rather than the whole repository. `out_path` is the partial file: callers remove it before a
+/// fresh command, and a retry inside this function appends to it.
 pub fn download_bundle_to_file(
     url: &str,
     token: Option<&str>,
     pin: Option<&str>,
     out_path: &std::path::Path,
 ) -> ZResult<()> {
+    const ATTEMPTS: usize = 3;
+    let mut offset = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+    for attempt in 0..ATTEMPTS {
+        let before = offset;
+        match download_bundle_attempt(url, token, pin, out_path, offset, offset > 0) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let now = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+                if now <= before || attempt + 1 == ATTEMPTS {
+                    return Err(bad(format!(
+                        "download failed after {} byte(s), no resumable progress: {}",
+                        now, e
+                    )));
+                }
+                offset = now;
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+    }
+    Err(bad("download failed".to_string()))
+}
+
+fn download_bundle_attempt(
+    url: &str,
+    token: Option<&str>,
+    pin: Option<&str>,
+    out_path: &std::path::Path,
+    offset: u64,
+    append: bool,
+) -> ZResult<()> {
     use std::io::{Read, Write};
 
-    let u = parse_http_url(url)?;
+    let url = if offset == 0 {
+        url.to_string()
+    } else if url.contains('?') {
+        format!("{}&offset={}", url, offset)
+    } else {
+        format!("{}?offset={}", url, offset)
+    };
+    let u = parse_http_url(&url)?;
     let timeout = Duration::from_secs(300);
 
     let mut head = format!(
@@ -418,8 +460,15 @@ pub fn download_bundle_to_file(
         k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
     });
 
-    let mut out = std::fs::File::create(out_path)
-        .map_err(|e| bad(format!("cannot create output file: {e}")))?;
+    let mut out = if append {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(out_path)
+    } else {
+        std::fs::File::create(out_path)
+    }
+    .map_err(|e| bad(format!("cannot open bundle output: {e}")))?;
 
     if is_chunked {
         // Chain any body-start bytes with the remaining stream, wrap in ChunkedReader,

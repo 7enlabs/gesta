@@ -2752,6 +2752,20 @@ def main():
             (r[1] or "")[-500:],
         )
 
+    if want("resume-bundle"):
+        # A clone that loses the response halfway must continue from the bytes it holds. The check
+        # compares the retry request and the final tree, not just the exit code.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resume_bundle.py')}",
+            cwd=ZF_DIR,
+            timeout=300,
+        )
+        record(
+            "a dropped bundle resumes at the byte it reached",
+            r[0] == 0 and "3/3 resume checks pass" in r[1],
+            (r[1] or "")[-600:],
+        )
+
     if want("paths"):
         # Every path that arrives from a client must be refused when it escapes
         # the repository: this is the one defect that turns a remote write into

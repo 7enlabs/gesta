@@ -2,7 +2,7 @@
 
 <img src="assets/gesta.svg" alt="gesta" width="112" align="right">
 
-[![repo](https://img.shields.io/badge/github-zencli%2Fgesta-181717?logo=github)](https://github.com/zencli/gesta)
+[![repo](https://img.shields.io/badge/github-zencli%2Fgesta-181717?logo=github)](https://github.com/7enlabs/gesta)
 
 Source control for AI agents. Changesets live in SQLite, objects are content addressed and compressed, blame and history are derived on commit. One Rust binary, no daemon.
 
@@ -20,13 +20,13 @@ source otherwise, then prints the next steps ([docs/install.md](docs/install.md)
 Linux and macOS:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zencli/gesta/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/7enlabs/gesta/main/install.sh | sh
 ```
 
 Windows, in PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/zencli/gesta/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/7enlabs/gesta/main/install.ps1 | iex
 ```
 
 A machine with no Rust still installs, because a prebuilt archive is tried first: the installer asks
@@ -37,7 +37,7 @@ from source and says how to get Rust in one command.
 From source, without the installer:
 
 ```sh
-cargo install --git https://github.com/zencli/gesta.git
+cargo install --git https://github.com/7enlabs/gesta.git
 # or, in a checkout: cargo build --release
 ```
 

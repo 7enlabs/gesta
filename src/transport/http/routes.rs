@@ -272,6 +272,10 @@ pub fn route(
             let depth = req
                 .param("depth")
                 .and_then(|d| d.trim().parse::<usize>().ok());
+            let offset = req
+                .param("offset")
+                .and_then(|d| d.trim().parse::<u64>().ok())
+                .unwrap_or(0);
 
             // Check branch exists before streaming (same as regular bundle)
             let conn = match open_db(root) {
@@ -298,7 +302,7 @@ pub fn route(
             // Stream the bundle using chunked transfer encoding
             let root_owned = root.to_path_buf();
             Response::ok_binary_streaming(move |writer| {
-                fetch_bundle_stream(&root_owned, &branch, &have, depth, writer)
+                fetch_bundle_stream(&root_owned, &branch, &have, depth, offset, writer)
                     .map(|_| ())
                     .map_err(|e| std::io::Error::other(e.to_string()))
             })

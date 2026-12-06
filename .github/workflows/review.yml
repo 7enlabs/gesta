@@ -38,7 +38,7 @@ jobs:
     name: review (pr-agent, free model)
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
       # The review needs a provider key and this repository does not carry one yet. Without this

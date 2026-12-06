@@ -1002,7 +1002,11 @@ pub fn build_bundle_with_depth(
     // object as a delta whose base is also going out: the base then arrives first and
     // the receiver resolves it. Anything else goes whole, so a bundle is always
     // self sufficient and never depends on what the other side happens to have.
-    let all: Vec<String> = object_hashes.into_iter().collect();
+    // Object order is part of the byte stream. A HashSet order is random per process, which
+    // made two bundles for the same store differ and made a resumed `offset` land in a different
+    // byte stream. Sorting costs one pass over the bundle's hashes and makes retries resumable.
+    let mut all: Vec<String> = object_hashes.into_iter().collect();
+    all.sort();
     let in_bundle: HashSet<&str> = all.iter().map(|s| s.as_str()).collect();
     for hash in &all {
         b.hashes.push(hash.clone());

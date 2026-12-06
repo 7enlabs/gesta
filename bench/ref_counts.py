@@ -2,7 +2,7 @@
 """How many refs a real repository has, and how many of them are `refs/pull/*`.
 
 `docs/limits.md` and `docs/migrating-from-git.md` said "177 of 245 refs in a real repository were
-refs/pull/*, and listing them produced 89 KB". Neither number reproduced: `zencli/gesta` answers 370
+refs/pull/*, and listing them produced 89 KB". Neither number reproduced: `7enlabs/gesta` answers 370
 of 510 (32 KB) and `jquery/jquery` 5,286 of 5,465 (325 KB) on the day this was written. A frozen count
 in prose rots the moment the next pull request opens, so the claim that survives is the shape - pull
 refs are the majority, and listing them costs tens to hundreds of kilobytes - and the exact numbers
@@ -19,7 +19,7 @@ from __future__ import annotations
 import subprocess
 import sys
 
-DEFAULT = ("https://github.com/zencli/gesta", "https://github.com/jquery/jquery")
+DEFAULT = ("https://github.com/7enlabs/gesta", "https://github.com/jquery/jquery")
 
 
 def counts(url: str) -> tuple[int, int, int]:

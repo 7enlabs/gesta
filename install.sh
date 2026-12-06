@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install gesta with one command.
 #
-#   curl -fsSL https://raw.githubusercontent.com/zencli/gesta/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/7enlabs/gesta/main/install.sh | sh
 #
 # Environment:
 #   GESTA_VERSION   version to install, or `main` (default) for the current branch
@@ -13,7 +13,7 @@
 # no gain on Linux and macOS.
 set -eu
 
-REPO="zencli/gesta"
+REPO="7enlabs/gesta"
 # `main` means "the current branch", which has no release assets and downloads nothing. A release
 # install needs a tag, so an explicit version wins, and the fallback asks GitHub for the newest tag
 # instead of guessing a name that will 404.

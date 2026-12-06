@@ -497,14 +497,14 @@ mod tests {
     #[test]
     fn a_github_url_yields_owner_repo_and_the_default_api() {
         for url in [
-            "https://github.com/zencli/gesta",
-            "https://github.com/zencli/gesta/",
-            "https://github.com/zencli/gesta.git",
-            "git@github.com:zencli/gesta.git",
-            "zencli/gesta",
+            "https://github.com/7enlabs/gesta",
+            "https://github.com/7enlabs/gesta/",
+            "https://github.com/7enlabs/gesta.git",
+            "git@github.com:7enlabs/gesta.git",
+            "7enlabs/gesta",
         ] {
             let r = parse_repo(url, None).expect("a repository address");
-            assert_eq!(r.owner, "zencli", "{url}");
+            assert_eq!(r.owner, "7enlabs", "{url}");
             assert_eq!(r.name, "gesta", "{url}");
             assert_eq!(r.api, "https://api.github.com", "{url}");
         }
