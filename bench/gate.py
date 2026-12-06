@@ -3243,15 +3243,16 @@ def main():
         # Keep a Changelog's shape, enforced rather than described. The file claimed to follow the
         # convention for a long time while using freeform headings, and nothing checked the claim.
         STANDARD = {"Added", "Changed", "Deprecated", "Removed", "Fixed", "Security"}
-        links = {
-            urlparse(url).hostname
-            for url in _re.findall(r"https?://[^\s)]+", body)
-        }
+        urls = _re.findall(r"https?://[^\s)]+", body)
+        has_keep = any(
+            urlparse(url).hostname == "keepachangelog.com" for url in urls
+        )
+        has_semver = any(urlparse(url).hostname == "semver.org" for url in urls)
         record(
             "the changelog names the convention and the versioning it follows",
-            "keepachangelog.com" in links and "semver.org" in links,
+            has_keep and has_semver,
             "header names both"
-            if "keepachangelog.com" in links and "semver.org" in links
+            if has_keep and has_semver
             else "header does not name both",
         )
 
