@@ -193,7 +193,7 @@ mod tests {
             )
             .unwrap();
         conn.execute(
-            "DELETE FROM objects WHERE hash = ?1",
+            "DELETE FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
             rusqlite::params![gone],
         )
         .unwrap();

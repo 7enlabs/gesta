@@ -838,7 +838,7 @@ fn stored_delta(
     let row: Option<(String, Vec<u8>)> = conn
         .query_row(
             "SELECT b.hash, o.content FROM objects o JOIN objects b ON b.id = o.base_id
-             WHERE o.hash = ?1 AND o.base_id IS NOT NULL
+             WHERE o.hash_prefix = unhex(substr(?1, 1, 32)) AND o.hash = ?1 AND o.base_id IS NOT NULL
              UNION ALL
              SELECT base, payload FROM deltas WHERE hash = ?1
              LIMIT 1",

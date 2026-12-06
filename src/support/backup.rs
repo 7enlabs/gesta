@@ -269,7 +269,7 @@ fn fold_sidecars_in(conn: &Connection, staged: &std::path::Path) -> ZResult<usiz
             )));
         };
         tx.execute(
-            "UPDATE objects SET content = ?1, sidecar = 0 WHERE hash = ?2",
+            "UPDATE objects SET content = ?1, sidecar = 0 WHERE hash_prefix = unhex(substr(?2, 1, 32)) AND hash = ?2",
             rusqlite::params![body, hash],
         )?;
         folded += 1;
@@ -1171,7 +1171,7 @@ mod tests {
         let copy = Connection::open(&dest).unwrap();
         let sidecar_flag: i64 = copy
             .query_row(
-                "SELECT sidecar FROM objects WHERE hash = ?1",
+                "SELECT sidecar FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
                 rusqlite::params![hash],
                 |r| r.get(0),
             )
@@ -1182,7 +1182,7 @@ mod tests {
         );
         let stored: Vec<u8> = copy
             .query_row(
-                "SELECT content FROM objects WHERE hash = ?1",
+                "SELECT content FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
                 rusqlite::params![hash],
                 |r| r.get(0),
             )

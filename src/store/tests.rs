@@ -2095,3 +2095,26 @@ fn changeset_files_deduplicates_without_a_unique_autoindex() {
         .unwrap();
     assert_eq!(autoindex, 0, "the pair must not pay for a UNIQUE autoindex");
 }
+
+#[test]
+fn objects_are_found_through_a_short_hash_prefix() {
+    let conn = mem_db();
+    let hash = put_object(&conn, "prefix lookup\n").unwrap();
+    let found: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM objects
+             WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
+            rusqlite::params![hash],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(found, 1, "the prefix index must find the full name");
+    let index: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_objects_hash_prefix'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(index, 1, "the 16-byte prefix index is part of the schema");
+}
