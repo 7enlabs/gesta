@@ -135,8 +135,6 @@ pub fn cmd_mount(target: Option<String>, branch: Option<&str>, via: Option<&str>
     return crate::store::vfs::mount(&root, &branch, target);
     #[cfg(target_os = "linux")]
     return crate::store::fuse_mount::mount(&root, &branch, target);
-    #[cfg(target_os = "macos")]
-    return crate::store::nfs::mount(&root, &branch, target);
     // macOS has no FUSE without a kernel extension and a human to approve it, so the branch is served
     // as NFSv3 on the loopback and the kernel mounts that. Same lookups, different wire.
     #[cfg(target_os = "macos")]

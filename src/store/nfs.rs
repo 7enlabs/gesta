@@ -33,7 +33,6 @@ const NFS_PROG: u32 = 100003;
 const NFS_VERS: u32 = 3;
 /// The mount protocol, whose only job here is to hand back the root file handle.
 const MOUNT_PROG: u32 = 100005;
-const MOUNT_VERS: u32 = 3;
 
 const AUTH_NULL: u32 = 0;
 const AUTH_UNIX: u32 = 1;
