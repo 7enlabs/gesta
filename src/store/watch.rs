@@ -13,7 +13,7 @@
 //! `begin` holds the lock for the whole apply; the watcher blocks for that moment rather than the
 //! reader losing a path.
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(test)]
 use std::collections::HashMap;
 use std::io::Read;
 #[cfg(not(target_os = "linux"))]
@@ -21,7 +21,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "linux"))]
 use std::time::Duration;
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(test)]
 use std::time::UNIX_EPOCH;
 
 use crate::ZResult;
@@ -166,10 +166,10 @@ fn unlock(_f: &std::fs::File) {}
 
 /// A file's identity for the polling watcher. Size catches truncation even when the clock has not
 /// moved; mtime catches same-size edits. This is a change detector, never a content hash.
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(test)]
 type Snapshot = HashMap<String, (u64, u64)>;
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(test)]
 fn stamp(md: &std::fs::Metadata) -> (u64, u64) {
     let mtime = md
         .modified()
@@ -184,7 +184,7 @@ fn stamp(md: &std::fs::Metadata) -> (u64, u64) {
     (mtime, md.len())
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(test)]
 fn walk_snapshot(dir: &Path, rel: &str, out: &mut Snapshot) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = match entry {
@@ -218,7 +218,7 @@ fn walk_snapshot(dir: &Path, rel: &str, out: &mut Snapshot) -> std::io::Result<(
     Ok(())
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(test)]
 fn snapshot(root: &Path) -> std::io::Result<Snapshot> {
     let mut out = HashMap::new();
     walk_snapshot(root, "", &mut out)?;
@@ -227,7 +227,7 @@ fn snapshot(root: &Path) -> std::io::Result<Snapshot> {
 
 /// Paths whose stamp changed or that disappeared. A mass change becomes the journal's `!` marker
 /// because replaying ten thousand individual paths costs more than one full scan.
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(test)]
 fn changed_snapshot(old: &Snapshot, new: &Snapshot) -> Vec<String> {
     const MAX_PATHS: usize = 10_000;
     let mut out = Vec::new();
@@ -474,19 +474,21 @@ mod platform {
 #[cfg(not(target_os = "linux"))]
 mod platform {
     use super::*;
+    use notify::event::{CreateKind, ModifyKind, RemoveKind};
+    use notify::{Event, EventKind, RecursiveMode, Watcher as NotifyWatcher};
 
-    /// How often the polling watcher reads the tree. `status` is useful only if the journal is
-    /// fresher than the walk it replaces; one second is the point where a 100,000-file tree costs
-    /// roughly a tenth of one core and a change is visible before the next command.
+    /// How long `pump` waits for one native event. Windows and macOS deliver events through
+    /// ReadDirectoryChangesW and FSEvents; the timeout is only there so a dead handle cannot stop
+    /// the process forever.
     const POLL_MS: u64 = 1_000;
 
-    /// Windows and macOS have no inotify. This watcher polls stats and records paths, keeping the
-    /// same journal, lock and `pump` contract as the Linux one. It deliberately does not read file
-    /// contents: the journal is a hint list, and `status` still hashes what it applies.
+    /// Native event delivery on Windows and macOS. The journal, lock and `pump` contract are the
+    /// same as the Linux inotify watcher; `notify` owns the platform call, not the policy.
     pub struct Watcher {
         root: PathBuf,
-        snapshot: Snapshot,
         journal: std::fs::File,
+        _inner: notify::RecommendedWatcher,
+        events: std::sync::mpsc::Receiver<notify::Result<Event>>,
         _lock: std::fs::File,
         pid_file: PathBuf,
     }
@@ -520,11 +522,16 @@ mod platform {
                 .truncate(true)
                 .open(dir.join("journal"))?;
             std::fs::write(dir.join("offset"), "0")?;
-            let snapshot = snapshot(root)?;
+            let (tx, events) = std::sync::mpsc::channel();
+            let mut inner = notify::recommended_watcher(move |res| {
+                let _ = tx.send(res);
+            })?;
+            inner.watch(root, RecursiveMode::Recursive)?;
             Ok(Watcher {
                 root: root.to_path_buf(),
-                snapshot,
                 journal,
+                _inner: inner,
+                events,
                 _lock: lock,
                 pid_file: dir.join("pid"),
             })
@@ -540,24 +547,64 @@ mod platform {
             unlock(&self.journal);
         }
 
-        /// A negative timeout blocks for one poll interval, zero scans immediately. The loop in
-        /// `cmd_watch` treats a returned error as "stop watching", so a broken tree is reported
-        /// instead of spinning on it forever.
+        fn event(&mut self, event: Event) -> std::io::Result<usize> {
+            let full_scan = matches!(
+                event.kind,
+                EventKind::Create(CreateKind::Folder)
+                    | EventKind::Remove(RemoveKind::Folder)
+                    | EventKind::Modify(ModifyKind::Name(_))
+            );
+            let mut count = 0;
+            if full_scan {
+                self.append("!");
+                return Ok(1);
+            }
+            // Access events are reads, not changes; notifying them would make `status` chase its
+            // own file reads.
+            if matches!(event.kind, EventKind::Access(_)) {
+                return Ok(0);
+            }
+            for path in event.paths {
+                let Some(rel) = path.strip_prefix(&self.root).ok() else {
+                    continue;
+                };
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if rel.is_empty() {
+                    continue;
+                }
+                self.append(&rel);
+                count += 1;
+            }
+            Ok(count)
+        }
+
+        /// A negative timeout waits one event interval; zero drains whatever is queued.
         pub fn pump(&mut self, timeout_ms: i32) -> std::io::Result<usize> {
             let wait = if timeout_ms < 0 {
                 POLL_MS
             } else {
                 (timeout_ms as u64).min(POLL_MS)
             };
-            if wait > 0 {
-                std::thread::sleep(Duration::from_millis(wait));
+            let mut count = 0;
+            let first = if wait == 0 {
+                self.events.try_recv().ok()
+            } else {
+                match self.events.recv_timeout(Duration::from_millis(wait)) {
+                    Ok(event) => Some(event),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "the native watcher stopped",
+                        ))
+                    }
+                }
+            };
+            if let Some(Ok(event)) = first {
+                count += self.event(event)?;
             }
-            let next = snapshot(&self.root)?;
-            let changed = changed_snapshot(&self.snapshot, &next);
-            self.snapshot = next;
-            let count = changed.len();
-            for path in changed {
-                self.append(&path);
+            while let Ok(Ok(event)) = self.events.try_recv() {
+                count += self.event(event)?;
             }
             Ok(count)
         }

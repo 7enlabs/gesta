@@ -56,12 +56,20 @@ regex = { version = "1.13", optional = true, default-features = false, features 
 rustc-hash = "1.1"
 
 # Filesystem watcher for gesta status: keeps an in-memory map of file stats so
-# status only re-checks changed paths instead of walking the whole tree.
+# status only re-checks changed paths instead of walking the whole tree. Linux
+# uses inotify directly. Windows and macOS go through `notify`, which wraps
+# ReadDirectoryChangesW and FSEvents; polling was the previous fallback and
+# re-reads the whole tree once a second.
 
 # `sigaction` for the accept loop, unix only. Declared in its own section because Windows has no
 # SIGTERM; the loop still polls the flag there, and nothing sets it by signal.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Native filesystem events on Windows and macOS. Linux uses inotify directly, so
+# the crate is not built there and does not add a dependency to the Linux binary.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+notify = "6"
 
 # The filesystem driver `gesta mount` uses. Each one only builds on its own platform: listing either
 # unconditionally makes the other platform's build fail in a dependency its code path never reaches.
