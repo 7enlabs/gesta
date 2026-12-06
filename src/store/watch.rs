@@ -658,7 +658,7 @@ mod platform {
             else {
                 return false;
             };
-            return String::from_utf8_lossy(&out.stdout).contains("gesta");
+            String::from_utf8_lossy(&out.stdout).contains("gesta")
         }
 
         #[cfg(not(any(unix, windows)))]
