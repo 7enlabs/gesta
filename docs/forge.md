@@ -144,10 +144,10 @@ GESTA_FORGE_TOKEN=... gesta forge ci https://github.com/owner/repo --pr 7
 GESTA_FORGE_TOKEN=... gesta forge protection https://github.com/owner/repo --branch main
 ```
 
-- `--api <base>` points the client at GitHub Enterprise, a self-hosted GitLab or a test server.
-  `github.com` and `gitlab.com` are recognised by host; any other host needs `--api`, because Gitea
-  answers a different shape at a different path. GitLab identifies a project as
-  `/projects/<owner>%2F<repo>`; PRs are `/merge_requests`, and CI reads the commit-status rows.
+- `--api <base>` points the client at GitHub Enterprise, a self-hosted GitLab or Gitea, or a test
+  server. `github.com`, `gitlab.com` and `gitea.com` are recognised by host; any other host needs
+  `--api`. GitLab identifies a project as `/projects/<owner>%2F<repo>`; Gitea keeps GitHub's
+  `/repos/<owner>/<repo>` path but uses its own status and protection shapes.
 - The token comes from `GESTA_FORGE_TOKEN` or `--token`. It is required for every call, including a
   public repository, and it is never printed or stored by these commands.
 - `pr create` needs a head branch the forge already knows; push first with `gesta forge push`.
@@ -156,9 +156,13 @@ GESTA_FORGE_TOKEN=... gesta forge protection https://github.com/owner/repo --bra
   or no checks, **1** red, **2** still running. `--json` carries the same fields.
 - `protection` reports the required checks, required review count and whether the rule applies to
   admins. GitLab's protected-branch endpoint does not expose required checks in the same shape, so
-  this client reports the protection bit and leaves those fields empty there.
+  this client reports the protection bit and leaves those fields empty there. Gitea exposes
+  `enable_status_check`/`status_check_contexts` and `required_approvals`; a Gitea protection read
+  needs repository admin, and a 403 is an error rather than "not protected".
 - GitLab CI rows map `failed`/`canceled` to red, `running`/`pending` to still-running, and `success`
-  to green. A branch with no protection answers "not protected" and exits 0.
+  to green. Gitea's commit statuses use `context`, map `failure`/`error` to red and
+  `pending`/`running` to still-running. A branch with no protection answers "not protected" and
+  exits 0.
 
 ### When the forge refuses
 
@@ -173,3 +177,8 @@ The two that matter in practice:
 `bench/forge_api.py` drives all of this against a fake API: it checks the method, path, bearer token
 and JSON body the client sends, the three CI verdicts and their exit codes, protection, an
 unprotected branch, a 403, and the refusal when no token is set.
+
+GitLab and Gitea have also been exercised against their public services without a repository write:
+`gitea.com/gitea/act_runner` served its pull list, one pull, and its commit-status rows; a Gitea
+protection read without admin correctly surfaced 403. The GitLab token available here could read
+neither `/user` nor a project, so GitLab remains fixture-tested rather than live-tested.

@@ -23,6 +23,7 @@ use crate::{bad, ZResult};
 pub enum ForgeKind {
     GitHub,
     GitLab,
+    Gitea,
 }
 
 /// Which repository on which API, and how to address it.
@@ -42,7 +43,9 @@ impl RepoRef {
 
     fn path(&self, suffix: &str) -> String {
         match self.kind {
-            ForgeKind::GitHub => format!("/repos/{}/{}{}", self.owner, self.name, suffix),
+            ForgeKind::GitHub | ForgeKind::Gitea => {
+                format!("/repos/{}/{}{}", self.owner, self.name, suffix)
+            }
             // GitLab identifies a project by its URL-encoded path, not two path segments.
             ForgeKind::GitLab => format!("/projects/{}%2F{}{}", self.owner, self.name, suffix),
         }
@@ -92,12 +95,14 @@ pub fn parse_repo(url: &str, api: Option<&str>) -> ZResult<RepoRef> {
     }
     let kind = match host.as_deref() {
         Some("gitlab.com") => ForgeKind::GitLab,
+        Some("gitea.com") => ForgeKind::Gitea,
         _ => ForgeKind::GitHub,
     };
     let api = match api {
         Some(a) => a.trim_end_matches('/').to_string(),
         None => match (host.as_deref(), kind) {
             (Some("gitlab.com"), ForgeKind::GitLab) => "https://gitlab.com/api/v4".to_string(),
+            (Some("gitea.com"), ForgeKind::Gitea) => "https://gitea.com/api/v1".to_string(),
             (Some("github.com"), _) | (None, _) => "https://api.github.com".to_string(),
             (Some(other), _) => {
                 return Err(bad(format!(
@@ -133,27 +138,22 @@ impl Api {
 
     fn call(&self, method: &str, path: &str, body: Option<&str>) -> ZResult<(u16, Vec<u8>)> {
         let url = format!("{}{}", self.repo.api, path);
+        let (auth_name, auth_value, accept) = match self.repo.kind {
+            ForgeKind::GitLab => ("PRIVATE-TOKEN", self.token.clone(), "application/json"),
+            ForgeKind::Gitea => (
+                "Authorization",
+                format!("token {}", self.token),
+                "application/json",
+            ),
+            ForgeKind::GitHub => (
+                "Authorization",
+                format!("Bearer {}", self.token),
+                "application/vnd.github+json",
+            ),
+        };
         let mut headers = vec![
-            (
-                if self.repo.kind == ForgeKind::GitLab {
-                    "PRIVATE-TOKEN".to_string()
-                } else {
-                    "Authorization".to_string()
-                },
-                if self.repo.kind == ForgeKind::GitLab {
-                    self.token.clone()
-                } else {
-                    format!("Bearer {}", self.token)
-                },
-            ),
-            (
-                "Accept".to_string(),
-                if self.repo.kind == ForgeKind::GitLab {
-                    "application/json".to_string()
-                } else {
-                    "application/vnd.github+json".to_string()
-                },
-            ),
+            (auth_name.to_string(), auth_value),
+            ("Accept".to_string(), accept.to_string()),
             ("User-Agent".to_string(), "gesta".to_string()),
         ];
         if self.repo.kind == ForgeKind::GitHub {
@@ -194,7 +194,7 @@ impl Api {
             method,
             path,
             message,
-            denial_hint(status, method)
+            denial_hint(status, method, self.repo.kind)
         )))
     }
 
@@ -209,7 +209,7 @@ impl Api {
         draft: bool,
     ) -> ZResult<Pull> {
         let (path, payload) = match self.repo.kind {
-            ForgeKind::GitHub => (
+            ForgeKind::GitHub | ForgeKind::Gitea => (
                 self.repo.path("/pulls"),
                 Json::obj(vec![
                     ("title", Json::str(title)),
@@ -240,7 +240,7 @@ impl Api {
         };
         let v = self.call_json("POST", &path, Some(&payload))?;
         let parsed = match self.repo.kind {
-            ForgeKind::GitHub => Pull::parse(&v),
+            ForgeKind::GitHub | ForgeKind::Gitea => Pull::parse(&v),
             ForgeKind::GitLab => Pull::parse_gitlab(&v),
         };
         parsed.ok_or_else(|| bad("the forge accepted the pull request but did not describe it"))
@@ -253,7 +253,7 @@ impl Api {
                 "closed" => "closed",
                 _ => "all",
             },
-            ForgeKind::GitHub => state,
+            ForgeKind::GitHub | ForgeKind::Gitea => state,
         };
         let path = self.repo.path(&format!(
             "{}?state={}&per_page={}",
@@ -276,7 +276,7 @@ impl Api {
         Ok(items
             .iter()
             .filter_map(|v| match self.repo.kind {
-                ForgeKind::GitHub => Pull::parse(v),
+                ForgeKind::GitHub | ForgeKind::Gitea => Pull::parse(v),
                 ForgeKind::GitLab => Pull::parse_gitlab(v),
             })
             .collect())
@@ -284,12 +284,12 @@ impl Api {
 
     pub fn pr_view(&self, number: i64) -> ZResult<Pull> {
         let path = self.repo.path(&match self.repo.kind {
-            ForgeKind::GitHub => format!("/pulls/{}", number),
+            ForgeKind::GitHub | ForgeKind::Gitea => format!("/pulls/{}", number),
             ForgeKind::GitLab => format!("/merge_requests/{}", number),
         });
         let v = self.call_json("GET", &path, None)?;
         let parsed = match self.repo.kind {
-            ForgeKind::GitHub => Pull::parse(&v),
+            ForgeKind::GitHub | ForgeKind::Gitea => Pull::parse(&v),
             ForgeKind::GitLab => Pull::parse_gitlab(&v),
         };
         parsed.ok_or_else(|| bad(format!("pull request {} could not be read", number)))
@@ -298,6 +298,22 @@ impl Api {
     // ---- CI ----
 
     pub fn ci_status(&self, sha: &str) -> ZResult<CiReport> {
+        if self.repo.kind == ForgeKind::Gitea {
+            let path = self
+                .repo
+                .path(&format!("/commits/{}/statuses?limit=100", sha));
+            let v = self.call_json("GET", &path, None)?;
+            let items = match v {
+                Json::Arr(items) => items,
+                _ => {
+                    return Err(bad(
+                        "Gitea answered the commit statuses with something that is not a list",
+                    ))
+                }
+            };
+            let checks = items.iter().map(Check::parse_gitea).collect();
+            return Ok(CiReport::build(sha, checks, None));
+        }
         if self.repo.kind == ForgeKind::GitLab {
             let path = self.repo.path(&format!(
                 "/repository/commits/{}/statuses?per_page=100",
@@ -355,6 +371,25 @@ impl Api {
     // ---- protection ----
 
     pub fn protection(&self, branch: &str) -> ZResult<Protection> {
+        if self.repo.kind == ForgeKind::Gitea {
+            let name = branch.replace('/', "%2F");
+            let path = self.repo.path(&format!("/branch_protections/{}", name));
+            let (status, raw) = self.call("GET", &path, None)?;
+            if status == 404 {
+                return Ok(Protection {
+                    branch: branch.to_string(),
+                    protected: false,
+                    required_checks: Vec::new(),
+                    required_reviews: 0,
+                    enforce_admins: false,
+                });
+            }
+            if !(200..300).contains(&status) {
+                let _ = self.json_of(status, "GET", &path, &raw)?;
+            }
+            let v = self.json_of(status, "GET", &path, &raw)?;
+            return Ok(Protection::parse_gitea(branch, &v));
+        }
         if self.repo.kind == ForgeKind::GitLab {
             let name = branch.replace('/', "%2F");
             let path = self.repo.path(&format!("/protected_branches/{}", name));
@@ -395,23 +430,31 @@ impl Api {
     }
 }
 
-fn denial_hint(status: u16, method: &str) -> &'static str {
-    match status {
-        401 => ". The token is missing, expired, or not the one this host accepts.",
-        403 => {
+fn denial_hint(status: u16, method: &str, kind: ForgeKind) -> &'static str {
+    match (kind, status) {
+        (ForgeKind::Gitea, 403) => {
+            ". Gitea returns 403 for a protection read without repository admin; the token needs \
+                read access to the repository and an owner/admin role for this endpoint."
+        }
+        (ForgeKind::GitLab, 403) => {
+            ". The GitLab token lacks the scope this call needs: `read_api`/`api` and access to the \
+                project, or a project access token with the matching role."
+        }
+        (_, 401) => ". The token is missing, expired, or not the one this host accepts.",
+        (_, 403) => {
             ". The token lacks the scope this call needs: `repo` for a classic token, or \
                 Pull requests: write / Checks: read for a fine-grained one."
         }
-        404 if method == "POST" => {
+        (_, 404) if method == "POST" => {
             ". GitHub answers 404 for a write when the token cannot see the \
                 repository, so check the owner/repo and the token's access."
         }
-        404 => ". Check the owner/repo, the number, and that the token can see the repository.",
-        422 => {
+        (_, 404) => ". Check the owner/repo, the number, and that the token can see the repository.",
+        (_, 422) => {
             ". The request was rejected as invalid; a pull request needs a head branch that \
                 exists on the remote and a base branch that differs from it."
         }
-        429 => ". The API rate limit was reached; wait and try again.",
+        (_, 429) => ". The API rate limit was reached; wait and try again.",
         _ => ".",
     }
 }
@@ -560,6 +603,32 @@ impl Check {
         }
     }
 
+    /// Gitea's status rows use `context` for the name and `error` for a failed job.
+    fn parse_gitea(v: &Json) -> Check {
+        let status = json::field(v, "status")
+            .and_then(json::as_str)
+            .unwrap_or("unknown");
+        let (status, conclusion) = match status {
+            "success" => ("completed", Some("success".to_string())),
+            "failure" | "error" => ("completed", Some("failure".to_string())),
+            "warning" => ("completed", Some("warning".to_string())),
+            "pending" => ("pending", None),
+            "running" => ("in_progress", None),
+            other => (other, None),
+        };
+        Check {
+            name: json::field(v, "context")
+                .and_then(json::as_str)
+                .unwrap_or("(unnamed)")
+                .to_string(),
+            status: status.to_string(),
+            conclusion,
+            details_url: json::field(v, "target_url")
+                .and_then(json::as_str)
+                .map(str::to_string),
+        }
+    }
+
     fn is_failure(&self) -> bool {
         matches!(
             self.conclusion.as_deref(),
@@ -686,6 +755,33 @@ impl Protection {
             enforce_admins,
         }
     }
+
+    fn parse_gitea(branch: &str, v: &Json) -> Protection {
+        let checks = if json::field(v, "enable_status_check")
+            .and_then(json::as_bool)
+            .unwrap_or(false)
+        {
+            match json::field(v, "status_check_contexts") {
+                Some(Json::Arr(items)) => items
+                    .iter()
+                    .filter_map(json::as_str)
+                    .map(str::to_string)
+                    .collect(),
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        Protection {
+            branch: branch.to_string(),
+            protected: true,
+            required_checks: checks,
+            required_reviews: json::field(v, "required_approvals")
+                .and_then(json::as_i64)
+                .unwrap_or(0),
+            enforce_admins: false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -750,6 +846,38 @@ mod tests {
         assert_eq!(pr.base, "main");
         assert_eq!(pr.head_sha, "def456");
         assert_eq!(pr.mergeable, Some(false));
+    }
+
+    #[test]
+    fn gitea_is_addressed_by_its_api_and_repo_path() {
+        let r = parse_repo("https://gitea.com/o/r", None).unwrap();
+        assert_eq!(r.kind, ForgeKind::Gitea);
+        assert_eq!(r.api, "https://gitea.com/api/v1");
+        assert_eq!(r.path("/pulls"), "/repos/o/r/pulls");
+    }
+
+    #[test]
+    fn a_gitea_error_status_is_a_failure_and_context_is_its_name() {
+        let v = json::parse(
+            r#"{"context":"checks / test","status":"error","target_url":"https://gitea.com/job/1"}"#,
+        )
+        .unwrap();
+        let c = Check::parse_gitea(&v);
+        assert_eq!(c.name, "checks / test");
+        assert_eq!(c.conclusion.as_deref(), Some("failure"));
+    }
+
+    #[test]
+    fn gitea_protection_reads_status_contexts_and_approvals() {
+        let v = json::parse(
+            r#"{"enable_status_check":true,"status_check_contexts":["gate","build"],
+                "required_approvals":2}"#,
+        )
+        .unwrap();
+        let p = Protection::parse_gitea("main", &v);
+        assert!(p.protected);
+        assert_eq!(p.required_checks, vec!["gate", "build"]);
+        assert_eq!(p.required_reviews, 2);
     }
 
     #[test]
