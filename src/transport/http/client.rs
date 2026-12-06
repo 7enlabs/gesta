@@ -346,26 +346,44 @@ pub fn download_bundle_to_file(
     pin: Option<&str>,
     out_path: &std::path::Path,
 ) -> ZResult<()> {
-    const ATTEMPTS: usize = 3;
+    const PART: u64 = 8 * 1024 * 1024;
     let mut offset = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
-    for attempt in 0..ATTEMPTS {
-        let before = offset;
-        match download_bundle_attempt(url, token, pin, out_path, offset, offset > 0) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                let now = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
-                if now <= before || attempt + 1 == ATTEMPTS {
-                    return Err(bad(format!(
-                        "download failed after {} byte(s), no resumable progress: {}",
-                        now, e
-                    )));
+    loop {
+        let part_start = offset;
+        for attempt in 0..3 {
+            let before = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+            match download_bundle_attempt(url, token, pin, out_path, offset, offset > 0, PART) {
+                Ok(()) => {
+                    let now = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+                    if now == before {
+                        return Ok(());
+                    }
+                    offset = now;
+                    break;
                 }
-                offset = now;
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                Err(e) => {
+                    let now = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+                    if now > before {
+                        offset = now;
+                        continue;
+                    }
+                    if attempt + 1 == 3 {
+                        return Err(bad(format!(
+                            "download failed after {} byte(s), no resumable progress: {}",
+                            now, e
+                        )));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
             }
         }
+        if offset == part_start {
+            return Err(bad("download made no progress".to_string()));
+        }
+        if offset - part_start < PART {
+            return Ok(());
+        }
     }
-    Err(bad("download failed".to_string()))
 }
 
 fn download_bundle_attempt(
@@ -375,16 +393,22 @@ fn download_bundle_attempt(
     out_path: &std::path::Path,
     offset: u64,
     append: bool,
+    limit: u64,
 ) -> ZResult<()> {
     use std::io::{Read, Write};
 
-    let url = if offset == 0 {
+    let mut url = if offset == 0 {
         url.to_string()
     } else if url.contains('?') {
         format!("{}&offset={}", url, offset)
     } else {
         format!("{}?offset={}", url, offset)
     };
+    if url.contains('?') {
+        url.push_str(&format!("&limit={}", limit));
+    } else {
+        url.push_str(&format!("?limit={}", limit));
+    }
     let u = parse_http_url(&url)?;
     let timeout = Duration::from_secs(300);
 

@@ -250,32 +250,82 @@ pub(super) fn fetch_bundle_with_depth(
 
 /// Stream a bundle to a writer using chunked transfer encoding.
 /// This avoids building the entire bundle in memory at once.
-/// Drop the first `offset` bytes of a stream.
-///
-/// A resumed download asks for a byte offset instead of a second full bundle. The bundle is still
-/// generated from the store, so the server does not keep a partial response on disk; skipping at
-/// the writer costs one comparison per chunk and makes a retry cost the missing bytes, not the
-/// whole repository.
-struct SkipWriter<'a, W: std::io::Write + ?Sized> {
-    inner: &'a mut W,
-    remaining: u64,
+fn bundle_cache_path(
+    root: &Path,
+    branch: &str,
+    head: Option<&str>,
+    have: &HashSet<String>,
+    depth: Option<usize>,
+) -> ZResult<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+    let mut key = format!(
+        "{}\0{}\0{}\0",
+        branch,
+        head.unwrap_or(""),
+        depth.map(|d| d.to_string()).unwrap_or_default()
+    );
+    let mut names: Vec<&str> = have.iter().map(|s| s.as_str()).collect();
+    names.sort_unstable();
+    for name in names {
+        key.push_str(name);
+        key.push('\0');
+    }
+    let digest = Sha256::digest(key.as_bytes());
+    let dir = crate::repo_dir(root).join("bundles");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join(format!("{}.bundle", hex::encode(digest))))
 }
 
-impl<W: std::io::Write + ?Sized> std::io::Write for SkipWriter<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.remaining >= buf.len() as u64 {
-            self.remaining -= buf.len() as u64;
-            return Ok(buf.len());
+/// Build the bundle once and keep it on disk. A part request then reads a range instead of
+/// rebuilding and re-compressing the whole history; a retry after a dropped response reads the
+/// same bytes that the first response came from.
+fn ensure_bundle_file(
+    root: &Path,
+    branch: &str,
+    have: &HashSet<String>,
+    depth: Option<usize>,
+) -> ZResult<Option<std::path::PathBuf>> {
+    let head = branch_head(&open_db(root)?, branch)?;
+    let Some(head) = head else {
+        return Ok(None);
+    };
+    let path = bundle_cache_path(root, branch, Some(&head), have, depth)?;
+    if path.exists() {
+        return Ok(Some(path));
+    }
+    let conn = open_db(root)?;
+    init_schema(&conn)?;
+    let bundle = remote::build_bundle_with_depth(&conn, branch, have, depth)?;
+    if branch_head(&conn, branch)?.as_deref() != Some(head.as_str()) {
+        return Err(bad(
+            "the branch moved while its bundle was being built; retry the clone".to_string(),
+        ));
+    }
+    use std::io::Write as _;
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        bundle.write_to(&mut file)?;
+        file.flush()?;
+    }
+    match std::fs::rename(&tmp, &path) {
+        Ok(()) => {}
+        Err(_) if path.exists() => {
+            let _ = std::fs::remove_file(&tmp);
         }
-        let start = self.remaining as usize;
-        self.remaining = 0;
-        self.inner.write_all(&buf[start..])?;
-        Ok(buf.len())
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
     }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
+    Ok(Some(path))
 }
 
 pub(super) fn fetch_bundle_stream<W: std::io::Write + ?Sized>(
@@ -284,24 +334,25 @@ pub(super) fn fetch_bundle_stream<W: std::io::Write + ?Sized>(
     have: &HashSet<String>,
     depth: Option<usize>,
     offset: u64,
+    limit: Option<u64>,
     writer: &mut W,
 ) -> ZResult<Option<()>> {
-    let conn = open_db(root)?;
-    init_schema(&conn)?;
-    if branch_head(&conn, branch).is_err() {
+    use std::io::{Seek, SeekFrom};
+    let Some(path) = ensure_bundle_file(root, branch, have, depth)? else {
         return Ok(None);
-    }
-    let bundle = remote::build_bundle_with_depth(&conn, branch, have, depth)?;
-    let mut skip = SkipWriter {
-        inner: writer,
-        remaining: offset,
     };
-    bundle.write_to(&mut skip)?;
-    if skip.remaining > 0 {
-        return Err(bad(format!(
-            "the requested offset {} is past the end of the bundle",
-            offset
-        )));
+    let mut file = std::fs::File::open(&path)?;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset))?;
+    }
+    match limit {
+        Some(n) => {
+            let mut limited = file.take(n);
+            std::io::copy(&mut limited, writer)?;
+        }
+        None => {
+            std::io::copy(&mut file, writer)?;
+        }
     }
     Ok(Some(()))
 }
