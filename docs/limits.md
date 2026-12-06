@@ -164,11 +164,13 @@ its own store, which is the case measured above.
 
 ### What is still not done
 
-Ten gigabytes was not measured. A clone still arrives as one bundle in one response, but a response
-that dies halfway now resumes: the server accepts `offset=` and regenerates the bundle from that byte,
-and the client keeps the partial file. `bench/resume_bundle.py` drops the first response after one
-complete chunk and clones 400 files through the retry. A repository much past two gigabytes still needs
-the ceilings raised to match its size, and enough memory to hold the decompressed bundle.
+Ten gigabytes was not measured. A clone now fetches the bundle in 8 MiB parts; the server builds it
+once into `.gesta/bundles/` (keyed by branch, head, depth and the `have` list) and each part reads a
+range from that file, so later parts do not re-compress the history. A response that dies halfway
+resumes from the bytes on disk, and `gesta gc` removes the cache files. `bench/resume_bundle.py`
+drops the first response after one complete chunk and clones 400 files through three part requests.
+A repository much past two gigabytes still needs the ceilings raised to match its size, and enough
+memory to hold the decompressed bundle.
 
 ## A gigabyte of binaries
 

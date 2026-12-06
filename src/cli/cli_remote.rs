@@ -489,7 +489,7 @@ pub(crate) fn unreachable_but_kept(conn: &rusqlite::Connection) -> ZResult<(i64,
 }
 
 pub fn cmd_gc() -> ZResult<()> {
-    let (_root, conn) = open_repo()?;
+    let (root, conn) = open_repo()?;
     let deleted = crate::store::gc(&conn)?;
     // Grouping runs after the removal, so a group never holds an object that gc just deleted.
     let (groups, moved) = crate::store::pack::repack(&conn)?;
@@ -497,6 +497,15 @@ pub fn cmd_gc() -> ZResult<()> {
     // Vacuum once, after everything that writes has finished. `gc` used to vacuum inside itself,
     // before the group existed, so the file grew while the command reported a reclaim.
     conn.execute("VACUUM", [])?;
+    // Bundle cache files are regenerated from the store; they are not history. Removing them here
+    // keeps a repository that has been cloned many times from growing a second copy of its history
+    // under `.gesta/bundles/`.
+    let bundles = crate::repo_dir(&root).join("bundles");
+    if let Ok(entries) = std::fs::read_dir(&bundles) {
+        for entry in entries.flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
     println!(
         "gc: removed {} unreachable object(s), database vacuumed",
         deleted

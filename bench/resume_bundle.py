@@ -7,6 +7,7 @@ retry with `offset=<bytes already on disk>` and finish with every file.
 """
 
 import os
+import random
 import shutil
 import socket
 import subprocess
@@ -112,9 +113,12 @@ def main():
     proxy = None
     try:
         subprocess.run([GESTA, "init"], cwd=repo, check=True, capture_output=True)
+        rng = random.Random(7)
         for i in range(400):
-            with open(os.path.join(repo, f"f{i:03}.txt"), "w") as fh:
-                fh.write("x" * 200 + "\n")
+            with open(os.path.join(repo, f"f{i:03}.txt"), "wb") as fh:
+                # Incompressible enough that the bundle crosses the 8 MiB part size, so this checks
+                # both resume and a second part request.
+                fh.write(rng.randbytes(30_000))
         made = subprocess.run(
             [GESTA, "changeset", "create", "base", "--author", "t", "--commit"],
             cwd=repo,
@@ -157,11 +161,12 @@ def main():
             else 0
         )
         resumed = any("offset=" in p for p in proxy.requests)
-        checks = [cloned.returncode == 0, files == 400, resumed]
+        parts = [p for p in proxy.requests if "limit=" in p]
+        checks = [cloned.returncode == 0, files == 400, resumed and len(parts) >= 2]
         ok = all(checks)
         print(f"  [{'PASS' if checks[0] else 'FAIL'}] clone finishes after a dropped response")
         print(f"  [{'PASS' if checks[1] else 'FAIL'}] every file arrives ({files}/400)")
-        print(f"  [{'PASS' if checks[2] else 'FAIL'}] the retry names the bytes already on disk")
+        print(f"  [{'PASS' if checks[2] else 'FAIL'}] the retry names the bytes already on disk ({len(parts)} part request(s))")
         print(f"{sum(checks)}/3 resume checks pass")
         if not ok:
             print(cloned.stdout[-800:])
