@@ -47,7 +47,7 @@ pub fn db_path(root: &Path) -> PathBuf {
 /// stamped with an older value runs the migration body once; one stamped with this value skips it.
 /// Forgetting to bump it does not corrupt anything, but a repository created by an older build keeps
 /// paying the migration cost on every open.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 pub fn open_db(root: &Path) -> ZResult<Connection> {
     let conn = Connection::open(db_path(root))?;

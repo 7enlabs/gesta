@@ -216,8 +216,7 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                     path         TEXT NOT NULL,
                     old_id       INTEGER,
                     new_id       INTEGER,
-                    mode         TEXT,
-                    UNIQUE (changeset_id, path)
+                    mode         TEXT
                 );
                 INSERT INTO changeset_files_bin(changeset_id, path, old_id, new_id, mode)
                     SELECT cf.changeset_id, cf.path,
@@ -253,7 +252,8 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                         SELECT NEW.new_hash WHERE NEW.new_hash IS NOT NULL
                         AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.new_hash)
                         ON CONFLICT(hash) DO NOTHING;
-                    INSERT OR REPLACE INTO changeset_files_bin(changeset_id, path, old_id, new_id, mode)
+                    DELETE FROM changeset_files_bin WHERE changeset_id = NEW.changeset_id AND path = NEW.path;
+                    INSERT INTO changeset_files_bin(changeset_id, path, old_id, new_id, mode)
                     VALUES (NEW.changeset_id, NEW.path,
                             CASE WHEN NEW.old_hash IS NULL THEN NULL ELSE
                               COALESCE((SELECT id FROM objects WHERE hash = NEW.old_hash),
@@ -363,6 +363,125 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK TO object_ids");
             let _ = conn.execute_batch("RELEASE object_ids");
+            Err(e)
+        }
+    }
+}
+
+/// Remove the `UNIQUE (changeset_id, path)` autoindex from a store that has it.
+///
+/// The write path is an INSTEAD OF trigger on the `changeset_files` view. That trigger can delete
+/// the previous row for the pair before inserting, so the uniqueness rule does not need a second
+/// B-tree. At 1,000 files the autoindex was 69 KB, 7% of the database; at a monorepo size it is one
+/// full path string per changed file per changeset, repeated.
+///
+/// A direct INSERT into `changeset_files_bin` outside the view can now create a duplicate. Nothing
+/// in the binary does that, and the table is private; the view is the write contract.
+pub fn compact_changeset_files(conn: &Connection) -> ZResult<bool> {
+    use rusqlite::OptionalExtension;
+    if object_type(conn, "changeset_files_bin")?.as_deref() != Some("table") {
+        return Ok(false);
+    }
+    let autoindex: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND tbl_name = 'changeset_files_bin'
+             AND sql IS NULL LIMIT 1",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !autoindex {
+        return Ok(false);
+    }
+    conn.execute_batch("SAVEPOINT compact_changeset_files")?;
+    let outcome = (|| -> ZResult<()> {
+        conn.execute_batch(
+            r#"
+            DROP VIEW IF EXISTS changeset_files;
+            DROP TRIGGER IF EXISTS changeset_files_insert;
+            DROP TRIGGER IF EXISTS changeset_files_delete;
+            DROP TRIGGER IF EXISTS changeset_files_update;
+            ALTER TABLE changeset_files_bin RENAME TO changeset_files_old;
+            CREATE TABLE changeset_files_bin (
+                rowid        INTEGER PRIMARY KEY,
+                changeset_id TEXT NOT NULL,
+                path         TEXT NOT NULL,
+                old_id       INTEGER,
+                new_id       INTEGER,
+                mode         TEXT
+            );
+            INSERT INTO changeset_files_bin(changeset_id, path, old_id, new_id, mode)
+                SELECT changeset_id, path, old_id, new_id, mode FROM changeset_files_old;
+            DROP TABLE changeset_files_old;
+            CREATE INDEX idx_cf_path ON changeset_files_bin(path);
+            CREATE INDEX idx_cf_new ON changeset_files_bin(new_id);
+            CREATE INDEX idx_cf_old ON changeset_files_bin(old_id) WHERE old_id IS NOT NULL;
+            CREATE VIEW changeset_files AS
+                SELECT cf.rowid AS rowid, cf.changeset_id AS changeset_id, cf.path AS path,
+                       COALESCE(old.hash, oldt.hash, oldd.hash) AS old_hash,
+                       COALESCE(new.hash, newt.hash, newd.hash) AS new_hash, cf.mode AS mode
+                FROM changeset_files_bin cf
+                LEFT JOIN objects old ON old.id = cf.old_id
+                LEFT JOIN object_tombstones oldt ON oldt.id = cf.old_id
+                LEFT JOIN dangling_names oldd ON oldd.entry_id = -cf.old_id
+                LEFT JOIN objects new ON new.id = cf.new_id
+                LEFT JOIN object_tombstones newt ON newt.id = cf.new_id
+                LEFT JOIN dangling_names newd ON newd.entry_id = -cf.new_id;
+            CREATE TRIGGER changeset_files_insert INSTEAD OF INSERT ON changeset_files BEGIN
+                INSERT INTO dangling_names(hash)
+                    SELECT NEW.old_hash WHERE NEW.old_hash IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.old_hash)
+                    ON CONFLICT(hash) DO NOTHING;
+                INSERT INTO dangling_names(hash)
+                    SELECT NEW.new_hash WHERE NEW.new_hash IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.new_hash)
+                    ON CONFLICT(hash) DO NOTHING;
+                DELETE FROM changeset_files_bin WHERE changeset_id = NEW.changeset_id AND path = NEW.path;
+                INSERT INTO changeset_files_bin(changeset_id, path, old_id, new_id, mode)
+                VALUES (NEW.changeset_id, NEW.path,
+                        CASE WHEN NEW.old_hash IS NULL THEN NULL ELSE
+                          COALESCE((SELECT id FROM objects WHERE hash = NEW.old_hash),
+                                   -(SELECT entry_id FROM dangling_names WHERE hash = NEW.old_hash)) END,
+                        CASE WHEN NEW.new_hash IS NULL THEN NULL ELSE
+                          COALESCE((SELECT id FROM objects WHERE hash = NEW.new_hash),
+                                   -(SELECT entry_id FROM dangling_names WHERE hash = NEW.new_hash)) END,
+                        CASE WHEN NEW.mode = '100644' THEN NULL ELSE NEW.mode END);
+            END;
+            CREATE TRIGGER changeset_files_delete INSTEAD OF DELETE ON changeset_files BEGIN
+                DELETE FROM changeset_files_bin WHERE changeset_id = OLD.changeset_id AND path = OLD.path;
+            END;
+            CREATE TRIGGER changeset_files_update INSTEAD OF UPDATE ON changeset_files BEGIN
+                INSERT INTO dangling_names(hash)
+                    SELECT NEW.old_hash WHERE NEW.old_hash IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.old_hash)
+                    ON CONFLICT(hash) DO NOTHING;
+                INSERT INTO dangling_names(hash)
+                    SELECT NEW.new_hash WHERE NEW.new_hash IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = NEW.new_hash)
+                    ON CONFLICT(hash) DO NOTHING;
+                UPDATE changeset_files_bin
+                   SET old_id = CASE WHEN NEW.old_hash IS NULL THEN NULL ELSE
+                          COALESCE((SELECT id FROM objects WHERE hash = NEW.old_hash),
+                                   -(SELECT entry_id FROM dangling_names WHERE hash = NEW.old_hash)) END,
+                       new_id = CASE WHEN NEW.new_hash IS NULL THEN NULL ELSE
+                          COALESCE((SELECT id FROM objects WHERE hash = NEW.new_hash),
+                                   -(SELECT entry_id FROM dangling_names WHERE hash = NEW.new_hash)) END,
+                       mode = NEW.mode
+                 WHERE changeset_id = OLD.changeset_id AND path = OLD.path;
+            END;
+            "#,
+        )?;
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => {
+            conn.execute_batch("RELEASE compact_changeset_files")?;
+            Ok(true)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO compact_changeset_files");
+            let _ = conn.execute_batch("RELEASE compact_changeset_files");
             Err(e)
         }
     }
