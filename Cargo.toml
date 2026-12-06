@@ -53,7 +53,7 @@ x509-parser = { version = "0.18", optional = true }
 # search keeps a smaller binary. The engine is the Rust one, which has no lookaround or
 # backreferences: a pattern relying on them is refused rather than silently mismatched.
 regex = { version = "1.13", optional = true, default-features = false, features = ["std", "perf", "unicode"] }
-rustc-hash = "1.1"
+rustc-hash = "2.1"
 
 # Filesystem watcher for gesta status: keeps an in-memory map of file stats so
 # status only re-checks changed paths instead of walking the whole tree. Linux
