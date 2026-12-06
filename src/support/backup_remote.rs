@@ -56,10 +56,8 @@ pub fn seal(mut plain: Vec<u8>, passphrase: &str) -> ZResult<Vec<u8>> {
     }
 
     let rng = SystemRandom::new();
-    let mut salt = [0u8; SALT_LEN];
+    let salt = crate::support::secrets::random_bytes(SALT_LEN)?;
     let mut nonce_bytes = [0u8; NONCE_LEN];
-    rng.fill(&mut salt)
-        .map_err(|_| bad("the system random source failed".to_string()))?;
     rng.fill(&mut nonce_bytes)
         .map_err(|_| bad("the system random source failed".to_string()))?;
 
@@ -603,8 +601,11 @@ mod tests {
         use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
         let passphrase = "a passphrase for this test";
         let plain = b"the old body".to_vec();
-        let salt = [7u8; SALT_LEN];
-        let nonce_bytes = [9u8; NONCE_LEN];
+        let salt = crate::support::secrets::random_bytes(SALT_LEN).unwrap();
+        let nonce_bytes: [u8; NONCE_LEN] = crate::support::secrets::random_bytes(NONCE_LEN)
+            .unwrap()
+            .try_into()
+            .unwrap();
         let key_bytes = crate::support::secrets::derive_key(passphrase, &salt);
         let key = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &key_bytes).unwrap());
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);

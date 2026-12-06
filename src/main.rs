@@ -468,8 +468,11 @@ fn run() -> ZResult<()> {
     // usage on stdout. Scan the raw arguments once; a command that later sees the parsed flag uses the
     // same setting, and a `--quiet` that clap rejects still gets its error on stderr.
     let raw_args: Vec<String> = std::env::args().collect();
-    let quiet = raw_args.iter().any(|a| a == "--quiet");
-    let json = raw_args.iter().any(|a| a == "--json");
+    // A raw scan cannot tell a flag from a value. Stop at `--`, which clap already treats as the end
+    // of flags: `grep -- --quiet` searches for that literal and must not silence the command (#713).
+    let before_terminator = || raw_args.iter().take_while(|a| a.as_str() != "--");
+    let quiet = before_terminator().any(|a| a == "--quiet");
+    let json = before_terminator().any(|a| a == "--json");
     if quiet && !json {
         crate::support::quiet::silence_stdout()?;
     }
@@ -493,7 +496,10 @@ fn run() -> ZResult<()> {
                     // `changeset diff --json` and `notes show --json`, which printed clap's English
                     // on stderr and left stdout empty, so a caller could not tell a usage mistake
                     // from a command that had nothing to say.
-                    if std::env::args().any(|a| a == "--json") {
+                    if std::env::args()
+                        .take_while(|a| a != "--")
+                        .any(|a| a == "--json")
+                    {
                         let message =
                             format!("{}\n{}", text.trim_start_matches("error: ").trim(), hint);
                         let code = error::Code::Usage;

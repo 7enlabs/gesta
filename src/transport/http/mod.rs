@@ -286,7 +286,7 @@ pub fn serve_tls(
         .map_err(|e| bad(format!("cannot bind {}:{}: {}", bind, port, e)))?;
     let local = listener.local_addr()?;
     println!("gesta listening on https://{}", local);
-    println!("certificate: {}", cert.display());
+    println!("certificate: configured");
     println!(
         "fingerprint: {}",
         crate::transport::tls::fingerprint_of(cert)?

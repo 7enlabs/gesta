@@ -65,16 +65,25 @@ class Handler(BaseHTTPRequestHandler):
         if not auth.startswith("AWS4-HMAC-SHA256 "):
             print("RAW AUTH: %r" % auth, file=sys.stderr, flush=True)
             return "no AWS4 authorization header"
-        # The prefix was stripped above, so the match starts at Credential.
-        m = re.match(
-            r"Credential=([^/]+)/(\d{8})/([^/]+)/([^/]+)/aws4_request,"
-            r" SignedHeaders=([^,]+), Signature=([0-9a-f]{64})",
-            auth[len("AWS4-HMAC-SHA256 "):],
-        )
-        if not m:
+        # The prefix was stripped above, so the fields start at Credential. Split on the fixed
+        # separators rather than running a backtracking regex over the whole header (the string is
+        # user-provided and a repeated "Credential=" used to be quadratic).
+        try:
+            credential, rest = auth[len("AWS4-HMAC-SHA256 "):].split(
+                ", SignedHeaders=", 1
+            )
+            signed_headers, given = rest.split(", Signature=", 1)
+            credential = credential.removeprefix("Credential=")
+            key_id, date, region, service, terminator = credential.split("/")
+        except (ValueError, AttributeError):
             print("UNPARSEABLE AUTH: %r" % auth, file=sys.stderr, flush=True)
             return "authorization header does not parse"
-        key_id, date, region, service, signed_headers, given = m.groups()
+        if terminator != "aws4_request":
+            return "authorization header does not parse"
+        if len(date) != 8 or not date.isdigit():
+            return "authorization date does not parse"
+        if len(given) != 64 or any(c not in "0123456789abcdef" for c in given):
+            return "signature is not a SHA-256 hex digest"
         if key_id != ACCESS_KEY:
             return "unknown access key %s" % key_id
         if region != REGION:

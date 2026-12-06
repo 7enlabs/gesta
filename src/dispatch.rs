@@ -302,7 +302,8 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             GitCmd::Pull {
                 remote,
                 path_prefix,
-            } => cli::cmd_git_pull(&remote, path_prefix.as_deref()),
+                pulls,
+            } => cli::cmd_git_pull(&remote, path_prefix.as_deref(), pulls),
         },
         Cmd::Brief {
             json: brief_json,

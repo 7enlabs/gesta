@@ -4,14 +4,14 @@
 `normalise` strips `..` rather than resolving it, and the roadmap asked for a real attempt instead of a
 unit test. Every one of these was tried against a file that exists one directory above the repository:
 
-    show ../../pt-secret.txt              rc 2  "a tracked path must be relative and stay inside"
-    show main:../../pt-secret.txt         rc 2  same
-    show ../pt-secret.txt                 rc 2  same
-    show /tmp/pt-secret.txt               rc 2  same
-    show a.txt/../../pt-secret.txt        rc 2  same
-    checkout ../../pt-secret.txt          rc 2  same
-    restore ../../pt-secret.txt           rc 2  same
-    show ..%2f..%2fpt-secret.txt          rc 3  read as a file name, which does not exist
+    show ../../pt-fixture.txt              rc 2  "a tracked path must be relative and stay inside"
+    show main:../../pt-fixture.txt         rc 2  same
+    show ../pt-fixture.txt                 rc 2  same
+    show /tmp/pt-fixture.txt               rc 2  same
+    show a.txt/../../pt-fixture.txt        rc 2  same
+    checkout ../../pt-fixture.txt          rc 2  same
+    restore ../../pt-fixture.txt           rc 2  same
+    show ..%2f..%2fpt-fixture.txt          rc 3  read as a file name, which does not exist
 
 and the secret was still outside the repository afterwards. The same paths over HTTP are refused with a
 4xx and no body from the file.
@@ -31,7 +31,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZF = os.environ.get("ZF_BIN", os.path.join(ROOT, "target", "release", "gesta"))
 failures = []
-SECRET = "TOP SECRET\n"
+FIXTURE = "PATH TRAVERSAL FIXTURE\n"
 
 
 def note(ok, what, detail=""):
@@ -44,9 +44,9 @@ def main():
     base = tempfile.mkdtemp(prefix="gesta-trav-")
     repo = os.path.join(base, "repo")
     os.makedirs(repo)
-    secret = os.path.join(base, "pt-secret.txt")
+    secret = os.path.join(base, "pt-fixture.txt")
     with open(secret, "w") as fh:
-        fh.write(SECRET)
+        fh.write(FIXTURE)
     port = 19251
     srv = None
     try:
@@ -59,22 +59,22 @@ def main():
         run("changeset", "create", "c", "--commit")
 
         cases = [
-            ["show", "../../pt-secret.txt"],
-            ["show", "main:../../pt-secret.txt"],
-            ["show", "../pt-secret.txt"],
-            ["show", os.path.join(base, "pt-secret.txt")],
-            ["show", "a.txt/../../pt-secret.txt"],
-            ["checkout", "../../pt-secret.txt"],
-            ["restore", "../../pt-secret.txt"],
+            ["show", "../../pt-fixture.txt"],
+            ["show", "main:../../pt-fixture.txt"],
+            ["show", "../pt-fixture.txt"],
+            ["show", os.path.join(base, "pt-fixture.txt")],
+            ["show", "a.txt/../../pt-fixture.txt"],
+            ["checkout", "../../pt-fixture.txt"],
+            ["restore", "../../pt-fixture.txt"],
         ]
         for case in cases:
             r = run(*case)
             out = (r.stdout or "") + (r.stderr or "")
-            note("TOP SECRET" not in out, "no content leaks from " + " ".join(case),
+            note("TOP FIXTURE" not in out, "no content leaks from " + " ".join(case),
                  (out.strip().splitlines()[0][:50] if out.strip() else ""))
             note(r.returncode != 0, "and it is refused: " + " ".join(case), f"rc {r.returncode}")
 
-        note(os.path.exists(secret) and open(secret).read() == SECRET,
+        note(os.path.exists(secret) and open(secret).read() == FIXTURE,
              "the file outside the repository is untouched")
 
         srv = subprocess.Popen([ZF, "serve", "--bind", "127.0.0.1", "--port", str(port)],
@@ -92,14 +92,14 @@ def main():
             r = c.getresponse()
             return r.status, r.read().decode("utf-8", "replace")
 
-        for raw in ("/v1/file?path=../../pt-secret.txt",
-                    "/v1/file?path=..%2f..%2fpt-secret.txt",
+        for raw in ("/v1/file?path=../../pt-fixture.txt",
+                    "/v1/file?path=..%2f..%2fpt-fixture.txt",
                     "/v1/file?path=/etc/passwd"):
             try:
                 status, body = get(raw)
             except Exception as e:
                 status, body = type(e).__name__, ""
-            note("TOP SECRET" not in body, "no content leaks from " + raw, str(status)[:20])
+            note("TOP FIXTURE" not in body, "no content leaks from " + raw, str(status)[:20])
     finally:
         if srv and srv.poll() is None:
             srv.terminate()
