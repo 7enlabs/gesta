@@ -355,17 +355,21 @@ asked on that run:
 
 ### A watcher removes the walk
 
-`gesta watch` (Linux, inotify) records changed paths in `.gesta/watch/journal` and does not hash them.
+`gesta watch` records changed paths in `.gesta/watch/journal` and does not hash them. Linux uses
+inotify; Windows and macOS poll stats once a second and write the same journal, so `status` takes the
+same shortcut on all three platforms. Polling trades a small idle cost for working without a native
+event API; it is not an inotify emulation and does not see a change until the next poll.
 `status`, `status --json` and `diff` read that journal when the watcher is alive, re-state and re-hash
 only those paths, and answer the rest from `worktree_cache`. The journal is append-only and shared
-through `flock`; the offset moves only after the cache is written, so a status that dies replays its
+through an OS file lock (`flock` on Unix, `LockFileEx` on Windows); the offset moves only after the
+cache is written, so a status that dies replays its
 batch rather than losing it. A directory event or an inotify queue overflow is not trusted to the
 journal and runs the full scan, because children created in one burst can predate the watch.
 
 Measured on 30,000 files, `bench/watch_status.py`, interleaved:
 
 ```
-status, watcher running    gesta 26.2 ms | git 23.4 ms | 1.12x
+status, watcher running    gesta 41.8 ms | git 23.0 ms | 1.82x
 ```
 
 A clean `status` without a watcher on 100,000 files is still 152 ms against git's 53 ms; the watcher
