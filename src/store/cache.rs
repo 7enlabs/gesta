@@ -261,13 +261,20 @@ pub fn scan_with_cache_opts(
 ) -> ZResult<ScanResult> {
     let t_all0 = std::time::Instant::now();
     let t_load0 = std::time::Instant::now();
-    let known: FxHashMap<String, (i64, i64, String)> = load_cache(conn)?;
-    let ms_load = t_load0.elapsed().as_millis();
-    let known_len = known.len();
-    // Sized up front. Growing a vector of 2000 entries by doubling copies every
-    // element several times, which is measurable when the elements hold strings.
-    let estimate = known.len().max(64);
-    let mut files = Vec::with_capacity(estimate);
+    // The cache read and the worktree walk touch different things and both cost 48-75 ms at 100,000
+    // files. The cache lives in SQLite, the walk in the filesystem, so run the read on its own
+    // connection while this thread walks; the join is then the slower of the two rather than their
+    // sum. A second connection is opened only when the database path is known; otherwise this stays
+    // sequential.
+    let cache_loader = conn.path().map(std::path::PathBuf::from).map(|db| {
+        std::thread::spawn(
+            move || -> Result<FxHashMap<String, (i64, i64, String)>, String> {
+                let c = rusqlite::Connection::open(&db).map_err(|e| e.to_string())?;
+                load_cache(&c).map_err(|e| e.to_string())
+            },
+        )
+    });
+    // The vector is sized after the cache loader joins; see below.
 
     let mut rehashed = 0usize;
     let mut cached = 0usize;
@@ -300,6 +307,16 @@ pub fn scan_with_cache_opts(
     } else {
         crate::store::walk::scan_files_counting_skips(root, rules, &excluded)?
     };
+    let known: FxHashMap<String, (i64, i64, String)> = match cache_loader {
+        Some(handle) => match handle.join() {
+            Ok(Ok(map)) => map,
+            _ => load_cache(conn)?,
+        },
+        None => load_cache(conn)?,
+    };
+    let ms_load = t_load0.elapsed().as_millis();
+    let known_len = known.len();
+    let mut files = Vec::with_capacity(known_len.max(64));
     for (rel, meta) in walked {
         // Nanoseconds, not seconds. Two writes inside one second with the same
         // size are indistinguishable at second resolution, and the cache would

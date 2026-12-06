@@ -373,7 +373,9 @@ Measured on 30,000 files, `bench/watch_status.py`, interleaved:
 status, watcher running    gesta 41.8 ms | git 23.0 ms | 1.82x
 ```
 
-A clean `status` without a watcher on 100,000 files is still 152 ms against git's 53 ms; the watcher
+A clean `status` without a watcher on 100,000 files is now a **149 ms median** (five runs, 146-166 ms)
+against git's 53 ms; the worktree-cache read and the committed-tree read run concurrently with the
+walk. The watcher
 is what removes that, and it has to be running in the tree that is being edited. Cold `status`, and
 `commit`/`merge` paths that must not risk a missed event, keep the full scan.
 

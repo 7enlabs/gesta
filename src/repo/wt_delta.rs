@@ -103,12 +103,21 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
     // for a set that is read once, right here.
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
 
-    // The committed tree is fetched once, sorted by path for merge-join comparison.
-    // Both scanned.files (from scan_with_cache) and committed_tree_sorted are
-    // sorted by path, so we can compare in a single linear pass without a HashMap.
+    // The committed tree is fetched once, sorted by path for merge-join comparison. It is independent
+    // of the worktree scan, and at 100,000 files each is 30-100 ms, so read it on a second connection
+    // while the scan walks this one. The join is the slower phase, not their sum.
+    let branch_owned = branch.to_string();
+    let tree_loader = conn
+        .path()
+        .map(std::path::PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty() && p != std::path::Path::new(":memory:"))
+        .map(|db| {
+            std::thread::spawn(move || -> Result<Vec<(String, String)>, String> {
+                let c = rusqlite::Connection::open(&db).map_err(|e| e.to_string())?;
+                committed_tree_sorted(&c, &branch_owned).map_err(|e| e.to_string())
+            })
+        });
     let t_ms0 = std::time::Instant::now();
-    let committed = committed_tree_sorted(conn, branch)?;
-    let ms_committed = t_ms0.elapsed().as_millis();
 
     // The tree the disk was last written from, which is how a missing file is told apart from one
     // that never arrived (#342). `None` when no checkout has been recorded - an older repository -
@@ -135,10 +144,18 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
     if let Some(batch) = dirty {
         batch.finish()?;
     }
+    let committed = match tree_loader {
+        Some(handle) => match handle.join() {
+            Ok(Ok(tree)) => tree,
+            _ => committed_tree_sorted(conn, branch)?,
+        },
+        None => committed_tree_sorted(conn, branch)?,
+    };
+    let ms_committed = t_ms0.elapsed().as_millis();
     let ms_scan = t_scan0.elapsed().as_millis();
     if std::env::var_os("GESTA_PROFILE").is_some() {
         eprintln!(
-            "[p] committed_tree_sorted {} ms, scan_with_cache {} ms",
+            "[p] committed_tree join {} ms, scan_with_cache {} ms",
             ms_committed, ms_scan
         );
     }
