@@ -76,7 +76,7 @@ archive it.
 
 ## What does not migrate
 
-- **`refs/pull/*`.** The majority of refs on a hosted repository: 370 of 510 on `zencli/gesta` and 5,286
+- **`refs/pull/*`.** The majority of refs on a hosted repository: 370 of 510 on `7enlabs/gesta` and 5,286
   of 5,465 on `jquery/jquery`, measured by `bench/ref_counts.py` on 03/12. A PR branch checked out
   locally is a normal branch and does migrate; the refs a hosting provider writes are not imported
   unless `git import --pulls N` asks for N of them.

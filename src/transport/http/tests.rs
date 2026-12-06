@@ -939,15 +939,15 @@ fn a_url_without_a_scheme_is_refused() {
 
 /// An ssh remote gets the message about the missing transport, not the message about a typo.
 ///
-/// Measured before this: `forge push git@github.com:zencli/gesta.git main` answered
-/// "not an http or https url: git@github.com:zencli/gesta.git/info/refs?service=git-receive-pack
+/// Measured before this: `forge push git@github.com:7enlabs/gesta.git main` answered
+/// "not an http or https url: git@github.com:7enlabs/gesta.git/info/refs?service=git-receive-pack
 /// (expected a scheme)". The url does have a scheme when it is written `ssh://`, and the scp form
 /// has none by design, so a reader was sent looking for a typo instead of for the limitation.
 #[test]
 fn an_ssh_remote_is_refused_by_naming_the_limitation_not_a_typo() {
     for url in [
-        "ssh://git@github.com/zencli/gesta.git",
-        "git@github.com:zencli/gesta.git",
+        "ssh://git@github.com/7enlabs/gesta.git",
+        "git@github.com:7enlabs/gesta.git",
     ] {
         let err = parse_http_url(url).unwrap_err().to_string();
         assert!(

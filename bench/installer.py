@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 
 _PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-REPO = "zencli/gesta"
+REPO = "7enlabs/gesta"
 SCRIPT = os.path.join(_PROJECT, "install.sh")
 
 results = []

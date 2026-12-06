@@ -18,7 +18,7 @@ namesake either.
 them is the reason `git import` skips them. Measured on 03/12 by `bench/ref_counts.py`:
 
 ```
-zencli/gesta      370 of   510 refs are refs/pull/*  (73%)   32 KB of ls-remote output
+7enlabs/gesta      370 of   510 refs are refs/pull/*  (73%)   32 KB of ls-remote output
 jquery/jquery   5,286 of 5,465 refs are refs/pull/*  (97%)  325 KB
 ```
 

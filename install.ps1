@@ -1,6 +1,6 @@
 # Install gesta on Windows with one command.
 #
-#   irm https://raw.githubusercontent.com/zencli/gesta/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/7enlabs/gesta/main/install.ps1 | iex
 #
 # Written for PowerShell 5.1, which every Windows 10 and 11 machine has, so that the installer
 # does not need the newer shell to be installed first.
@@ -9,7 +9,7 @@
 #   $env:GESTA_VERSION = 'main'    a branch, or a tag
 $ErrorActionPreference = 'Stop'
 
-$Repo    = 'zencli/gesta'
+$Repo    = '7enlabs/gesta'
 $Version = if ($env:GESTA_VERSION) { $env:GESTA_VERSION } else { '' }
 $BinDir  = Join-Path $env:LOCALAPPDATA 'gesta\bin'
 $Target  = Join-Path $BinDir 'gesta.exe'
