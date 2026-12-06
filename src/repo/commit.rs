@@ -55,18 +55,20 @@ pub fn create_changeset_scoped(
             continue;
         }
         if std::path::Path::new(&p).is_absolute() {
-            let root_text = root.to_string_lossy().replace('\\', "/");
-            let root_text = root_text.trim_end_matches('/');
-            if p == root_text {
-                p.clear();
-            } else if let Some(rest) = p.strip_prefix(&(root_text.to_string() + "/")) {
-                p = rest.trim_end_matches('/').to_string();
-            } else {
-                return Err(bad(format!(
-                    "path {} is outside the repository {}",
-                    raw,
-                    root.display()
-                )));
+            // macOS has `/var -> /private/var`; the repository root reported by the OS is the
+            // canonical one while the caller typed the path through the symlink. Canonicalise both
+            // sides before comparing, rather than calling a path inside the repository "outside".
+            let abs = std::fs::canonicalize(&p).unwrap_or_else(|_| std::path::PathBuf::from(&p));
+            let root_abs = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            match abs.strip_prefix(&root_abs) {
+                Ok(rest) => p = rest.to_string_lossy().replace('\\', "/"),
+                Err(_) => {
+                    return Err(bad(format!(
+                        "path {} is outside the repository {}",
+                        raw,
+                        root.display()
+                    )))
+                }
             }
         }
         if !p.is_empty() {
