@@ -52,6 +52,12 @@ different tree. These are this one, so the planning that follows should use them
 The roadmap's own numbers were a different tree and a different build. These are this one, so the
 planning that follows should use them.
 
+One correction, measured later: "reading the tree" above is `ls` minus `ls` on one file, and `ls`
+also builds a 100,000-entry map and prints 100,000 lines. `GESTA_PROFILE=1` reports the read itself -
+`committed_tree_sorted` - at 29-33 ms on a 100,000-file store, not 121. The script now prints the
+line under the name that says what it contains, and `bench/tree_read_shape.py` measures the read
+against a materialised tree.
+
 Run: python3 bench/status_breakdown.py [--files 100000]
 """
 
@@ -129,7 +135,10 @@ def main():
     walk = rows["main.status"][0] - rows["main.status_no_worktree"][0]
     rest = rows["main.status"][0] - rows["main.ls"][0]
     print(f"    fixed cost            {fixed:7.1f} ms   (status on a one-file repository)")
-    print(f"    reading the tree      {tree:7.1f} ms   (ls 100k minus ls on one file)")
+    # `ls` over the tree read, built a 100,000-entry map and printed 100,000 lines. Only the first
+    # of those is the branch-tree read, and `GESTA_PROFILE` reports it directly (29-33 ms at 100k).
+    print(f"    ls over the tree      {tree:7.1f} ms   (ls 100k minus ls on one file: tree read,\n"
+          "                                         the 100k-entry map, and 100k printed lines)")
     print(f"    walk and compare      {walk:7.1f} ms   (status minus status-without-tree)")
     print(f"    database and the rest {rest:7.1f} ms   (status minus ls, a remainder)")
     print(f"    floor, tree not on disk {rows['main.status_no_worktree'][0]:5.1f} ms   "
