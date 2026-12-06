@@ -97,9 +97,11 @@ before the object sweep. The one cost: `undo` cannot restore that branch afterwa
 instead of writing a head with no changeset behind it.
 
 **Speed at 100,000 files.** `status` measured a 224.5 ms median against a 150 ms budget on 06/12, with
-121.7 ms reading the stored tree and 24.5 ms walking and comparing (`bench/status_breakdown.py
---files 100000`). It is faster than the 300 ms this page used to quote, and still about 2.8x git without
-the watcher. Import no longer rebuilds all blame: `bench/import_lazy_blame.py` imports 2,000 files x 12
+29-33 ms reading the stored tree (`GESTA_PROFILE=1`, `committed_tree_sorted`) and 24.5 ms walking
+and comparing. `bench/status_breakdown.py` reported 121.7 ms for the first of those, but that line
+is `ls` on 100,000 files minus `ls` on one, and `ls` also builds a 100,000-entry map and prints
+100,000 lines; the tree read on its own is the 29-33 ms. It is faster than the 300 ms this page
+used to quote, and still about 2.8x git without the watcher. Import no longer rebuilds all blame: `bench/import_lazy_blame.py` imports 2,000 files x 12
 commits in 4.0 s, and the first `blame` of one file takes 0.04 s. `serve` handles bundles on one
 connection at a time.
 

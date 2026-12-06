@@ -390,8 +390,20 @@ flat file, borrowed map       5.6 ms
 worth about 20 ms of a 180 ms command, and a borrowed one a little more. The example is the harness the
 rewrite should be judged against.
 
-Two experiments that measured **nothing**, kept here so they are not repeated:
+Experiments that measured **nothing**, kept here so they are not repeated:
 
+- **The branch tree, materialised.** `bench/tree_read_shape.py` replaces the view with a table of
+  the same `(branch, path, hash)` shape on a 100,000-file store, and runs both alternately. `status`
+  was 212-216 ms warm and 216-224 ms cold on the view against 209-213 and 213-218 on the table,
+  which is the noise floor of this box. The app's own `committed_tree_sorted` mark is 29-30 ms
+  either way, so the join was never the cost; what is left is building 100,000 owned pairs, which
+  both shapes pay. The table costs 23% more store (53.9 MB against 43.7 MB). Not shipped.
+- **Object hashes as 32-byte blobs.** On the same store, rewriting `objects.hash` to a `BLOB` and
+  indexing `substr(hash, 1, 16)` shrinks the database by 12.5% (38.3 MB against 43.7 MB), and the
+  read path refuses it outright: `status` exits 1 with `Invalid column type Blob at index: 1, name:
+  hash`. That is a storage change with a repo-wide reader rewrite attached - `status`, `ls`, `diff`,
+  `fsck`, `log`, `blame`, the git bridge, every sidecar file name - and it does not make `status`
+  faster, because the name still has to be produced. Not shipped.
 - **The ignore index on a synthetic tree.** 306.9 ms against 334.3 ms, thrown away, and the conclusion
   "the matcher is not the cost" was written into a PR before the fixture was checked. The fixture put
   `.gitignore` files in subdirectories; the walk reads them from the repository root only, so only eight
