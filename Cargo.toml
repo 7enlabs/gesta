@@ -39,7 +39,7 @@ rustls-pki-types = { version = "1", optional = true, features = ["std"] }
 webpki-roots = { version = "0.26", optional = true }
 # Self-signed certificate generation for `serve --tls self-signed`, so a private
 # network can be encrypted without an external CA.
-rcgen = { version = "0.13", optional = true }
+rcgen = { version = "0.14", optional = true }
 # Reading the validity window out of a certificate. A pin says which certificate to trust, not
 # for how long, so the expiry still has to be checked. A hand written DER walk was measured
 # working, but it is a parser for a hostile input format with one reviewer and no fuzzing; this
