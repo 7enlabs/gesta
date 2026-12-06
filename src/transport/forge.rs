@@ -503,7 +503,15 @@ fn push_refs(
     for r in &adv.refs {
         have.insert(r.sha.clone());
     }
-    let entries = objects_to_send(exported.objects, &have);
+    // Omitting objects the remote already has makes a thin pack, and a thin pack is only valid when
+    // the client asked for `thin-pack`. Gitee's unpack rejects the omitted base with "unpack eof
+    // before pack header was fully read"; GitHub and GitLab happened to cope with the same request.
+    // Ask when advertised, and send the full set when the server did not.
+    let entries = if adv.can("thin-pack") {
+        objects_to_send(exported.objects, &have)
+    } else {
+        exported.objects
+    };
     // Only ask for what the remote said it can do. `report-status` is what makes a rejection visible;
     // asking for it from a server that never advertised it is asking for an answer that never comes,
     // and then a refused push reads as a silent success. A remote without it gets no claim of success
@@ -531,6 +539,9 @@ fn push_refs(
     // content and the unpack fails with "no voting servers succeeded" while the pack itself indexes
     // cleanly under real git. GitHub advertises it; a server that does not is sent a full pack instead,
     // which is correct but larger.
+    if adv.can("thin-pack") {
+        caps.push("thin-pack");
+    }
     if adv.can("ofs-delta") {
         caps.push("ofs-delta");
     }

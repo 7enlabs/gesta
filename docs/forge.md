@@ -185,6 +185,8 @@ surfaced 403. `gitee.com/oschina/git-osc` served pull 14 and its check-runs thro
 
 Write checks ran against throwaway private repositories: `zenreview/gesta-forge-test` on gitlab.com
 (push without `.git`, then `pr create`, list, view, ci and protection) and
-`z3nn/gesta-forge-test` on gitee.com (`pr create`, list, view, ci and protection). The hosted GitLab
+`z3nn/gesta-forge-test` on gitee.com (push a new branch, `pr create`, list, view, ci and protection).
+A thin pack is only built when the server advertises `thin-pack`; Gitee's unpack rejects omitted bases
+otherwise. The hosted GitLab
 git endpoint needs `.git`; `Endpoint::new` adds it when the URL is extensionless, so the caller does
 not have to.
