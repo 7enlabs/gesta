@@ -17,6 +17,7 @@ pub mod ops;
 pub mod paths;
 pub mod privacy;
 pub mod private_file;
+pub mod quiet;
 pub mod safe_write;
 pub mod scratch;
 pub mod secrets;
