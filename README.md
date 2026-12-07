@@ -499,7 +499,7 @@ gesta mcp search changeset
 gets the same result. It adds no socket and no daemon. `--json` prints the structured value with
 indentation.
 
-Every result carries `structuredContent` with the JSON and the same text in `content`, so a client that only reads `content` still gets the data. A failing tool returns a JSON-RPC error with the reason, never a crash: unknown method is `-32601`, malformed JSON is `-32700`.
+Every successful result carries `resultType: "complete"`, which the 2026-07-28 schema requires. Every tool result also carries `structuredContent` with the JSON and the same text in `content`, so a client that only reads `content` still gets the data. A failing tool returns a JSON-RPC error with the reason, never a crash: unknown method is `-32601`, malformed JSON is `-32700`.
 
 ## Changesets without a working copy
 
