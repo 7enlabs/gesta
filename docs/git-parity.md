@@ -115,6 +115,30 @@ Absent: other filter programs, diff drivers, merge drivers, and `working-tree-en
 runs a program on every file, which is a different feature with its own trust question; an unknown
 token is recorded rather than silently ignored.
 
+### 2b. What P5 leaves as a named limit
+
+The metadata work is closed where it can be closed, and the rest is a limit rather than an untested
+claim:
+
+- **The signed tag's signature does not travel.** gesta stores an Ed25519 signature over the tag's
+  name and resolved changeset. git's `tag -v` verifies an OpenPGP or SSH signature on an annotated tag
+  object; a custom Ed25519 signature cannot be placed there without making git report a different tag
+  object or a signature it cannot check. `git export` therefore writes the lightweight ref and
+  `docs/limits.md` says `git tag -v` will not see the signature. Importing a signed git tag does not
+  bring its signature in either.
+- **A file added on Windows records `100644`.** git on Windows has the same problem when
+  `core.filemode` is false, which is the default. The store preserves a committed `100755` when the
+  hash is unchanged, so an import round trip does not strip the bit; inventing an exec bit from a
+  Windows checkout would be a guess.
+- **Diff and merge drivers are not executed.** They are programs, and a committed `.gitattributes` is
+  attacker-controlled by a clone. The attribute is recorded in `unknown` so `ignore attr` can show it;
+  silently running a program named by a cloned rule is a worse failure than refusing it.
+- **Other filter programs are also not executed.** `filter=lfs` is the exception because its
+  destination is the sidecar, not a program.
+
+The differential cases that still matter are in `bench/parity.py`, `bench/differential.py` and
+`bench/submodule.py`; the mode and gitlink regressions are unit tests named in `docs/roadmap.md`.
+
 ### 3. A round trip now keeps every commit name
 
 An import followed by an export used to produce a repository whose content matched and whose commit

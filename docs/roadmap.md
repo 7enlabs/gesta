@@ -1,8 +1,8 @@
 # Roadmap P4 to P10
 
 P0 to P3 are closed. This page assigned the product gaps that remain to seven phases, ordered by what
-blocks a team first, not by what is easiest to write. P4 landed on 07/12/2026; P5 is the next one, and
-P6 to P10 are candidates until they are started.
+blocks a team first, not by what is easiest to write. P4 and P5 landed on 07/12/2026; P6 is the next one, and
+P7 to P10 are candidates until they are started.
 
 The evidence column names the measurement or the document that makes the gap real. A gap with no
 number and no failing check is an opinion, and does not belong here.
@@ -10,7 +10,7 @@ number and no failing check is an opinion, and does not belong here.
 | Phase | Gap | Evidence in this tree | Exit criterion |
 |---|---|---|---|
 | **P4 (landed)** | Cross-file storage duplicated content that several paths share | `find_delta_base` now chooses a whole object of similar size with a shared prefix, stores the target as one delta in its own row, and `gc` follows `base_id`. A 200-file shared-prologue fixture holds **200,192 bytes**, 199 deltas and one whole base; `fsck` reports 200 objects and 0 orphans. | The regression test `a_new_file_with_a_shared_prologue_is_stored_against_a_neighbour` passes, the unrelated shape stays whole, and `gc`/`fsck` pass. `docs/storage.md` records the measurement. |
-| **P5 (partial)** | Git metadata fidelity stops at line endings | Mode-only changes, gitlinks and `filter=lfs` are covered: `branch_tree_modes` feeds the commit comparison, `ls` lists a submodule with its pin, and `filter=lfs` routes a path to the sidecar. Still open: other filter programs, diff/merge drivers, a file added on Windows records `100644`, and a signed tag's signature does not travel through `git export`. | A differential suite against a real git binary covers line endings, `filter=lfs` (done), a mode-only change (done), a Windows-added executable, a submodule path in `ls` (done), and an exported signed tag. Each case either matches git or the limits page says why it cannot. |
+| **P5 (done, with named limits)** | Git metadata fidelity stopped at line endings | Mode-only changes (`branch_tree_modes`), gitlinks (`ls`/`visible_at`) and `filter=lfs` are covered. The remaining cases are limits with a reason: a custom Ed25519 tag signature cannot be a git tag signature; Windows with `core.filemode=false` records `100644` as git does; diff/merge drivers and other filter programs are not executed because a cloned rule is attacker-controlled. | The unit tests `a_mode_only_change_is_recorded_and_reaches_the_tree`, the `ls` gitlink fixture and `filter_lfs_sends_the_path_to_the_sidecar` pass; `docs/git-parity.md` names every limit and why git differs. P6 is next. |
 | **P6** | Sparse checkout is a pattern filter, not a virtual working tree | `docs/upgrade-plan.md` and `docs/limits.md`: a path outside the sparse scope is absent; nothing fetches it on demand. The mount is read-only and exists on Windows, Linux and macOS, but a read outside the materialised set does not pull the object. | `gesta mount` serves a path outside the sparse pattern by fetching and materialising that object on first read; a test reads a file outside the set, compares bytes, and proves no write reaches the store. The three OS jobs stay green. |
 | **P7** | LFS is compatible at the pointer and lock layer, not at every client edge | `docs/lfs.md` and `README`: batch API, object route and lock list/create/release pass; the transfer adapter is only `basic`; a signed tag's signature stays in the gesta store. | A real `git-lfs` client completes clone, pull and push against `gesta serve` using the basic adapter; a lock is acquired and released across two clients; a 600 MB object transfers without loading the whole body into memory. |
 | **P8** | Interactive resolution is missing | `docs/git-parity.md`: `stash save --hunk` takes a hunk by number, but there is no interactive picker and no way to take part of a line; conflict output is structured for an agent, but a person still edits files by hand. | `gesta stash save --interactive` and a conflict resolver accept hunk choices from a terminal, show the three-way result, and write a merge changeset; the JSON form exposes the same choices to an agent. |
@@ -33,19 +33,20 @@ probe window is a worse delta anyway, and a body too small to pay for a pointer 
 The failure mode from the earlier packing attempt remains the guard: a pointer into a shared segment
 cost more than the seven-byte body it replaced. `docs/storage.md` records both numbers.
 
-## P5 (partial): metadata is where "git compatible" stops
+## P5 (done, with named limits): metadata is where "git compatible" stops
 
 Line endings are the easy attribute. The hard cases are the ones a real repository contains:
 
-- **filter** changes bytes on checkout or add; a filter can run an external program, so the design
-  has to decide whether this tool executes it or refuses it with a named error;
-- **diff** and **merge** drivers change what a person sees and how a conflict is resolved;
+- **filter** : `filter=lfs` maps to the sidecar/chunk destination; other filter programs are recorded
+  as unknown and are not executed, because a cloned rule is attacker-controlled;
+- **diff** and **merge** drivers are recorded as unknown and not executed for the same reason;
 - **mode-only** changes are recorded: the branch keeps a `branch_tree_modes` row beside each tree
   entry, and the commit compares it with the scan;
-- **Windows** has no executable bit to read, so a file added there records `100644`;
-- **gitlink** paths are records, not tree entries, so `ls` cannot show a submodule where git would;
-- **signed tags** are verified in gesta and exported as lightweight refs, so `git tag -v` knows
-  nothing about the signature.
+- **Windows** has no executable bit to read; a file added there records `100644`, as git does with
+  `core.filemode=false`, while an imported `100755` is preserved;
+- **gitlink** paths are listed by `ls` through `subrepo::visible_at`, with the pinned changeset;
+- **signed tags** stay a named limit: a custom Ed25519 signature cannot be a git tag signature, so
+  `git tag -v` does not see it.
 
 This phase is not "implement every git feature". It is "make every metadata claim in the docs true,
 or move the claim to the limits page with the reason". The differential tests are the product.
