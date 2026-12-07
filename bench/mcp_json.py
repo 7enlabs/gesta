@@ -234,6 +234,9 @@ def main():
            result.get("protocolVersion") is not None
            and result.get("serverInfo", {}).get("name") == "gesta",
            json.dumps(init)[:250])
+    record("every successful result names its resultType",
+           result.get("resultType") == "complete",
+           json.dumps(result)[:250])
 
     tools_resp = by_id.get(2, {}).get("result", {})
     tools = tools_resp.get("tools", [])
@@ -253,7 +256,8 @@ def main():
            json.dumps(status_meta)[:250])
 
     templates = by_id.get(4, {}).get("result", {}).get("resourceTemplates", [])
-    record("resources/templates/list publishes three URI shapes", len(templates) == 3,
+    record("resources/templates/list publishes three URI shapes",
+           len(templates) == 3 and by_id.get(4, {}).get("result", {}).get("ttlMs") is not None,
            json.dumps(templates)[:250])
 
     resource = by_id.get(5, {}).get("result", {}).get("contents", [{}])[0]

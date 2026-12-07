@@ -433,11 +433,24 @@ pub fn handle_line(root: &Path, line: &str) -> Option<Json> {
     }
 
     Some(match result {
-        Ok(value) => Json::obj(vec![
-            ("jsonrpc", Json::str("2.0")),
-            ("id", id),
-            ("result", value),
-        ]),
+        Ok(value) => {
+            // MCP 2026-07-28 requires a `resultType` on every successful result, including the
+            // initialize and tool-call payloads. A client that implements the schema refuses a
+            // missing field; older clients treat it as an unknown key.
+            let value = match value {
+                Json::Obj(mut m) => {
+                    m.entry("resultType".to_string())
+                        .or_insert_with(|| Json::str("complete"));
+                    Json::Obj(m)
+                }
+                other => other,
+            };
+            Json::obj(vec![
+                ("jsonrpc", Json::str("2.0")),
+                ("id", id),
+                ("result", value),
+            ])
+        }
         Err((code, msg)) => error_response(id, code, &msg),
     })
 }
@@ -516,41 +529,45 @@ fn tools_list(params: &Json) -> Result<Json, ToolError> {
 }
 
 fn resources_templates() -> Json {
-    Json::obj(vec![(
-        "resourceTemplates",
-        Json::arr(vec![
-            Json::obj(vec![
-                ("uriTemplate", Json::str("gesta://head/{+path}")),
-                ("name", Json::str("head file")),
-                (
-                    "description",
-                    Json::str("A file at the current branch head. Read only."),
-                ),
-                ("mimeType", Json::str("text/plain")),
+    Json::obj(vec![
+        (
+            "resourceTemplates",
+            Json::arr(vec![
+                Json::obj(vec![
+                    ("uriTemplate", Json::str("gesta://head/{+path}")),
+                    ("name", Json::str("head file")),
+                    (
+                        "description",
+                        Json::str("A file at the current branch head. Read only."),
+                    ),
+                    ("mimeType", Json::str("text/plain")),
+                ]),
+                Json::obj(vec![
+                    (
+                        "uriTemplate",
+                        Json::str("gesta://changeset/{changeset}/{+path}"),
+                    ),
+                    ("name", Json::str("changeset file")),
+                    (
+                        "description",
+                        Json::str("A file at a specific changeset. Read only."),
+                    ),
+                    ("mimeType", Json::str("text/plain")),
+                ]),
+                Json::obj(vec![
+                    ("uriTemplate", Json::str("gesta://branch/{branch}/{+path}")),
+                    ("name", Json::str("branch file")),
+                    (
+                        "description",
+                        Json::str("A file at a branch head. Read only."),
+                    ),
+                    ("mimeType", Json::str("text/plain")),
+                ]),
             ]),
-            Json::obj(vec![
-                (
-                    "uriTemplate",
-                    Json::str("gesta://changeset/{changeset}/{+path}"),
-                ),
-                ("name", Json::str("changeset file")),
-                (
-                    "description",
-                    Json::str("A file at a specific changeset. Read only."),
-                ),
-                ("mimeType", Json::str("text/plain")),
-            ]),
-            Json::obj(vec![
-                ("uriTemplate", Json::str("gesta://branch/{branch}/{+path}")),
-                ("name", Json::str("branch file")),
-                (
-                    "description",
-                    Json::str("A file at a branch head. Read only."),
-                ),
-                ("mimeType", Json::str("text/plain")),
-            ]),
-        ]),
-    )])
+        ),
+        ("ttlMs", Json::int(0)),
+        ("cacheScope", Json::str("private")),
+    ])
 }
 
 fn resources_list(root: &Path) -> Result<Json, ToolError> {
@@ -1207,6 +1224,10 @@ mod tests {
         );
         let info = field(result, "serverInfo").unwrap();
         assert_eq!(json::as_str(field(info, "name").unwrap()), Some("gesta"));
+        assert_eq!(
+            json::as_str(field(result, "resultType").unwrap()),
+            Some("complete")
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
