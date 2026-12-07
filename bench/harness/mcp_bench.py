@@ -368,11 +368,16 @@ def run_mcp_bench(
                     unknown = "unknown tool" in json.dumps(result)
                     if os.environ.get("MCP_BENCH_VERBOSE"):
                         print(f"  [turn {turn + 1}] {tool_name}({json.dumps(tool_args)[:120]}) -> {json.dumps(result)[:300]}", flush=True)
+                    # The model's tool call is plain JSON-RPC text, not an OpenAI native
+                    # `tool_calls` entry, so there is no `tool_call_id` to attach a `tool` message
+                    # to. OpenRouter rejects that shape with HTTP 400 ("tool messages must
+                    # include a non-empty string tool_call_id"). Return the result as a user
+                    # message instead: the protocol is text, and the harness must not invent an
+                    # id the provider will reject.
                     messages.append(
                         {
-                            "role": "tool",
-                            "content": json.dumps(result),
-                            "name": tool_name,
+                            "role": "user",
+                            "content": f"Tool {tool_name} returned:\n{json.dumps(result)}",
                         }
                     )
                     if unknown:
