@@ -314,31 +314,152 @@ pub fn cmd_verify(id: Option<&str>, key_hex: Option<&str>) -> ZResult<()> {
     Ok(())
 }
 
-pub fn cmd_tag(
-    name: Option<&str>,
-    changeset: Option<&str>,
-    list: bool,
-    force: bool,
-) -> ZResult<()> {
-    let (_root, conn) = open_repo()?;
-    if list {
+/// Everything `gesta tag` can be asked to do.
+///
+/// One value rather than eight positional parameters: two of them are booleans that mean opposite
+/// things (`force` and `sign`), and a call that swapped them would still compile. `--verify` reads one
+/// tag, so it shares the name field with creation instead of growing a second subcommand.
+pub struct TagOpts<'a> {
+    pub name: Option<&'a str>,
+    pub changeset: Option<&'a str>,
+    pub list: bool,
+    pub force: bool,
+    pub sign: bool,
+    pub key: Option<&'a str>,
+    pub verify: bool,
+    pub public: Option<&'a str>,
+}
+
+/// Reject option combinations that would otherwise be answered by ignoring one of them.
+///
+/// `--list --sign` would otherwise fall into the listing and never sign anything; a run that asked
+/// for two things and got one without a word is the shape of a silent no-op.
+fn check_tag_options(o: &TagOpts) -> ZResult<()> {
+    if o.list && (o.sign || o.verify) {
+        return Err(bad(
+            "--list only lists: --sign and --verify act on one tag".to_string()
+        ));
+    }
+    if o.sign && o.verify {
+        return Err(bad(
+            "--sign and --verify are different operations: pass one".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn cmd_tag(o: &TagOpts) -> ZResult<()> {
+    let (root, conn) = open_repo()?;
+    check_tag_options(o)?;
+    if o.list {
         let tags = read_tags(&conn)?;
         if tags.is_empty() {
             println!("no tags");
         }
-        for (n, cs, ts) in tags {
-            println!("{:<20} {} {}", n, cs, fmt_ts(ts));
+        for (n, cs, ts, signer) in tags {
+            match signer {
+                // The signer is part of what a listing answers: "does a key stand behind this
+                // release" is the question a reader asks, and a name and a date cannot answer it.
+                Some(p) => println!("{:<20} {} {}  signed by {}", n, cs, fmt_ts(ts), p),
+                None => println!("{:<20} {} {}", n, cs, fmt_ts(ts)),
+            }
         }
         return Ok(());
     }
-    let name =
-        name.ok_or_else(|| bad("a tag needs a name: `gesta tag <name> [--changeset REV]`"))?;
-    match write_tag(&conn, name, changeset, force)? {
+    let name = o
+        .name
+        .ok_or_else(|| bad("a tag needs a name: `gesta tag <name> [--changeset REV]`"))?;
+    if o.verify {
+        let checked = verify_tag_at(&root, &conn, name, o.public)?;
+        println!("tag {} verifies against {}", name, checked.public);
+        return Ok(());
+    }
+    let key = tag_signing_key(o)?;
+    let (outcome, signer) = write_tag(&conn, name, o.changeset, o.force, key.as_ref())?;
+    match outcome {
         TagWrite::Created { target } => println!("tagged {} at {}", name, target),
         TagWrite::Moved { old, target } => println!("moved {} from {} to {}", name, old, target),
         TagWrite::AlreadyThere { target } => println!("{} is already at {}", name, target),
     }
+    if let Some(p) = signer {
+        println!("signed with {}", p);
+    }
     Ok(())
+}
+
+/// The key `--sign` uses: the one named by `--key`, or the default signing key.
+fn tag_signing_key(o: &TagOpts) -> ZResult<Option<crate::transport::sign::SigningKey>> {
+    if !o.sign {
+        return Ok(None);
+    }
+    let path = match o.key {
+        Some(p) => std::path::PathBuf::from(p),
+        None => crate::transport::sign::default_key_path(),
+    };
+    Ok(Some(crate::transport::sign::SigningKey::load(&path)?))
+}
+
+/// A tag whose stored signature has been checked: the key it passed against, and its target.
+///
+/// `Debug` so a test can `unwrap_err` on the result: a success value has to be printable, or the
+/// failure assertion cannot state what it got instead.
+#[derive(Debug)]
+struct VerifiedTag {
+    public: String,
+    target: String,
+}
+
+/// Check the signature stored on a tag.
+///
+/// `--public` wins. Without it the key is the active one in this repository's keyring, which is the
+/// key this checkout would sign with now - so the answer is "this repository's current key stands
+/// behind this tag", not merely "the row agrees with itself". When the row records a different
+/// signer, the failure says so and names the key to pass, because a rotation is the ordinary reason
+/// for that difference and a bare "does not verify" would read as tampering.
+fn verify_tag_at(
+    root: &std::path::Path,
+    conn: &Connection,
+    name: &str,
+    public: Option<&str>,
+) -> ZResult<VerifiedTag> {
+    let row: Option<(String, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT changeset_id, signature, signer FROM tags WHERE name = ?1",
+            rusqlite::params![name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (target, signature, stored) = row.ok_or_else(|| bad(format!("no such tag: {}", name)))?;
+    // "Unsigned" is the answer, not "invalid": a tag made without `--sign` makes no claim, and
+    // reporting it as a failed check would send somebody looking for an attack that never happened.
+    let signature = signature.ok_or_else(|| {
+        bad(format!(
+            "tag {} is unsigned: it was created without --sign, so there is nothing to verify",
+            name
+        ))
+    })?;
+    let public = match public {
+        Some(p) => p.to_string(),
+        None => match crate::transport::keyring::active(root)? {
+            Some(r) => r.public_hex,
+            None => stored.clone().ok_or_else(|| {
+                bad(format!(
+                    "tag {} records no signer and no key is active here: pass --public with the key to check against",
+                    name
+                ))
+            })?,
+        },
+    };
+    if let Err(e) = crate::transport::sign::verify_tag(&public, name, &target, &signature) {
+        return Err(match &stored {
+            Some(s) if s != &public => bad(format!(
+                "{} (the tag records signer {}; pass --public {} to check that key)",
+                e, s, s
+            )),
+            _ => e,
+        });
+    }
+    Ok(VerifiedTag { public, target })
 }
 
 /// What writing a tag did, so the text and JSON renderers describe the same event.
@@ -352,13 +473,25 @@ pub enum TagWrite {
     AlreadyThere { target: String },
 }
 
-fn read_tags(conn: &Connection) -> ZResult<Vec<(String, String, i64)>> {
-    let mut stmt = conn.prepare("SELECT name, changeset_id, created_at FROM tags ORDER BY name")?;
+/// One row of `tags` as the listing reads it: the name, the resolved target, when it was written, and
+/// the public key that signed it (if any).
+///
+/// An alias rather than four tuple members spelled twice: clippy reads the tuple as a type that is
+/// too complex to pass around, and the name says which field the `Option` belongs to.
+type TagRow = (String, String, i64, Option<String>);
+
+fn read_tags(conn: &Connection) -> ZResult<Vec<TagRow>> {
+    // `signer` rather than the signature: a listing says whether a tag is signed and by whom, and
+    // the signature itself is checked by `--verify`, which also needs the name and target the bytes
+    // cover.
+    let mut stmt =
+        conn.prepare("SELECT name, changeset_id, created_at, signer FROM tags ORDER BY name")?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, i64>(2)?,
+            r.get::<_, Option<String>>(3)?,
         ))
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -369,7 +502,8 @@ fn write_tag(
     name: &str,
     changeset: Option<&str>,
     force: bool,
-) -> ZResult<TagWrite> {
+    sign: Option<&crate::transport::sign::SigningKey>,
+) -> ZResult<(TagWrite, Option<String>)> {
     // A tag with no name is not a tag (#336). `gesta tag ""` created a row with an empty name, so
     // `tag --list` printed a line of blanks and nothing could address it again: `tag ""` with `--force`
     // moved it, every other spelling created a second one, and `git show-ref` after an export carried a
@@ -417,12 +551,10 @@ fn write_tag(
             |r| r.get(0),
         )
         .optional()?;
-    match (&existing, force) {
-        (Some(old), false) if old == &target => {
-            // Re-tagging the same point is a no-op, not an error: a script that sets a tag after
-            // every build should not fail on the runs where nothing moved.
-            return Ok(TagWrite::AlreadyThere { target });
-        }
+    let outcome = match (&existing, force) {
+        (Some(old), false) if old == &target => TagWrite::AlreadyThere {
+            target: target.clone(),
+        },
         (Some(old), false) => {
             return Err(bad(format!(
                 "tag {} already points at {}; pass --force to move it to {}",
@@ -435,34 +567,63 @@ fn write_tag(
                 rusqlite::params![name, target, now()],
             )?;
             ops::record(conn, "tag-move", Some(name), Some(old))?;
-            return Ok(TagWrite::Moved {
+            TagWrite::Moved {
                 old: old.clone(),
-                target,
-            });
+                target: target.clone(),
+            }
         }
-        (None, _) => {}
+        (None, _) => {
+            conn.execute(
+                "INSERT INTO tags(name, changeset_id, message, created_at) VALUES(?1, ?2, NULL, ?3)",
+                rusqlite::params![name, target, now()],
+            )?;
+            ops::record(conn, "tag", Some(name), None)?;
+            TagWrite::Created {
+                target: target.clone(),
+            }
+        }
+    };
+    // Signing runs after the row exists, and every successful outcome reaches it - including the
+    // no-op. `tag v1 --sign` on a tag that is already where it points adds the signature instead of
+    // printing "already at" and leaving it unsigned, which is the run a release script repeats.
+    //
+    // The payload covers the name and the resolved id, so a signature can never be attached to a
+    // different row: moving the tag with --force re-signs it because moving without re-signing would
+    // leave a valid signature over the old target.
+    let mut signer = None;
+    if let Some(key) = sign {
+        let public = key.public_hex();
+        let signature = key.sign_tag(name, &target);
+        conn.execute(
+            "UPDATE tags SET signature = ?2, signer = ?3 WHERE name = ?1",
+            rusqlite::params![name, signature, &public],
+        )?;
+        signer = Some(public);
     }
-    conn.execute(
-        "INSERT INTO tags(name, changeset_id, message, created_at) VALUES(?1, ?2, NULL, ?3)",
-        rusqlite::params![name, target, now()],
-    )?;
-    ops::record(conn, "tag", Some(name), None)?;
-    Ok(TagWrite::Created { target })
+    Ok((outcome, signer))
 }
 
-pub fn cmd_tag_json(
-    name: Option<&str>,
-    changeset: Option<&str>,
-    list: bool,
-    force: bool,
-) -> YResultAlias {
-    let (_root, conn) = open_repo()?;
+pub fn cmd_tag_json(o: &TagOpts) -> YResultAlias {
+    let (root, conn) = open_repo()?;
+    check_tag_options(o)?;
     // A command that names a tag means to create it. Printing the list instead answered a question
     // nobody asked and threw away the arguments, so `gesta --json tag v1.0` reported success while
     // creating nothing.
-    if !list {
-        if let Some(name) = name {
-            let outcome = write_tag(&conn, name, changeset, force)?;
+    if !o.list {
+        if let Some(name) = o.name {
+            if o.verify {
+                let checked = verify_tag_at(&root, &conn, name, o.public)?;
+                emit(Json::obj(vec![
+                    ("name", Json::str(name.to_string())),
+                    ("action", Json::str("verified")),
+                    ("changeset", Json::str(checked.target)),
+                    ("signed", Json::Bool(true)),
+                    ("signer", Json::str(checked.public)),
+                ]));
+                return Ok(());
+            }
+            let key = tag_signing_key(o)?;
+            let (outcome, signer) = write_tag(&conn, name, o.changeset, o.force, key.as_ref())?;
             let (action, old, target) = match outcome {
                 TagWrite::Created { target } => ("created", Json::Null, target),
                 TagWrite::Moved { old, target } => ("moved", Json::str(old), target),
@@ -473,17 +634,23 @@ pub fn cmd_tag_json(
                 ("action", Json::str(action)),
                 ("previous", old),
                 ("changeset", Json::str(target)),
+                // Both fields are always present: a reader keying on `signed` gets a boolean on
+                // every tag, not one that appears only when it is true.
+                ("signed", Json::Bool(signer.is_some())),
+                ("signer", signer.map(Json::str).unwrap_or(Json::Null)),
             ]));
             return Ok(());
         }
     }
     let rows = read_tags(&conn)?
         .into_iter()
-        .map(|(n, cs, ts)| {
+        .map(|(n, cs, ts, signer)| {
             Json::obj(vec![
                 ("name", Json::str(n)),
                 ("changeset", Json::str(cs)),
                 ("created_at", Json::int(ts)),
+                ("signed", Json::Bool(signer.is_some())),
+                ("signer", signer.map(Json::str).unwrap_or(Json::Null)),
             ])
         })
         .collect();
@@ -708,8 +875,10 @@ mod tests {
     /// `init_schema` alone is not a repository: the schema has no `main` branch row, so a changeset has
     /// nothing to belong to. Inserting the row by hand was the alternative, and it would let this test
     /// keep passing if `repo_init` stopped doing it - the ordinary path is the one worth using.
-    fn repo_with_one_changeset() -> (std::path::PathBuf, Connection) {
-        let dir = std::env::temp_dir().join(format!("gesta-tag-{}", std::process::id()));
+    fn repo_with_one_changeset(name: &str) -> (std::path::PathBuf, Connection) {
+        // The name is part of the path because tests run in parallel: two fixtures on one path
+        // delete each other's directory and the loser fails with "database is locked".
+        let dir = std::env::temp_dir().join(format!("gesta-tag-{}-{}", std::process::id(), name));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // The same three steps `gesta init` performs. `init_schema` alone leaves no `main` row, so a
@@ -738,8 +907,8 @@ mod tests {
     fn a_tag_with_no_name_is_refused() {
         // #336: `gesta tag ""` created a nameless tag that `tag --list` printed as a line of blanks and
         // that nothing could address again.
-        let (dir, conn) = repo_with_one_changeset();
-        let e = write_tag(&conn, "", None, false).unwrap_err();
+        let (dir, conn) = repo_with_one_changeset("noname");
+        let e = write_tag(&conn, "", None, false, None).unwrap_err();
         assert!(
             e.to_string().contains("non-empty"),
             "the refusal must say the name cannot be empty, got: {e}"
@@ -750,14 +919,81 @@ mod tests {
         );
 
         // Whitespace is the empty case with extra steps, and invisible in every listing.
-        let e = write_tag(&conn, "   ", None, false).unwrap_err();
+        let e = write_tag(&conn, "   ", None, false, None).unwrap_err();
         assert!(e.to_string().contains("non-empty"), "got: {e}");
         assert!(read_tags(&conn).unwrap().is_empty());
 
         // The control: a real name still works, so the guard cannot pass by refusing everything.
-        write_tag(&conn, "v1", None, false).expect("a named tag must still be created");
+        write_tag(&conn, "v1", None, false, None).expect("a named tag must still be created");
         assert_eq!(read_tags(&conn).unwrap().len(), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_signed_tag_stores_a_signature_over_its_name_and_target() {
+        // The row is the whole claim: name, resolved target and a signature over both. A signature
+        // that covered only the changeset would let a name be moved onto another row's signature.
+        let (dir, conn) = repo_with_one_changeset("sign");
+        let key_path = dir.join("signing.key");
+        let key = crate::transport::sign::SigningKey::generate(&key_path).unwrap();
+        let (_, signer) = write_tag(&conn, "v1", None, false, Some(&key)).unwrap();
+        assert_eq!(signer.as_deref(), Some(key.public_hex().as_str()));
+
+        let (target, signature, stored): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT changeset_id, signature, signer FROM tags WHERE name = 'v1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let signature = signature.expect("the row must keep the signature");
+        assert_eq!(stored, signer, "the signer is stored with the signature");
+        crate::transport::sign::verify_tag(&key.public_hex(), "v1", &target, &signature)
+            .expect("the signature verifies against the row it was written with");
+
+        // Moving the tag with --force re-signs it: the payload names the target, so keeping the old
+        // bytes would leave a signature that describes a changeset the tag no longer points at.
+        std::fs::write(dir.join("a.txt"), b"b").unwrap();
+        let second = crate::repo::create_changeset(&conn, &dir, "d", "alice")
+            .unwrap()
+            .expect("a changed file is something to snapshot");
+        crate::repo::commit_one(&conn, &second.id).unwrap();
+        let (_, re_signed) = write_tag(&conn, "v1", Some(&second.id), true, Some(&key)).unwrap();
+        assert!(re_signed.is_some(), "a move with --sign must sign again");
+        let (new_target, new_signature): (String, String) = conn
+            .query_row(
+                "SELECT changeset_id, signature FROM tags WHERE name = 'v1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(new_target, second.id);
+        assert_ne!(
+            new_signature, signature,
+            "a different target is a different claim"
+        );
+        crate::transport::sign::verify_tag(&key.public_hex(), "v1", &new_target, &new_signature)
+            .expect("the re-signed tag verifies against its new target");
+        assert!(
+            crate::transport::sign::verify_tag(&key.public_hex(), "v1", &target, &new_signature)
+                .is_err(),
+            "the new signature must not verify for the old target"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unsigned_tag_says_so_rather_than_failing_as_a_bad_signature() {
+        // "Unsigned" and "does not verify" are different facts: the first means nobody made a claim,
+        // the second means a claim was made and is false. Reporting one as the other sends a reader
+        // looking for an attack.
+        let (dir, conn) = repo_with_one_changeset("unsigned");
+        write_tag(&conn, "plain", None, false, None).unwrap();
+        let e = verify_tag_at(&dir, &conn, "plain", None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("unsigned"), "the refusal must say unsigned: {e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -2118,3 +2118,66 @@ fn objects_are_found_through_a_short_hash_prefix() {
         .unwrap();
     assert_eq!(index, 1, "the 16-byte prefix index is part of the schema");
 }
+
+/// A store created before tags could be signed opens with the new columns and keeps its rows.
+///
+/// SQLite has no `ADD COLUMN IF NOT EXISTS`, so the only way an old repository gains a column is the
+/// probe in `migrate`. Without it, `tag --sign` fails with "no such column: signature" on every
+/// repository that predates the feature - the migration is the feature for existing users.
+#[test]
+fn a_store_from_before_signed_tags_gains_its_columns() {
+    let d = std::env::temp_dir().join(format!("gesta-tag-migrate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    // `open_db` wants the repository directory, not just its parent: the database lives in
+    // `.gesta/`, exactly as `gesta init` leaves it.
+    std::fs::create_dir_all(d.join(".gesta")).unwrap();
+    let conn = open_db(&d).unwrap();
+    init_schema(&conn).unwrap();
+    // The shape a v5 store has: the table, without the two columns signing added.
+    conn.execute_batch(
+        "ALTER TABLE tags DROP COLUMN signature;
+         ALTER TABLE tags DROP COLUMN signer;",
+    )
+    .unwrap();
+    super::schema::invalidate_columns("tags");
+    conn.execute(
+        "INSERT INTO tags(name, changeset_id, message, created_at) VALUES('v0','cs0',NULL,1)",
+        [],
+    )
+    .unwrap();
+    conn.pragma_update(None, "user_version", 5i64).unwrap();
+
+    assert!(
+        migrate(&conn).unwrap(),
+        "a v5 store must take the migration"
+    );
+    let cols = table_columns(&conn, "tags").unwrap();
+    assert!(
+        cols.iter().any(|c| c == "signature"),
+        "signature missing: {cols:?}"
+    );
+    assert!(
+        cols.iter().any(|c| c == "signer"),
+        "signer missing: {cols:?}"
+    );
+
+    // The row that was already there survives, and it is unsigned: a migration that filled in a
+    // signature would be inventing a claim no key made.
+    let (target, signature): (String, Option<String>) = conn
+        .query_row(
+            "SELECT changeset_id, signature FROM tags WHERE name = 'v0'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(target, "cs0");
+    assert!(signature.is_none(), "the old row must stay unsigned");
+    let stamped: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        stamped, SCHEMA_VERSION,
+        "the store must be stamped at its new shape"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

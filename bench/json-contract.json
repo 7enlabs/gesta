@@ -108,7 +108,9 @@
     "<array>": [
       "changeset",
       "created_at",
-      "name"
+      "name",
+      "signed",
+      "signer"
     ]
   }
 }

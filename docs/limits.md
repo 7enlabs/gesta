@@ -120,8 +120,13 @@ next number can be argued about instead of assumed.
 **`git notes` are writable but separate.** `notes add`, `notes show` and `notes remove` attach an
 annotation to a changeset without creating a second commit or changing the changeset id.
 
-**Tags are not signed.** Changesets are. A signed tag was never a feature; `verify` checks a changeset's
-signature and the files it names, and that check exists because an unsigned tag claims nothing.
+**A signed tag's signature does not travel to git.** `gesta tag v1.0 --sign` stores an Ed25519
+signature over the tag's name and the changeset it resolved to, and `gesta tag v1.0 --verify` checks
+it. `git export` still writes the tag as a ref pointing at the exported commit: a git lightweight tag
+is a ref and has nowhere to put a signature, and writing an annotated tag object would make the
+export produce a different history than the store records. So `git tag -v` in an exported repository
+knows nothing about the signature; it exists in the gesta store and is checked there. Importing a
+signed git tag does not bring its signature in either.
 
 **The object ceiling is 512 MB.** A single file larger than that cannot be committed. LFS pointers and a
 separate store exist for large content; see `docs/lfs.md`.

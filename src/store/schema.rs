@@ -438,7 +438,13 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             name         TEXT PRIMARY KEY,
             changeset_id TEXT NOT NULL,
             message      TEXT,
-            created_at   INTEGER NOT NULL
+            created_at   INTEGER NOT NULL,
+            -- An Ed25519 signature over the tag's name and the changeset it resolved to, and the
+            -- public key it verifies against. Both NULL for a tag made without `--sign`: an
+            -- unsigned tag is a name, not a claim. The signature is stored with the row rather
+            -- than in a ref because the ref does not exist until an export writes one.
+            signature    TEXT,
+            signer       TEXT
         );
         CREATE TABLE IF NOT EXISTS ignore_rules (
             pattern TEXT PRIMARY KEY
@@ -769,6 +775,11 @@ pub fn migrate(conn: &Connection) -> ZResult<bool> {
     // A signature over the changeset's identity, and the public key it verifies against.
     let _ = ensure_column(conn, "changesets", "signature", "TEXT")?;
     let _ = ensure_column(conn, "changesets", "signer", "TEXT")?;
+    // A signed tag stores what a changeset already does: the signature and the public key that
+    // checks it. Both nullable, so an existing tag stays a tag and `--verify` can say it is
+    // unsigned rather than the migration inventing a claim no key ever made.
+    let _ = ensure_column(conn, "tags", "signature", "TEXT")?;
+    let _ = ensure_column(conn, "tags", "signer", "TEXT")?;
     if !columns_cached(conn, "changesets")?
         .iter()
         .any(|c| c == "parent2")

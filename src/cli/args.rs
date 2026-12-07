@@ -479,6 +479,18 @@ pub enum Cmd {
         /// Move the tag if it already exists, instead of refusing
         #[arg(long)]
         force: bool,
+        /// Sign the tag's name and target with the Ed25519 signing key
+        #[arg(long)]
+        sign: bool,
+        /// Private key to sign with; defaults to ~/.gesta/signing.key
+        #[arg(long)]
+        key: Option<String>,
+        /// Check the stored signature instead of writing the tag
+        #[arg(long)]
+        verify: bool,
+        /// Public key to verify against, hex; defaults to the active key of this repository
+        #[arg(long)]
+        public: Option<String>,
     },
     /// Branch operations
     Branch {
