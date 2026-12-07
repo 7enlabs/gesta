@@ -562,6 +562,17 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
                                       -(SELECT entry_id FROM dangling_names WHERE hash = NEW.hash))
              WHERE branch = OLD.branch AND path = OLD.path;
         END;
+        -- The mode of each path in a branch tree. `branch_tree` stores the content name only; a
+        -- mode is not content, and recomputing the whole tree from history on every commit made the
+        -- cost of a commit grow with the history (the gate caught 93 statements at 10 changesets
+        -- against 383 at 300). This table is maintained beside `branch_tree` in the same commit.
+        CREATE TABLE IF NOT EXISTS branch_tree_modes (
+            branch TEXT NOT NULL,
+            path   TEXT NOT NULL,
+            mode   TEXT NOT NULL DEFAULT '100644',
+            PRIMARY KEY (branch, path)
+        ) WITHOUT ROWID;
+
         -- Content-defined chunks for cross-file deduplication. A large object is split into
         -- variable-size chunks by a rolling hash; each unique chunk is stored once and every
         -- object that contains it references it here. Two files that share a region (even if

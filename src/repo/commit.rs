@@ -93,6 +93,10 @@ pub fn create_changeset_scoped(
 
     // One tree lookup for the whole snapshot, not one per file.
     let committed = committed_tree(conn, &branch)?;
+    // A mode is not content, so the hash map above cannot answer whether a file stayed the same.
+    // The modes live beside `branch_tree` and are updated by the same commit that moves the head;
+    // this is a single table read, not a walk through the branch's history.
+    let committed_modes = crate::store::branch_modes(conn, &branch)?;
 
     let attrs = crate::support::attributes::Rules::load(root);
     let scanned = crate::store::cache::scan_with_cache_paths(conn, root, &rules, &attrs, &wanted)?;
@@ -123,11 +127,28 @@ pub fn create_changeset_scoped(
         }
         seen.insert(f.rel.clone());
         let old_hash = committed.get(&f.rel).cloned();
-        if old_hash.as_deref() != Some(f.hash.as_str()) {
+        let old_mode = committed_modes
+            .get(&f.rel)
+            .map(String::as_str)
+            .unwrap_or("100644");
+        // Windows has no executable bit to read. A checkout there reports 100644 for a file git
+        // recorded as 100755; using that report would strip the bit on the next commit. Preserve the
+        // committed mode when the platform cannot see it; a real mode change remains a Unix job.
+        let mode = if cfg!(windows) && old_hash.is_some() && old_mode != "100644" {
+            old_mode.to_string()
+        } else {
+            f.mode.clone()
+        };
+        let mode_changed = old_mode != mode;
+        if old_hash.as_deref() != Some(f.hash.as_str()) || mode_changed {
             // Only a changed file needs its bytes. A stat cache hit returns an
             // empty body, so read it here rather than opening every file in the
             // tree on every snapshot.
-            let content = if f.content.is_empty() {
+            let content = if old_hash.as_deref() == Some(f.hash.as_str()) {
+                // Same bytes, different mode. The object is already in the store; there is nothing
+                // to write, and reading the file would only turn a metadata change into I/O.
+                None
+            } else if f.content.is_empty() {
                 // Could be a binary file or a cache hit. Read the bytes and
                 // classify.
                 match crate::store::walk::read_file(&root.join(&f.rel)) {
@@ -175,7 +196,7 @@ pub fn create_changeset_scoped(
             } else {
                 Some(f.content)
             };
-            changes.push((f.rel, old_hash, f.hash, content, f.mode));
+            changes.push((f.rel, old_hash, f.hash, content, mode));
         }
     }
     let mut tracked: Vec<String> = committed.keys().cloned().collect();
