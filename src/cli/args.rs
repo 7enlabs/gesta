@@ -98,6 +98,29 @@ pub enum GitCmd {
     },
 }
 
+/// What `gesta mcp` does when it is not simply serving stdio.
+#[derive(Subcommand)]
+pub enum McpAction {
+    /// Call one MCP tool from a shell, using the same dispatch as the server
+    Call {
+        /// Tool name, for example gesta_status
+        tool: Option<String>,
+        /// Tool arguments as one JSON object; defaults to {}
+        input: Option<String>,
+        /// List the tools and their schemas instead of calling one
+        #[arg(long)]
+        list: bool,
+        /// Print the structured result as JSON instead of its text form
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find a tool by a literal match on its name or description
+    Search {
+        /// Text to find
+        term: String,
+    },
+}
+
 #[derive(Subcommand)]
 pub enum Cmd {
     /// Snapshot the working tree and commit it in one step, the way git spells it
@@ -600,8 +623,12 @@ pub enum Cmd {
         #[arg(long)]
         min_risk: Option<String>,
     },
-    /// Run an MCP server on stdio, exposing the repository as tools
-    Mcp,
+    /// Run an MCP server on stdio, or call one of its tools
+    Mcp {
+        /// Optional action; without one, serve stdio
+        #[command(subcommand)]
+        action: Option<McpAction>,
+    },
     /// Serve this repository over HTTP
     Serve {
         #[arg(long, default_value = "127.0.0.1")]

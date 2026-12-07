@@ -214,10 +214,17 @@ def main():
                 "method": "tools/call",
                 "params": {"name": "gesta_status", "arguments": {}},
             },
+            {"jsonrpc": "2.0", "id": 4, "method": "resources/templates/list"},
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "resources/read",
+                "params": {"uri": "gesta://head/README.md"},
+            },
         ],
     )
 
-    record("server answers with one JSON object per line", len(responses) == 3,
+    record("server answers with one JSON object per line", len(responses) == 5,
            f"got {len(responses)} responses, stderr={err[:120]}")
 
     by_id = {r.get("id"): r for r in responses if isinstance(r, dict)}
@@ -239,6 +246,20 @@ def main():
     record("tools/list returns the full set with schemas",
            expected.issubset(set(names)) and all("inputSchema" in t for t in tools),
            f"tools={names}")
+
+    status_meta = next((t for t in tools if t.get("name") == "gesta_status"), {})
+    record("read tools carry a read-only annotation",
+           status_meta.get("annotations", {}).get("readOnlyHint") is True,
+           json.dumps(status_meta)[:250])
+
+    templates = by_id.get(4, {}).get("result", {}).get("resourceTemplates", [])
+    record("resources/templates/list publishes three URI shapes", len(templates) == 3,
+           json.dumps(templates)[:250])
+
+    resource = by_id.get(5, {}).get("result", {}).get("contents", [{}])[0]
+    record("a resource read returns the committed bytes",
+           resource.get("text") == "# demo\n",
+           json.dumps(resource)[:250])
 
     status_resp = by_id.get(3, {}).get("result", {})
     structured = status_resp.get("structuredContent", {})
@@ -347,6 +368,14 @@ def main():
         parsed = {}
     record("diff --json describes the working tree",
            rc == 0 and parsed.get("branch") == "main" and "added" in parsed, out[:200])
+
+    rc, out = run("mcp", "call", "gesta_status", cwd=repo)
+    try:
+        bridged = json.loads(out)
+    except json.JSONDecodeError:
+        bridged = {}
+    record("mcp call reaches the same dispatch from a shell",
+           rc == 0 and bridged.get("branch") == "main", out[:250])
 
     rc, out = run("branch", "list", "--json", cwd=repo)
     try:

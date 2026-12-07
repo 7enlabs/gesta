@@ -65,7 +65,7 @@ parse yet - a nested enum (`Cmd::Remote { cmd: RemoteCmd::Push { .. } }`) rather
 | `land` | Land a branch onto a target, refusing if the target moved since it was read | `src/cli/review.rs` |
 | `landed` | Which merge brought a changeset into a branch, and when | `src/cli/review.rs` |
 | `review` | Show a stack of changesets step by step, with a risk read on each | `src/cli/review.rs` |
-| `mcp` | Run an MCP server on stdio, exposing the repository as tools | `src/cli/cmd_repo.rs` |
+| `mcp` | Run an MCP server on stdio, or call one of its tools | `src/cli/cmd_repo.rs` |
 | `serve` | Serve this repository over HTTP | `src/cli/cli_remote.rs` |
 | `watch` | Watch the working tree and record changed paths, so `status` can skip the walk | `src/cli/cli_remote.rs` |
 | `mount` | Present a branch as a read-only drive or directory, without checking it out | `src/cli/cmd_repo.rs` |

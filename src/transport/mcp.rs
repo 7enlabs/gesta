@@ -182,12 +182,57 @@ pub fn tool_definitions() -> Json {
     ])
 }
 
+/// Per-tool hints a client uses before it asks a person for permission. A read tool that claims
+/// `readOnlyHint` can run without a prompt; a tool that moves the head cannot.
+fn annotations(name: &str) -> Json {
+    let read_only = matches!(
+        name,
+        "gesta_status"
+            | "gesta_log"
+            | "gesta_ls"
+            | "gesta_read_file"
+            | "gesta_blame"
+            | "gesta_diff"
+            | "gesta_merge_conflicts"
+            | "gesta_brief"
+            | "gesta_grep"
+    );
+    Json::obj(vec![
+        ("readOnlyHint", Json::Bool(read_only)),
+        (
+            "destructiveHint",
+            Json::Bool(matches!(name, "gesta_fix" | "gesta_commit")),
+        ),
+        ("idempotentHint", Json::Bool(read_only)),
+        ("openWorldHint", Json::Bool(false)),
+    ])
+}
+
 fn tool(name: &str, description: &str, schema: Json) -> Json {
     Json::obj(vec![
         ("name", Json::str(name)),
         ("description", Json::str(description)),
         ("inputSchema", schema),
+        ("annotations", annotations(name)),
     ])
+}
+
+/// A tool schema that grows past this is too expensive to send on every model call. The gate
+/// measures the real catalog; this bound exists so a future tool cannot quietly double it.
+pub const MAX_TOOL_SCHEMA: usize = 64 * 1024;
+/// The whole catalog, before pagination. mcpfs picked 64 MiB because it merges many servers;
+/// gesta has one repository, so 256 KiB is already generous.
+pub const MAX_CATALOG: usize = 256 * 1024;
+const PAGE_TOOLS: usize = 8;
+
+fn page_tools(all: &[Json], cursor: Option<&str>) -> (Vec<Json>, Option<String>) {
+    let start = cursor
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(all.len());
+    let end = (start + PAGE_TOOLS).min(all.len());
+    let next = (end < all.len()).then(|| end.to_string());
+    (all[start..end].to_vec(), next)
 }
 
 /// The longest line the server will read. A client that never sends a newline would otherwise grow
@@ -342,10 +387,19 @@ pub fn handle_line(root: &Path, line: &str) -> Option<Json> {
             ),
             (
                 "capabilities",
-                Json::obj(vec![(
-                    "tools",
-                    Json::obj(vec![("listChanged", Json::Bool(false))]),
-                )]),
+                Json::obj(vec![
+                    (
+                        "tools",
+                        Json::obj(vec![("listChanged", Json::Bool(false))]),
+                    ),
+                    (
+                        "resources",
+                        Json::obj(vec![
+                            ("subscribe", Json::Bool(false)),
+                            ("listChanged", Json::Bool(false)),
+                        ]),
+                    ),
+                ]),
             ),
             (
                 "instructions",
@@ -356,11 +410,16 @@ pub fn handle_line(root: &Path, line: &str) -> Option<Json> {
                 ),
             ),
         ])),
-        "tools/list" => Ok(Json::obj(vec![
-            ("tools", tool_definitions()),
-            ("ttlMs", Json::int(3_600_000)),
-            ("cacheScope", Json::str("private")),
-        ])),
+        "tools/list" => {
+            let params = field(&req, "params").cloned().unwrap_or(Json::Null);
+            tools_list(&params)
+        }
+        "resources/list" => resources_list(root),
+        "resources/templates/list" => Ok(resources_templates()),
+        "resources/read" => {
+            let params = field(&req, "params").cloned().unwrap_or(Json::Null);
+            resources_read(root, &params)
+        }
         "tools/call" => {
             let params = field(&req, "params").cloned().unwrap_or(Json::Null);
             call_tool(root, &params)
@@ -402,10 +461,16 @@ fn initialize_result() -> Json {
         ("protocolVersion", Json::str(PROTOCOL_VERSION)),
         (
             "capabilities",
-            Json::obj(vec![(
-                "tools",
-                Json::obj(vec![("listChanged", Json::Bool(false))]),
-            )]),
+            Json::obj(vec![
+                ("tools", Json::obj(vec![("listChanged", Json::Bool(false))])),
+                (
+                    "resources",
+                    Json::obj(vec![
+                        ("subscribe", Json::Bool(false)),
+                        ("listChanged", Json::Bool(false)),
+                    ]),
+                ),
+            ]),
         ),
         (
             "serverInfo",
@@ -415,6 +480,223 @@ fn initialize_result() -> Json {
             ]),
         ),
     ])
+}
+
+fn tools_list(params: &Json) -> Result<Json, ToolError> {
+    let all = match tool_definitions() {
+        Json::Arr(items) => items,
+        _ => return Err((-32603, "tool catalog is not an array".to_string())),
+    };
+    if let Some(big) = all
+        .iter()
+        .find(|tool| tool.render().len() > MAX_TOOL_SCHEMA)
+    {
+        let name = field(big, "name").and_then(json::as_str).unwrap_or("?");
+        return Err((
+            -32603,
+            format!("tool schema for {} exceeds {} bytes", name, MAX_TOOL_SCHEMA),
+        ));
+    }
+    let total = Json::Arr(all.clone()).render().len();
+    let cursor = field(params, "cursor").and_then(json::as_str);
+    let (tools, next) = if total > MAX_CATALOG {
+        page_tools(&all, cursor)
+    } else {
+        (all, None)
+    };
+    let mut out = vec![
+        ("tools", Json::Arr(tools)),
+        ("ttlMs", Json::int(3_600_000)),
+        ("cacheScope", Json::str("private")),
+    ];
+    if let Some(next) = next {
+        out.push(("nextCursor", Json::str(next)));
+    }
+    Ok(Json::obj(out))
+}
+
+fn resources_templates() -> Json {
+    Json::obj(vec![(
+        "resourceTemplates",
+        Json::arr(vec![
+            Json::obj(vec![
+                ("uriTemplate", Json::str("gesta://head/{+path}")),
+                ("name", Json::str("head file")),
+                (
+                    "description",
+                    Json::str("A file at the current branch head. Read only."),
+                ),
+                ("mimeType", Json::str("text/plain")),
+            ]),
+            Json::obj(vec![
+                (
+                    "uriTemplate",
+                    Json::str("gesta://changeset/{changeset}/{+path}"),
+                ),
+                ("name", Json::str("changeset file")),
+                (
+                    "description",
+                    Json::str("A file at a specific changeset. Read only."),
+                ),
+                ("mimeType", Json::str("text/plain")),
+            ]),
+            Json::obj(vec![
+                ("uriTemplate", Json::str("gesta://branch/{branch}/{+path}")),
+                ("name", Json::str("branch file")),
+                (
+                    "description",
+                    Json::str("A file at a branch head. Read only."),
+                ),
+                ("mimeType", Json::str("text/plain")),
+            ]),
+        ]),
+    )])
+}
+
+fn resources_list(root: &Path) -> Result<Json, ToolError> {
+    let conn = store::open_db(root).map_err(|e| (-32603, e.to_string()))?;
+    store::init_schema(&conn).map_err(|e| (-32603, e.to_string()))?;
+    let branch = current_branch(&conn).map_err(|e| (-32603, e.to_string()))?;
+    let Some(head) = branch_head(&conn, &branch).map_err(|e| (-32603, e.to_string()))? else {
+        return Ok(Json::obj(vec![("resources", Json::arr(vec![]))]));
+    };
+    let tree = crate::store::tree_at(&conn, &head).map_err(|e| (-32603, e.to_string()))?;
+    // Only root files are concrete resources. Directories are reached through the templates,
+    // so a repository with a million files never turns one list call into a million entries.
+    let mut names: Vec<String> = tree
+        .into_iter()
+        .map(|(path, _)| path)
+        .filter(|path| !path.contains('/'))
+        .collect();
+    names.sort();
+    names.dedup();
+    names.truncate(256);
+    Ok(Json::obj(vec![(
+        "resources",
+        Json::arr(
+            names
+                .into_iter()
+                .map(|path| {
+                    Json::obj(vec![
+                        (
+                            "uri",
+                            Json::str(format!("gesta://head/{}", encode_path(&path))),
+                        ),
+                        ("name", Json::str(path)),
+                        ("mimeType", Json::str("text/plain")),
+                    ])
+                })
+                .collect(),
+        ),
+    )]))
+}
+
+fn resources_read(root: &Path, params: &Json) -> Result<Json, ToolError> {
+    let uri = arg_str(params, "uri").ok_or((-32602, "resources/read needs a uri".to_string()))?;
+    let (rev, path) = parse_resource_uri(&uri).map_err(|e| (-32602, e))?;
+    let conn = store::open_db(root).map_err(|e| (-32603, e.to_string()))?;
+    store::init_schema(&conn).map_err(|e| (-32603, e.to_string()))?;
+    let rev = if rev == "head" {
+        current_branch(&conn).map_err(|e| (-32603, e.to_string()))?
+    } else {
+        rev
+    };
+    let cs = crate::store::resolve_rev(&conn, &rev)
+        .map_err(|e| (-32603, e.to_string()))?
+        .ok_or((-32602, format!("no such branch, tag or changeset: {}", rev)))?;
+    let hash = hash_at_point(&conn, &path, &cs)
+        .map_err(|e| (-32603, e.to_string()))?
+        .ok_or((-32602, format!("{} does not exist at {}", path, rev)))?;
+    let bytes =
+        crate::store::get_object_bytes(&conn, &hash).map_err(|e| (-32603, e.to_string()))?;
+    let item = match String::from_utf8(bytes.clone()) {
+        Ok(text) => Json::obj(vec![
+            ("uri", Json::str(uri.clone())),
+            ("mimeType", Json::str("text/plain")),
+            ("text", Json::str(text)),
+        ]),
+        Err(_) => Json::obj(vec![
+            ("uri", Json::str(uri.clone())),
+            ("mimeType", Json::str("application/octet-stream")),
+            (
+                "blob",
+                Json::str(crate::transport::remote::enc_base64(&bytes)),
+            ),
+        ]),
+    };
+    Ok(Json::obj(vec![("contents", Json::arr(vec![item]))]))
+}
+
+fn encode_path(path: &str) -> String {
+    let mut out = String::new();
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+fn decode_path(path: &str) -> Result<String, String> {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("resource path has a truncated percent escape".to_string());
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| "resource path has a malformed percent escape".to_string())?;
+            let byte = u8::from_str_radix(hex, 16)
+                .map_err(|_| "resource path has a malformed percent escape".to_string())?;
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "resource path is not UTF-8".to_string())
+}
+
+/// `gesta://head/PATH`, `gesta://changeset/ID/PATH` and `gesta://branch/NAME/PATH` are the only
+/// concrete resource shapes. The branch name cannot contain a slash; a path can.
+fn parse_resource_uri(uri: &str) -> Result<(String, String), String> {
+    let rest = uri
+        .strip_prefix("gesta://")
+        .ok_or_else(|| format!("unsupported resource uri: {}", uri))?;
+    let (kind, rest) = rest
+        .split_once('/')
+        .ok_or_else(|| format!("resource uri needs a path: {}", uri))?;
+    let (rev, path, branch_like) = match kind {
+        "head" => ("head".to_string(), rest.to_string(), false),
+        "changeset" | "branch" => {
+            let (rev, path) = rest
+                .split_once('/')
+                .ok_or_else(|| format!("resource uri needs a revision and a path: {}", uri))?;
+            // A branch name may contain a slash. The template encodes it as %2F, and decoding the
+            // revision here keeps `feature%2Fx` one name instead of splitting it into two.
+            (decode_path(rev)?, path.to_string(), kind == "branch")
+        }
+        _ => return Err(format!("unsupported resource uri: {}", uri)),
+    };
+    let path = decode_path(&path)?;
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(format!("resource path escapes the repository: {}", uri));
+    }
+    if rev.is_empty() || (!branch_like && rev.contains('/')) {
+        return Err(format!("resource revision is invalid: {}", uri));
+    }
+    Ok((rev, path))
 }
 
 type ToolError = (i64, String);
@@ -495,6 +777,18 @@ fn call_tool(root: &Path, params: &Json) -> Result<Json, ToolError> {
         ("structuredContent", value),
         ("isError", Json::Bool(false)),
     ]))
+}
+
+/// The CLI bridge: run one tool through the same dispatch as the stdio server, then return the
+/// structured value. The MCP envelope stays at the protocol boundary; a shell caller gets data.
+pub fn call_for_cli(root: &Path, name: &str, args: &Json) -> ZResult<Json> {
+    let params = Json::obj(vec![("name", Json::str(name)), ("arguments", args.clone())]);
+    match call_tool(root, &params) {
+        Ok(value) => field(&value, "structuredContent")
+            .cloned()
+            .ok_or_else(|| crate::bad("tool returned no structured content".to_string())),
+        Err((_, message)) => Err(crate::bad(message)),
+    }
 }
 
 fn arg_str(args: &Json, key: &str) -> Option<String> {
@@ -933,6 +1227,125 @@ mod tests {
             assert!(field(t, "name").is_some());
             assert!(field(t, "inputSchema").is_some());
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tools_carry_annotations_a_client_can_trust() {
+        let d = tmp_repo("annotations");
+        let r = rpc(&d, r#"{"jsonrpc":"2.0","id":12,"method":"tools/list"}"#);
+        let tools = match field(field(&r, "result").unwrap(), "tools").unwrap() {
+            Json::Arr(items) => items.clone(),
+            _ => panic!("tools must be an array"),
+        };
+        let find = |name: &str| {
+            tools
+                .iter()
+                .find(|t| json::as_str(field(t, "name").unwrap()) == Some(name))
+                .unwrap()
+        };
+        let status = field(find("gesta_status"), "annotations").unwrap();
+        assert!(matches!(
+            field(status, "readOnlyHint").unwrap(),
+            Json::Bool(true)
+        ));
+        assert!(matches!(
+            field(status, "openWorldHint").unwrap(),
+            Json::Bool(false)
+        ));
+        let commit = field(find("gesta_commit"), "annotations").unwrap();
+        assert!(matches!(
+            field(commit, "readOnlyHint").unwrap(),
+            Json::Bool(false)
+        ));
+        assert!(matches!(
+            field(commit, "destructiveHint").unwrap(),
+            Json::Bool(true)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_catalog_pages_rather_than_dropping_tools() {
+        let all: Vec<Json> = (0..10)
+            .map(|n| Json::obj(vec![("name", Json::str(format!("t{}", n)))]))
+            .collect();
+        let (first, next) = page_tools(&all, None);
+        assert_eq!(first.len(), PAGE_TOOLS);
+        assert_eq!(next.as_deref(), Some("8"));
+        let (second, next) = page_tools(&all, next.as_deref());
+        assert_eq!(second.len(), 2);
+        assert!(next.is_none());
+    }
+
+    #[test]
+    fn a_resource_read_returns_the_file_at_head() {
+        let d = tmp_repo("resource");
+        std::fs::write(d.join("a.txt"), "hello resource\n").unwrap();
+        let conn = store::open_db(&d).unwrap();
+        repo::create_changeset(&conn, &d, "add", "t").unwrap();
+        let pending: String = conn
+            .query_row(
+                "SELECT id FROM changesets WHERE status='pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        repo::commit_one(&conn, &pending).unwrap();
+        drop(conn);
+
+        let templates = rpc(
+            &d,
+            r#"{"jsonrpc":"2.0","id":13,"method":"resources/templates/list"}"#,
+        );
+        let list = field(field(&templates, "result").unwrap(), "resourceTemplates").unwrap();
+        assert_eq!(
+            match list {
+                Json::Arr(items) => items.len(),
+                _ => 0,
+            },
+            3
+        );
+
+        let r = rpc(
+            &d,
+            r#"{"jsonrpc":"2.0","id":14,"method":"resources/read","params":{"uri":"gesta://head/a.txt"}}"#,
+        );
+        let contents = field(field(&r, "result").unwrap(), "contents").unwrap();
+        let first = match contents {
+            Json::Arr(items) => &items[0],
+            _ => panic!("contents"),
+        };
+        assert_eq!(
+            json::as_str(field(first, "text").unwrap()),
+            Some("hello resource\n")
+        );
+
+        let bad = rpc(
+            &d,
+            r#"{"jsonrpc":"2.0","id":15,"method":"resources/read","params":{"uri":"gesta://head/../etc/passwd"}}"#,
+        );
+        assert_eq!(
+            json::as_i64(field(field(&bad, "error").unwrap(), "code").unwrap()),
+            Some(-32602)
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_branch_resource_keeps_an_encoded_slash_in_its_name() {
+        assert_eq!(
+            parse_resource_uri("gesta://branch/feature%2Fx/a.txt").unwrap(),
+            ("feature/x".to_string(), "a.txt".to_string())
+        );
+        assert!(parse_resource_uri("gesta://head/../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn the_cli_bridge_uses_the_same_dispatch_as_the_server() {
+        let d = tmp_repo("bridge");
+        let value = call_for_cli(&d, "gesta_status", &Json::obj(vec![])).unwrap();
+        assert_eq!(json::as_str(field(&value, "branch").unwrap()), Some("main"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
