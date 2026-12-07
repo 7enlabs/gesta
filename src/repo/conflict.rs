@@ -27,6 +27,55 @@ pub struct ConflictRegion {
     pub context_after: Vec<String>,
 }
 
+/// Replace each conflict block in `merged` with the chosen side.
+///
+/// `choices` is indexed by region order: `true` takes ours, `false` takes theirs. Everything outside
+/// the markers stays exactly as the merge wrote it, including context and any clean-merged lines.
+pub fn resolve_markers(merged: &str, choices: &[bool]) -> String {
+    let mut out = String::new();
+    let mut region = 0usize;
+    let mut lines = merged.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.starts_with("<<<<<<<") {
+            let take_ours = choices.get(region).copied().unwrap_or(true);
+            region += 1;
+            let mut ours = Vec::new();
+            let mut theirs = Vec::new();
+            let mut in_theirs = false;
+            for l in lines.by_ref() {
+                if l.starts_with("=======") {
+                    in_theirs = true;
+                    continue;
+                }
+                if l.starts_with(">>>>>>>") {
+                    break;
+                }
+                if in_theirs {
+                    theirs.push(l);
+                } else {
+                    ours.push(l);
+                }
+            }
+            // The marker writer puts a blank line before `>>>>>>>` for an empty side, and that blank
+            // is the marker's shape, not content. Drop one empty line per empty side.
+            if ours.len() == 1 && ours[0].is_empty() {
+                ours.clear();
+            }
+            if theirs.len() == 1 && theirs[0].is_empty() {
+                theirs.clear();
+            }
+            for l in if take_ours { &ours } else { &theirs } {
+                out.push_str(l);
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Everything a caller needs to resolve one file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConflictReport {

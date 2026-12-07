@@ -193,6 +193,11 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
         Cmd::Bisect { sub } => cli::cmd_bisect(sub),
         Cmd::Sub { sub } => cli::cmd_sub(sub, json),
         Cmd::Submodule { sub } => cli::cmd_submodule(sub, json),
+        Cmd::Resolve {
+            source,
+            target,
+            author,
+        } => cli::cmd_resolve(&source, &target, &author),
         Cmd::Stash { sub } => {
             // `git stash` with no subcommand means save. The model typed exactly that, and a help
             // page where a stash was asked for is what six turns of guessing were made of.

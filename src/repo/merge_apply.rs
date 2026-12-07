@@ -322,6 +322,28 @@ pub fn merge_branch_with(
     author: &str,
     strategy: Strategy,
 ) -> ZResult<MergeOutcome> {
+    merge_branch_with_resolutions(
+        conn,
+        root,
+        source,
+        target,
+        author,
+        strategy,
+        &std::collections::HashMap::new(),
+    )
+}
+
+/// `merge_branch_with`, but a path whose conflict was already resolved by a person takes the
+/// resolved text instead of writing markers. An empty map is the ordinary merge.
+pub fn merge_branch_with_resolutions(
+    conn: &Connection,
+    root: &Path,
+    source: &str,
+    target: &str,
+    author: &str,
+    strategy: Strategy,
+    resolutions: &std::collections::HashMap<String, String>,
+) -> ZResult<MergeOutcome> {
     let src_head = branch_head(conn, source)?;
     let tgt_head = branch_head(conn, target)?;
 
@@ -564,6 +586,12 @@ pub fn merge_branch_with(
         // A path absent on one side and present on the other is an add.
         let result = merge3(&base_text, &our_text, &their_text);
         if result.is_conflict() {
+            if let Some(resolved) = resolutions.get(path) {
+                // The caller showed this file's regions and chose a side for each. The resolution is
+                // the text to land; it is not a marker file and must not create a conflict copy.
+                merged_files.push((path.clone(), resolved.clone()));
+                continue;
+            }
             // Record the path and preserve their side before writing anything,
             // so a refused merge still leaves the other version recoverable.
             let theirs = match &result {
@@ -630,7 +658,11 @@ pub fn merge_branch_with(
     // other left alone is `fs::remove_file`d after the commit, and it was never checked, so an
     // uncommitted edit to it was lost with the file and the merge reported success. #270 fixed the
     // overwrite case and this is the same loss one branch over.
-    let mut merge_paths: Vec<String> = merged_files.iter().map(|(p, _)| p.clone()).collect();
+    let mut merge_paths: Vec<String> = merged_files
+        .iter()
+        .map(|(p, _)| p.clone())
+        .filter(|p| !resolutions.contains_key(p))
+        .collect();
     for p in &removed {
         if !merge_paths.contains(p) {
             merge_paths.push(p.clone());

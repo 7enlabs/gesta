@@ -132,6 +132,21 @@ pub enum Cmd {
         #[arg(long, value_parser = crate::cli::args::merge_strategy)]
         strategy: Option<String>,
     },
+    /// Resolve a conflicted merge region by region on stdin
+    ///
+    /// Runs the merge, shows ours and theirs for each region, asks `o` or `t`, then lands the merge
+    /// changeset with the choices. This is the terminal counterpart to the structured JSON conflict
+    /// report an agent receives.
+    ///
+    /// Example: `gesta resolve feature --target main`
+    Resolve {
+        /// Branch being merged in
+        source: String,
+        #[arg(long, default_value = "main")]
+        target: String,
+        #[arg(long, default_value = "agent")]
+        author: String,
+    },
     /// Switch to a branch, the way git spells it
     ///
     /// `branch switch` is where the code lives; this is the name a git user types and the name a model

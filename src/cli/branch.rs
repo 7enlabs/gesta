@@ -536,6 +536,75 @@ pub fn cmd_merge_preview(source: &str, target: &str) -> ZResult<()> {
     Ok(())
 }
 
+/// Resolve a conflicted merge region by region on stdin, then land the merge changeset.
+pub fn cmd_resolve(source: &str, target: &str, author: &str) -> ZResult<()> {
+    let (root, conn) = open_repo()?;
+    let first = crate::repo::merge_apply::merge_branch(&conn, &root, source, target, author)?;
+    if first.conflicts.is_empty() {
+        println!("merge {} into {} had no conflicts", source, target);
+        return Ok(());
+    }
+    let mut resolutions = std::collections::HashMap::new();
+    for report in &first.reports {
+        eprintln!("\n{}", report.path);
+        let mut choices = Vec::new();
+        for (i, region) in report.regions.iter().enumerate() {
+            eprintln!("-- region {} --", i + 1);
+            for line in &region.context_before {
+                eprintln!("  {line}");
+            }
+            eprintln!(" ours:");
+            for line in &region.ours {
+                eprintln!("   - {line}");
+            }
+            eprintln!(" theirs:");
+            for line in &region.theirs {
+                eprintln!("   + {line}");
+            }
+            for line in &region.context_after {
+                eprintln!("  {line}");
+            }
+            eprint!("use ours or theirs? [o/t] ");
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            choices.push(match answer.trim().to_ascii_lowercase().as_str() {
+                "t" | "theirs" => false,
+                "o" | "ours" => true,
+                other => {
+                    return Err(bad(format!(
+                        "expected o or t, got {other:?}; nothing was landed"
+                    )))
+                }
+            });
+        }
+        resolutions.insert(
+            report.path.clone(),
+            crate::repo::conflict::resolve_markers(&report.merged, &choices),
+        );
+    }
+    let out = crate::repo::merge_apply::merge_branch_with_resolutions(
+        &conn,
+        &root,
+        source,
+        target,
+        author,
+        crate::repo::merge_apply::Strategy::Merge,
+        &resolutions,
+    )?;
+    if !out.conflicts.is_empty() {
+        return Err(bad(format!(
+            "merge still has {} unresolved file(s): {}",
+            out.conflicts.len(),
+            out.conflicts.join(", ")
+        )));
+    }
+    match out.merge_changeset {
+        Some(id) => println!("landed merge {} into {} as {}", source, target, id),
+        None => println!("merge {} into {} changed nothing", source, target),
+    }
+    Ok(())
+}
+
 pub fn cmd_branch_merge(
     source: &str,
     target: &str,
