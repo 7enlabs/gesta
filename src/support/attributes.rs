@@ -5,7 +5,7 @@
 //! a merge conflicts on content nobody edited. The fix is the same one git uses: normalise on the
 //! way in, decide the line ending on the way out, and say which files are not text at all.
 //!
-//! Three attributes are honoured, because those are the ones that change what a commit contains:
+//! Four attributes are honoured, because those are the ones that change what a commit contains:
 //!
 //! - `text` normalises line endings to LF in the object.
 //! - `-text` or `binary` stores the file byte for byte, and no normalisation happens.
@@ -14,9 +14,10 @@
 //! `text=auto` is treated as `text`: a file that is not valid UTF-8 is stored raw anyway, because
 //! normalising bytes that are not text corrupts them.
 //!
-//! What is deliberately absent: filters, diff drivers, merge drivers, and `working-tree-encoding`.
-//! Each is a hook into a program, and a rule that runs a program on every file is a different
-//! feature with its own trust question. This module only decides bytes.
+//! `filter=lfs` is mapped to the existing sidecar destination; the other filter programs, diff
+//! drivers, merge drivers, and `working-tree-encoding` stay absent. Each of those is a hook into a
+//! program, and a rule that runs a program on every file is a different feature with its own trust
+//! question. This module only decides where bytes go, not what a program does with them.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -198,6 +199,13 @@ impl Rules {
                     // inline, which is what a file whose name matches a broad rule needs.
                     "large" => large = Some(true),
                     "-large" => large = Some(false),
+                    // `filter=lfs` is the common way a repository says "this path is large and its
+                    // bytes belong in an LFS object". The store already has that destination: the
+                    // sidecar plus chunking, and `git export` writes the pointer. Treat it as
+                    // `large` rather than pretending a filter program can run here. `-filter`
+                    // unsets it, the same way `-large` does.
+                    "filter=lfs" => large = Some(true),
+                    "-filter" => large = Some(false),
                     // Anything else is a token this parser does not implement. It used to be
                     // `_ => continue`, which made a misspelled attribute indistinguishable from a
                     // working one (#92).
@@ -559,19 +567,35 @@ mod tests {
         // The other half of #92: a misspelled or unimplemented token fell through the same
         // `_ => continue`, so a rule that did nothing looked exactly like a rule that worked.
         let mut r = Rules::default();
-        r.parse("*.bin filter=lfs\n*.dat eol=crlf\n");
+        r.parse("*.bin diff=special\n*.dat eol=crlf\n");
         assert_eq!(
             r.unknown.len(),
             1,
-            "`filter=lfs` is not implemented here and must be recorded, got {:?}",
+            "`diff=special` is not implemented here and must be recorded, got {:?}",
             r.unknown
         );
         assert!(
-            r.unknown[0].contains("filter=lfs") && r.unknown[0].contains("*.bin"),
+            r.unknown[0].contains("diff=special") && r.unknown[0].contains("*.bin"),
             "the record must name both the pattern and the token, got {:?}",
             r.unknown
         );
         // The rule that IS understood still applies: one unknown token must not discard the line.
         assert_eq!(plan_for(&r, "x.dat").checkout, Some(Eol::Crlf));
+    }
+
+    #[test]
+    fn filter_lfs_sends_the_path_to_the_sidecar() {
+        // A repository with `*.zip filter=lfs` expects the bytes in an LFS object, not a pointer
+        // stored as text. The store already has that destination, so map the filter to `large`
+        // instead of refusing a rule that every LFS repository has.
+        let mut r = Rules::default();
+        r.parse("*.zip filter=lfs\n");
+        assert!(
+            r.unknown.is_empty(),
+            "filter=lfs must be understood, got {:?}",
+            r.unknown
+        );
+        assert_eq!(r.lookup_large("archive.zip"), Some(true));
+        assert_eq!(r.lookup_large("notes.txt"), None);
     }
 }
