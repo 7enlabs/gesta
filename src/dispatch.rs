@@ -116,7 +116,20 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             changeset,
             list,
             force,
-        } if json => cli::cmd_tag_json(name.as_deref(), changeset.as_deref(), list, force),
+            sign,
+            key,
+            verify,
+            public,
+        } if json => cli::cmd_tag_json(&cli::TagOpts {
+            name: name.as_deref(),
+            changeset: changeset.as_deref(),
+            list,
+            force,
+            sign,
+            key: key.as_deref(),
+            verify,
+            public: public.as_deref(),
+        }),
         Cmd::Ops { limit } if json => cli::cmd_ops_json(limit),
         Cmd::NameRev { rev } if json => cli::cmd_name_rev_json(rev.as_deref()),
         Cmd::Shortlog { grep, range } if json => {
@@ -404,7 +417,20 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             changeset,
             list,
             force,
-        } => cli::cmd_tag(name.as_deref(), changeset.as_deref(), list, force),
+            sign,
+            key,
+            verify,
+            public,
+        } => cli::cmd_tag(&cli::TagOpts {
+            name: name.as_deref(),
+            changeset: changeset.as_deref(),
+            list,
+            force,
+            sign,
+            key: key.as_deref(),
+            verify,
+            public: public.as_deref(),
+        }),
         // The text path goes through the same dispatch as everything else: the match that used to
         // live here duplicated `dispatch_branch_text` arm for arm, so a change had to be made in
         // two places or one of them silently kept the old behaviour.

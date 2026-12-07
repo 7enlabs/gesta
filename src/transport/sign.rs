@@ -65,6 +65,29 @@ pub fn signed_payload(id: &str, message: &str, author: &str, parent: Option<&str
     out
 }
 
+/// The exact bytes a tag signature covers.
+///
+/// A tag is a name for a changeset, and the two things worth signing are exactly those: the name and
+/// the changeset it resolves to. The first line is a domain tag, so a payload built here can never be
+/// read as a changeset payload (or the reverse) whatever strings the two happen to share: a signature
+/// over `v1.0 -> csabc` must not be replayable as a signature over a changeset called `v1.0`.
+///
+/// Both fields are length-prefixed for the reason `signed_payload` is: a tag named `x\nchangeset:..`
+/// would otherwise produce the same bytes as the pair `("x", "..")`.
+pub fn tag_payload(name: &str, changeset_id: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"gesta-tag-v1\n");
+    for (field, value) in [("tag", name), ("changeset", changeset_id)] {
+        out.extend_from_slice(field.as_bytes());
+        out.push(b':');
+        out.extend_from_slice(value.len().to_string().as_bytes());
+        out.push(b':');
+        out.extend_from_slice(value.as_bytes());
+        out.push(b'\n');
+    }
+    out
+}
+
 /// One file as a signature sees it: the path, both hashes and the mode.
 pub type SignedFile = (String, Option<String>, Option<String>, String);
 
@@ -226,6 +249,18 @@ impl SigningKey {
         // so the fallback would silently turn the new check back into the old one.
         format!("v3:{}", hex::encode(self.pair.sign(&payload).as_ref()))
     }
+
+    /// Sign a tag's name and the changeset it was resolved to.
+    ///
+    /// The version travels with the signature for the same reason it does on a changeset: a
+    /// signature whose format changes has to be distinguishable from one made in the old format,
+    /// and the string stored in the row is the only place that fact can live.
+    pub fn sign_tag(&self, name: &str, changeset_id: &str) -> String {
+        format!(
+            "v1:{}",
+            hex::encode(self.pair.sign(&tag_payload(name, changeset_id)).as_ref())
+        )
+    }
 }
 
 /// A payload in the pre-#162 encoding, for signatures made before this change.
@@ -326,6 +361,37 @@ pub fn verify_files(
         "signature does not match changeset {} as recorded: the message, the author or the parent was changed after signing",
         id
     )))
+}
+
+/// Check a tag signature against the name and changeset the row holds.
+///
+/// Only a `v1:` signature is accepted. Falling back to an unversioned form would mean guessing which
+/// payload it was made over, and the point of verifying is to check the payload that is on disk.
+pub fn verify_tag(
+    public_hex: &str,
+    name: &str,
+    changeset_id: &str,
+    signature: &str,
+) -> ZResult<()> {
+    let public =
+        hex::decode(public_hex.trim()).map_err(|_| bad("the public key is not valid hex"))?;
+    let short = &hex::encode(&public)[..16.min(public.len() * 2)];
+    let body = signature.trim().strip_prefix("v1:").ok_or_else(|| {
+        bad(format!(
+            "tag {} carries a signature with no version tag; only v1 tag signatures can be checked",
+            name
+        ))
+    })?;
+    let signature = hex::decode(body).map_err(|_| bad("the tag signature is not valid hex"))?;
+    UnparsedPublicKey::new(&ring::signature::ED25519, &public)
+        .verify(&tag_payload(name, changeset_id), &signature)
+        .map_err(|_| {
+            bad(format!(
+                "tag {} does not verify against {}: the name, or the changeset it points at, changed \
+                 after signing",
+                name, short
+            ))
+        })
 }
 
 #[cfg(test)]
@@ -618,5 +684,49 @@ mod tests {
             "the refusal does not explain why replacing the key is worse than failing: {err}"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_tag_signature_covers_the_name_and_the_target() {
+        let path = temp_key("tag-round");
+        let _ = std::fs::remove_file(&path);
+        let key = SigningKey::generate(&path).unwrap();
+        let sig = key.sign_tag("v1.0", "csabc");
+        verify_tag(&key.public_hex(), "v1.0", "csabc", &sig).expect("the tag it signed verifies");
+
+        // The two fields a tag means. A tag moved to another changeset, or renamed, is a different
+        // claim and the signature has to say so rather than travel with the row.
+        assert!(verify_tag(&key.public_hex(), "v1.0", "csdef", &sig).is_err());
+        assert!(verify_tag(&key.public_hex(), "v2.0", "csabc", &sig).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_tag_payload_cannot_be_read_as_a_changeset_payload() {
+        // Domain separation, stated as what would go wrong without it: the same strings in both
+        // roles must not produce the same bytes, or a signature made for one could be presented as
+        // the other.
+        let tag = tag_payload("csabc", "");
+        let cs = signed_payload("csabc", "", "alice", None);
+        assert_ne!(tag, cs);
+        assert!(tag.starts_with(b"gesta-tag-v1\n"));
+        // The length prefixes keep a field from shifting into the next one (#162's lesson).
+        assert_ne!(tag_payload("a:1:b", "c"), tag_payload("a", "1:b:c"));
+    }
+
+    #[test]
+    fn a_tag_signature_without_the_version_prefix_is_refused() {
+        // A bare hex string could be a signature over anything. Guessing which payload it covered is
+        // not verification, so the refusal names the problem instead.
+        let path = temp_key("tag-noversion");
+        let _ = std::fs::remove_file(&path);
+        let key = SigningKey::generate(&path).unwrap();
+        let sig = key.sign_tag("v1", "cs1");
+        let bare = sig.strip_prefix("v1:").unwrap();
+        let e = verify_tag(&key.public_hex(), "v1", "cs1", bare)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no version tag"), "got: {e}");
+        let _ = std::fs::remove_file(&path);
     }
 }
