@@ -1,8 +1,8 @@
 # Roadmap P4 to P10
 
 P0 to P3 are closed. This page assigned the product gaps that remain to seven phases, ordered by what
-blocks a team first, not by what is easiest to write. P4 to P8 landed on 07/12/2026; P9 is the next one, and
-P10 is a candidate until it is started.
+blocks a team first, not by what is easiest to write. P4 to P9 landed on 07/12/2026; P10 is the next one and
+is a candidate until it is started.
 
 The evidence column names the measurement or the document that makes the gap real. A gap with no
 number and no failing check is an opinion, and does not belong here.
@@ -14,7 +14,7 @@ number and no failing check is an opinion, and does not belong here.
 | **P6 (done)** | Sparse checkout and the mount were conflated | The mount is built by `TreeIndex::from_store` from `branch_tree`, not from the working tree, so it already shows every path on the branch. A sparse scope only controls what `checkout` writes. The regression test `the_mount_index_includes_a_path_the_sparse_checkout_leaves_out` commits `in/` and `out/`, narrows the scope to `in`, prunes `out/`, and still finds `out/hidden.txt` in the index. | The test passes and the mount still refuses writes; no network fetch is needed because the bytes the branch names are already in the store. If a blob is genuinely missing, `body_of` returns nothing and the mount reports not found. |
 | **P7 (done)** | LFS was compatible at the pointer and lock layer, not at the client edge | A real git-lfs 3.4.1 clone/pull failed with `missing protocol` on a path-only href. The server now builds an absolute href from the Host header; the transfer stays `basic`, which is what the client negotiated. | Real 3 MB/4.5 MB clone, pull-write, push and second clone against `gesta serve`; the lock API stays 12/12. The exact commands and the `/repo.git` URL requirement are in `docs/lfs.md`. |
 | **P8 (done)** | Interactive resolution was missing | `stash save --interactive` lists every hunk and asks `y/N/a/q`; `gesta resolve <source> --target <branch>` shows each conflict region's ours/theirs and asks `o/t`, then lands a merge changeset with two parents. | `tests/interactive_stash.rs` covers hunk choice and `tests/resolve_merge.rs` proves a `t` choice lands `feat` with parent2 set. |
-| **P9** | The agent surface covers the daily verbs, not the product | `README`: MCP exposes 12 tools; the CLI has 65 subcommands. Hooks exist but keep git's argument shape; there is no event subscription or long-running session protocol beyond MCP stdio. | A coverage table maps every command a caller needs for status, changeset, commit, branch, merge, diff, blame, tag, notes, undo, bisect and remote to an MCP tool or a documented reason it is CLI-only; `bench/mcp_json.py` and a new coverage check pass. |
+| **P9 (done)** | The agent surface covered the daily verbs, not the product | MCP exposes 12 tools against 66 commands. `docs/mcp-coverage.md` now maps every top-level command to a tool or a written reason it stays CLI-only, and `bench/mcp_coverage.py --check` is a gate step. Hooks still receive git's argv, but now also get `GESTA_HOOK` and `GESTA_ARGS` so a hook can tell which system called it. | The coverage check passes for 66 commands (11 through MCP) and refuses a tool name no longer declared; `a_hook_can_tell_it_was_called_by_gesta_not_git` proves the environment half. |
 | **P10** | Operations are single-repository and single-process | The design is one binary, embedded SQLite and no daemon. Tokens have roles and path/branch scopes, audit lines are written and can be forwarded, but there is no multi-tenant isolation, retention policy, metrics endpoint or high-availability story. | A written operating model covers backup and restore drill, audit retention, per-repository isolation, token expiry and rotation, and a health/metrics surface. A test proves a restore into a fresh host and a second repository cannot read the first repository's objects. |
 
 ## P4 (landed): the storage gap that was worth the schema work
@@ -80,12 +80,14 @@ path; `docs/lfs.md` records that and the TLS scheme caveat.
 changeset with both parents, so a terminal path no longer requires editing markers by hand. A partial
 line is still not pickable; a hunk is the finest grain.
 
-## P9: close the agent gap
+## P9 (done): close the agent gap
 
-The MCP surface was built for the daily loop. A caller that needs tag signing, notes, undo, bisect,
-worktree or remote administration still shells out. The coverage table is the deliverable; it makes
-the missing tools a list rather than a surprise. Hooks should also accept this tool's argument shape
-alongside git's, so a hook is not forced to guess which system called it.
+The MCP surface was built for the daily loop; quoting a tool count alone hid which commands a caller
+could not reach. `docs/mcp-coverage.md` is now the table: every top-level command has either a tool
+name or a reason it stays CLI-only, and `bench/mcp_coverage.py --check` runs as a gate step. Eleven of
+66 commands travel through MCP; the rest are operator actions, long-running servers or reports whose
+shell form is simpler than a tool schema. Hooks keep git's argv, but `GESTA_HOOK` and `GESTA_ARGS` let
+a hook tell which system called it without guessing.
 
 ## P10: the operating model
 
