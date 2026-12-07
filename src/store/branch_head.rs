@@ -169,21 +169,37 @@ fn set_branch_head_inner(conn: &Connection, branch: &str, changeset: &str) -> ZR
 /// is a deletion and its row goes. Nothing else in the tree is read, which is what
 /// keeps a commit proportional to the change.
 fn apply_changeset_to_tree(conn: &Connection, branch: &str, changeset: &str) -> ZResult<()> {
-    let files: Vec<(String, Option<String>)> = {
-        let mut stmt =
-            conn.prepare("SELECT path, new_hash FROM changeset_files WHERE changeset_id = ?1")?;
+    let files: Vec<(String, Option<String>, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT path, new_hash, COALESCE(mode, '100644') FROM changeset_files WHERE changeset_id = ?1",
+        )?;
         let rows = stmt.query_map(params![changeset], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let mut put =
         conn.prepare("INSERT OR REPLACE INTO branch_tree(branch, path, hash) VALUES(?1, ?2, ?3)")?;
+    let mut put_mode = conn.prepare(
+        "INSERT OR REPLACE INTO branch_tree_modes(branch, path, mode) VALUES(?1, ?2, ?3)",
+    )?;
     let mut del = conn.prepare("DELETE FROM branch_tree WHERE branch = ?1 AND path = ?2")?;
-    for (path, hash) in files {
+    let mut del_mode =
+        conn.prepare("DELETE FROM branch_tree_modes WHERE branch = ?1 AND path = ?2")?;
+    for (path, hash, mode) in files {
         match hash {
-            Some(h) => put.execute(params![branch, path, h])?,
-            None => del.execute(params![branch, path])?,
+            Some(h) => {
+                put.execute(params![branch, &path, h])?;
+                put_mode.execute(params![branch, &path, mode])?;
+            }
+            None => {
+                del.execute(params![branch, &path])?;
+                del_mode.execute(params![branch, &path])?;
+            }
         };
     }
     Ok(())
@@ -208,6 +224,10 @@ pub fn clear_branch_head(conn: &Connection, branch: &str) -> ZResult<()> {
             params![branch],
         )?;
         conn.execute("DELETE FROM branch_tree WHERE branch = ?1", params![branch])?;
+        conn.execute(
+            "DELETE FROM branch_tree_modes WHERE branch = ?1",
+            params![branch],
+        )?;
         Ok(())
     })();
     match outcome {
@@ -226,15 +246,58 @@ pub fn clear_branch_head(conn: &Connection, branch: &str) -> ZResult<()> {
 /// Rebuild `branch_tree` for one branch from its head.
 pub fn refresh_branch_tree(conn: &Connection, branch: &str) -> ZResult<()> {
     conn.execute("DELETE FROM branch_tree WHERE branch = ?1", params![branch])?;
+    conn.execute(
+        "DELETE FROM branch_tree_modes WHERE branch = ?1",
+        params![branch],
+    )?;
     let head = branch_head(conn, branch)?;
     let Some(head) = head else { return Ok(()) };
-    let files = tree_at(conn, &head)?;
+    let files = tree_at_with_mode(conn, &head)?;
     let mut stmt =
         conn.prepare("INSERT OR REPLACE INTO branch_tree(branch, path, hash) VALUES(?1, ?2, ?3)")?;
-    for (path, hash) in &files {
+    let mut modes = conn.prepare(
+        "INSERT OR REPLACE INTO branch_tree_modes(branch, path, mode) VALUES(?1, ?2, ?3)",
+    )?;
+    for (path, hash, mode) in &files {
         stmt.execute(params![branch, path, hash])?;
+        modes.execute(params![branch, path, mode])?;
     }
     Ok(())
+}
+
+/// The mode of every path in a branch's tree.
+///
+/// The table is maintained by `apply_changeset_to_tree` and `refresh_branch_tree`. A store written
+/// before the table existed has no rows; the first read fills it once from the head tree, then a
+/// commit compares modes without walking history.
+pub fn branch_modes(
+    conn: &Connection,
+    branch: &str,
+) -> ZResult<std::collections::HashMap<String, String>> {
+    let mut out = std::collections::HashMap::new();
+    let mut stmt = conn.prepare("SELECT path, mode FROM branch_tree_modes WHERE branch = ?1")?;
+    let rows = stmt.query_map(params![branch], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (path, mode) = row?;
+        out.insert(path, mode);
+    }
+    if !out.is_empty() {
+        return Ok(out);
+    }
+    let Some(head) = branch_head(conn, branch)? else {
+        return Ok(out);
+    };
+    let files = tree_at_with_mode(conn, &head)?;
+    let mut put = conn.prepare(
+        "INSERT OR REPLACE INTO branch_tree_modes(branch, path, mode) VALUES(?1, ?2, ?3)",
+    )?;
+    for (path, _hash, mode) in files {
+        put.execute(params![branch, &path, mode])?;
+        out.insert(path, mode);
+    }
+    Ok(out)
 }
 
 /// Reachable changesets in breadth-first order: the id itself, then its parents,

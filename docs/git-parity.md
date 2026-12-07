@@ -763,13 +763,14 @@ startup on a shared host, and a test asserts the count rather than a duration.
   Before this was recorded the store had no column for a mode, so importing a repository that marked a
   script executable and exporting it back gave git a script it would not run while every byte matched.
   What is not covered: the mode is read when a file enters the store (from git on import, from the
-  filesystem on a scan) and carried as data after that. A checkout on Windows has no executable bit to
-  read, so a file added there records `100644` whatever git would have said, and changing a mode
-  without changing the content is not a change this store notices on its own. The gitlink half is now
-  covered: `ls` asks `subrepo::visible_at` for the subrepositories that exist at the revision and
-  prints the path with its pinned changeset, so a reader sees what `git ls-tree` prints for mode
-  160000. What remains for P5 is mode-only detection, the Windows-added executable, and the attribute
-  drivers.
+  filesystem on a scan) and carried as data after that. A mode-only change is now recorded: the
+  branch keeps a `branch_tree_modes` row beside each tree entry, the commit compares it with the scan,
+  and `a_mode_only_change_is_recorded_and_reaches_the_tree` reaches `100755` without walking history.
+  A checkout on Windows has no executable bit to read, so a file added there records `100644`; an
+  imported `100755` is preserved on Windows because the commit keeps the committed mode rather than
+  trusting that report. The gitlink half is also covered: `ls` asks `subrepo::visible_at` for the
+  subrepositories that exist at the revision and prints the path with its pinned changeset. What
+  remains for P5 is the Windows-added executable and the attribute drivers.
 - **Submodules** in git's sense, partly. `submodule` reads and writes `.gitmodules` and records a
   pointer rather than a copy. Import now keeps a gitlink (mode 160000) as a subrepository record, and
   export writes it back as a gitlink, so a repository with a submodule survives a round trip through

@@ -6,6 +6,50 @@
 use super::*;
 use crate::store::tests::mem_db;
 
+#[cfg(unix)]
+#[test]
+fn a_mode_only_change_is_recorded_and_reaches_the_tree() {
+    // A script that loses its executable bit has the same bytes and a different git mode. The
+    // commit path used to compare only hashes, so the mode stayed at the previous changeset's value.
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("gesta-mode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("run.sh");
+    std::fs::write(&path, "#!/bin/sh\necho hi\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let conn = mem_db();
+    let first = create_changeset(&conn, &dir, "plain", "t")
+        .unwrap()
+        .unwrap();
+    commit_one(&conn, &first.id).unwrap();
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let second = create_changeset(&conn, &dir, "executable", "t")
+        .unwrap()
+        .expect("a mode-only change must create a changeset");
+    let mode: String = conn
+        .query_row(
+            "SELECT mode FROM changeset_files WHERE changeset_id = ?1 AND path = 'run.sh'",
+            params![&second.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(mode, "100755", "the changeset must carry the new mode");
+
+    commit_one(&conn, &second.id).unwrap();
+    let head = crate::store::branch_head(&conn, "main").unwrap().unwrap();
+    let tree = crate::store::tree_at_with_mode(&conn, &head).unwrap();
+    let (_, _, mode) = tree
+        .into_iter()
+        .find(|(p, _, _)| p == "run.sh")
+        .expect("run.sh must be in the tree");
+    assert_eq!(mode, "100755", "checkout must see the executable bit");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_pruned_sparse_checkout_removes_tracked_files_and_leaves_untracked_ones() {
     // `sparse set` used to narrow what the tool considered without narrowing anything on disk: a
