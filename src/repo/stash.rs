@@ -148,6 +148,68 @@ pub fn save(conn: &Connection, root: &Path, message: &str, author: &str) -> ZRes
     save_paths(conn, root, message, author, &[])
 }
 
+/// One hunk the interactive picker can offer.
+#[derive(Debug, Clone)]
+pub struct HunkChoice {
+    pub path: String,
+    pub number: usize,
+    /// A compact `- old` / `+ new` preview, not the whole hunk.
+    pub preview: String,
+}
+
+/// Every text hunk between the working tree and the head, in path then hunk order.
+///
+/// The picker needs this list before it can ask a question. `save_hunks` deliberately takes specs
+/// so it never guesses; this is the discovery half, and it reads the same `diff_worktree` the stash
+/// itself uses.
+pub fn list_hunks(conn: &Connection, root: &Path) -> ZResult<Vec<HunkChoice>> {
+    let branch = crate::store::current_branch(conn)?;
+    let committed = repo::committed_tree(conn, &branch)?;
+    let d = repo::diff_worktree(conn, root, &branch)?;
+    let mut paths: Vec<String> = d.added.iter().chain(d.modified.iter()).cloned().collect();
+    paths.sort();
+    paths.dedup();
+    let mut out = Vec::new();
+    for path in paths {
+        let full = root.join(&path);
+        let original = match read_file(&full) {
+            ReadOutcome::Text(c) => c,
+            ReadOutcome::Binary | ReadOutcome::Unreadable(_) => continue,
+        };
+        let old_text = match committed.get(&path) {
+            Some(h) => crate::store::get_object(conn, h)?,
+            None => String::new(),
+        };
+        let old_lines: Vec<&str> = old_text.lines().collect();
+        let new_lines: Vec<&str> = original.lines().collect();
+        for (i, h) in crate::repo::merge::diff_hunks(&old_text, &original)
+            .iter()
+            .enumerate()
+        {
+            let mut preview = String::new();
+            let old_from = h.old_start.min(old_lines.len());
+            let new_from = h.new_start.min(new_lines.len());
+            let old_end = (old_from + h.old_len).min(old_lines.len());
+            let new_end = (new_from + h.new_len).min(new_lines.len());
+            for line in &old_lines[old_from..old_end] {
+                preview.push_str(&format!("- {line}\n"));
+            }
+            for line in &new_lines[new_from..new_end] {
+                preview.push_str(&format!("+ {line}\n"));
+            }
+            if preview.lines().count() > 8 {
+                preview = preview.lines().take(8).collect::<Vec<_>>().join("\n") + "\n...\n";
+            }
+            out.push(HunkChoice {
+                path: path.clone(),
+                number: i + 1,
+                preview,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Save named hunks of files aside, leaving every other edit in place.
 ///
 /// `path:number`, where the number is what `gesta diff` prints. This is the finest grain the tool
