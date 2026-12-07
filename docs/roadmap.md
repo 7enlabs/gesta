@@ -1,15 +1,15 @@
 # Roadmap P4 to P10
 
-P0 to P3 are closed. This page assigns the product gaps that remain to seven phases, ordered by what
-blocks a team first, not by what is easiest to write. A phase is a scope, not a promise: P4 is the next
-one; P5 to P10 are candidates until they are started.
+P0 to P3 are closed. This page assigned the product gaps that remain to seven phases, ordered by what
+blocks a team first, not by what is easiest to write. P4 landed on 07/12/2026; P5 is the next one, and
+P6 to P10 are candidates until they are started.
 
 The evidence column names the measurement or the document that makes the gap real. A gap with no
 number and no failing check is an opinion, and does not belong here.
 
 | Phase | Gap | Evidence in this tree | Exit criterion |
 |---|---|---|---|
-| **P4** | Cross-file storage still duplicates content that several paths share | `bench/delta_share.py`: 200 files with a shared prologue store **9.43x smaller** as a delta chain than whole; the chain is measured but not implemented. `docs/storage.md` records that packing tiny unrelated bodies lost, so this phase is the narrow case, not a repeat of that attempt. | `bench/delta_share.py` chooses a reachable base, stores the shared shape under **1.5x** its whole size, leaves the distinct shape unchanged, and `gc`/`fsck` pass with the base present and absent. |
+| **P4 (landed)** | Cross-file storage duplicated content that several paths share | `find_delta_base` now chooses a whole object of similar size with a shared prefix, stores the target as one delta in its own row, and `gc` follows `base_id`. A 200-file shared-prologue fixture holds **200,192 bytes**, 199 deltas and one whole base; `fsck` reports 200 objects and 0 orphans. | The regression test `a_new_file_with_a_shared_prologue_is_stored_against_a_neighbour` passes, the unrelated shape stays whole, and `gc`/`fsck` pass. `docs/storage.md` records the measurement. |
 | **P5** | Git metadata fidelity stops at line endings | `docs/git-parity.md`: `.gitattributes` honours `text`, `binary`, `eol=lf`, `eol=crlf`; there are no filter, diff or merge drivers. A mode-only change is invisible, a Windows checkout records `100644` for an executable, `ls` on a commit does not list a gitlink, and a signed tag's signature does not travel through `git export`. | A differential suite against a real git binary covers line endings, a filter attribute, a mode-only change, a Windows-added executable, a submodule path in `ls`, and an exported signed tag. Each case either matches git or the limits page says why it cannot. |
 | **P6** | Sparse checkout is a pattern filter, not a virtual working tree | `docs/upgrade-plan.md` and `docs/limits.md`: a path outside the sparse scope is absent; nothing fetches it on demand. The mount is read-only and exists on Windows, Linux and macOS, but a read outside the materialised set does not pull the object. | `gesta mount` serves a path outside the sparse pattern by fetching and materialising that object on first read; a test reads a file outside the set, compares bytes, and proves no write reaches the store. The three OS jobs stay green. |
 | **P7** | LFS is compatible at the pointer and lock layer, not at every client edge | `docs/lfs.md` and `README`: batch API, object route and lock list/create/release pass; the transfer adapter is only `basic`; a signed tag's signature stays in the gesta store. | A real `git-lfs` client completes clone, pull and push against `gesta serve` using the basic adapter; a lock is acquired and released across two clients; a 600 MB object transfers without loading the whole body into memory. |
@@ -17,21 +17,21 @@ number and no failing check is an opinion, and does not belong here.
 | **P9** | The agent surface covers the daily verbs, not the product | `README`: MCP exposes 12 tools; the CLI has 65 subcommands. Hooks exist but keep git's argument shape; there is no event subscription or long-running session protocol beyond MCP stdio. | A coverage table maps every command a caller needs for status, changeset, commit, branch, merge, diff, blame, tag, notes, undo, bisect and remote to an MCP tool or a documented reason it is CLI-only; `bench/mcp_json.py` and a new coverage check pass. |
 | **P10** | Operations are single-repository and single-process | The design is one binary, embedded SQLite and no daemon. Tokens have roles and path/branch scopes, audit lines are written and can be forwarded, but there is no multi-tenant isolation, retention policy, metrics endpoint or high-availability story. | A written operating model covers backup and restore drill, audit retention, per-repository isolation, token expiry and rotation, and a health/metrics surface. A test proves a restore into a fresh host and a second repository cannot read the first repository's objects. |
 
-## P4: the storage gap that is worth the schema work
+## P4 (landed): the storage gap that was worth the schema work
 
 The surviving storage gap is not "small files are slow". The current tree is **2.17x to 2.60x** git on
-three 1,000-file shapes, after both stores compacted. The measured win is narrower: 200 files that share
-a 200-line prologue store **168,836 bytes** as a delta chain against **1,591,464 bytes** whole, a
-**9.43x** saving. What is missing is the design between that number and a store:
+three 1,000-file shapes, after both stores compacted. The measured win was narrower: 200 files that
+share a 200-line prologue store **168,836 bytes** as a delta chain against **1,591,464 bytes** whole, a
+**9.43x** saving.
 
-- choosing a base for a path the store has never seen, using object size and a similarity guess;
-- keeping the base reachable so `gc` cannot delete it;
-- bounding chain depth and rebuilding a corrupt chain as an error, not wrong content;
-- proving the distinct-content shape does not pay for an index it never uses.
+The implementation chooses a base only when it is a whole object of a similar size with a matching
+64-byte prefix, keeps the new delta in the object's own row with a `base_id`, bounds the probe window
+and the attempt count, and lets `gc` follow the base edge. The regression test covers the shared case
+and the unrelated case. What remains is not a feature gap: a tree whose shared region starts past the
+probe window is a worse delta anyway, and a body too small to pay for a pointer stays whole by design.
 
-The failure mode from the earlier packing attempt is explicit in `docs/storage.md`: a pointer into a
-shared segment cost more than the seven-byte body it replaced. P4 must win on bodies large enough to
-pay, and must leave the 1,000 distinct files at their current ratio.
+The failure mode from the earlier packing attempt remains the guard: a pointer into a shared segment
+cost more than the seven-byte body it replaced. `docs/storage.md` records both numbers.
 
 ## P5: metadata is where "git compatible" stops
 

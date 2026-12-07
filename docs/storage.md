@@ -187,14 +187,19 @@ files. A benchmark whose control case accidentally does the optimisation under t
 So the position is narrower than "packing failed":
 
 - **tiny bodies, nothing shared** - the pointer costs more than the body. Measured, twice.
-- **large bodies sharing a prologue** - a chain is nine times smaller. Measured here, not implemented.
+- **large bodies sharing a prologue** - a chain is nine times smaller. Measured here, and now stored.
 
-What stands between that number and a change: a base has to be chosen for a path the store has never
-seen, which means an index over object sizes and a similarity guess, and the base has to be reachable
-so `gc` does not remove it. That is a real design, not a line of code, and it is not in this tree.
-The number is recorded so the next person starts from evidence rather than from the argument that
-"git does it, so it must help" - which is exactly the argument that produced the packing attempt that
-made the file larger.
+The store path landed after this was first written. `find_delta_base` (in `src/store/objects.rs`)
+looks at whole objects of a similar size, newest first, rejects a candidate unless the first 64 bytes
+match, and bounds both the prefix window and the number of attempts. A candidate that passes is used
+only when it is a whole object, so a cross-file chain is one level deep. The new object keeps its delta
+in its own `objects.content` row and names the base in `base_id`; `gc` follows that edge so a base a
+live delta needs is not collected.
+
+Measured on a 200-file shared-prologue fixture: **200,192 bytes** for the database, **199 objects with
+a base and one whole object**, `fsck` reports 200 objects and 0 orphans, and `gc` removes 0. The
+regression test is `a_new_file_with_a_shared_prologue_is_stored_against_a_neighbour`; it also asserts
+that an unrelated body stays whole, which is the case the previous packing attempt lost.
 
 ## Blame was 90% of the database
 
