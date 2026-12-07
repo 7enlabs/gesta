@@ -18,6 +18,61 @@ fn whole_repo_read_denial(grant: Option<&crate::transport::auth::Grant>) -> Opti
     }
 }
 
+/// A small, read-only metrics document for a monitor or a dashboard.
+///
+/// Counts come from the same SQLite store and audit file the commands read, so there is no second
+/// source of truth to drift. The endpoint is behind the same read token as every other `/v1/` route;
+/// health stays open for liveness, metrics can name a branch and a head.
+fn metrics(root: &Path) -> Result<String, String> {
+    let conn = crate::store::open_db(root).map_err(|e| e.to_string())?;
+    crate::store::init_schema(&conn).map_err(|e| e.to_string())?;
+    let branch = crate::store::current_branch(&conn).map_err(|e| e.to_string())?;
+    let head = crate::store::branch_head(&conn, &branch).map_err(|e| e.to_string())?;
+    let changesets: i64 = conn
+        .query_row("SELECT COUNT(*) FROM changesets", [], |r| r.get(0))
+        .unwrap_or(0);
+    let objects: i64 = conn
+        .query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+        .unwrap_or(0);
+    let audit = crate::support::audit::read(root, false, None).unwrap_or_default();
+    let refused = audit
+        .iter()
+        .filter(|e| e.decision != "allowed" && e.decision != "unreadable")
+        .count();
+    let last = audit.last().map(|e| e.at.clone()).unwrap_or_default();
+    let mut decisions = std::collections::BTreeMap::new();
+    for entry in &audit {
+        *decisions.entry(entry.decision.clone()).or_insert(0i64) += 1;
+    }
+    let decision_json = crate::support::json::Json::Obj(
+        decisions
+            .into_iter()
+            .map(|(k, v)| (k, crate::support::json::Json::int(v)))
+            .collect(),
+    );
+    Ok(crate::support::json::Json::obj(vec![
+        ("branch", crate::support::json::Json::str(branch)),
+        (
+            "head",
+            head.map(crate::support::json::Json::str)
+                .unwrap_or(crate::support::json::Json::Null),
+        ),
+        ("changesets", crate::support::json::Json::int(changesets)),
+        ("objects", crate::support::json::Json::int(objects)),
+        (
+            "audit_events",
+            crate::support::json::Json::int(audit.len() as i64),
+        ),
+        (
+            "audit_refused",
+            crate::support::json::Json::int(refused as i64),
+        ),
+        ("audit_last", crate::support::json::Json::str(last)),
+        ("audit_decisions", decision_json),
+    ])
+    .render())
+}
+
 pub fn route(
     root: &Path,
     req: &Request,
@@ -154,6 +209,10 @@ pub fn route(
 
     match (req.method.as_str(), path) {
         ("GET", "/v1/health") => Response::ok_text("ok"),
+        ("GET", "/v1/metrics") => match metrics(root) {
+            Ok(s) => Response::ok_text(s),
+            Err(e) => Response::error(500, "Internal Server Error", e),
+        },
         ("GET", "/v1/branches") => match list_branches(root) {
             Ok(s) => Response::ok_text(s),
             Err(e) => Response::error(

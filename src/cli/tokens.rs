@@ -63,6 +63,7 @@ pub fn cmd_token_add(
     hashed: bool,
     scope: Option<&str>,
     branches: Option<&str>,
+    expires: Option<&str>,
 ) -> ZResult<()> {
     let (root, _conn) = open_repo()?;
     let role = match role.to_ascii_lowercase().as_str() {
@@ -93,6 +94,21 @@ pub fn cmd_token_add(
     // branch scope was read as absent.
     let path_scope = scope.map(|s| s.trim().to_string()).unwrap_or_default();
     let branch_scope = branches.map(|s| s.trim().to_string()).unwrap_or_default();
+    // A typo in an expiry must not quietly create a token that never expires. `parse_expiry` treats
+    // an unknown string as "never", which is the right default for a file read but the wrong one for
+    // an explicit flag, so the flag is validated here.
+    let expiry = match expires.map(str::trim) {
+        None | Some("") | Some("never") => String::new(),
+        Some(raw) => match auth::parse_expiry(raw) {
+            Some(at) => at.to_string(),
+            None => {
+                return Err(bad(format!(
+                    "--expires needs a unix timestamp, an ISO date, or `never`, got {:?}",
+                    raw
+                )))
+            }
+        },
+    };
     let entry = if hashed {
         warn_if_unkeyed(hashed);
         let (secret, _keyed) = entry_secret(&token, true);
@@ -102,7 +118,7 @@ pub fn cmd_token_add(
             role,
             name.trim(),
             path_scope,
-            "",
+            expiry,
             branch_scope
         )
     } else {
@@ -112,7 +128,7 @@ pub fn cmd_token_add(
             role,
             name.trim(),
             path_scope,
-            "",
+            expiry,
             branch_scope
         )
     };

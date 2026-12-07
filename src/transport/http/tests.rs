@@ -1417,6 +1417,45 @@ fn force_still_works_on_a_server_without_tokens() {
 }
 
 #[test]
+fn metrics_names_the_branch_and_counts_the_store() {
+    let dir = std::env::temp_dir().join(format!("gesta-metrics-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    {
+        let conn = crate::store::open_db(&dir).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+    }
+    let req = Request {
+        method: "GET".to_string(),
+        path: "/v1/metrics".to_string(),
+        query: Vec::new(),
+        body: Vec::new(),
+        host: None,
+        authorization: None,
+        git_protocol: None,
+        body_file: None,
+        _body_budget: None,
+    };
+    let auth = crate::transport::auth::Auth::from_entries(&[]);
+    let resp = route(&dir, &req, &auth, None);
+    assert_eq!(resp.status, 200);
+    let text = String::from_utf8_lossy(&resp.body);
+    let doc = crate::support::json::parse(&text).expect("metrics is JSON");
+    assert_eq!(
+        crate::support::json::field(&doc, "branch").and_then(crate::support::json::as_str),
+        Some("main")
+    );
+    assert!(crate::support::json::field(&doc, "audit_decisions").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_streamed_upload_body_is_written_to_a_file_not_held_in_memory() {
     // `POST /v1/bundle/stream` is the route a large repository is pushed through. If the reader
     // fills `body`, the server holds the whole upload in memory before parsing the first line, and

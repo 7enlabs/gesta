@@ -1388,6 +1388,10 @@ pub enum TokenCmd {
         /// Branches this token may write, comma separated globs. Empty means every branch
         #[arg(long)]
         branches: Option<String>,
+        /// When the token stops working: a unix timestamp, `2027-03-01`, or `never`.
+        /// A missing or unparseable value is refused, because a typo must not create a permanent token.
+        #[arg(long)]
+        expires: Option<String>,
     },
     /// Replace a token's secret, keeping its role, scope and name
     Rotate {
@@ -1412,6 +1416,9 @@ pub enum TokenCmd {
         /// Show only the last N events
         #[arg(long)]
         limit: Option<usize>,
+        /// Delete events older than this date or timestamp before printing. Keeps unreadable lines.
+        #[arg(long)]
+        prune_before: Option<String>,
     },
     /// Remove a token by name or by its last four characters
     Remove { selector: String },

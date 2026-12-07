@@ -166,8 +166,24 @@ pub fn cmd_secret_scan(_history: bool, _json: bool) -> ZResult<()> {
 ///
 /// `--refused` answers the question a person asks after an incident: what was tried and turned away.
 /// Without it the whole record is shown, which is what answers "was this token used".
-pub fn cmd_audit(refused: bool, limit: Option<usize>, json_out: bool) -> ZResult<()> {
+pub fn cmd_audit(
+    refused: bool,
+    limit: Option<usize>,
+    prune_before: Option<&str>,
+    json_out: bool,
+) -> ZResult<()> {
     let (root, _conn) = open_repo()?;
+    if let Some(when) = prune_before {
+        let at = crate::transport::auth::parse_expiry(when).ok_or_else(|| {
+            bad(format!(
+                "--prune-before needs a unix timestamp or an ISO date, got {:?}",
+                when
+            ))
+        })?;
+        let cutoff = crate::support::clock::format_rfc3339(at);
+        let removed = crate::support::audit::prune(&root, &cutoff)?;
+        println!("pruned {} audit event(s) older than {}", removed, cutoff);
+    }
     let rows = crate::support::audit::read(&root, refused, limit)?;
     if rows.is_empty() {
         println!(
