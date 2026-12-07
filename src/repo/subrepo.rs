@@ -193,6 +193,32 @@ pub fn list(conn: &Connection) -> ZResult<Vec<Sub>> {
         .map_err(|e| bad(e.to_string()))
 }
 
+/// The subrepositories that exist at `changeset`, with the pin each one names.
+///
+/// `list` answers for the store, not for a revision: a path removed later would still appear. `ls`
+/// asks the second question, so it needs the same ancestry test the exporter uses. A row with no
+/// `changeset_id` was written by `add` and counts at every revision.
+pub fn visible_at(conn: &Connection, changeset: &str) -> ZResult<Vec<(String, String)>> {
+    init_schema(conn)?;
+    let reachable = crate::store::ancestors_bfs(conn, changeset)?;
+    let mut stmt = conn.prepare("SELECT path, pinned, changeset_id FROM subrepos ORDER BY path")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (path, pinned, recorded) = row?;
+        if exists_at(&reachable, changeset, recorded.as_deref()) {
+            out.push((path, pinned));
+        }
+    }
+    Ok(out)
+}
+
 pub fn get(conn: &Connection, path: &str) -> ZResult<Option<Sub>> {
     init_schema(conn)?;
     let p = clean_path(path)?;
