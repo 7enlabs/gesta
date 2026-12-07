@@ -718,7 +718,16 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
                 cli::cmd_review(from.as_deref(), to.as_deref(), min_risk.as_deref())
             }
         }
-        Cmd::Mcp => cli::cmd_mcp(),
+        Cmd::Mcp { action } => match action {
+            None => cli::cmd_mcp(),
+            Some(McpAction::Search { term }) => cli::cmd_mcp_search(&term),
+            Some(McpAction::Call {
+                tool,
+                input,
+                list,
+                json,
+            }) => cli::cmd_mcp_call(tool.as_deref(), input.as_deref(), list, json),
+        },
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         Cmd::Mount {
             target,

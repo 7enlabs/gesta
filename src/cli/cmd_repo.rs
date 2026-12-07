@@ -70,6 +70,69 @@ pub fn cmd_mcp() -> ZResult<()> {
     mcp::serve_stdio(&root)
 }
 
+/// Call one MCP tool without a client. This is the portable form of mcpfs's generated scripts:
+/// one binary, the same dispatch as stdio, no daemon and no platform-specific wrapper.
+pub fn cmd_mcp_call(
+    tool: Option<&str>,
+    input: Option<&str>,
+    list: bool,
+    json_out: bool,
+) -> ZResult<()> {
+    if list {
+        let defs = mcp::tool_definitions();
+        if let crate::support::json::Json::Arr(items) = defs {
+            for item in items {
+                let name = crate::support::json::field(&item, "name")
+                    .and_then(crate::support::json::as_str)
+                    .unwrap_or("?");
+                let description = crate::support::json::field(&item, "description")
+                    .and_then(crate::support::json::as_str)
+                    .unwrap_or("");
+                println!("{}\t{}", name, description);
+            }
+        }
+        return Ok(());
+    }
+    let Some(tool) = tool else {
+        return Err(Box::new(crate::support::error::Error::new(
+            crate::support::error::Code::Usage,
+            "mcp call needs a tool name, for example `gesta mcp call gesta_status`".to_string(),
+        )));
+    };
+    let args = match input {
+        Some(text) => crate::support::json::parse(text)
+            .map_err(|e| crate::bad(format!("tool arguments are not JSON: {}", e)))?,
+        None => crate::support::json::Json::obj(vec![]),
+    };
+    let root = repo_root()?;
+    let value = mcp::call_for_cli(&root, tool, &args)?;
+    // The global JSON path owns the only door to stdout. `--json` is accepted so a caller can be
+    // explicit, but the bridge already returns a document and must not print a second one.
+    let _ = json_out;
+    crate::cli::jsonutil::emit(value);
+    Ok(())
+}
+
+/// Find a tool by a literal match on its name or description, the same rule as mcpfs `search`.
+pub fn cmd_mcp_search(term: &str) -> ZResult<()> {
+    let needle = term.to_lowercase();
+    if let crate::support::json::Json::Arr(items) = mcp::tool_definitions() {
+        for item in items {
+            let name = crate::support::json::field(&item, "name")
+                .and_then(crate::support::json::as_str)
+                .unwrap_or("?");
+            let description = crate::support::json::field(&item, "description")
+                .and_then(crate::support::json::as_str)
+                .unwrap_or("");
+            if name.to_lowercase().contains(&needle) || description.to_lowercase().contains(&needle)
+            {
+                println!("{}\t{}", name, description);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Present a branch as a filesystem without checking it out.
 ///
 /// The branch is resolved once, before the mount: a caller that leaves it out gets whatever branch is

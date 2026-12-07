@@ -462,12 +462,13 @@ An empty scope means every path. A pattern without a slash matches the file name
 
 ## MCP server
 
-`gesta mcp` speaks JSON-RPC 2.0 on stdin and stdout, one message per line, which is the stdio transport of the Model Context Protocol. A client discovers seven tools:
+`gesta mcp` speaks JSON-RPC 2.0 on stdin and stdout, one message per line, which is the stdio transport of the Model Context Protocol. A client discovers twelve tools:
 
 | Tool | Returns |
 |---|---|
 | `gesta_status` | branch, head, pending changesets, tracked path count |
 | `gesta_log` | changesets newest first, with limit and branch |
+| `gesta_ls` | every path a revision holds, optionally under one prefix |
 | `gesta_read_file` | file content at a changeset or branch, without a checkout |
 | `gesta_blame` | one entry per line: line number, changeset, author |
 | `gesta_diff` | structured hunks for a changeset, or the working tree |
@@ -477,6 +478,26 @@ An empty scope means every path. A pattern without a slash matches the file name
 | `gesta_grep` | text in the working tree, or in every recorded version |
 | `gesta_create_changeset` | a pending changeset from the working tree |
 | `gesta_commit` | commits a pending changeset, moves the head |
+
+Every tool carries MCP annotations: the nine read tools set `readOnlyHint: true`, `gesta_fix` and
+`gesta_commit` set `destructiveHint: true`, and all set `openWorldHint: false`. A client can let a
+read tool run without asking a person, and must ask before a tool that moves the head.
+
+The server also answers `resources/list`, `resources/templates/list` and `resources/read`. The
+templates are `gesta://head/{path}`, `gesta://changeset/{id}/{path}` and
+`gesta://branch/{name}/{path}`. A read is UTF-8 text when the object decodes, otherwise a base64
+`blob`. Paths that escape the repository, including `..`, are refused with `-32602`.
+
+```bash
+gesta mcp call --list
+gesta mcp call gesta_status
+gesta mcp call gesta_create_changeset '{"message":"fix parser"}'
+gesta mcp search changeset
+```
+
+`gesta mcp call` uses the same dispatch as the stdio server, so a shell agent without an MCP client
+gets the same result. It adds no socket and no daemon. `--json` prints the structured value with
+indentation.
 
 Every result carries `structuredContent` with the JSON and the same text in `content`, so a client that only reads `content` still gets the data. A failing tool returns a JSON-RPC error with the reason, never a crash: unknown method is `-32601`, malformed JSON is `-32700`.
 
