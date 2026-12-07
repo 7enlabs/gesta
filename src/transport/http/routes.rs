@@ -563,7 +563,7 @@ pub fn route(
             let prefix = lfs_prefix(p);
             let body = crate::transport::lfs::batch_response(
                 &results,
-                |oid| format!("{prefix}/info/lfs/objects/{oid}"),
+                |oid| lfs_object_href(req, &prefix, oid),
                 "2099-01-01T00:00:00Z",
             );
             log_access(

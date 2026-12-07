@@ -35,16 +35,17 @@ The request and response follow the published batch shape:
 {"operation":"download","transfers":["basic"],"objects":[{"oid":"<hex>","size":123}]}
 
 {"transfer":"basic","objects":[{"oid":"<hex>","size":123,"authenticated":true,
-  "actions":{"download":{"href":"/<repo>/info/lfs/objects/<hex>",
+  "actions":{"download":{"href":"http://host:port/<repo>/info/lfs/objects/<hex>",
                          "expires_at":"2099-01-01T00:00:00Z"}}}]}
 ```
 
 Three decisions are worth recording because each one is a way the same feature goes wrong:
 
-- **The `href` is a path, not an absolute URL.** The request carries no host and no scheme, and
-  building one from the path produces a link that is wrong behind any proxy or on any non-default
-  port. A client resolves a relative href against the endpoint it called, which is correct by
-  construction.
+- **The `href` is absolute, built from the request's Host header.** git-lfs 3.4.1 rejects a
+  path-only href with `missing protocol`; a real clone/pull failed until the href named
+  `http://<host>/<prefix>/info/lfs/objects/<oid>`. A request with no Host keeps the path-only
+  shape for unit tests. The scheme follows the plain HTTP server; TLS serving still needs the
+  `https` scheme threaded through the request if a TLS client uses LFS.
 - **A missing object is answered inside a `200`, not as an HTTP error.** One object the store does not
   hold must not fail the other ninety-nine in the same batch. The client reads `error.code` per object.
 - **An `upload` for an object the store already holds gets no actions block at all.** That answer is
@@ -98,3 +99,16 @@ and a byte-for-byte comparison of what the download link serves against what was
 ```
 10/10 lfs checks pass
 ```
+
+Real client, run in this container with git-lfs 3.4.1:
+
+```
+git clone http://127.0.0.1:<port>/repo.git  # the path matters: git-lfs appends .git when absent
+git lfs install --local && git lfs pull      # 3 MB object, bytes match
+git lfs track "*.bin"; commit; git push      # upload batch, push succeeds
+second clone + lfs pull                      # 4.5 MB object arrives byte for byte
+```
+
+The `/repo.git` suffix is client-side: a clone URL with no path makes git-lfs build
+`host:port.git/info/lfs`, which is not a valid port. A repository mounted under a path is the
+shape a real remote has, and the server already prefixes the batch route to it.
