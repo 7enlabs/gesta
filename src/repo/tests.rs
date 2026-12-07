@@ -6,6 +6,47 @@
 use super::*;
 use crate::store::tests::mem_db;
 
+#[test]
+fn the_mount_index_includes_a_path_the_sparse_checkout_leaves_out() {
+    // P6: the mount is a view of the branch tree, not of the working tree. A sparse scope controls
+    // what `checkout` writes to disk; it must not hide a path from a reader of the branch. The old
+    // roadmap said the path was absent and needed an on-demand fetch, but the bytes were already in
+    // the store - the index is built from `branch_tree`.
+    let dir = std::env::temp_dir().join(format!("gesta-mount-sparse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    std::fs::write(dir.join("in/keep.txt"), "keep\n").unwrap();
+    std::fs::write(dir.join("out/hidden.txt"), "hidden\n").unwrap();
+
+    let conn = crate::store::open_db(&dir).unwrap();
+    crate::store::init_schema(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO branches(name, created_at) VALUES('main', 0)",
+        [],
+    )
+    .unwrap();
+    let cs = create_changeset(&conn, &dir, "all", "t").unwrap().unwrap();
+    commit_one(&conn, &cs.id).unwrap();
+    let scope = crate::store::sparse::SparseScope {
+        patterns: vec!["in".to_string()],
+    };
+    scope.save(&conn).unwrap();
+    scope.checkout_sparse(&conn, &dir, "main", true).unwrap();
+
+    let index = crate::store::treeindex::TreeIndex::from_store(&dir, "main").unwrap();
+    assert!(
+        index.lookup("out/hidden.txt").is_some(),
+        "the mount must see the branch path even when the sparse scope excludes it"
+    );
+    assert!(
+        index.lookup("in/keep.txt").is_some(),
+        "the in-scope path must still be visible"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_mode_only_change_is_recorded_and_reaches_the_tree() {
