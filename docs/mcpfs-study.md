@@ -1,24 +1,24 @@
-# mcpfs: nghiên cứu và hướng nâng cấp MCP của gesta
+# mcpfs: a source study and an MCP upgrade plan for gesta
 
-Ảnh chụp ngày 07/12/2026: `openai/mcpfs` commit `48b359f59fb58b7d679594d42dadaa205fd2e62c`,
-bản phát hành công khai đầu tiên ngày 01/12/2026, Apache-2.0, 2.832 sao, 156 fork, 55 file.
-Đây là demo của OpenAI, README tự ghi "not production ready". Nghiên cứu để lấy ý tưởng, không
-coi là chuẩn để sao chép nguyên trạng.
+Snapshot taken on 2026-12-07: `openai/mcpfs` at commit `48b359f59fb58b7d679594d42dadaa205fd2e62c`,
+the first public release on 2026-12-01, Apache-2.0, 2,832 stars, 156 forks, 55 files. This is an
+OpenAI demo whose README says it is "not production ready". The purpose of this study is to borrow
+ideas, not to copy the implementation.
 
-## 1. mcpfs làm gì
+## 1. What mcpfs does
 
-mcpfs biến một hoặc nhiều MCP server thành filesystem chỉ đọc. Trên Linux, nó mount bằng FUSE
-hoặc phục vụ guest qua vhost-user virtio-fs. Mỗi tool trở thành một file thực thi; resource và
-skill trở thành file thường; một lệnh `search` tìm trong catalog đã cache.
+mcpfs turns one or more MCP servers into a read-only filesystem. On Linux it mounts through FUSE or
+serves a guest over vhost-user virtio-fs. Every tool becomes an executable file; resources and skills
+become ordinary files; a local `search` command searches the cached catalog.
 
-Ba binary: `mcpfs-fusefs`, `mcpfs-virtiofs`, `mcpfs` (guest helper). Bốn crate: `vfs` (session,
-namespace, cache, tool invocation), `ioctl` (ABI gọi tool), `fusefs`, `virtiofs`. Rust edition
-2024, `rmcp = 3.6.0`. Cùng một lõi VFS phục vụ hai adapter, đây là điểm đáng học nhất về kiến trúc:
-phần khó không nằm ở FUSE mà ở mô hình dữ liệu và vòng đời session.
+Three binaries: `mcpfs-fusefs`, `mcpfs-virtiofs`, `mcpfs` (guest helper). Four crates: `vfs` (session,
+namespace, cache, tool invocation), `ioctl` (the tool-call ABI), `fusefs` and `virtiofs`. Rust edition
+2024, `rmcp = 3.6.0`. One VFS core serves both adapters. That is the architectural lesson worth keeping:
+the hard part is not FUSE, it is the data model and the session lifecycle.
 
-## 2. Mô hình namespace
+## 2. Namespace model
 
-Với server quảng bá `foo://a/b/c`, skill `demo`, tool `do_stuff`, cây là:
+For a server advertising `foo://a/b/c`, a skill `demo` and a tool `do_stuff`, the tree is:
 
 ```text
 search
@@ -29,94 +29,99 @@ skills/demo/references/guide.txt
 tools/do_stuff
 ```
 
-Ba namespace `tools`, `resources`, `skills` được merge qua nhiều server. Tên trùng giữ nguyên
-khi duy nhất; trùng thì thành `server:name`; server tên `tools`, `resources`, `skills` bị đổi
-thành `~server-`. Resource trùng đường dẫn thì va nhau, không tự đổi tên. Đây là quyết định có
-chủ ý: va chạm resource phải lộ ra, không được che.
+The three namespaces `tools`, `resources` and `skills` are merged across servers. Duplicate names are
+kept when unique; duplicates become `server:name`; a server named `tools`, `resources` or `skills` is
+renamed to `~server-`. Duplicate resource paths collide and are not renamed. That is deliberate:
+resource collisions must be visible, not hidden.
 
-Tên file không dùng nguyên URI. Scheme, authority, dấu `/`, byte lạ, `%`, `~`, `.` và `..` đều
-được mã hóa; component rỗng thành `~empty`; URI không phân cấp thành `~opaque`; query và fragment
-nằm sau `~suffix`; component quá dài thành `~sha256-...`. URI gốc và tool name nằm trong xattr.
-Đây là cách đúng để đưa định danh ngoài filesystem vào tên file mà không mất dữ liệu.
+File names are not raw URIs. Scheme, authority, `/`, unusual bytes, `%`, `~`, `.` and `..` are encoded;
+an empty component becomes `~empty`; a non-hierarchical URI becomes `~opaque`; query and fragment go
+behind `~suffix`; an overlong component becomes `~sha256-...`. The original URI and tool name live in
+xattrs. This is the right way to map external identities onto filesystem names without losing data.
 
-## 3. Tool như một chương trình
+## 3. A tool is a program
 
-Mỗi tool là script Bash sinh ra từ `inputSchema`:
+Each tool is a Bash script generated from its `inputSchema`:
 
-- `--help` in tên, mô tả và schema, tối đa 64 KiB.
-- Có option tên `--query VALUE` hoặc `--query=VALUE`, giá trị JSON được giữ đúng kiểu.
-- Không có option thì đọc một object JSON từ stdin; schema object rỗng thì gửi `{}`.
-- `--pretty` đổi cách in; `--` tách option của tool khỏi option của wrapper.
-- Kết quả: `structuredContent` nếu có, nếu không thì `content`; một text block duy nhất được in
-  nguyên văn, còn lại in JSON.
-- Lỗi tool, lỗi giao thức hoặc input sai trả exit code khác 0.
+- `--help` prints the name, description and schema, capped at 64 KiB.
+- Options are named `--query VALUE` or `--query=VALUE`; JSON values keep their type.
+- With no option, the script reads one JSON object from stdin; an empty object schema sends `{}`.
+- `--pretty` changes formatting. `--` separates tool options from wrapper options.
+- A result is `structuredContent` when present, otherwise `content`; a single text block is printed
+  verbatim, anything else is printed as JSON.
+- A tool error, protocol error or bad input returns a non-zero exit code.
 
-Phần thực thi không nằm trong script. Script gọi helper qua ioctl `APPEND`, `RUN`, `NEXT`; daemon
-giữ state của từng lần mở. Nhờ vậy đọc script không chạy tool, và mỗi invocation vẫn là một MCP
-request riêng. Đây là ranh giới tốt: file là giao diện, daemon là nơi giữ credential và session.
+The script does not execute the tool. It calls a helper through the `APPEND`, `RUN` and `NEXT` ioctls;
+the daemon keeps per-open state. Reading a script therefore does not invoke a tool, and each invocation
+is still one MCP request. The boundary is good: the file is the interface; the daemon holds the
+credentials and the session.
 
-## 4. Cache và tính nhất quán
+## 4. Cache and consistency
 
-- Tối đa 256 entry, 16 MiB nội dung resource và MIME cho mỗi server.
-- TTL 30 giây; `ttlMs` ngắn hơn của resource được ưu tiên, kể cả 0.
-- Mỗi file đang mở giữ snapshot riêng qua seek, partial read, hết TTL và invalidation.
-- Đọc lại cùng byte giữ nguyên mtime; byte đổi thì mtime tăng.
-- Tool call xong xóa cache resource và skill của server đó.
-- Có subscription thì theo dõi tối đa 8 URI đọc gần đây; resource update xóa URI, list change xóa
-  cả cache. Không có subscription thì TTL quyết định độ mới.
-- Discovery chạy một lần lúc mount; thêm tool hay đổi schema phải remount.
+- At most 256 entries and 16 MiB of resource bytes and MIME metadata per server.
+- TTL is 30 seconds; a resource's shorter `ttlMs` wins, including zero.
+- An open file keeps its own snapshot across seek, partial read, TTL expiry and invalidation.
+- Re-reading identical bytes preserves mtime; changed bytes advance it.
+- A tool call clears that server's cached resource and skill bytes when it completes.
+- With subscriptions, the mount watches up to eight recently read cacheable URIs; a resource update
+  evicts that URI, and a list change clears the server's cache. Without subscriptions, TTL decides.
+- Discovery runs once at mount. New tools or changed schemas require a remount.
 
-Điểm đáng học: cache gắn với session và với sự kiện, không phải cache toàn cục không bao giờ mất.
-Điểm không nên bê nguyên: TTL 30 giây là quá lâu cho một VCS nơi một commit vừa đổi cây.
+The useful lesson is that the cache is tied to a session and to events, not a global cache that never
+expires. The part not to copy is the 30-second TTL: that is far too stale for a VCS where a commit has
+just changed the tree.
 
-## 5. Giới hạn và mô hình tin cậy
+## 5. Limits and trust model
 
-Các con số có thật trong README và mã:
+Real numbers from the README and source:
 
-- 262.144 node tối đa cho toàn mount; 64 MiB catalog chung.
-- 64 KiB cho help và bảng option của một tool; 8 MiB input một lần gọi.
-- 16 MiB cho một JSON body hoặc SSE event của Streamable HTTP.
-- 1.024 file mở, 64 MiB snapshot resource, 64 MiB buffer tool, 8 tool call đồng thời trên virtio-fs.
-- Request resource/tool bị hủy sau 5 giây không có phản hồi; tool đã chạy có thể đã đổi trạng thái.
-- Mount xử lý catalog ngay, trước khi mở file; server chậm làm chậm cả mount.
-- Prompt, sampling, elicitation và OAuth tương tác không có ánh xạ filesystem.
+- At most 262,144 nodes per mount; 64 MiB for the whole catalog.
+- 64 KiB for one tool's help and option table; 8 MiB for one tool input.
+- 16 MiB for one JSON body or SSE event over Streamable HTTP.
+- 1,024 open files, 64 MiB of resource snapshots, 64 MiB of tool buffers, 8 concurrent tool calls over
+  virtio-fs.
+- A resource read or tool call is cancelled after five seconds without a response; a timed-out tool may
+  already have changed remote state.
+- Mount work runs during catalog discovery, before a file is opened; a slow server slows the mount.
+- Prompts, sampling, elicitation and interactive OAuth have no filesystem mapping.
 
-Mô hình tin cậy rất rõ: filesystem chỉ đọc nhưng tool thì chạy. Process đọc được mount và thực thi
-tool có thể hành động bằng credential của backend. README khuyên chỉ dùng server tin cậy, dùng
-`https://` khi có bearer token vì `http://` gửi token dạng rõ. Đây là bài học bảo mật trực tiếp cho
-gesta: đừng để một tính năng tiện dụng vô tình biến quyền đọc repo thành quyền ghi.
+The trust model is explicit: the filesystem is read-only, but tools execute. A process that can read
+the mount and run a tool can act with the backend's credentials. The README says to use only trusted
+servers and `https://` when a bearer token is involved, because `http://` sends the token in clear.
+That is a direct security lesson for gesta: a convenience feature must not turn read access into write
+access by accident.
 
-## 6. gesta đang ở đâu
+## 6. Where gesta stands
 
-gesta là một binary, không daemon, SQLite nhúng, sidecar object/chunk. MCP là stdio, protocol
-`2026-07-28`, 12 tool. P9 vừa lập bảng phủ 66 command: 11 command đi qua MCP, phần còn lại là
-hành động operator, server dài hạn hoặc báo cáo nên ở CLI.
+gesta is one binary, no daemon, embedded SQLite and a sidecar object/chunk store. MCP is stdio,
+protocol `2026-07-28`, with 12 tools. P9 added a coverage table for 66 commands: 11 commands travel
+through MCP, and the rest are operator actions, long-running servers or reports that belong in a shell.
 
-Điểm mạnh đã có:
+Existing strengths:
 
-- `tools/list` đã trả `ttlMs` 3.600.000 và `cacheScope` `private`.
-- Tool schema viết tay, ổn định, không phụ thuộc thư viện sinh code.
-- Cùng một lõi repo dùng cho CLI và MCP, nên không có hai định nghĩa "commit là gì".
-- Có coverage check và gate 425 bước, nên thêm bề mặt phải thêm test.
+- `tools/list` already returns `ttlMs` 3,600,000 and `cacheScope` `private`.
+- Tool schemas are written by hand and are stable, with no generated code dependency.
+- The CLI and MCP share one repository core, so there are not two definitions of "commit".
+- A coverage check and a 425-step gate mean a new surface must come with tests.
 
-Khoảng trống so với mcpfs:
+Gaps against mcpfs:
 
-| Năng lực | mcpfs | gesta | Việc nên làm |
+| Capability | mcpfs | gesta before P10.1 | Work to do |
 | --- | --- | --- | --- |
-| Resource | resource thành file, có URI, xattr, cache | chỉ tool | Thêm `resources/list`, `resources/templates/list`, `resources/read` |
-| Skill | namespace `skills/`, kiểm SHA-256 | không có | Đưa docs/guide thành resource có digest, không cần namespace riêng |
-| Tool ngoài MCP client | script `--help`, JSON stdin | phải gọi MCP | Thêm `gesta mcp call` và catalog sinh launcher |
-| Catalog merge | nhiều server, chống trùng tên | một repo | Không cần merge; giữ một repo một server |
-| Search catalog | tìm cục bộ trên tên và mô tả | `gesta_grep` tìm nội dung | Thêm `gesta mcp search` tìm trong tool name/description |
-| Giới hạn catalog | 64 MiB, 262k node, 64 KiB help | chưa đo | Đo và đặt trần schema trước khi thêm tool |
-| Cache resource | TTL, subscription, invalidation | chỉ cache list tool | Cache read resource theo changeset head, xóa khi head đổi |
-| An toàn tool | cảnh báo credential, chỉ đọc | thiếu annotation | Thêm `readOnlyHint`, `destructiveHint`, `idempotentHint` |
+| Resources | resource files with URI, xattr, cache | tools only | Add `resources/list`, `resources/templates/list`, `resources/read` |
+| Skills | `skills/` namespace, SHA-256 checked | none | Expose docs/guides as resources with a digest |
+| Tool outside an MCP client | script with `--help`, JSON stdin | requires an MCP client | Add `gesta mcp call` and a generated launcher |
+| Catalog merge | many servers, collision rules | one repository | Not needed; keep one repository per server |
+| Catalog search | local search over names and descriptions | `gesta_grep` searches content | Add `gesta mcp search` over tool names/descriptions |
+| Catalog limits | 64 MiB, 262k nodes, 64 KiB help | unmeasured | Measure and cap schemas before adding tools |
+| Resource cache | TTL, subscription, invalidation | tools/list hint only | Cache resource reads by changeset; invalidate on head change |
+| Tool safety | credential warning, read-only FS | no annotations | Add `readOnlyHint`, `destructiveHint`, `idempotentHint` |
 
-## 7. Hướng nâng cấp cho gesta
+## 7. Upgrade plan for gesta
 
-### P10.1: Resource read-only trước, tool sau
+### P10.1: read-only resources first, tools later
 
-Đây là phần đáng làm nhất và ít rủi ro nhất. Đề xuất URI:
+This is the highest-value, lowest-risk step. Proposed URIs:
 
 ```text
 gesta://head/README.md
@@ -124,21 +129,23 @@ gesta://changeset/<id>/src/main.rs
 gesta://branch/<name>/docs/roadmap.md
 ```
 
-`resources/templates/list` công bố ba mẫu; `resources/read` trả `text` cho file UTF-8 và `blob`
-cho file nhị phân, có `mimeType`. `resources/list` chỉ liệt kê root và template, không walk cả cây,
-vì một repo lớn có thể vượt 262k node. Resource là read-only, không có đường ghi.
+`resources/templates/list` publishes the three shapes. `resources/read` returns `text` for UTF-8 and a
+base64 `blob` for binary bytes, with a `mimeType`. `resources/list` lists only the root and templates,
+not the whole tree, because a large repository can exceed 262k nodes. Resources are read-only: there is
+no write path.
 
-Cache: key theo `(changeset_id, path)`, TTL ngắn 1 đến 5 giây, xóa khi head hoặc branch pointer đổi.
-Không dùng TTL 30 giây của mcpfs: một commit vừa tạo phải đọc được ngay. Khi client đọc resource
-sau một tool call ghi, server trả version mới vì key đã đổi theo changeset.
+Cache design: key by `(changeset_id, path)`, use a short TTL of 1 to 5 seconds, and clear on a head or
+branch pointer change. Do not copy mcpfs's 30-second TTL: a commit just created must be readable at
+once. After a write tool, the changed changeset gives a new key, so the next read sees the new bytes.
 
-Kiểm chứng: một test đọc file qua resource trước và sau commit, thấy nội dung mới; test file nhị phân
-trả blob; test path traversal `../../etc/passwd` bị từ chối; test URI sai trả lỗi JSON-RPC đúng.
+Acceptance: a test reads a resource before and after a commit and sees the new content; a binary file
+returns a blob; a traversal such as `../../etc/passwd` is refused; a bad URI returns the right JSON-RPC
+error.
 
-### P10.2: `gesta mcp call`, cầu nối cho agent không có MCP client
+### P10.2: `gesta mcp call`, a bridge for agents without an MCP client
 
-mcpfs dùng script Bash vì nó sống trên Linux. gesta chạy Windows, macOS và Linux, nên đừng sinh
-script Bash. Thay vào đó:
+mcpfs uses Bash scripts because it lives on Linux. gesta runs on Windows, macOS and Linux, so do not
+generate Bash. Use:
 
 ```bash
 gesta mcp call gesta_status --json
@@ -148,56 +155,63 @@ gesta mcp call --list
 gesta mcp search 'changeset'
 ```
 
-Cùng một hàm dispatch với server stdio, không mở socket, không cần daemon. `--list` in tên, mô tả và
-schema; `search` tìm literal trong tên và mô tả. Đây là bản portable của ý tưởng "tool là chương
-trình", giữ được một binary và không thêm FUSE.
+The same dispatch as the stdio server, with no socket and no daemon. `--list` prints names,
+descriptions and schemas; `search` finds a literal in names and descriptions. This is the portable
+version of "a tool is a program" while keeping one binary and no FUSE.
 
-### P10.3: Trần catalog và phân trang
+### P10.3: catalog cap and pagination
 
-Trước khi thêm resource và tool, đo `tools/list` hiện tại: số byte JSON, số byte schema lớn nhất,
-thời gian sinh. Đặt trần mềm 256 KiB cho toàn catalog, 64 KiB cho một schema. Nếu vượt, `tools/list`
-phân trang bằng `nextCursor` thay vì cắt im lặng. mcpfs chọn 64 MiB và 262k node vì nó chứa nhiều
-server; gesta nhỏ hơn nhiều, trần thấp hơn là đúng.
+Before adding resources and tools, measure the current `tools/list`: JSON bytes, largest schema bytes
+and generation time. Set a soft cap of 256 KiB for the catalog and 64 KiB for one schema. When the cap
+is exceeded, `tools/list` pages with `nextCursor` instead of silently truncating. mcpfs chose 64 MiB
+and 262k nodes because it merges many servers; gesta is much smaller, so a lower cap is correct.
 
-### P10.4: Annotation an toàn
+### P10.4: safety annotations
 
-Thêm vào mỗi tool:
+Add to every tool:
 
-- `readOnlyHint: true` cho status, log, ls, read_file, diff, blame, grep, brief.
-- `destructiveHint: true` cho commit, create_changeset, merge_conflicts nếu có ghi.
-- `idempotentHint` theo từng tool.
-- `openWorldHint: false` vì gesta chỉ chạm repo cục bộ.
+- `readOnlyHint: true` for status, log, ls, read_file, diff, blame, grep and brief.
+- `destructiveHint: true` for commit, create_changeset and merge when they write.
+- `idempotentHint` per tool.
+- `openWorldHint: false` because gesta touches only the local repository.
 
-Đây không phải trang trí. Client dùng annotation để quyết định có hỏi người dùng trước khi chạy.
-Thiếu annotation thì client phải coi mọi tool là nguy hiểm, làm giảm giá trị của các tool chỉ đọc.
+This is not decoration. A client uses annotations to decide whether to ask a person before running a
+tool. Without annotations every tool looks dangerous, which makes the read-only tools less useful.
 
-### P10.5: Điều không nên sao chép
+### P10.5: what not to copy
 
-- FUSE và virtio-fs: Linux-only, không hợp với mục tiêu một binary chạy Windows/macOS.
-- ioctl ABI và script Bash: tăng bề mặt tấn công, khó test trên Windows.
-- TTL 30 giây: quá cũ cho VCS.
-- Merge nhiều server: gesta là một repo, thêm phức tạp mà không có người dùng.
-- Cache tool call: mcpfs không cache kết quả tool; gesta cũng không nên, vì commit và merge không
-  idempotent theo thời gian.
+- FUSE and virtio-fs: Linux-only, incompatible with one binary on Windows and macOS.
+- ioctl ABI and Bash scripts: more attack surface, difficult to test on Windows.
+- A 30-second TTL: too stale for a VCS.
+- Multi-server merging: gesta is one repository; the complexity has no user.
+- Tool-result caching: mcpfs does not cache tool results, and gesta should not either, because commits
+  and merges are not idempotent over time.
 
-## 8. Thứ tự làm và tiêu chí nghiệm thu
+## 8. Order of work and acceptance
 
-1. Đo catalog hiện tại và thêm trần, phân trang. Rẻ, chặn nợ về sau.
-2. Thêm annotation read-only và test client thấy đúng.
-3. Thêm resource template và `resources/read`, cache theo changeset.
-4. Thêm `gesta mcp call --list`, `--json`, `search`.
-5. Chỉ sau bốn bước trên mới cân nhắc `resources/subscribe`; P10.1 đã đủ cho daily loop.
+1. Measure the catalog and add the cap and pagination. Cheap, and prevents future debt.
+2. Add read-only annotations and a test that a client sees them.
+3. Add resource templates and `resources/read`, keyed by changeset.
+4. Add `gesta mcp call --list`, `--json` and `search`.
+5. Only then consider `resources/subscribe`; P10.1 is enough for the daily loop.
 
-Mỗi bước phải có: test JSON-RPC thật, gate xanh, docs cập nhật, và một số đo trước/sau. Không thêm
-tool mới khi chưa có annotation và trần catalog.
+Each step needs a real JSON-RPC test, a green gate, updated docs and a before/after measurement. Do not
+add a new tool before annotations and a catalog cap exist.
 
-## 9. Nguồn
+## 9. Sources
 
-- `openai/mcpfs` README, commit `48b359f`: mục Files and names, Tool arguments, Mount cache,
+- `openai/mcpfs` README at commit `48b359f`: sections Files and names, Tool arguments, Mount cache,
   Invocation ABI, Tests.
-- `vfs/src/tree.rs`: mã hóa component, URI thành path, xattr.
-- `vfs/src/tool.rs`: sinh script từ inputSchema, giới hạn help và option.
-- `vfs/src/cache.rs`: TTL 30 giây, 256 entry, 16 MiB, snapshot.
-- `vfs/src/mcp.rs`: discovery, subscription, invalidation, timeout.
-- `vfs/src/lib.rs`: giới hạn handle, snapshot, tool input 8 MiB.
+- `vfs/src/tree.rs`: component encoding, URI to path, xattrs.
+- `vfs/src/tool.rs`: script generation from inputSchema, help and option limits.
+- `vfs/src/cache.rs`: 30-second TTL, 256 entries, 16 MiB, snapshots.
+- `vfs/src/mcp.rs`: discovery, subscriptions, invalidation, timeout.
+- `vfs/src/lib.rs`: handle, snapshot and 8 MiB tool-input limits.
 - gesta: `src/transport/mcp.rs`, `docs/mcp-coverage.md`, `docs/roadmap.md`.
+
+## 10. Status after the study
+
+On 2026-12-07 the first four steps landed in gesta's MCP surface: catalog cap and pagination,
+`readOnlyHint`/`destructiveHint` annotations, read-only resources with three URI templates, and
+`gesta mcp call` plus `gesta mcp search`. Step 5, `resources/subscribe`, remains open until there is a
+real client need.
