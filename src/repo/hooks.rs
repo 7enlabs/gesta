@@ -604,6 +604,8 @@ fn run_with_bound(
     }
     let mut child = cmd
         .args(args)
+        .env("GESTA_HOOK", name)
+        .env("GESTA_ARGS", args.join(" "))
         .current_dir(root)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1048,6 +1050,24 @@ mod tests {
         install(&d, "pre-commit", &fail_hook(3)).unwrap();
         let e = run(&d, "pre-commit", &[]).unwrap_err().to_string();
         assert!(e.contains('3'), "error should name the code, got {}", e);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_can_tell_it_was_called_by_gesta_not_git() {
+        // The argument list is git's, because a git hook must keep running. The environment is the
+        // unambiguous half: a hook can branch on GESTA_HOOK instead of guessing from argv.
+        let d = tmp("env");
+        install(
+            &d,
+            "pre-commit",
+            "#!/bin/sh\nprintf '%s|%s' \"$GESTA_HOOK\" \"$GESTA_ARGS\" > env.txt\n",
+        )
+        .unwrap();
+        run(&d, "pre-commit", &["commit", "cs123"]).unwrap();
+        let seen = std::fs::read_to_string(d.join("env.txt")).unwrap();
+        assert_eq!(seen, "pre-commit|commit cs123");
         let _ = std::fs::remove_dir_all(&d);
     }
 

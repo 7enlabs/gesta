@@ -88,6 +88,7 @@ _GROUP_PREFIXES = [
     ("docs", "core"),
     ("bench-index", "core"),
     ("thresholds", "core"),
+    ("mcp-coverage", "core"),
     ("git", "git"),
     ("pack", "git"),
     ("packfile", "git"),
@@ -430,6 +431,16 @@ def main():
         record(
             "the commands page names the file each handler lives in, and is current"
 ,          r[0] == 0, (r[1] or "")[-300:],
+        )
+
+    if want("mcp-coverage"):
+        # Every command either has an MCP tool or a written reason it stays CLI-only. The check
+        # also refuses a tool name that is no longer declared, so the page cannot drift.
+        r = sh("python3 bench/mcp_coverage.py --check", cwd=ZF_DIR)
+        record(
+            "every command has an MCP tool or a named reason",
+            r[0] == 0 and "PASS:" in r[1],
+            (r[1] or "")[-300:],
         )
 
     if want("one-object"):
