@@ -1,0 +1,75 @@
+name: frontier
+
+# The harness measures a model through the real MCP protocol, not through the CLI. A pull request
+# cannot run it: the free OpenRouter tier rate-limits, the answer varies between runs, and a provider
+# outage would fail a code change for a reason that is not in the code. The scheduled job keeps the
+# number moving on its own clock; `workflow_dispatch` is for a deliberate re-measure.
+#
+# It is opt-in until the repository owns a key. Without `OPENROUTER_API_KEY` the job builds the binary,
+# says why it is skipping, and exits 0, so a fork or a fresh checkout does not go red for a missing
+# secret. The secret is never echoed.
+
+on:
+  schedule:
+    - cron: "43 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "One OpenRouter model, or empty for the free matrix"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  bench:
+    name: frontier (${{ matrix.model }})
+    if: github.repository == '7enlabs/gesta'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        model:
+          - nvidia/nemotron-3-ultra-550b-a55b:free
+          - baidu/ernie-5.5-flash-preview
+          - particle-ai/particle-1:free
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Measure through MCP
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GESTA_BIN: ${{ github.workspace }}/target/release/gesta
+        run: |
+          if [ -z "${OPENROUTER_API_KEY:-}" ]; then
+            echo "::notice title=frontier bench skipped::OPENROUTER_API_KEY is not configured"
+            exit 0
+          fi
+          python3 bench/harness/mcp_bench.py \
+            --provider openrouter \
+            --model "${{ matrix.model }}" \
+            --max-turns 8 | tee "frontier-${{ strategy.job-index }}.json"
+
+      - name: Keep the result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontier-${{ strategy.job-index }}
+          path: frontier-*.json
+          if-no-files-found: ignore
+          retention-days: 30
