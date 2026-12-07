@@ -164,6 +164,16 @@ that survives the budget as `provider` rather than as a wrong answer. The same r
 **no provider failures** and eight real attempts. A 400 or a 403 is not retried: repeating a
 malformed request only makes the mistake slower.
 
+## The model runs on a schedule
+
+`.github/workflows/frontier.yml` runs `bench/harness/mcp_bench.py` on the free OpenRouter matrix every
+Monday, and on `workflow_dispatch` for a deliberate re-measure. It is separate from the pull-request
+gate because a free provider rate-limits and a provider outage must not turn a code change red. The
+job builds the binary first, then skips with a notice when `OPENROUTER_API_KEY` is not configured, so
+a fork does not fail for a missing secret. Each matrix entry uploads its JSON as an artifact; the
+secret is read from the environment and never printed. This is where a frontier number comes from:
+the table in `docs/thresholds.md` records the budget, and this job records the run.
+
 ## Known limits
 
 The task set is eight. A day of version control has more gestures, and a set this size finds a tool
