@@ -128,8 +128,11 @@ export produce a different history than the store records. So `git tag -v` in an
 knows nothing about the signature; it exists in the gesta store and is checked there. Importing a
 signed git tag does not bring its signature in either.
 
-**The object ceiling is 512 MB.** A single file larger than that cannot be committed. LFS pointers and a
-separate store exist for large content; see `docs/lfs.md`.
+**The 512 MB limit is one HTTP body, not an object.** A local commit of a 600 MB sparse file succeeds;
+objects at or above 4 MB live in `.gesta/objects` and are read through the same object API. The
+`serve` streaming route accepts up to 64 GiB. The 512 MB cap applies to a single non-streaming HTTP
+body, and a git client that expects an LFS pointer for large content still needs the LFS routes in
+`docs/lfs.md`.
 
 ## The rule this page follows
 
