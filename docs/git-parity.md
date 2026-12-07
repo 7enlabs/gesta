@@ -102,16 +102,18 @@ below the threshold forms no group: 847 KB loose against 995 KB packed, because 
 cost more than the shared vocabulary saved. The mechanism needs a tree with enough repeated text to
 be worth having.
 
-### 2. `.gitattributes` covers line endings and nothing else
+### 2. `.gitattributes` covers line endings and the LFS filter
 
-`text`, `-text`/`binary`, `eol=lf` and `eol=crlf` are honoured, read from `.gitattributes` and from
-`.gesta/attributes`, with the last matching rule winning. A text rule normalises to LF in the object
-and writes the named ending to the working tree, so a Windows checkout and a Unix one agree on what
-changed. `ignore attr <path>` says which rule decided, because a rule file where the last match wins
-is easy to write and hard to read back.
+`text`, `-text`/`binary`, `eol=lf`, `eol=crlf` and `filter=lfs` are honoured, read from
+`.gitattributes` and from `.gesta/attributes`, with the last matching rule winning. A text rule
+normalises to LF in the object and writes the named ending to the working tree, so a Windows checkout
+and a Unix one agree on what changed. `filter=lfs` sends the path to the sidecar and lets `git export`
+write the pointer; it does not run an external clean or smudge program. `ignore attr <path>` says which
+rule decided, because a rule file where the last match wins is easy to write and hard to read back.
 
-Absent: filters, diff drivers, merge drivers, and `working-tree-encoding`. Each of those runs a
-program on every file, which is a different feature with its own trust question.
+Absent: other filter programs, diff drivers, merge drivers, and `working-tree-encoding`. Each of those
+runs a program on every file, which is a different feature with its own trust question; an unknown
+token is recorded rather than silently ignored.
 
 ### 3. A round trip now keeps every commit name
 
