@@ -117,8 +117,8 @@ next number can be argued about instead of assumed.
 
 ## What is deliberately missing
 
-**`git notes` are read-only in practice.** The command exists (`gesta notes <changeset>`), but notes are
-annotation, not a second commit.
+**`git notes` are writable but separate.** `notes add`, `notes show` and `notes remove` attach an
+annotation to a changeset without creating a second commit or changing the changeset id.
 
 **Tags are not signed.** Changesets are. A signed tag was never a feature; `verify` checks a changeset's
 signature and the files it names, and that check exists because an unsigned tag claims nothing.
