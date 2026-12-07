@@ -155,11 +155,20 @@ class OpenRouterClient(ModelClient):
                 "Content-Type": "application/json",
             },
         )
-        try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                body = json.loads(resp.read())
-        except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"OpenRouter HTTP {exc.code}: {exc.read().decode()[:200]}")
+        # A free model is rate-limited per minute, and the scheduler is not in a hurry. Retry the
+        # codes that mean "try later"; a 400 or a 403 is a malformed request and is raised at once.
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    body = json.loads(resp.read())
+                break
+            except urllib.error.HTTPError as exc:
+                retryable = exc.code in (408, 425, 429) or exc.code >= 500
+                if not retryable or attempt == 3:
+                    raise RuntimeError(
+                        f"OpenRouter HTTP {exc.code}: {exc.read().decode()[:200]}"
+                    )
+                time.sleep(2 ** (attempt + 1))
         choices = body.get("choices", [])
         if not choices:
             raise RuntimeError(f"OpenRouter returned no choices: {body}")
