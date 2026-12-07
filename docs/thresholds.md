@@ -40,6 +40,11 @@ Read `python3 bench/thresholds.py` for the whole table; these are the rows a rea
 - `git.import.100k` is **55.4 s** against a **120 s** budget, `within`. It carried no number for two
   days: the import did not finish in thirty minutes while writing 100,102 objects. Three fixes later it
   does, at 0.55 ms per file against 0.36 at 20,000, which is the number to watch.
+- `git.export.100k` is **7.1 s** against a **60 s** budget, `within`. The page carried **840 s (14
+  minutes)** from 30/11, 118 times today's reading, because the tree and blob caches landed after that
+  measurement and nobody re-ran the row. Three runs on 07/12 read 7,415 / 7,082 / 6,982 ms; `git fsck`
+  on the export is clean and `git ls-tree -r` counts exactly 100,000 paths. This is the row that shows
+  why a stale measurement is worse than no measurement: it made the front door look unusable.
 
 A thresholds file that only lists the numbers that pass is a marketing page. A thresholds file that
 keeps saying a row fails after it started passing is the same lie in the other direction, which is why
