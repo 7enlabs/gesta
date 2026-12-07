@@ -725,7 +725,7 @@ Each of these is pinned by a test, and each one exists because the first impleme
 
 Usable for one developer or a set of agents, on one machine, on a private network over TLS, or by agents that never check out the tree. A markdown vault of 10,669 files costs 1.36x git in disk, down from 10.16x after blame storage moved from one row per line to ranges; a tree of tiny files costs 14.91x, which is the honest other half of that sentence. A plain `git clone` and a plain `git push` work against `gesta serve`, over v0 and v2 with delta packs. Still not a full git replacement: a removed token stops working when the server next reloads the auth file, `forge push` pushes one ref, and a mount outside Windows is Linux only (`fuser`, measured: 58 ms to attach a 206 file tree, `diff -r` byte-identical, writes refused) with no macOS run yet. The LFS lock API and submodules do exist - list, create and release pass 12 of 12 checks on a real socket, and a submodule survives an import and an export as a gitlink - so a sentence that says they do not is the kind of claim this file is supposed to be the last place to find. The version number lives in `Cargo.toml`; one written here goes stale on the next release.
 
-`CHANGELOG.md` says what changed at each version. `docs/upgrade-plan.md` holds the measurements behind each decision and the list of what is still missing.
+`CHANGELOG.md` says what changed at each version. `docs/upgrade-plan.md` holds the measurements behind each decision; `docs/roadmap.md` assigns the remaining product gaps to P4 to P10.
 
 ## Contributing
 
