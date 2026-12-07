@@ -480,6 +480,18 @@ pub fn serve(
 /// The part of a path before `/info/lfs/`, so the batch href resolves to the same prefix the client
 /// called. A client that asked `/x/repo.git/info/lfs/objects/batch` needs `/x/repo.git/info/lfs/...`,
 /// and building the link from a fixed string loses whatever the repository is mounted under.
+/// An absolute git-lfs object href.
+///
+/// git-lfs 3.4.1 rejects a path-only href with "missing protocol". The Host header is the name the
+/// client used, so the link stays correct behind a proxy that preserves it; a request with no Host
+/// (unit tests, or a malformed client) keeps the old path-only shape.
+fn lfs_object_href(req: &Request, prefix: &str, oid: &str) -> String {
+    match req.host.as_deref() {
+        Some(host) => format!("http://{host}{prefix}/info/lfs/objects/{oid}"),
+        None => format!("{prefix}/info/lfs/objects/{oid}"),
+    }
+}
+
 fn lfs_prefix(path: &str) -> String {
     match path.find("/info/lfs/") {
         Some(i) => path[..i].to_string(),
@@ -620,6 +632,7 @@ fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
 
     let head = parse_head(&buf[..head_end])?;
     debug_assert_eq!(head.consumed, head_end, "header parser and reader disagree");
+    let host = head.header("host").map(|s| s.to_string());
     let authorization = head.header("authorization").map(|s| s.to_string());
     // A v2 client says which protocol it speaks on every request, including the advertisement.
     // Read here, beside the credential, and before `head` is destructured.
@@ -713,6 +726,7 @@ fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
             query,
             body: Vec::new(),
             body_file: Some(file_path),
+            host: host.clone(),
             authorization,
             git_protocol,
             _body_budget: None,
@@ -764,6 +778,7 @@ fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
         query,
         body,
         body_file: None,
+        host,
         authorization,
         git_protocol,
         _body_budget: Some(reservation),

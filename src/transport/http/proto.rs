@@ -58,6 +58,9 @@ pub struct Request {
     /// before the first line was parsed. The reader writes it to a file instead and the handler reads
     /// that file; the field is `None` for every buffered route.
     pub body_file: Option<std::path::PathBuf>,
+    /// Host header the client sent. Used to build an absolute git-lfs download href: git-lfs
+    /// 3.4.1 rejects a path-only href with "missing protocol", so the server has to name itself.
+    pub host: Option<String>,
     /// Raw `Authorization` header value, if the client sent one.
     pub authorization: Option<String>,
     /// Raw `Git-Protocol` header value. A v2 client sends `version=2` on every request,

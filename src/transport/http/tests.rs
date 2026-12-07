@@ -986,12 +986,38 @@ fn a_url_that_is_neither_http_nor_ssh_still_gets_the_plain_answer() {
 }
 
 #[test]
+fn the_lfs_href_is_absolute_when_the_client_sent_a_host() {
+    // git-lfs 3.4.1 failed a real clone/pull with "missing protocol" on the old path-only href.
+    let req = Request {
+        method: "POST".into(),
+        path: "/repo.git/info/lfs/objects/batch".into(),
+        query: vec![],
+        body: vec![],
+        host: Some("127.0.0.1:8787".into()),
+        authorization: None,
+        git_protocol: None,
+        body_file: None,
+        _body_budget: None,
+    };
+    assert_eq!(
+        lfs_object_href(&req, "/repo.git", "abc"),
+        "http://127.0.0.1:8787/repo.git/info/lfs/objects/abc"
+    );
+    let no_host = Request { host: None, ..req };
+    assert_eq!(
+        lfs_object_href(&no_host, "/repo.git", "abc"),
+        "/repo.git/info/lfs/objects/abc"
+    );
+}
+
+#[test]
 fn unknown_route_is_404() {
     let req = Request {
         method: "GET".into(),
         path: "/v1/nope".into(),
         query: vec![],
         body: vec![],
+        host: None,
         authorization: None,
         git_protocol: None,
         body_file: None,
@@ -1013,6 +1039,7 @@ fn wrong_method_on_a_known_path_is_405() {
         path: "/v1/bundle".into(),
         query: vec![],
         body: vec![],
+        host: None,
         authorization: None,
         git_protocol: None,
         body_file: None,
@@ -1034,6 +1061,7 @@ fn health_needs_no_repository() {
         path: "/v1/health".into(),
         query: vec![],
         body: vec![],
+        host: None,
         authorization: None,
         git_protocol: None,
         body_file: None,
@@ -1101,6 +1129,7 @@ fn force_releasing_another_clients_lfs_lock_needs_a_real_credential() {
         path: "/repo.git/info/lfs/locks/unlock".to_string(),
         query: Vec::new(),
         body: format!("{{\"lock\":{{\"id\":\"{}\"}},\"force\":true}}", lock_id).into_bytes(),
+        host: None,
         authorization: None,
         git_protocol: None,
         body_file: None,
@@ -1166,6 +1195,7 @@ fn a_path_scoped_read_token_cannot_take_a_whole_repository() {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
             body: Vec::new(),
+            host: None,
             authorization: Some("Bearer scoped".to_string()),
             git_protocol: None,
             body_file: None,
@@ -1197,6 +1227,7 @@ fn a_path_scoped_read_token_cannot_take_a_whole_repository() {
         path: "/v1/bundle".to_string(),
         query: vec![("branch".to_string(), "main".to_string())],
         body: Vec::new(),
+        host: None,
         authorization: Some("Bearer wide".to_string()),
         git_protocol: None,
         body_file: None,
@@ -1239,6 +1270,7 @@ fn the_owner_can_still_release_their_own_lock_without_force() {
         // base64("owner:whatever"), written out rather than computed: the crate has a decoder
         // and no encoder, and a test that used the decoder to build its own input would not
         // notice the two disagreeing.
+        host: None,
         authorization: Some("Basic b3duZXI6d2hhdGV2ZXI=".to_string()),
         git_protocol: None,
         body_file: None,
@@ -1361,6 +1393,7 @@ fn force_still_works_on_a_server_without_tokens() {
         path: "/repo.git/info/lfs/locks/unlock".to_string(),
         query: Vec::new(),
         body: format!("{{\"lock\":{{\"id\":\"{}\"}},\"force\":true}}", lock_id).into_bytes(),
+        host: None,
         authorization: Some("Basic YWxpY2U6eA==".to_string()), // alice:x
         git_protocol: None,
         body_file: None,
