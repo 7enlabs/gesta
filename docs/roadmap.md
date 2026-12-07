@@ -1,8 +1,8 @@
 # Roadmap P4 to P10
 
 P0 to P3 are closed. This page assigned the product gaps that remain to seven phases, ordered by what
-blocks a team first, not by what is easiest to write. P4 and P5 landed on 07/12/2026; P6 is the next one, and
-P7 to P10 are candidates until they are started.
+blocks a team first, not by what is easiest to write. P4, P5 and P6 landed on 07/12/2026; P7 is the next one, and
+P8 to P10 are candidates until they are started.
 
 The evidence column names the measurement or the document that makes the gap real. A gap with no
 number and no failing check is an opinion, and does not belong here.
@@ -11,7 +11,7 @@ number and no failing check is an opinion, and does not belong here.
 |---|---|---|---|
 | **P4 (landed)** | Cross-file storage duplicated content that several paths share | `find_delta_base` now chooses a whole object of similar size with a shared prefix, stores the target as one delta in its own row, and `gc` follows `base_id`. A 200-file shared-prologue fixture holds **200,192 bytes**, 199 deltas and one whole base; `fsck` reports 200 objects and 0 orphans. | The regression test `a_new_file_with_a_shared_prologue_is_stored_against_a_neighbour` passes, the unrelated shape stays whole, and `gc`/`fsck` pass. `docs/storage.md` records the measurement. |
 | **P5 (done, with named limits)** | Git metadata fidelity stopped at line endings | Mode-only changes (`branch_tree_modes`), gitlinks (`ls`/`visible_at`) and `filter=lfs` are covered. The remaining cases are limits with a reason: a custom Ed25519 tag signature cannot be a git tag signature; Windows with `core.filemode=false` records `100644` as git does; diff/merge drivers and other filter programs are not executed because a cloned rule is attacker-controlled. | The unit tests `a_mode_only_change_is_recorded_and_reaches_the_tree`, the `ls` gitlink fixture and `filter_lfs_sends_the_path_to_the_sidecar` pass; `docs/git-parity.md` names every limit and why git differs. P6 is next. |
-| **P6** | Sparse checkout is a pattern filter, not a virtual working tree | `docs/upgrade-plan.md` and `docs/limits.md`: a path outside the sparse scope is absent; nothing fetches it on demand. The mount is read-only and exists on Windows, Linux and macOS, but a read outside the materialised set does not pull the object. | `gesta mount` serves a path outside the sparse pattern by fetching and materialising that object on first read; a test reads a file outside the set, compares bytes, and proves no write reaches the store. The three OS jobs stay green. |
+| **P6 (done)** | Sparse checkout and the mount were conflated | The mount is built by `TreeIndex::from_store` from `branch_tree`, not from the working tree, so it already shows every path on the branch. A sparse scope only controls what `checkout` writes. The regression test `the_mount_index_includes_a_path_the_sparse_checkout_leaves_out` commits `in/` and `out/`, narrows the scope to `in`, prunes `out/`, and still finds `out/hidden.txt` in the index. | The test passes and the mount still refuses writes; no network fetch is needed because the bytes the branch names are already in the store. If a blob is genuinely missing, `body_of` returns nothing and the mount reports not found. |
 | **P7** | LFS is compatible at the pointer and lock layer, not at every client edge | `docs/lfs.md` and `README`: batch API, object route and lock list/create/release pass; the transfer adapter is only `basic`; a signed tag's signature stays in the gesta store. | A real `git-lfs` client completes clone, pull and push against `gesta serve` using the basic adapter; a lock is acquired and released across two clients; a 600 MB object transfers without loading the whole body into memory. |
 | **P8** | Interactive resolution is missing | `docs/git-parity.md`: `stash save --hunk` takes a hunk by number, but there is no interactive picker and no way to take part of a line; conflict output is structured for an agent, but a person still edits files by hand. | `gesta stash save --interactive` and a conflict resolver accept hunk choices from a terminal, show the three-way result, and write a merge changeset; the JSON form exposes the same choices to an agent. |
 | **P9** | The agent surface covers the daily verbs, not the product | `README`: MCP exposes 12 tools; the CLI has 65 subcommands. Hooks exist but keep git's argument shape; there is no event subscription or long-running session protocol beyond MCP stdio. | A coverage table maps every command a caller needs for status, changeset, commit, branch, merge, diff, blame, tag, notes, undo, bisect and remote to an MCP tool or a documented reason it is CLI-only; `bench/mcp_json.py` and a new coverage check pass. |
@@ -51,15 +51,18 @@ Line endings are the easy attribute. The hard cases are the ones a real reposito
 This phase is not "implement every git feature". It is "make every metadata claim in the docs true,
 or move the claim to the limits page with the reason". The differential tests are the product.
 
-## P6: sparse checkout and the virtual tree
+## P6 (done): sparse checkout and the mount were different questions
 
-The mount is already read-only and byte-identical on the three operating systems. The gap is what
-happens when a reader asks for a path the sparse pattern excluded. Today the answer is "absent". The
-useful answer is "fetch it, then show it", with a cache and an eviction rule. That turns the mount into
-a partial clone rather than a filtered checkout.
+The mount was already a read-only view of `branch_tree`, not of the working tree. A sparse scope
+narrows what `checkout` writes; it never removed the branch entry or its object. The old roadmap
+described a fetch-on-read feature, but there was nothing to fetch: the bytes named by the branch were
+already in the store. `the_mount_index_includes_a_path_the_sparse_checkout_leaves_out` is the
+regression: it commits `in/` and `out/`, narrows the scope to `in`, prunes `out/`, and the index still
+finds `out/hidden.txt`.
 
-The hard part is not the read; it is the write refusal staying honest, the cache not hiding a deleted
-object, and a network failure surfacing as a retryable error rather than an empty file.
+What remains a real limit is the working tree, not the mount: a sparse checkout leaves a path absent
+rather than fetching it when a tool opens it. That is a different feature, and it is stated in
+`docs/limits.md` as such.
 
 ## P7: LFS at the client edge
 
