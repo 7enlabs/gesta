@@ -92,7 +92,18 @@ impl Write for TlsStream {
 /// supply it. Calling this twice is not an error, so every entry point calls it
 /// instead of relying on ordering.
 pub fn install_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = ring_provider().install_default();
+}
+
+/// The *ring* provider this build deliberately uses.
+///
+/// rustls 0.23.48 marks `ring::default_provider` deprecated because it has no post-quantum key
+/// exchange; switching to `aws-lc-rs` would add a C build dependency and change the crypto backend.
+/// This project pins *ring* on purpose, so the deprecation is acknowledged here once instead of at
+/// every call site.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 /// Build the server configuration from a certificate chain and a key.
@@ -354,7 +365,7 @@ impl ServerCertVerifier for PinnedCert {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &ring_provider().signature_verification_algorithms,
         )
     }
 
@@ -368,12 +379,12 @@ impl ServerCertVerifier for PinnedCert {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &ring_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
