@@ -451,6 +451,14 @@ fn ls_entries(
         }
     };
     let mut tree: Vec<(String, String)> = crate::store::tree_at(conn, &head)?.into_iter().collect();
+    // A gitlink is a tree entry in git, but this store keeps it in `subrepos` rather than in the
+    // object tree. `ls` is the command a reader uses to discover paths, so a submodule must appear
+    // there; its hash is the pinned changeset, the same value `git ls-tree` prints for mode 160000.
+    for (path, pinned) in crate::repo::subrepo::visible_at(conn, &head)? {
+        if !tree.iter().any(|(p, _)| p == &path) {
+            tree.push((path, pinned));
+        }
+    }
     tree.sort_by(|a, b| a.0.cmp(&b.0));
     if let Some(p) = prefix {
         let p = crate::normalise(p);
