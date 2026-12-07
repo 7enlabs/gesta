@@ -21,6 +21,11 @@ MCP = {
     "commit": "gesta_commit",
     "changeset": "gesta_create_changeset",
     "merge": "gesta_merge_conflicts",
+    "branch": "gesta_branch_list, gesta_branch_create, gesta_branch_switch",
+    "stash": "gesta_stash_save, gesta_stash_list, gesta_stash_pop",
+    "undo": "gesta_undo",
+    "redo": "gesta_redo",
+    "ops": "gesta_ops",
 }
 CLI = {
     "resolve": "interactive stdin; a person chooses each region",
@@ -48,14 +53,9 @@ CLI = {
     "bisect": "search loop driven by a shell command",
     "sub": "subrepository administration",
     "submodule": "submodule administration",
-    "stash": "set aside work; an operator action",
     "hook": "installs programs that run with the user's rights",
-    "undo": "pointer rollback; an explicit operator action",
-    "redo": "pointer rollback; an explicit operator action",
     "revert": "history edit; an explicit operator action",
-    "ops": "operation log inspection",
     "tag": "release administration",
-    "branch": "branch administration beyond the daily status/log",
     "notes": "annotation attached to a changeset",
     "worktree": "second working tree",
     "remote": "remote administration",
@@ -127,10 +127,11 @@ def check():
         print(f"FAIL: missing={missing} extra={extra}")
         return 1
     source = open(os.path.join(PROJECT, "src", "transport", "mcp.rs"), encoding="utf-8").read()
-    for tool in MCP.values():
-        if f'"{tool}"' not in source:
-            print(f"FAIL: {tool} is not declared in src/transport/mcp.rs")
-            return 1
+    for tools in MCP.values():
+        for tool in [t.strip() for t in tools.split(",")]:
+            if f'"{tool}"' not in source:
+                print(f"FAIL: {tool} is not declared in src/transport/mcp.rs")
+                return 1
     if not os.path.exists(PAGE):
         print(f"FAIL: {PAGE} is missing; run python3 bench/mcp_coverage.py")
         return 1

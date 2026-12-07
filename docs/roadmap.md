@@ -99,6 +99,29 @@ typo instead of creating a permanent token; `/v1/metrics` reports from the same 
 read. High availability is out of scope until the single-host model is measured, and that is stated
 rather than implied.
 
+## P11 (done): the gaps the outside review named, closed where code can close them
+
+An external read of this repository on 08/12 named four weaknesses that were real rather than
+cosmetic. Each one is now either fixed or written down with the number that bounds it.
+
+- **The MCP surface stopped at the daily loop.** 11 of 66 commands had a tool. Branch create, switch
+  and list, stash save, list and pop, undo, redo and the operation log now have tools, so a caller can
+  do the whole session through MCP. 21 tools, catalog 9,173 bytes against the 256 KiB cap, and
+  `docs/mcp-coverage.md` reports 16 commands reached.
+- **The full-bundle route rebuilt the bundle on every request.** The streaming route already kept one
+  built bundle under `.gesta/bundles` keyed by branch, head, depth and `have`; the JSON route ignored
+  it. Measured on a 3,000-file tree: first request 345 ms, repeat 4 ms, byte-identical, 86x. The
+  regression test is `a_second_bundle_request_is_served_from_the_file_the_first_one_built`.
+- **Two documents disagreed with the table.** `docs/storage.md` still said there was no cross-file
+  delta after P4 landed, and the thresholds table and page disagreed about `status.100k`. Both are
+  now one number in one place, and `bench/thresholds_doc.py` fails the gate when they drift again.
+- **Capacity was undefined.** `docs/operations.md` now names the 128-connection ceiling, the single
+  writer, the bundle cache and the 2 GiB bundle-apply cap, with the measured numbers beside each.
+
+What stays open, by name: high availability and cross-host replication need a different storage model;
+the SQLite single-writer is the design, not a bug, and parallel agents split by `--path`, `worktree`
+or branch; a repository past 2 GiB of inflated bundle needs `GESTA_MAX_INFLATED_BYTES` raised.
+
 ## What this order deliberately leaves out
 
 - **Forge features.** `forge pull` reads from a forge, `forge push --all` sends several refs, and

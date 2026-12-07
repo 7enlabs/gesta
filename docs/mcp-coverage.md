@@ -42,14 +42,14 @@ no longer appears in `src/transport/mcp.rs`.
 | `cherry-pick` | CLI | history edit; an explicit operator action |
 | `bisect` | CLI | search loop driven by a shell command |
 | `sub` | CLI | subrepository administration |
-| `stash` | CLI | set aside work; an operator action |
+| `stash` | `gesta_stash_save, gesta_stash_list, gesta_stash_pop` | daily agent path |
 | `hook` | CLI | installs programs that run with the user's rights |
-| `undo` | CLI | pointer rollback; an explicit operator action |
-| `redo` | CLI | pointer rollback; an explicit operator action |
+| `undo` | `gesta_undo` | daily agent path |
+| `redo` | `gesta_redo` | daily agent path |
 | `revert` | CLI | history edit; an explicit operator action |
-| `ops` | CLI | operation log inspection |
+| `ops` | `gesta_ops` | daily agent path |
 | `tag` | CLI | release administration |
-| `branch` | CLI | branch administration beyond the daily status/log |
+| `branch` | `gesta_branch_list, gesta_branch_create, gesta_branch_switch` | daily agent path |
 | `notes` | CLI | annotation attached to a changeset |
 | `worktree` | CLI | second working tree |
 | `remote` | CLI | remote administration |

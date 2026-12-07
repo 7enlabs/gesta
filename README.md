@@ -462,7 +462,7 @@ An empty scope means every path. A pattern without a slash matches the file name
 
 ## MCP server
 
-`gesta mcp` speaks JSON-RPC 2.0 on stdin and stdout, one message per line, which is the stdio transport of the Model Context Protocol. A client discovers twelve tools:
+`gesta mcp` speaks JSON-RPC 2.0 on stdin and stdout, one message per line, which is the stdio transport of the Model Context Protocol. A client discovers twenty-one tools:
 
 | Tool | Returns |
 |---|---|
@@ -478,9 +478,19 @@ An empty scope means every path. A pattern without a slash matches the file name
 | `gesta_grep` | text in the working tree, or in every recorded version |
 | `gesta_create_changeset` | a pending changeset from the working tree |
 | `gesta_commit` | commits a pending changeset, moves the head |
+| `gesta_branch_list` | every branch with its head, and which one is current |
+| `gesta_branch_create` | a branch at another branch's head, without switching |
+| `gesta_branch_switch` | moves the working tree to another branch |
+| `gesta_stash_save` | sets the working tree aside, optionally only some paths |
+| `gesta_stash_list` | saved stashes, newest first |
+| `gesta_stash_pop` | writes a stash back, refusing a path that moved since |
+| `gesta_undo` | undoes the newest operation, optionally keeping the files |
+| `gesta_redo` | puts back the most recently undone operation |
+| `gesta_ops` | the operation log, newest first |
 
-Every tool carries MCP annotations: the nine read tools set `readOnlyHint: true`, `gesta_fix` and
-`gesta_commit` set `destructiveHint: true`, and all set `openWorldHint: false`. A client can let a
+Every tool carries MCP annotations: the twelve read tools set `readOnlyHint: true`, and the tools that
+move the working tree or the head (commit, fix, branch switch, stash save and pop, undo, redo) set
+`destructiveHint: true`. All set `openWorldHint: false`. A client can let a
 read tool run without asking a person, and must ask before a tool that moves the head.
 
 The server also answers `resources/list`, `resources/templates/list` and `resources/read`. The

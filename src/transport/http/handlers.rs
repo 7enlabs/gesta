@@ -233,19 +233,22 @@ pub(super) fn list_branches(root: &Path) -> ZResult<String> {
 /// `--depth` was accepted by `clone` and then dropped on this path: the client sent a plain bundle URL
 /// and the server always built the whole history, so a shallow clone was as large as a full one and
 /// the flag did nothing. It is honoured here.
-pub(super) fn fetch_bundle_with_depth(
+/// A whole bundle as the bytes the streaming route sends.
+///
+/// The streaming route already keeps a built bundle on disk under `.gesta/bundles`, keyed by branch,
+/// head, depth and the `have` set. The full-body route built and compressed the same bundle on every
+/// call, so two concurrent clones of one branch each paid for the whole history twice. Reusing the
+/// file makes a repeat request a file read.
+pub(super) fn fetch_bundle_cached(
     root: &Path,
     branch: &str,
     have: &HashSet<String>,
     depth: Option<usize>,
 ) -> ZResult<Option<Vec<u8>>> {
-    let conn = open_db(root)?;
-    init_schema(&conn)?;
-    if branch_head(&conn, branch).is_err() {
+    let Some(path) = ensure_bundle_file(root, branch, have, depth)? else {
         return Ok(None);
-    }
-    let bundle = remote::build_bundle_with_depth(&conn, branch, have, depth)?;
-    Ok(Some(bundle.encode()?))
+    };
+    Ok(Some(std::fs::read(path)?))
 }
 
 /// Stream a bundle to a writer using chunked transfer encoding.

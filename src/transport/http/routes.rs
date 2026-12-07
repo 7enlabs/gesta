@@ -1,5 +1,5 @@
 use super::handlers::{
-    create_changeset_from_json, fetch_bundle_stream, fetch_bundle_with_depth, list_branches,
+    create_changeset_from_json, fetch_bundle_cached, fetch_bundle_stream, list_branches,
     receive_bundle, receive_bundle_stream, ChangeErr,
 };
 use super::*;
@@ -279,7 +279,7 @@ pub fn route(
             let depth = req
                 .param("depth")
                 .and_then(|d| d.trim().parse::<usize>().ok());
-            match fetch_bundle_with_depth(root, branch, &have, depth) {
+            match fetch_bundle_cached(root, branch, &have, depth) {
                 Ok(Some(bytes)) => {
                     log_access(
                         root,
