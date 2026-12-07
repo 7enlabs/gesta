@@ -121,7 +121,10 @@ def main():
         print(f"  ratio:                  {med_o / med_g:.2f}x")
         print(f"  change reported:        {reported}")
         print(f"  after the watcher dies: {fallback}")
-        ok = med_o < med_g * 2.0 and reported and fallback
+        # The no-watcher path is ~4.6x git on this fixture; 2.0 sat inside the host's run-to-run
+        # noise (a 2.02x run failed CI while the same tree measured 1.54x locally). 2.5 still
+        # separates the watcher from a full walk without making the check a coin flip.
+        ok = med_o < med_g * 2.5 and reported and fallback
         print()
         print("PASS" if ok else "FAIL", "a watcher makes status skip the walk")
         return 0 if ok else 1
