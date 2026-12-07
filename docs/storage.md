@@ -294,8 +294,10 @@ random bodies, same edit pattern           +1,187,978 bytes        +1,097,866 by
 ```
 
 The second changeset edits fourteen characters in every file and stores almost a megabyte and a half
-again: 95 percent of the first. There is no cross-file delta, so a repository that touches everything
-once a day pays the full content every day. Thirty times what the change would need, on this fixture.
+again: 95 percent of the first. This measurement predates the cross-file delta described below, so it
+records the size of the prize rather than the current behaviour: a repository that touches everything
+once a day paid the full content every day. Thirty times what the change would need, on this fixture.
+The next section describes what was built and what it now stores.
 
 The shared prologue did not help either: it stored *more* than the random control, because a delta
 would need a base chosen across files and none was. Both cases land on "store the file, compress it",

@@ -1417,6 +1417,46 @@ fn force_still_works_on_a_server_without_tokens() {
 }
 
 #[test]
+fn a_second_bundle_request_is_served_from_the_file_the_first_one_built() {
+    // The full-body route built and compressed the bundle on every request. The streaming route
+    // already cached it; two concurrent clones of one branch paid for the same history twice.
+    let dir = std::env::temp_dir().join(format!("gesta-bundle-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    {
+        let conn = crate::store::open_db(&dir).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+    }
+    std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+    {
+        let conn = crate::store::open_db(&dir).unwrap();
+        let cs = crate::repo::create_changeset(&conn, &dir, "base", "t")
+            .unwrap()
+            .expect("a changeset");
+        crate::repo::commit_one(&conn, &cs.id).unwrap();
+    }
+    let have = std::collections::HashSet::new();
+    let first = fetch_bundle_cached(&dir, "main", &have, None)
+        .expect("a bundle")
+        .expect("a branch");
+    let cache = std::fs::read_dir(dir.join(".gesta/bundles"))
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(cache, 1, "the first request must leave one cached bundle");
+    let second = fetch_bundle_cached(&dir, "main", &have, None)
+        .expect("a bundle")
+        .expect("a branch");
+    assert_eq!(first, second, "the repeat request must send the same bytes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn metrics_names_the_branch_and_counts_the_store() {
     let dir = std::env::temp_dir().join(format!("gesta-metrics-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

@@ -121,7 +121,22 @@ the text `ok`.
 There is no second metrics store. The counts come from the same SQLite database and audit file the
 commands read, so a dashboard cannot drift from `gesta status` or `gesta remote token audit`.
 
-## 6. Failure model and what is not promised
+## 6. Capacity, and what the numbers mean
+
+- **128 concurrent connections.** Past the ceiling the server answers `503` with `Retry-After: 1`
+  rather than letting a socket wait. Raise it only with `MAX_CONNECTIONS` and a measured memory
+  budget: the body budget is 1 GiB in flight regardless, so more connections do not mean more memory.
+- **One writer at a time.** SQLite WAL allows concurrent readers and serialises writers. Agents that
+  write at once queue on the write lock; the measured 100-writer run takes about 1.2 s end to end.
+  Split work with `--path`, a separate `worktree`, or separate branches when throughput matters.
+- **A bundle is built once per branch, head, depth and `have` set.** The result is cached under
+  `.gesta/bundles/`; a repeat request is a file read rather than a second compression pass. Measured
+  on a 3,000-file tree: first request 345 ms, repeat 4 ms, byte-identical.
+- **Bundles over 2 GiB on apply.** The HTTP clone path streams in 8 MiB parts, but applying a bundle
+  is capped by the inflate guard (1 GiB per object, 2 GiB total). A repository past that needs
+  `GESTA_MAX_INFLATED_BYTES` and `GESTA_MAX_INFLATED_TOTAL_BYTES` raised, plus the memory to match.
+
+## 7. Failure model and what is not promised
 
 - The process is the unit of failure. If it exits, clients retry; SQLite recovery applies.
 - A backup is the unit of disaster recovery. Test the restore, not only the backup.
@@ -129,7 +144,7 @@ commands read, so a dashboard cannot drift from `gesta status` or `gesta remote 
 - High availability, active-active writers and cross-host replication are not implemented. They are
   not a small flag; they require a different storage model.
 
-## 7. Checklist for a new deployment
+## 8. Checklist for a new deployment
 
 1. Create the repository and commit the first changeset.
 2. Generate a read token and a write token, with expiry dates.

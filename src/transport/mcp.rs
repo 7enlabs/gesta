@@ -168,6 +168,105 @@ pub fn tool_definitions() -> Json {
             ]),
         ),
         tool(
+            "gesta_branch_list",
+            "List branches with their head and creation time, and say which one is current.",
+            Json::obj(vec![
+                ("type", Json::str("object")),
+                ("properties", Json::obj(vec![])),
+            ]),
+        ),
+        tool(
+            "gesta_branch_create",
+            "Create a branch at the head of another branch, without switching to it.",
+            Json::obj(vec![
+                ("type", Json::str("object")),
+                (
+                    "properties",
+                    Json::obj(vec![
+                        ("name", Json::obj(vec![("type", Json::str("string")), ("description", Json::str("New branch name."))])),
+                        ("from", Json::obj(vec![("type", Json::str("string")), ("description", Json::str("Branch to start from, default the current branch."))])),
+                    ]),
+                ),
+                ("required", Json::arr(vec![Json::str("name")])),
+            ]),
+        ),
+        tool(
+            "gesta_branch_switch",
+            "Move the working tree to another branch. Refused when uncommitted work would be overwritten.",
+            Json::obj(vec![
+                ("type", Json::str("object")),
+                (
+                    "properties",
+                    Json::obj(vec![("name", Json::obj(vec![("type", Json::str("string")), ("description", Json::str("Branch to switch to."))]))]),
+                ),
+                ("required", Json::arr(vec![Json::str("name")])),
+            ]),
+        ),
+        tool(
+            "gesta_stash_save",
+            "Set the working tree aside and reset it to the head. Name paths to stash only those files.",
+            Json::obj(vec![
+                ("type", Json::str("object")),
+                (
+                    "properties",
+                    Json::obj(vec![
+                        ("message", Json::obj(vec![("type", Json::str("string")), ("description", Json::str("Label for the stash, default wip."))])),
+                        ("author", Json::obj(vec![("type", Json::str("string")), ("description", Json::str("Author name, default agent."))])),
+                        ("paths", Json::obj(vec![("type", Json::str("array")), ("items", Json::obj(vec![("type", Json::str("string"))])), ("description", Json::str("Stash only these paths."))])),
+                    ]),
+                ),
+            ]),
+        ),
+        tool(
+            "gesta_stash_list",
+            "List saved stashes, newest first.",
+            Json::obj(vec![
+                ("type", Json::str("object")),
+                ("properties", Json::obj(vec![])),
+            ]),
+        ),
+        tool(
+            "gesta_stash_pop",
+            "Write a stash back onto the working tree. Refuses a path the working tree changed since.",
+            Json::obj(vec![
+                ("type", Json::str("object")),
+                (
+                    "properties",
+                    Json::obj(vec![("id", Json::obj(vec![("type", Json::str("integer")), ("description", Json::str("Stash id, default the newest."))]))]),
+                ),
+            ]),
+        ),
+        tool(
+            "gesta_undo",
+            "Undo the newest operation and put the refs back. keep true leaves the files on disk as they are.",
+            Json::obj(vec![
+                ("type", Json::str("object")),
+                (
+                    "properties",
+                    Json::obj(vec![("keep", Json::obj(vec![("type", Json::str("boolean")), ("description", Json::str("Undo the ref change but keep the working tree."))]))]),
+                ),
+            ]),
+        ),
+        tool(
+            "gesta_redo",
+            "Put back the most recently undone operation.",
+            Json::obj(vec![
+                ("type", Json::str("object")),
+                ("properties", Json::obj(vec![])),
+            ]),
+        ),
+        tool(
+            "gesta_ops",
+            "Show the operation log, newest first: what changed, when, and what it targeted.",
+            Json::obj(vec![
+                ("type", Json::str("object")),
+                (
+                    "properties",
+                    Json::obj(vec![("limit", Json::obj(vec![("type", Json::str("integer")), ("description", Json::str("How many entries, default 20."))]))]),
+                ),
+            ]),
+        ),
+        tool(
             "gesta_commit",
             "Commit a pending changeset and move the branch head.",
             Json::obj(vec![
@@ -196,12 +295,24 @@ fn annotations(name: &str) -> Json {
             | "gesta_merge_conflicts"
             | "gesta_brief"
             | "gesta_grep"
+            | "gesta_branch_list"
+            | "gesta_stash_list"
+            | "gesta_ops"
     );
     Json::obj(vec![
         ("readOnlyHint", Json::Bool(read_only)),
         (
             "destructiveHint",
-            Json::Bool(matches!(name, "gesta_fix" | "gesta_commit")),
+            Json::Bool(matches!(
+                name,
+                "gesta_fix"
+                    | "gesta_commit"
+                    | "gesta_branch_switch"
+                    | "gesta_stash_save"
+                    | "gesta_stash_pop"
+                    | "gesta_undo"
+                    | "gesta_redo"
+            )),
         ),
         ("idempotentHint", Json::Bool(read_only)),
         ("openWorldHint", Json::Bool(false)),
@@ -756,6 +867,15 @@ fn call_tool(root: &Path, params: &Json) -> Result<Json, ToolError> {
         "gesta_merge_conflicts" => tool_merge_conflicts(&conn, root, &args),
         "gesta_create_changeset" => tool_create_changeset(&conn, root, &args),
         "gesta_commit" => tool_commit(&conn, &args),
+        "gesta_branch_list" => tool_branch_list(&conn),
+        "gesta_branch_create" => tool_branch_create(&conn, &args),
+        "gesta_branch_switch" => tool_branch_switch(&conn, root, &args),
+        "gesta_stash_save" => tool_stash_save(&conn, root, &args),
+        "gesta_stash_list" => tool_stash_list(&conn),
+        "gesta_stash_pop" => tool_stash_pop(&conn, root, &args),
+        "gesta_undo" => tool_undo(&conn, root, &args),
+        "gesta_redo" => tool_redo(&conn, root),
+        "gesta_ops" => tool_ops(&conn, &args),
         other => return Err((-32602, format!("unknown tool: {}", other))),
     }
     .map_err(|e| {
@@ -1173,6 +1293,151 @@ fn tool_create_changeset(conn: &Connection, root: &Path, args: &Json) -> Result<
     }
 }
 
+fn tool_branch_list(conn: &Connection) -> Result<Json, String> {
+    let current = current_branch(conn).map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare("SELECT name, head, created_at FROM branches ORDER BY created_at")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(Json::obj(vec![
+                ("name", Json::str(r.get::<_, String>(0)?)),
+                (
+                    "head",
+                    match r.get::<_, Option<String>>(1)? {
+                        Some(h) => Json::str(h),
+                        None => Json::Null,
+                    },
+                ),
+                ("created_at", Json::int(r.get::<_, i64>(2)?)),
+            ]))
+        })
+        .map_err(|e| e.to_string())?;
+    let branches = rows
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
+    Ok(Json::obj(vec![
+        ("current", Json::str(current)),
+        ("branches", Json::arr(branches)),
+    ]))
+}
+
+fn tool_branch_create(conn: &Connection, args: &Json) -> Result<Json, String> {
+    let name = arg_str(args, "name").ok_or("params: branch_create needs a name")?;
+    let from = match arg_str(args, "from") {
+        Some(f) => f,
+        None => current_branch(conn).map_err(|e| e.to_string())?,
+    };
+    let out = crate::cli::branch_create(conn, &name, &from).map_err(|e| e.to_string())?;
+    Ok(Json::obj(vec![
+        ("name", Json::str(out.name)),
+        ("from", Json::str(out.from)),
+        ("head", out.head.map(Json::str).unwrap_or(Json::Null)),
+        ("created", Json::Bool(out.created)),
+    ]))
+}
+
+fn tool_branch_switch(conn: &Connection, root: &Path, args: &Json) -> Result<Json, String> {
+    let name = arg_str(args, "name").ok_or("params: branch_switch needs a name")?;
+    let out = crate::cli::branch_switch(conn, root, &name).map_err(|e| e.to_string())?;
+    Ok(Json::obj(vec![
+        ("current", Json::str(out.current)),
+        (
+            "previous",
+            out.previous.map(Json::str).unwrap_or(Json::Null),
+        ),
+        ("head", out.head.map(Json::str).unwrap_or(Json::Null)),
+        ("written", Json::int(out.written as i64)),
+        ("removed", Json::int(out.removed as i64)),
+    ]))
+}
+
+fn tool_stash_save(conn: &Connection, root: &Path, args: &Json) -> Result<Json, String> {
+    let message = arg_str(args, "message").unwrap_or_else(|| "wip".to_string());
+    let author = arg_str(args, "author").unwrap_or_else(|| "agent".to_string());
+    let paths: Vec<String> = match field(args, "paths") {
+        Some(Json::Arr(items)) => items
+            .iter()
+            .filter_map(json::as_str)
+            .map(|s| s.to_string())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let (id, files) = crate::repo::stash::save_paths(conn, root, &message, &author, &paths)
+        .map_err(|e| e.to_string())?;
+    Ok(Json::obj(vec![
+        ("id", Json::int(id)),
+        ("files", Json::int(files as i64)),
+    ]))
+}
+
+fn tool_stash_list(conn: &Connection) -> Result<Json, String> {
+    let stashes = crate::repo::stash::list(conn).map_err(|e| e.to_string())?;
+    Ok(Json::obj(vec![(
+        "stashes",
+        Json::arr(
+            stashes
+                .into_iter()
+                .map(|s| {
+                    Json::obj(vec![
+                        ("id", Json::int(s.id)),
+                        ("message", Json::str(s.message)),
+                        ("created_at", Json::int(s.created_at)),
+                        ("files", Json::int(s.files.len() as i64)),
+                    ])
+                })
+                .collect(),
+        ),
+    )]))
+}
+
+fn tool_stash_pop(conn: &Connection, root: &Path, args: &Json) -> Result<Json, String> {
+    let id = field(args, "id").and_then(json::as_i64);
+    let (stash, written, blocked) =
+        crate::repo::stash::pop(conn, root, id).map_err(|e| e.to_string())?;
+    Ok(Json::obj(vec![
+        ("id", Json::int(stash.id)),
+        ("written", Json::int(written as i64)),
+        (
+            "blocked",
+            Json::arr(blocked.into_iter().map(Json::str).collect()),
+        ),
+    ]))
+}
+
+fn tool_undo(conn: &Connection, root: &Path, args: &Json) -> Result<Json, String> {
+    let keep = field(args, "keep").and_then(json::as_bool).unwrap_or(false);
+    let message = crate::support::ops::undo_with(conn, root, keep).map_err(|e| e.to_string())?;
+    Ok(Json::obj(vec![("message", Json::str(message))]))
+}
+
+fn tool_redo(conn: &Connection, root: &Path) -> Result<Json, String> {
+    let message = crate::support::ops::redo(conn, root).map_err(|e| e.to_string())?;
+    Ok(Json::obj(vec![("message", Json::str(message))]))
+}
+
+fn tool_ops(conn: &Connection, args: &Json) -> Result<Json, String> {
+    let limit = field(args, "limit").and_then(json::as_i64).unwrap_or(20);
+    let limit = limit.clamp(1, 500) as usize;
+    let ops = crate::support::ops::list(conn, limit).map_err(|e| e.to_string())?;
+    Ok(Json::obj(vec![(
+        "operations",
+        Json::arr(
+            ops.into_iter()
+                .map(|o| {
+                    Json::obj(vec![
+                        ("id", Json::int(o.id)),
+                        ("kind", Json::str(o.kind)),
+                        ("target", o.target.map(Json::str).unwrap_or(Json::Null)),
+                        ("detail", o.detail.map(Json::str).unwrap_or(Json::Null)),
+                        ("created_at", Json::int(o.created_at)),
+                    ])
+                })
+                .collect(),
+        ),
+    )]))
+}
+
 fn tool_commit(conn: &Connection, args: &Json) -> Result<Json, String> {
     let id = arg_str(args, "id").ok_or("params: commit needs an id")?;
     let n = store::with_retry(|| repo::commit_one(conn, &id)).map_err(|e| e.to_string())?;
@@ -1247,6 +1512,58 @@ mod tests {
         for t in &tools {
             assert!(field(t, "name").is_some());
             assert!(field(t, "inputSchema").is_some());
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_branch_stash_and_undo_tools_act_on_the_repository() {
+        let d = tmp_repo("action-tools");
+        std::fs::write(d.join("a.txt"), "one\n").unwrap();
+
+        let created = call_for_cli(
+            &d,
+            "gesta_branch_create",
+            &Json::obj(vec![("name", Json::str("feat"))]),
+        )
+        .unwrap();
+        assert!(matches!(
+            field(&created, "created").unwrap(),
+            Json::Bool(true)
+        ));
+        let listed = call_for_cli(&d, "gesta_branch_list", &Json::obj(vec![])).unwrap();
+        match field(&listed, "branches").unwrap() {
+            Json::Arr(items) => assert_eq!(items.len(), 2),
+            _ => panic!("branches must be an array"),
+        }
+
+        let stashed = call_for_cli(
+            &d,
+            "gesta_stash_save",
+            &Json::obj(vec![("message", Json::str("wip"))]),
+        )
+        .unwrap();
+        assert_eq!(json::as_i64(field(&stashed, "files").unwrap()), Some(1));
+        let stashes = call_for_cli(&d, "gesta_stash_list", &Json::obj(vec![])).unwrap();
+        match field(&stashes, "stashes").unwrap() {
+            Json::Arr(items) => assert_eq!(items.len(), 1),
+            _ => panic!("stashes must be an array"),
+        }
+        let popped = call_for_cli(&d, "gesta_stash_pop", &Json::obj(vec![])).unwrap();
+        assert_eq!(json::as_i64(field(&popped, "written").unwrap()), Some(1));
+
+        let undone = call_for_cli(&d, "gesta_undo", &Json::obj(vec![])).unwrap();
+        assert!(json::as_str(field(&undone, "message").unwrap())
+            .unwrap()
+            .contains("undid"));
+        let redone = call_for_cli(&d, "gesta_redo", &Json::obj(vec![])).unwrap();
+        assert!(json::as_str(field(&redone, "message").unwrap())
+            .unwrap()
+            .contains("redid"));
+        let ops = call_for_cli(&d, "gesta_ops", &Json::obj(vec![("limit", Json::int(5))])).unwrap();
+        match field(&ops, "operations").unwrap() {
+            Json::Arr(items) => assert!(!items.is_empty()),
+            _ => panic!("operations must be an array"),
         }
         let _ = std::fs::remove_dir_all(&d);
     }
