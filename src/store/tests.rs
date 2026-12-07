@@ -1813,6 +1813,68 @@ fn count_files(dir: &std::path::Path) -> usize {
 }
 
 #[test]
+fn a_new_file_with_a_shared_prologue_is_stored_against_a_neighbour() {
+    // P4: a path the store has never seen can share a prologue with an existing object. Before this,
+    // the only base was the previous version of the same path, so a tree of generated files stored
+    // every copy of the prologue again. `find_delta_base` has to choose a whole object, not a
+    // delta, so the new chain stays one level deep.
+    let conn = mem_db();
+    let prologue: String = (0..200)
+        .map(|n| format!("shared prologue line {n:04} with enough text to matter\n"))
+        .collect();
+    let first = format!("{prologue}tail first\n");
+    let second = format!("{prologue}tail second\n");
+    let distinct = format!("{}another first line\n", "x".repeat(prologue.len()));
+
+    let h_first = put_object(&conn, &first).unwrap();
+    let h_second = put_object_against(&conn, &second, None).unwrap();
+
+    let base: Option<i64> = conn
+        .query_row(
+            "SELECT base_id FROM objects WHERE hash = ?1",
+            params![&h_second],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+        .flatten();
+    let first_id: i64 = conn
+        .query_row(
+            "SELECT id FROM objects WHERE hash = ?1",
+            params![&h_first],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        base,
+        Some(first_id),
+        "the shared prologue must be stored as one delta against the whole first object"
+    );
+    assert_eq!(
+        get_object(&conn, &h_second).unwrap(),
+        second,
+        "the delta must rebuild the second body byte for byte"
+    );
+
+    // A body that shares no prefix with the candidate must stay whole: a pointer costs more than the
+    // seven-byte body it would replace, which is the failure `docs/storage.md` records.
+    let h_distinct = put_object_against(&conn, &distinct, None).unwrap();
+    let distinct_base: Option<i64> = conn
+        .query_row(
+            "SELECT base_id FROM objects WHERE hash = ?1",
+            params![&h_distinct],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+        .flatten();
+    assert_eq!(
+        distinct_base, None,
+        "an unrelated body must not pay for a base"
+    );
+}
+
+#[test]
 fn gc_leaves_no_orphan_delta_row_and_the_content_stays_readable() {
     // #276: gc deleted the `objects` row and kept the `deltas` row. `get_object_at_depth` treats a
     // `deltas` row as decisive, so when the same content was stored again later - whole, because
