@@ -1093,7 +1093,11 @@ fn a_git_repository_with_one_commit(tag: &str) -> std::path::PathBuf {
             String::from_utf8_lossy(&out.stderr)
         );
     };
-    git(&["init", "-q"]);
+    // A branch named `main` is the one case this test cannot distinguish from the store's own
+    // branch: importing it correctly keeps the user's head and reports the imported commit as
+    // unreachable. Name the source branch explicitly so the ref-materialisation half is exercised
+    // on every machine, whatever `init.defaultBranch` says (#723).
+    git(&["init", "-q", "-b", "other"]);
     git(&["config", "user.email", "a@b.c"]);
     git(&["config", "user.name", "a"]);
     std::fs::write(dir.join(format!("{tag}.txt")), format!("{tag}\n")).unwrap();
