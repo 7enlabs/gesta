@@ -368,6 +368,7 @@ fn example_for(argv: &[String]) -> Option<&'static str> {
         ("branch delete", "gesta branch delete feature"),
         ("branch info", "gesta branch info main"),
         ("branch merge", "gesta branch merge feature --target main"),
+        ("resolve", "gesta resolve feature --target main"),
         ("branch protect", "gesta branch protect main"),
         ("branch conflicts", "gesta branch conflicts feature"),
         (

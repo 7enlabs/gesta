@@ -1,6 +1,6 @@
 # What still separates this from git
 
-<!-- parity: 65 gesta commands -->
+<!-- parity: 66 gesta commands -->
 
 This line is checked by `python3 bench/command_table.py --check`: the counts come from asking the two
 binaries, so the sentence cannot drift from the command table it describes.
@@ -739,12 +739,14 @@ Two mistakes on the way, both worth keeping:
 `bench/long_history.py` runs the full measurement; `bench/gate.py long-history` runs a short version
 in the gate.
 
-### 8. Conflict resolution is still agent-first
+### 8. Conflict resolution: data for an agent, a prompt for a person
 
 Conflicts are data: both sides, line numbers, context, all three whole files. An agent writes the
-answer. A human still edits conflict markers by hand; `stash save --interactive` covers hunk choice
-for stashing, not the three-way merge. That is a deliberate design choice, not an accident, but it
-is the part of P8 that remains.
+answer. A person can run `gesta resolve <source> --target <branch>`: it shows each region's ours and
+theirs, asks `o` or `t`, and lands the merge changeset with both parents. The markers are still
+written first so a reader can inspect the file, but the terminal path no longer requires editing
+them by hand. `stash save --interactive` covers hunk choice for stashing; `resolve` covers the
+three-way merge.
 
 ### 8b. A history question walks the log
 

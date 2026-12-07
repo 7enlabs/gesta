@@ -1,8 +1,8 @@
 # Roadmap P4 to P10
 
 P0 to P3 are closed. This page assigned the product gaps that remain to seven phases, ordered by what
-blocks a team first, not by what is easiest to write. P4 to P7 landed on 07/12/2026; P8 is partially landed, and
-P9 to P10 are candidates until they are started.
+blocks a team first, not by what is easiest to write. P4 to P8 landed on 07/12/2026; P9 is the next one, and
+P10 is a candidate until it is started.
 
 The evidence column names the measurement or the document that makes the gap real. A gap with no
 number and no failing check is an opinion, and does not belong here.
@@ -13,7 +13,7 @@ number and no failing check is an opinion, and does not belong here.
 | **P5 (done, with named limits)** | Git metadata fidelity stopped at line endings | Mode-only changes (`branch_tree_modes`), gitlinks (`ls`/`visible_at`) and `filter=lfs` are covered. The remaining cases are limits with a reason: a custom Ed25519 tag signature cannot be a git tag signature; Windows with `core.filemode=false` records `100644` as git does; diff/merge drivers and other filter programs are not executed because a cloned rule is attacker-controlled. | The unit tests `a_mode_only_change_is_recorded_and_reaches_the_tree`, the `ls` gitlink fixture and `filter_lfs_sends_the_path_to_the_sidecar` pass; `docs/git-parity.md` names every limit and why git differs. P6 is next. |
 | **P6 (done)** | Sparse checkout and the mount were conflated | The mount is built by `TreeIndex::from_store` from `branch_tree`, not from the working tree, so it already shows every path on the branch. A sparse scope only controls what `checkout` writes. The regression test `the_mount_index_includes_a_path_the_sparse_checkout_leaves_out` commits `in/` and `out/`, narrows the scope to `in`, prunes `out/`, and still finds `out/hidden.txt` in the index. | The test passes and the mount still refuses writes; no network fetch is needed because the bytes the branch names are already in the store. If a blob is genuinely missing, `body_of` returns nothing and the mount reports not found. |
 | **P7 (done)** | LFS was compatible at the pointer and lock layer, not at the client edge | A real git-lfs 3.4.1 clone/pull failed with `missing protocol` on a path-only href. The server now builds an absolute href from the Host header; the transfer stays `basic`, which is what the client negotiated. | Real 3 MB/4.5 MB clone, pull-write, push and second clone against `gesta serve`; the lock API stays 12/12. The exact commands and the `/repo.git` URL requirement are in `docs/lfs.md`. |
-| **P8 (partial)** | Interactive resolution is missing | `stash save --hunk` takes a hunk by number; `stash save --interactive` now lists every hunk and asks `y/n/a/q`, with previews on stderr. No partial-line picking; a person still resolves a three-way merge by editing markers. | `stash save --interactive` is covered by `tests/interactive_stash.rs`; a conflict resolver that shows the three-way result and writes a merge changeset is still open. |
+| **P8 (done)** | Interactive resolution was missing | `stash save --interactive` lists every hunk and asks `y/N/a/q`; `gesta resolve <source> --target <branch>` shows each conflict region's ours/theirs and asks `o/t`, then lands a merge changeset with two parents. | `tests/interactive_stash.rs` covers hunk choice and `tests/resolve_merge.rs` proves a `t` choice lands `feat` with parent2 set. |
 | **P9** | The agent surface covers the daily verbs, not the product | `README`: MCP exposes 12 tools; the CLI has 65 subcommands. Hooks exist but keep git's argument shape; there is no event subscription or long-running session protocol beyond MCP stdio. | A coverage table maps every command a caller needs for status, changeset, commit, branch, merge, diff, blame, tag, notes, undo, bisect and remote to an MCP tool or a documented reason it is CLI-only; `bench/mcp_json.py` and a new coverage check pass. |
 | **P10** | Operations are single-repository and single-process | The design is one binary, embedded SQLite and no daemon. Tokens have roles and path/branch scopes, audit lines are written and can be forwarded, but there is no multi-tenant isolation, retention policy, metrics endpoint or high-availability story. | A written operating model covers backup and restore drill, audit retention, per-repository isolation, token expiry and rotation, and a health/metrics surface. A test proves a restore into a fresh host and a second repository cannot read the first repository's objects. |
 
@@ -73,11 +73,12 @@ a second clone all succeed byte for byte, with the transfer adapter the client n
 The `/repo.git` suffix is required in the clone URL because git-lfs appends `.git` to a remote with no
 path; `docs/lfs.md` records that and the TLS scheme caveat.
 
-## P8 (partial): the person at the terminal
+## P8 (done): the person at the terminal
 
-Agents already receive structured conflicts. A person still edits markers by hand. The smallest useful
-step is a hunk picker for stash and conflict resolution, with the same decision exposed as JSON so the
-terminal and the agent do not grow two different conflict models.
+`stash save --interactive` gives a person the hunk picker an agent already had. `gesta resolve <source>
+--target <branch>` shows each conflict region's ours and theirs, asks `o` or `t`, and lands the merge
+changeset with both parents, so a terminal path no longer requires editing markers by hand. A partial
+line is still not pickable; a hunk is the finest grain.
 
 ## P9: close the agent gap
 
