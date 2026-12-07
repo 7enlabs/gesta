@@ -400,6 +400,49 @@ fn tail_text(path: &std::path::Path, limit: Option<usize>) -> std::io::Result<Op
     }
 }
 
+/// Delete events older than `before` (an RFC3339 timestamp), keeping unreadable lines.
+///
+/// Retention has to be a command rather than a sentence: the log already rotates at 32 MiB, but an
+/// operator under a policy needs "older than 90 days" to remove exactly the old lines and leave the
+/// damaged ones visible. A damaged line has no trustworthy timestamp; deleting it would hide the
+/// corruption, so it stays.
+pub fn prune(root: &std::path::Path, before: &str) -> ZResult<usize> {
+    let path = crate::repo_dir(root).join("audit.log");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(crate::bad(format!("cannot read {}: {}", path.display(), e))),
+    };
+    let mut kept = String::new();
+    let mut removed = 0;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(doc) = crate::support::json::parse(trimmed) else {
+            // Unreadable: keep it, so the damage stays visible.
+            kept.push_str(trimmed);
+            kept.push('\n');
+            continue;
+        };
+        let at = crate::support::json::field(&doc, "at")
+            .and_then(crate::support::json::as_str)
+            .unwrap_or("");
+        if !at.is_empty() && at < before {
+            removed += 1;
+            continue;
+        }
+        kept.push_str(trimmed);
+        kept.push('\n');
+    }
+    if removed > 0 {
+        std::fs::write(&path, kept)
+            .map_err(|e| crate::bad(format!("cannot write {}: {}", path.display(), e)))?;
+    }
+    Ok(removed)
+}
+
 pub fn read(
     root: &std::path::Path,
     only_refused: bool,

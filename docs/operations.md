@@ -1,0 +1,140 @@
+# Operating gesta
+
+P10 defines the operating model for the one-binary, one-process design. It is a written contract
+plus the checks that make the contract true. High availability is out of scope until the single-host
+model is measured; this page does not pretend otherwise.
+
+## 1. Boundary: one repository, one store, one process
+
+A repository is the directory holding `.gesta/gesta.db` and the sidecar `.gesta/objects/` and
+`.gesta/chunks/`. A process opens one repository at the root it was started in. There is no shared
+object directory and no cross-repository lookup. The integration test
+`a_backup_restores_on_a_fresh_host_and_a_second_repository_cannot_read_it` creates a second
+repository and proves that a path committed in the first one is not readable there.
+
+Two repositories can live on the same host, under different roots, with different tokens. That is
+isolation by directory and by database file, not multi-tenancy inside one server. A server serves the
+repository it was started in. If one process must serve several customers, run one process per
+customer and put a reverse proxy in front.
+
+## 2. Backup and restore drill
+
+A backup is sealed. `gesta backup` requires `GESTA_BACKUP_PASSPHRASE`; an unsealed copy of the history
+is a disclosure, not a backup.
+
+```bash
+export GESTA_BACKUP_PASSPHRASE='a long passphrase'
+gesta backup /var/backups/acme-2026-12-07.backup
+gesta verify-backup /var/backups/acme-2026-12-07.backup
+```
+
+`verify-backup` checks the sealed file without touching the live store. Run it after every backup and
+before every restore.
+
+A restore happens on a fresh host, into a fresh directory:
+
+```bash
+mkdir /srv/acme-restored
+cd /srv/acme-restored
+gesta init
+GESTA_BACKUP_PASSPHRASE='a long passphrase' \
+  gesta restore-repo /var/backups/acme-2026-12-07.backup --yes
+gesta status
+gesta mcp call gesta_read_file '{"path":"README.md"}'
+```
+
+The `--yes` is not a formality: it distinguishes recovering from a backup from replacing a store
+because the wrong path was typed. The restore prints changeset, object, branch and tag counts; read
+them back. A restore renames the previous store to `before-restore-<pid>-<nanos>` and leaves it in
+place. If a restore dies part way, the next restore names the leftover rather than deleting it.
+
+The drill is a test, not a paragraph:
+`a_backup_restores_on_a_fresh_host_and_a_second_repository_cannot_read_it` creates a repository with
+a committed file, seals a backup, initializes a fresh directory, restores, and reads the file back
+through `gesta mcp call`. It then initializes a second repository and proves the same path is not
+readable there.
+
+## 3. Audit retention
+
+The audit log is `.gesta/audit.log`, one JSON document per line. It records refusals as well as
+successes: no token, expired token, wrong role, path refused, branch refused, bad request and failed
+work.
+
+The log rotates at 32 MiB and keeps one previous generation. Retention is a command, so a policy is
+applied to the records rather than to a whole file:
+
+```bash
+gesta remote token audit --refused --limit 50
+gesta remote token audit --prune-before 2026-09-01
+```
+
+`--prune-before` accepts a unix timestamp or an ISO date and deletes events older than that cutoff.
+Unreadable lines are kept, because deleting a damaged line would hide the damage. Forward the log to
+a collector with `.gesta/audit-url` and `.gesta/audit-token`; the local file is written first and
+unconditionally, so a collector being down never costs the local record.
+
+The test `retention_removes_old_audit_lines_and_keeps_damage_visible` writes one old, one new and one
+damaged line, prunes before 2026-01-01, and asserts the old line is gone, the new line is present and
+the damaged line is still visible.
+
+## 4. Tokens: expiry, rotation and revocation
+
+Tokens live in `.gesta/auth`, one per line, with fields for secret, role, name, path scope, expiry and
+branch scope. The server re-reads the file on every request, so a rotation or removal takes effect
+without a restart.
+
+```bash
+gesta remote token add write agent-a --scope 'src/**' --expires 2027-03-01
+gesta remote token rotate agent-a
+gesta remote token list
+gesta remote token remove agent-a
+```
+
+`--expires` accepts a unix timestamp, an ISO date or `never`. A typo is refused: an unparseable value
+must not silently create a permanent credential. An expired token is refused with 401 and recorded
+with decision `expired`. `token list` shows the last time each name appeared in the audit log,
+including refused requests, which is the row an operator uses to decide what to remove.
+
+Rotation keeps the role, scope, expiry and branch pattern and changes only the secret. The old secret
+stops working on the next request. A running server does not need a restart.
+
+## 5. Health and metrics
+
+`GET /v1/health` is open, so a monitor can tell the process is alive without a credential. It answers
+the text `ok`.
+
+`GET /v1/metrics` uses the same read token as the rest of `/v1/`. It returns one JSON document:
+
+```json
+{
+  "branch": "main",
+  "head": "cs...",
+  "changesets": 42,
+  "objects": 380,
+  "audit_events": 120,
+  "audit_refused": 7,
+  "audit_last": "2026-12-07T09:00:00Z",
+  "audit_decisions": {"allowed": 113, "no-token": 7}
+}
+```
+
+There is no second metrics store. The counts come from the same SQLite database and audit file the
+commands read, so a dashboard cannot drift from `gesta status` or `gesta remote token audit`.
+
+## 6. Failure model and what is not promised
+
+- The process is the unit of failure. If it exits, clients retry; SQLite recovery applies.
+- A backup is the unit of disaster recovery. Test the restore, not only the backup.
+- A repository is the unit of isolation. There is no shared object namespace.
+- High availability, active-active writers and cross-host replication are not implemented. They are
+  not a small flag; they require a different storage model.
+
+## 7. Checklist for a new deployment
+
+1. Create the repository and commit the first changeset.
+2. Generate a read token and a write token, with expiry dates.
+3. Set `GESTA_AUTH_KEY` so digests are keyed, not plain SHA-256.
+4. Configure `.gesta/audit-url` if a collector exists.
+5. Schedule `gesta backup` and `gesta verify-backup`.
+6. Run the restore drill into a fresh directory and read a file back.
+7. Point the monitor at `/v1/health`; point the dashboard at `/v1/metrics` with a read token.

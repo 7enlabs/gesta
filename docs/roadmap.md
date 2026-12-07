@@ -1,8 +1,8 @@
 # Roadmap P4 to P10
 
 P0 to P3 are closed. This page assigned the product gaps that remain to seven phases, ordered by what
-blocks a team first, not by what is easiest to write. P4 to P9 landed on 07/12/2026; P10 is the next one and
-is a candidate until it is started.
+blocks a team first, not by what is easiest to write. P4 to P10 landed on 07/12/2026. High availability is the one named limit, and it
+needs a different storage model rather than another flag.
 
 The evidence column names the measurement or the document that makes the gap real. A gap with no
 number and no failing check is an opinion, and does not belong here.
@@ -15,7 +15,7 @@ number and no failing check is an opinion, and does not belong here.
 | **P7 (done)** | LFS was compatible at the pointer and lock layer, not at the client edge | A real git-lfs 3.4.1 clone/pull failed with `missing protocol` on a path-only href. The server now builds an absolute href from the Host header; the transfer stays `basic`, which is what the client negotiated. | Real 3 MB/4.5 MB clone, pull-write, push and second clone against `gesta serve`; the lock API stays 12/12. The exact commands and the `/repo.git` URL requirement are in `docs/lfs.md`. |
 | **P8 (done)** | Interactive resolution was missing | `stash save --interactive` lists every hunk and asks `y/N/a/q`; `gesta resolve <source> --target <branch>` shows each conflict region's ours/theirs and asks `o/t`, then lands a merge changeset with two parents. | `tests/interactive_stash.rs` covers hunk choice and `tests/resolve_merge.rs` proves a `t` choice lands `feat` with parent2 set. |
 | **P9 (done)** | The agent surface covered the daily verbs, not the product | MCP exposes 12 tools against 66 commands. `docs/mcp-coverage.md` now maps every top-level command to a tool or a written reason it stays CLI-only, and `bench/mcp_coverage.py --check` is a gate step. Hooks still receive git's argv, but now also get `GESTA_HOOK` and `GESTA_ARGS` so a hook can tell which system called it. | The coverage check passes for 66 commands (11 through MCP) and refuses a tool name no longer declared; `a_hook_can_tell_it_was_called_by_gesta_not_git` proves the environment half. |
-| **P10** | Operations are single-repository and single-process | The design is one binary, embedded SQLite and no daemon. Tokens have roles and path/branch scopes, audit lines are written and can be forwarded, but there is no multi-tenant isolation, retention policy, metrics endpoint or high-availability story. | A written operating model covers backup and restore drill, audit retention, per-repository isolation, token expiry and rotation, and a health/metrics surface. A test proves a restore into a fresh host and a second repository cannot read the first repository's objects. |
+| **P10 (done, with named limits)** | Operations are single-repository and single-process | The design is one binary, embedded SQLite and no daemon. `docs/operations.md` now covers the backup and restore drill, 32 MiB audit rotation plus `--prune-before`, per-repository isolation, token expiry with a typo-refusing `--expires`, rotation without restart, and `/v1/health` plus a read-token `/v1/metrics`. High availability and cross-host replication remain out of scope, by name. | `tests/operations.rs` restores a sealed backup into a fresh repository, reads the file back, then proves a second repository cannot read the first repository's path. It also proves retention removes old lines but keeps damaged ones, and that an unparseable expiry is refused. `metrics_names_the_branch_and_counts_the_store` checks the metrics document. |
 
 ## P4 (landed): the storage gap that was worth the schema work
 
@@ -89,12 +89,15 @@ name or a reason it stays CLI-only, and `bench/mcp_coverage.py --check` runs as 
 shell form is simpler than a tool schema. Hooks keep git's argv, but `GESTA_HOOK` and `GESTA_ARGS` let
 a hook tell which system called it without guessing.
 
-## P10: the operating model
+## P10 (done, with named limits): the operating model
 
-"One binary, no daemon" is a design constraint, not an excuse to leave operations undefined. This
-phase writes the model down and builds the checks that make it true: restore drill, audit retention,
-per-repository isolation, token expiry and rotation, and health/metrics. High availability is out of
-scope until the single-host model is measured and documented.
+"One binary, no daemon" is a design constraint, not an excuse to leave operations undefined.
+`docs/operations.md` writes the model down and the checks make it true: a sealed backup restores into
+a fresh host and a fresh repository reads the file back; a second repository cannot read the first
+one's path; `--prune-before` removes old audit lines and keeps damaged ones; `--expires` refuses a
+typo instead of creating a permanent token; `/v1/metrics` reports from the same store the commands
+read. High availability is out of scope until the single-host model is measured, and that is stated
+rather than implied.
 
 ## What this order deliberately leaves out
 

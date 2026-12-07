@@ -608,12 +608,14 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
                     hashed,
                     scope,
                     branches,
+                    expires,
                 } => cli_remote::cmd_token_add(
                     &role,
                     &name,
                     hashed,
                     scope.as_deref(),
                     branches.as_deref(),
+                    expires.as_deref(),
                 ),
                 TokenCmd::Rotate { selector, hashed } => {
                     cli_remote::cmd_token_rotate(&selector, hashed)
@@ -621,7 +623,11 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
                 TokenCmd::List => cli_remote::cmd_token_list(),
                 TokenCmd::Clear { name } => cli_remote::cmd_remote_token_clear(&name),
                 TokenCmd::Remove { selector } => cli_remote::cmd_token_remove(&selector),
-                TokenCmd::Audit { refused, limit } => cli::cmd_audit(refused, limit, json),
+                TokenCmd::Audit {
+                    refused,
+                    limit,
+                    prune_before,
+                } => cli::cmd_audit(refused, limit, prune_before.as_deref(), json),
             },
             RemoteCmd::Ls { remote } => cli_remote::cmd_remote_ls(&remote),
             RemoteCmd::Deepen {
