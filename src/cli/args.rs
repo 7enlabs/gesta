@@ -878,6 +878,12 @@ pub enum StashCmd {
         /// cannot express: two unrelated edits in one file, one finished and one an experiment.
         #[arg(long = "hunk")]
         hunks: Vec<String>,
+        /// Ask about each hunk on stdin instead of naming it with --hunk
+        ///
+        /// `y` takes it, `n` leaves it, `a` takes the rest, `q` stops. The preview is printed to
+        /// stderr so `--json` stays a document on stdout.
+        #[arg(long)]
+        interactive: bool,
     },
     /// List saved stashes, newest first
     List,

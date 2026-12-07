@@ -201,6 +201,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
                 author: "agent".to_string(),
                 paths: Vec::new(),
                 hunks: Vec::new(),
+                interactive: false,
             });
             cli::cmd_stash(sub, json)
         }

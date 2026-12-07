@@ -64,9 +64,39 @@ pub fn cmd_stash(sub: crate::StashCmd, json: bool) -> ZResult<()> {
             author,
             paths,
             hunks,
+            interactive,
         } => {
             let (root, conn) = open_repo()?;
-            let (id, n) = if hunks.is_empty() {
+            let (id, n) = if interactive {
+                if !paths.is_empty() || !hunks.is_empty() {
+                    return Err(bad(
+                        "--interactive picks hunks itself; do not combine it with --path or --hunk",
+                    ));
+                }
+                let choices = crate::repo::stash::list_hunks(&conn, &root)?;
+                let mut selected = Vec::new();
+                let mut take_rest = false;
+                for choice in choices {
+                    if take_rest {
+                        selected.push(format!("{}:{}", choice.path, choice.number));
+                        continue;
+                    }
+                    eprintln!("{} ({}:{})", choice.preview, choice.path, choice.number);
+                    eprint!("take this hunk? [y/N/a/q] ");
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer)?;
+                    match answer.trim().to_ascii_lowercase().as_str() {
+                        "y" | "yes" => selected.push(format!("{}:{}", choice.path, choice.number)),
+                        "a" | "all" => {
+                            selected.push(format!("{}:{}", choice.path, choice.number));
+                            take_rest = true;
+                        }
+                        "q" | "quit" => break,
+                        _ => {}
+                    }
+                }
+                crate::repo::stash::save_hunks(&conn, &root, &message, &author, &selected)?
+            } else if hunks.is_empty() {
                 crate::repo::stash::save_paths(&conn, &root, &message, &author, &paths)?
             } else {
                 crate::repo::stash::save_hunks(&conn, &root, &message, &author, &hunks)?

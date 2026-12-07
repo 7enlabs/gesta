@@ -739,11 +739,12 @@ Two mistakes on the way, both worth keeping:
 `bench/long_history.py` runs the full measurement; `bench/gate.py long-history` runs a short version
 in the gate.
 
-### 8. No interactive conflict resolver
+### 8. Conflict resolution is still agent-first
 
 Conflicts are data: both sides, line numbers, context, all three whole files. An agent writes the
-answer. A human is handed conflict markers. That is a deliberate design choice, not a gap, but it
-is a difference from git that a person will notice.
+answer. A human still edits conflict markers by hand; `stash save --interactive` covers hunk choice
+for stashing, not the three-way merge. That is a deliberate design choice, not an accident, but it
+is the part of P8 that remains.
 
 ### 8b. A history question walks the log
 
@@ -804,9 +805,10 @@ startup on a shared host, and a test asserts the count rather than a duration.
   commit in a child repository that has no object here, so `ls` on a commit does not list the path -
   `sub list` does. A git client reading a repository this tool wrote sees the submodule; a reader of
   this tool's own tree has to ask `sub`.
-- **A hunk picker.** `stash save --hunk <path>:<n>` takes one hunk by number, which covers the case
-  that matters: two unrelated edits in one file. There is no interactive picker and no way to take a
-  partial line; a hunk is the finest grain, and splitting an edit that crosses a line is a manual job.
+- **A hunk picker.** `stash save --hunk <path>:<n>` takes one hunk by number, and
+  `stash save --interactive` lists every hunk, asks `y/n/a/q`, and takes the chosen ones. The preview
+  is on stderr so `--json` stays a document. There is still no way to take a partial line: a hunk is
+  the finest grain, and splitting an edit that crosses a line is a manual job.
 - **A forge fetcher.** `gesta forge push` sets a branch on GitHub, GitLab or Gitea without the git
   binary: three HTTP requests, the same ones git makes. Verified by pushing to this tool's own server
   and cloning the result with real git. What is not there is the other direction: bringing a repository
