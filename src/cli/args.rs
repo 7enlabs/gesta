@@ -1339,6 +1339,31 @@ pub enum RemoteCmd {
         #[arg(long, default_value = "main")]
         branch: String,
     },
+    /// Follow a remote branch forever, so this store answers reads from a copy
+    ///
+    /// The read-only half of replication: this store holds the same objects and serves the same
+    /// answers, and never writes upstream. Run it beside the server, not instead of it.
+    Replicate {
+        #[arg(default_value = "origin")]
+        remote: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        /// Seconds to wait between rounds when the branch has not moved
+        #[arg(long, default_value_t = 30)]
+        interval: u64,
+        /// Seconds to wait after a failed round before trying again
+        #[arg(long, default_value_t = 5)]
+        retry: u64,
+        /// Do one round and exit, for a timer to drive instead of a loop
+        #[arg(long)]
+        once: bool,
+        /// Publish the fetched head as this local branch, so clients see the name the origin serves
+        ///
+        /// Defaults to the remote branch's own name: replicating `origin/main` publishes `main`.
+        /// Without it the replica serves only the tracking ref, which no plain clone asks for.
+        #[arg(long)]
+        as_branch: Option<String>,
+    },
     /// Fetch a remote branch and merge it into the current branch
     Pull {
         #[arg(default_value = "origin")]
