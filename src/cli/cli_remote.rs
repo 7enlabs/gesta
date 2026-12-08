@@ -1270,8 +1270,7 @@ pub(super) fn pull_http(
     let pin = remote_pin(conn, remote_name)?;
     // Stream the bundle to a temp file instead of buffering it in RAM -
     // removes the 512 MiB MAX_BODY cap on bundle downloads (P4.1).
-    let bundle_tmp =
-        std::env::temp_dir().join(format!("gesta-bundle-{}-{}", std::process::id(), branch));
+    let bundle_tmp = std::env::temp_dir().join(bundle_temp_name(branch));
     let _ = std::fs::remove_file(&bundle_tmp);
     http::download_bundle_to_file(
         &http::bundle_stream_url(base, branch, &have),
@@ -1330,11 +1329,61 @@ pub(super) fn pull_http(
 /// updating remote-tracking refs. Does not check out, merge, or materialise anything.
 pub fn cmd_remote_fetch(remote_name: &str, branch: &str) -> ZResult<()> {
     let (_root, conn) = open_repo()?;
-    let base = remote_url(&conn, remote_name)?;
-    let token = remote_token(&conn, remote_name)?;
+    let (applied, head) = fetch_into(&conn, remote_name, branch)?;
+    println!(
+        "fetched {} objects from {}/{} (head {})",
+        applied,
+        remote_name,
+        branch,
+        &head[..head.len().min(12)]
+    );
+    Ok(())
+}
+
+/// The temp file a bundle is streamed into, named so a branch cannot name a directory.
+///
+/// The branch was interpolated straight into the file name, so a tracking ref like `origin/main` -
+/// which is exactly what `remote replicate` follows - turned `/tmp/gesta-bundle-1234-origin/main`
+/// into a path whose parent does not exist. The download then reported
+/// `cannot open bundle output: No such file or directory`, which reads like a missing destination
+/// directory rather than a branch name with a slash in it.
+///
+/// Every byte outside `[A-Za-z0-9._-]` becomes `_`, so `origin/main` and `origin_main` would collide;
+/// the process id is already in the name and the caller removes it before use, but a caller that
+/// fetches two slashed branches in one process would still share a file. The process id plus the
+/// sanitized name is kept rather than a hash because the name is what a person sees in `strace` or a
+/// leftover file, and a hash would make the leftover unreadable for the sake of a case that does not
+/// arise: one command fetches one branch.
+fn bundle_temp_name(branch: &str) -> String {
+    let safe: String = branch
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("gesta-bundle-{}-{}", std::process::id(), safe)
+}
+
+/// Bring one branch's objects into this store and record the remote-tracking ref.
+///
+/// Split out of `cmd_remote_fetch` because `replicate` needs the same work without the print, and a
+/// replica that re-implemented the fetch would be a second copy of the `have` list, the streaming and
+/// the tracking-ref bookkeeping - three places a divergence would be invisible until a replica was
+/// quietly behind.
+pub(super) fn fetch_into(
+    conn: &rusqlite::Connection,
+    remote_name: &str,
+    branch: &str,
+) -> ZResult<(usize, String)> {
+    let base = remote_url(conn, remote_name)?;
+    let token = remote_token(conn, remote_name)?;
     let have: Vec<String> = ancestors(
-        &conn,
-        &branch_head(&conn, branch)?.unwrap_or_else(|| "none".into()),
+        conn,
+        &branch_head(conn, branch)?.unwrap_or_else(|| "none".into()),
     )
     .unwrap_or_default();
     let have: Vec<String> = if have == vec!["none".to_string()] {
@@ -1343,11 +1392,10 @@ pub fn cmd_remote_fetch(remote_name: &str, branch: &str) -> ZResult<()> {
         have
     };
 
-    let pin = remote_pin(&conn, remote_name)?;
+    let pin = remote_pin(conn, remote_name)?;
     // Stream the bundle to a temp file instead of buffering it in RAM -
     // removes the 512 MiB MAX_BODY cap on bundle downloads (P4.1).
-    let bundle_tmp =
-        std::env::temp_dir().join(format!("gesta-bundle-{}-{}", std::process::id(), branch));
+    let bundle_tmp = std::env::temp_dir().join(bundle_temp_name(branch));
     let _ = std::fs::remove_file(&bundle_tmp);
     http::download_bundle_to_file(
         &http::bundle_stream_url(&base, branch, &have),
@@ -1358,7 +1406,7 @@ pub fn cmd_remote_fetch(remote_name: &str, branch: &str) -> ZResult<()> {
     let bundle = remote::Bundle::decode_stream(
         std::fs::File::open(&bundle_tmp)
             .map_err(|e| bad(format!("cannot open bundle temp file: {e}")))?,
-        &conn,
+        conn,
     )?;
     let _ = std::fs::remove_file(&bundle_tmp);
     let remote_head = bundle.head.clone().ok_or_else(|| {
@@ -1370,7 +1418,7 @@ pub fn cmd_remote_fetch(remote_name: &str, branch: &str) -> ZResult<()> {
 
     // Fetch the objects but do NOT move the local branch. The remote-tracking ref
     // is updated so `gesta remote merge` can integrate later.
-    let applied = remote::apply_bundle_opts(&conn, &bundle, false)?;
+    let applied = remote::apply_bundle_opts(conn, &bundle, false)?;
 
     // Record the remote-tracking branch
     let tracking = format!("{}/{}", remote_name, branch);
@@ -1379,20 +1427,97 @@ pub fn cmd_remote_fetch(remote_name: &str, branch: &str) -> ZResult<()> {
          ON CONFLICT(name) DO UPDATE SET head = excluded.head",
         rusqlite::params![tracking, &remote_head],
     )?;
-    crate::store::set_branch_head(&conn, &tracking, &remote_head)?;
+    crate::store::set_branch_head(conn, &tracking, &remote_head)?;
 
     // Refresh the branch tree for the tracking ref so `fsck` doesn't complain
-    crate::store::refresh_branch_tree(&conn, &tracking)?;
+    crate::store::refresh_branch_tree(conn, &tracking)?;
 
-    ops::record(&conn, "fetch", Some(&remote_head), Some(remote_name))?;
-    println!(
-        "fetched {} objects from {}/{} (head {})",
-        applied,
-        remote_name,
-        branch,
-        &remote_head[..remote_head.len().min(12)]
-    );
-    Ok(())
+    ops::record(conn, "fetch", Some(&remote_head), Some(remote_name))?;
+    Ok((applied, remote_head))
+}
+
+/// Keep this store current from one remote branch, forever.
+///
+/// This is the read-only half of replication, and the half that does not need a different storage
+/// model. A replica is a full store that follows another store's branch: it holds the same objects,
+/// answers `/v1/branches` and serves reads, and it never writes upstream. Pointing a client at it is
+/// the same act as pointing a client at the origin.
+///
+/// What it is not: an active-active pair. Two replicas both writing would need a conflict protocol
+/// SQLite cannot offer, which is why `docs/operations.md` says high availability needs a different
+/// storage model rather than a flag. One direction, many readers, is what this delivers.
+///
+/// The loop is `fetch_into` - the function behind `gesta remote fetch` - so a replica inherits the
+/// resumable download, the `have` list that stops a re-fetch of history it already holds, and the
+/// remote-tracking ref bookkeeping. A failure is retried after `retry_secs` and only the last few lines
+/// are kept, because a replica runs unattended and an unreachable origin is the normal case for a
+/// while, not an emergency.
+pub fn cmd_replicate(
+    remote_name: &str,
+    branch: &str,
+    interval_secs: u64,
+    retry_secs: u64,
+    once: bool,
+    serve_as: Option<&str>,
+) -> ZResult<()> {
+    let (_root, conn) = open_repo()?;
+    let interval = std::time::Duration::from_secs(interval_secs.max(1));
+    let retry = std::time::Duration::from_secs(retry_secs.max(1));
+    let mut rounds: u64 = 0;
+    loop {
+        rounds += 1;
+        // Read the local head before the fetch, not `last` across rounds. `--once` is a fresh process
+        // every time by design (a timer drives it), so a variable carried across rounds could never
+        // see a previous value and every round reported "is now" whether or not anything moved. The
+        // comparison that survives both shapes is the one against what this store already holds.
+        let before = crate::store::branch_head(&conn, serve_as.unwrap_or(branch))?;
+        match fetch_into(&conn, remote_name, branch) {
+            Ok((_sent, head)) => {
+                // The count `fetch_into` returns is objects *sent*, not objects new: the traversal
+                // walks the changeset's whole file list, so a round where nothing moved still reports
+                // one. Printing it beside "unchanged" would read as a contradiction, so the number is
+                // only shown on the round that actually advanced the head.
+                let short = &head[..head.len().min(12)];
+                // The tracking ref is `origin/main`; a client that points at this replica expects
+                // `main`, because that is what the origin serves. Without this the replica answered
+                // `/v1/branches` with `origin/main` and an empty `main`, so a plain
+                // `remote clone <replica>` picked nothing and a `--branch origin/main` was needed -
+                // a replica that is not a drop-in is not a replica.
+                if let Some(local) = serve_as {
+                    conn.execute(
+                        "INSERT INTO branches(name, head, created_at, from_branch) VALUES(?1, NULL, 0, NULL)
+                         ON CONFLICT(name) DO NOTHING",
+                        rusqlite::params![local],
+                    )?;
+                    crate::store::set_branch_head(&conn, local, &head)?;
+                    crate::store::refresh_branch_tree(&conn, local)?;
+                }
+                if before.as_deref() == Some(head.as_str()) {
+                    println!("round {rounds}: unchanged at {short}");
+                } else {
+                    match serve_as {
+                        Some(local) => println!(
+                            "round {rounds}: {local} is now {short} (from {remote_name}/{branch})"
+                        ),
+                        None => {
+                            println!("round {rounds}: head is now {short} ({remote_name}/{branch})")
+                        }
+                    }
+                }
+                if once {
+                    return Ok(());
+                }
+                std::thread::sleep(interval);
+            }
+            Err(e) => {
+                eprintln!("round {rounds}: {e}; retrying in {}s", retry.as_secs());
+                if once {
+                    return Err(e);
+                }
+                std::thread::sleep(retry);
+            }
+        }
+    }
 }
 
 /// Clone over HTTP: ask for the branch list, fetch the first branch.
@@ -1443,8 +1568,7 @@ pub(super) fn clone_http(
 
     // Stream the bundle to a temp file instead of buffering it in RAM -
     // removes the 512 MiB MAX_BODY cap on bundle downloads (P4.1).
-    let bundle_tmp =
-        std::env::temp_dir().join(format!("gesta-bundle-{}-{}", std::process::id(), branch));
+    let bundle_tmp = std::env::temp_dir().join(bundle_temp_name(&branch));
     let _ = std::fs::remove_file(&bundle_tmp);
     http::download_bundle_to_file(
         &http::bundle_stream_url_depth(base, &branch, &[], depth),
@@ -1645,12 +1769,59 @@ pub use crate::cli::tokens::*;
 
 /// List what a remote holds.
 ///
-/// Only an object store can be asked: a filesystem remote already answers through
-/// its own database and an HTTP remote would need a listing endpoint that no
-/// deployment is required to expose.
+/// An object store is asked through its own listing, and an HTTP remote through `/v1/branches`, which
+/// the server has answered since bundles were split from the ref fetch. The old comment here said an
+/// HTTP listing would need an endpoint no deployment is required to expose; that endpoint exists, and
+/// the clone error path already tells a person to use this command, so leaving it unimplemented made
+/// a message point at a command that could not answer.
+///
+/// An HTTP listing prints the head as well as the name. That second column is the thing that decides
+/// a clone: `main` with no head is a branch that cannot be cloned, and a listing without heads cannot
+/// show the difference.
 pub fn cmd_remote_ls(remote_name: &str) -> ZResult<()> {
     let (_root, conn) = open_repo()?;
     let url = remote_url(&conn, remote_name)?;
+
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let base = url.trim_end_matches('/');
+        let token = remote_token(&conn, remote_name)?;
+        let pin = crate::store::get_state(&conn, "pin")?;
+        let (status, body) = http::request_with_pin(
+            "GET",
+            &format!("{base}/v1/branches"),
+            None,
+            token.as_deref(),
+            pin.as_deref(),
+        )?;
+        if status != 200 {
+            return Err(bad(format!(
+                "cannot list branches at {base} ({status}): {}",
+                String::from_utf8_lossy(&body).trim()
+            )));
+        }
+        let listing = String::from_utf8_lossy(&body);
+        let rows: Vec<(&str, &str)> = listing
+            .lines()
+            .filter_map(|l| {
+                let mut p = l.split('\t');
+                let name = p.next().filter(|s| !s.is_empty())?;
+                Some((name, p.next().unwrap_or("-").trim()))
+            })
+            .collect();
+        if rows.is_empty() {
+            println!("no branches at {base}");
+            return Ok(());
+        }
+        println!("{base} ({} branch(es))", rows.len());
+        for (name, head) in rows {
+            if head == "-" || head.is_empty() {
+                println!("  {name}  (no changeset, cannot be cloned)");
+            } else {
+                println!("  {name}  {head}");
+            }
+        }
+        return Ok(());
+    }
 
     if url.starts_with("s3://") {
         let (cfg, prefix) = crate::transport::s3::S3Config::from_url(&url)?;
@@ -1671,9 +1842,10 @@ pub fn cmd_remote_ls(remote_name: &str) -> ZResult<()> {
         return Ok(());
     }
 
-    Err(bad(
-        "listing is only supported for s3:// remotes".to_string()
-    ))
+    Err(bad(format!(
+        "cannot list {url}: it is a filesystem path, which already answers through its own database \
+         (`gesta -C <path> branch list`), and this command speaks s3:// and http(s)://"
+    )))
 }
 
 /// Write the files named by a snapshot to disk.

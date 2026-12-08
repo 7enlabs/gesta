@@ -265,6 +265,10 @@ def main() -> int:
         # `Usage: gesta changeset create <MESSAGE>`, so the check cannot be "the word required is
         # absent". It looks for a `gesta ...` line after the usage block, which is the example this
         # program adds.
+        # Subcommands that loop until killed, kept separate from `skip` because `skip` also skips the
+        # parent's own case and `remote` must stay in the sweep for its other subcommands.
+        NON_TERMINATING = {("remote", "replicate")}
+
         def commands_of(prefix):
             listing = sh([ZF, "--help"] if prefix is None else [ZF, prefix, "--help"], full)
             out, seen, found = (listing.stdout or ""), False, []
@@ -280,14 +284,21 @@ def main() -> int:
                         found.append(parts[0])
             return found
 
-        # `serve`, `mcp` and `watch` do not exit, so a timeout says nothing about their messages.
+        # Commands that do not exit on their own, so a timeout says nothing about their messages.
         # Each is covered by its own gate step.
+        #
+        # `remote replicate` joins this list for a different reason than the other three: it is not a
+        # server, it is a loop that follows a branch. Run with no arguments it starts that loop, waits
+        # thirty seconds, and hits this sweep's twenty-second timeout - which is the command behaving
+        # as documented, not a bare parser message. `bench/replicate.py` drives it with `--once`.
         skip = {"serve", "mcp", "watch"}
         cases = [(c,) for c in commands_of(None) if c not in skip]
         for parent in commands_of(None):
             if parent in skip or parent == "init":
                 continue
             for sub in commands_of(parent):
+                if (parent, sub) in NON_TERMINATING:
+                    continue
                 cases.append((parent, sub))
 
         bare = []

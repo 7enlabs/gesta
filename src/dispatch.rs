@@ -645,6 +645,17 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             } => cli_remote::cmd_inspect(&remote, &branch, json_inspect || json, check_identity),
             RemoteCmd::Push { remote, branch } => cli::cmd_push(&remote, branch.as_deref()),
             RemoteCmd::Fetch { remote, branch } => cli_remote::cmd_remote_fetch(&remote, &branch),
+            RemoteCmd::Replicate {
+                remote,
+                branch,
+                interval,
+                retry,
+                once,
+                as_branch,
+            } => {
+                let local = as_branch.unwrap_or_else(|| branch.clone());
+                cli_remote::cmd_replicate(&remote, &branch, interval, retry, once, Some(&local))
+            }
             RemoteCmd::Pull {
                 remote,
                 branch,

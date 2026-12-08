@@ -703,8 +703,8 @@ pub(super) fn pick_main_from_listing(listing: &str) -> ZResult<String> {
         1 => Ok(with_head.remove(0)),
         0 => Ok("main".to_string()),
         _ => Err(bad(format!(
-            "the remote has no changeset on `main` and {} other branch(es) with one ({}); name the \
-             branch to clone with --branch",
+            "the remote has no changeset on `main` and {} other branch(es) with one ({}); list them \
+             with `gesta remote ls <name>` and clone one with `--branch`",
             with_head.len(),
             with_head.join(", ")
         ))),

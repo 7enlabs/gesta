@@ -127,6 +127,19 @@ def main():
         record("GET /v1/branches lists the branch and its head",
                "main\tcs" in listing, listing)
 
+        # --- `remote ls` answers over http, and shows which branch can be cloned ---
+        #
+        # The command refused http remotes until the clone error path started telling people to use
+        # it, so this check exists to keep the two ends of that message honest. The head column is
+        # the part that matters: an empty `main` prints as not clonable.
+        lsdir = os.path.join(ROOT, "lsbox")
+        os.makedirs(lsdir)
+        run("init", cwd=lsdir)
+        run("remote", "add", "origin", f"http://127.0.0.1:{port}", cwd=lsdir)
+        rc, out = run("remote", "ls", "origin", cwd=lsdir)
+        record("remote ls answers for an http remote",
+               rc == 0 and "main" in out and "branch(es)" in out, out)
+
         # --- clone over http ---
         clone_dir = os.path.join(ROOT, "clone1")
         rc, out = run("remote", "clone", f"http://127.0.0.1:{port}", clone_dir, cwd=ROOT)
@@ -134,6 +147,41 @@ def main():
         content = read(clone_dir, "src/main.rs") if ok else ""
         record("clone over http materialises the files",
                ok and "fn main()" in content, f"{out} | {content!r}")
+
+        # --- a clone takes the branch that has a changeset, not an empty `main` by name ---
+        #
+        # A store created here starts with no changeset on `main`. A remote can therefore hold
+        # `main<TAB>-` beside a branch that has a head, and choosing by name sent the clone at the
+        # empty one: the server answered 200 with a zero-byte body and the decoder said
+        # `incomplete deflate stream` (#760).
+        sided = os.path.join(ROOT, "sidehead")
+        os.makedirs(sided)
+        run("init", cwd=sided)
+        run("branch", "create", "feature", cwd=sided)
+        run("switch", "feature", cwd=sided)
+        write(sided, "only.txt", "on feature\n")
+        commit(sided, "the only changeset")
+        sport = free_port()
+        sserver = subprocess.Popen(
+            [ZF, "serve", "--bind", "127.0.0.1", "--port", str(sport)],
+            cwd=sided, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            if wait_for_health(sport):
+                sc = os.path.join(ROOT, "sideclone")
+                rc, out = run("remote", "clone", f"http://127.0.0.1:{sport}", sc, cwd=ROOT)
+                took = os.path.exists(os.path.join(sc, "only.txt"))
+                record("clone takes the branch with a changeset when main is empty",
+                       rc == 0 and took and "feature" in out, out)
+            else:
+                record("clone takes the branch with a changeset when main is empty", False,
+                       "side server did not start")
+        finally:
+            sserver.terminate()
+            try:
+                sserver.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                sserver.kill()
 
         # --- .gitignore survived the round trip ---
         env_absent = not os.path.exists(os.path.join(clone_dir, ".env"))

@@ -154,9 +154,18 @@ only vulnerabilities, so this is a warning rather than a failure, and this secti
 stays one instead of someone silencing it with an `ignore` nobody can explain later.
 
 `paste` is not a dependency of gesta. `cargo tree -i paste --target all` puts it under `winfsp`, which
-is a **build** dependency for `cfg(windows)` only: it generates the FUSE mount shim. It is not linked
-into the shipped binary on any platform, and the Unix builds never compile it. There is no version to
-move to, and the crate it comes from does not offer a feature to drop it.
+is a `cfg(windows)` dependency: it is the driver `gesta mount` uses on Windows, and `paste` is the proc
+macro behind its generated bindings. `winfsp` lists it under
+`[target."cfg(windows)".dependencies.paste]` with no feature to turn it off, so it cannot be removed
+without replacing the mount driver. Unix builds never compile it, and CI builds Windows on every PR.
+
+**An earlier version of this section said `winfsp` was a build dependency only, and it was wrong.**
+Dropping it from `[target.'cfg(windows)'.build-dependencies]` - where it was borrowed for one
+`cargo:rustc-link-arg` call - does not remove `paste`, because the runtime entry remains. Measured:
+after inlining that build helper into `build.rs` and deleting the build dependency, `cargo tree -i
+paste --target all` still printed `winfsp -> gesta`, and `cargo audit` still reported the warning. The
+inlining was reverted: it would have moved a link flag into hand-written code that no non-Windows job
+compiles, in exchange for a warning that did not go away.
 
 If `winfsp` ever loses the dependency, `cargo audit` goes quiet on its own. If either one gains an
 actual vulnerability rather than a maintenance warning, the gate fails and this section is wrong -
@@ -167,8 +176,24 @@ which is the point of writing down what was accepted rather than leaving it to m
 - The process is the unit of failure. If it exits, clients retry; SQLite recovery applies.
 - A backup is the unit of disaster recovery. Test the restore, not only the backup.
 - A repository is the unit of isolation. There is no shared object namespace.
-- High availability, active-active writers and cross-host replication are not implemented. They are
-  not a small flag; they require a different storage model.
+- High availability and active-active **writers** are not implemented, and are not a small flag: two
+  hosts accepting writes into their own SQLite files need a conflict protocol to decide whose history
+  wins, which changes the storage model rather than adding an option.
+- A **read replica** is implemented, and is the half of replication that does not need one.
+  `gesta remote replicate <remote> --branch main` follows a branch forever, bringing each new head
+  into this store through the same path `gesta remote fetch` uses, and publishes it under the branch
+  name the origin serves so a client can clone the replica with no `--branch`. Point the server at the
+  replica and it answers reads from its own copy.
+
+      # on the replica
+      gesta remote add origin https://origin.example
+      gesta remote replicate origin --branch main            # loop, 30s between rounds when idle
+      gesta remote replicate origin --branch main --once     # or let a timer drive it
+      gesta serve --port 8080
+
+  Measured by `bench/replicate.py`: a plain `remote clone` of the replica works, follows a second
+  origin commit, and a round with nothing new reports `unchanged` rather than a fresh head. The
+  replica never writes upstream: every write path is still the origin's.
 
 ## 9. Checklist for a new deployment
 
