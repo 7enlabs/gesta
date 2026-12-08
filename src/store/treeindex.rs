@@ -39,6 +39,11 @@ pub enum Node {
 }
 
 /// A branch's paths, and the directories implied by them.
+// The mount drivers differ by platform and so do the methods they call: the Linux driver reads files
+// through `read_into` and the macOS one drives checkout through `lookup` and `is_dir`, so a method one
+// of them never touches reads as dead code on the other. macOS is where that showed up, as a clippy
+// `-D warnings` failure in CI that a Linux gate cannot see.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub struct TreeIndex {
     /// Repository path to blob hash. The root is not in here.
     files: HashMap<String, String>,
