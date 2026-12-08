@@ -167,6 +167,15 @@ impl Pack {
     /// times: quadratic I/O, and a per-read memory spike equal to the pack. Measured on a 256 MB
     /// pack, reading one small object grew peak RSS by 261,976 KiB; it now grows it by less than
     /// the 64 MiB the test allows.
+    /// Every name this pack holds, in no particular order.
+    ///
+    /// Needed by anything that has to enumerate a repository rather than look one object up: the
+    /// index maps names to offsets, so the set is already in memory and no read of the pack body
+    /// happens here.
+    pub fn names(&self) -> Vec<String> {
+        self.offsets.keys().cloned().collect()
+    }
+
     pub fn read(&self, hash: &str) -> ZResult<Option<Packed>> {
         let Some(&offset) = self.offsets.get(hash) else {
             return Ok(None);
