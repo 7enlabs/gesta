@@ -40,6 +40,29 @@ def test_the_generic_client_sends_an_agent_and_one_version_segment():
     assert '"User-Agent": self.USER_AGENT' in open(mcp_bench.__file__, encoding="utf-8").read()
 
 
+def test_a_fabricated_answer_without_a_tool_call_does_not_score():
+    """A reply that names the right word is not an answer the tool gave.
+
+    Measured on `openai/gpt-5-nano` on 08/12: for `status_is_clean` it replied with
+    `{"jsonrpc":"2.0","id":1,"result":{"state":"clean","working_tree":[]}}` and called nothing, and
+    `_answer_matches` found "clean" in that fabrication and scored the task solved. On
+    `latest_commit_message` it invented `cs1234 ... "Fix race condition in cache invalidation"`.
+    Two of four tasks were scored on text the model wrote about a server it never asked.
+    """
+    import mcp_bench
+
+    source = open(mcp_bench.__file__, encoding="utf-8").read()
+    assert "calls_made = 0" in source
+    assert "calls_made += 1" in source
+    assert "if calls_made and _check_solved(task, tmp):" in source, (
+        "the task check must not run for a session that called nothing"
+    )
+    assert "if not solved and calls_made and _answer_matches(task, final_reply):" in source, (
+        "the reply check must not run for a session that called nothing"
+    )
+    assert '"tool_calls": calls_made' in source, "the record must say how many calls were made"
+
+
 def test_a_provider_refusal_is_not_scored_as_a_wrong_answer():
     """A 429 or a 400 from the provider produced no model answer.
 
