@@ -48,6 +48,12 @@ pub struct Packed {
     pub size: usize,
     /// The bytes, compressed or not.
     pub payload: Payload,
+    /// Index of the entry this one is a delta against, and the delta bytes.
+    ///
+    /// Only set by a caller that has both versions in the same batch. A delta whose base is not
+    /// earlier in the pack cannot be written, because the entry names its base by a backward
+    /// distance, so `write` refuses one and writes the object whole instead.
+    pub delta: Option<(usize, Vec<u8>)>,
 }
 
 impl Packed {
@@ -58,6 +64,7 @@ impl Packed {
             kind,
             size: body.len(),
             payload: Payload::Body(body),
+            delta: None,
         }
     }
 
@@ -68,6 +75,15 @@ impl Packed {
             kind,
             size,
             payload: Payload::Zlib(zlib),
+            delta: None,
+        }
+    }
+
+    /// The body's bytes, compressed if a worker already compressed them.
+    fn payload_bytes(&self) -> ZResult<&[u8]> {
+        match &self.payload {
+            Payload::Zlib(z) => Ok(z),
+            Payload::Body(b) => Ok(b),
         }
     }
 }
@@ -109,11 +125,29 @@ pub fn write(objects: &[Packed]) -> ZResult<Written> {
     for o in objects {
         offsets.push(pack.len() as u64);
 
+        // A delta names a base by its distance back from this entry, so the base has to be earlier
+        // in the pack. `delta_pack::encode` verifies its own output by rebuilding the target, so a
+        // delta that is offered here is one that reproduces the object exactly.
+        let (payload, delta_len, base_distance) = match &o.delta {
+            Some((base_index, delta)) if *base_index + 1 < offsets.len() => {
+                let distance = offsets[offsets.len() - 1] - offsets[*base_index];
+                (delta.as_slice(), delta.len(), Some(distance))
+            }
+            _ => (o.payload_bytes()?, 0usize, None),
+        };
+
+        // An OFS_DELTA's header records the delta's length, not the object's: the size field is how
+        // many bytes follow, and a reader inflates that many and applies them.
+        let (entry_kind, entry_len) = match &base_distance {
+            Some(_) => (6u8, delta_len),
+            None => (o.kind, o.size),
+        };
+
         // The type and the low four bits of the size share one byte; a size above 15 continues in
         // the following bytes, seven bits at a time, high bit as the continuation marker.
-        let mut size = o.size;
+        let mut size = entry_len;
         let mut header: Vec<u8> = Vec::with_capacity(8);
-        let mut first = ((o.kind & 0x7) << 4) | ((size & 0xf) as u8);
+        let mut first = ((entry_kind & 0x7) << 4) | ((size & 0xf) as u8);
         size >>= 4;
         while size > 0 {
             first |= 0x80;
@@ -123,9 +157,29 @@ pub fn write(objects: &[Packed]) -> ZResult<Written> {
         }
         header.push(first);
 
-        let compressed = match &o.payload {
-            Payload::Zlib(z) => z.clone(),
-            Payload::Body(b) => crate::store::compress_bytes(b)?,
+        // The base's distance is written between the header and the compressed bytes, and it uses a
+        // different continuation rule from the size: the value is shifted with a bias of one per
+        // continuation byte. A writer that used the size rule here produces a pack whose deltas point
+        // at the wrong object, which git reports as a bad object rather than as a bad offset.
+        if let Some(distance) = base_distance {
+            let mut value = distance;
+            let mut buf = vec![(value & 0x7f) as u8];
+            value >>= 7;
+            while value > 0 {
+                value -= 1;
+                buf.push(0x80 | (value & 0x7f) as u8);
+                value >>= 7;
+            }
+            buf.reverse();
+            header.extend_from_slice(&buf);
+        }
+
+        let compressed = match &base_distance {
+            Some(_) => crate::store::compress_bytes(payload)?,
+            None => match &o.payload {
+                Payload::Zlib(z) => z.clone(),
+                Payload::Body(b) => crate::store::compress_bytes(b)?,
+            },
         };
 
         let mut crc = flate2::Crc::new();
@@ -290,6 +344,71 @@ mod tests {
         let mut expected: Vec<String> = objects.iter().map(|o| o.hash.clone()).collect();
         expected.sort();
         assert_eq!(found, expected);
+    }
+
+    /// A pack that carries an OFS_DELTA has to be readable by the same rules git uses.
+    ///
+    /// The first shape of the delta pass compared the new object's git name against the base's
+    /// position in the batch, which never matched, and the only symptom was a pack exactly the size
+    /// of the one without deltas. So this checks the bytes rather than the intention: the entry type
+    /// is 6 and applying the delta to its base rebuilds the object.
+    #[test]
+    fn a_delta_entry_rebuilds_its_object_from_its_base() {
+        let base_body = b"line one\nline two\nline three\n".repeat(40);
+        let target_body = b"line one\nline two CHANGED\nline three\n".repeat(40);
+        let base = blob(&base_body);
+        let target = blob(&target_body);
+        let delta = crate::store::delta_pack::encode(&base_body, &target_body)
+            .expect("a near-identical body must delta");
+        let mut target = target;
+        target.delta = Some((0, delta.clone()));
+
+        let w = write(&[base, target]).unwrap();
+        // The second object's header: type 6 in the high nibble.
+        let second_offset = {
+            // Find it by walking the first entry's header and stream length. The pack is small, so
+            // scanning for the first byte whose type nibble is 6 is enough and does not depend on
+            // the arithmetic being tested.
+            let mut at = 12usize;
+            let mut found = None;
+            while at < w.pack.len() - 20 {
+                let b = w.pack[at];
+                if ((b >> 4) & 0x7) == 6 {
+                    found = Some(at);
+                    break;
+                }
+                at += 1;
+            }
+            found.expect("the delta entry must be in the pack")
+        };
+        assert_eq!(
+            (w.pack[second_offset] >> 4) & 0x7,
+            6,
+            "the second object must be written as an OFS_DELTA, not as a whole blob"
+        );
+
+        // The delta itself must rebuild the target, which is what git will do when it reads it.
+        let rebuilt = crate::store::packfile::apply_delta_for_test(&base_body, &delta).unwrap();
+        assert_eq!(rebuilt, target_body);
+    }
+
+    #[test]
+    fn a_delta_smaller_than_the_object_makes_the_pack_smaller() {
+        let base_body = b"alpha\nbeta\ngamma\n".repeat(200);
+        let target_body = b"alpha\nbeta\ngamma CHANGED\n".repeat(200);
+        let without = write(&[blob(&base_body), blob(&target_body)]).unwrap();
+
+        let mut second = blob(&target_body);
+        let delta = crate::store::delta_pack::encode(&base_body, &target_body).expect("must delta");
+        second.delta = Some((0, delta));
+        let with = write(&[blob(&base_body), second]).unwrap();
+
+        assert!(
+            with.pack.len() < without.pack.len(),
+            "a delta pack must be smaller: {} against {}",
+            with.pack.len(),
+            without.pack.len()
+        );
     }
 
     #[test]

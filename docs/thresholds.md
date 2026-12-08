@@ -40,14 +40,14 @@ Read `python3 bench/thresholds.py` for the whole table; these are the rows a rea
 - `git.import.100k` is **55.4 s** against a **120 s** budget, `within`. It carried no number for two
   days: the import did not finish in thirty minutes while writing 100,102 objects. Three fixes later it
   does, at 0.55 ms per file against 0.36 at 20,000, which is the number to watch.
-- `git.export.100k` is **3.8 s** against a **20 s** budget, `within`. Three runs on 08/12 after the
-  export writes packfiles and reads object bodies on the worker threads read 3,820 / 3,787 / 3,786 ms.
-  `git add` plus `git commit` reads 3,684 / 3,562 / 3,594 ms on the same tree, so the export is
-  **1.05x** git - level in practice, and still not faster, which the row says rather than rounding.
-  It was 5,980 ms with loose objects and 4,414 ms with packs alone; the change from 4,414 to 3,787 was
-  the body read, not compression, because each worker now opens its own read-only connection instead
-  of waiting on one `Connection` that is not `Sync`. `git fsck` is silent, `git index-pack --verify`
-  passes on every pack, and `git ls-tree -r` counts exactly 100,000 paths.
+- `git.export.100k` is **3.8 s** against a **20 s** budget, `within`. Three runs on 08/12 read 3,697 /
+  3,796 / 3,796 ms with packfiles, per-worker read-only connections and `OFS_DELTA` entries. `git add`
+  plus `git commit` reads 3,562 to 3,684 ms on the same tree, so the export is **1.03x to 1.07x** -
+  level in practice, still not faster, and said that way rather than rounded. Deltas do not move this
+  row because every file on it holds unique content; they move the history case, where 40 revisions of
+  one 214,752-byte file pack to **25,779 bytes** against git's 14,724 (was 447,087 without deltas).
+  `git fsck` is silent, `git index-pack --verify` passes on every pack, and `git ls-tree -r` counts
+  exactly 100,000 paths.
 
 A thresholds file that only lists the numbers that pass is a marketing page. A thresholds file that
 keeps saying a row fails after it started passing is the same lie in the other direction, which is why

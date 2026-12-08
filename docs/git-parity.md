@@ -11,11 +11,14 @@ something rather than by reading the code. The order is by what blocks the most.
 
 ## Closed in this round
 
-- **Packfile writing.** An export wrote one loose object per object, which on a 100,000-file tree is
-  100,102 `create` + `write` + `rename` calls and 3.2 s of the 5.1 s the export took. It now writes
-  packs: **4.4 s**, against git's 3,642 ms for the same tree, down from 5,980 ms and 1.47x to 1.21x.
-  `git fsck` is silent, `git index-pack --verify` passes on every pack, and `git ls-tree -r` counts
-  exactly 100,000 paths. Still slower than git, and named as such rather than rounded away.
+- **Packfile writing, including deltas.** An export wrote one loose object per object, which on a
+  100,000-file tree is 100,102 `create` + `write` + `rename` calls and 3.2 s of the 5.1 s the export
+  took. It writes packs now, and a blob that changed between two changesets travels as an `OFS_DELTA`
+  against its previous version rather than in full. Measured: **3,697-3,796 ms** against git's
+  3,562-3,684 on the 100,000-file tree (1.03x to 1.07x, level and still not faster), and on 40
+  revisions of one 214,752-byte file the pack is **25,779 bytes** against git's 14,724, where the
+  writer without deltas produced 447,087. `git fsck` is silent, `git index-pack --verify` passes on
+  every pack, and `git ls-tree -r` counts exactly 100,000 paths.
 - **Binary files.** They were refused outright, so any repository with an image was unusable.
   Stored raw now, carried in bundles, restored byte for byte.
 - **Packfiles.** `git gc` moves every object into a pack and every branch into `packed-refs`.
