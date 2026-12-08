@@ -40,9 +40,11 @@ Read `python3 bench/thresholds.py` for the whole table; these are the rows a rea
 - `git.import.100k` is **55.4 s** against a **120 s** budget, `within`. It carried no number for two
   days: the import did not finish in thirty minutes while writing 100,102 objects. Three fixes later it
   does, at 0.55 ms per file against 0.36 at 20,000, which is the number to watch.
-- `git.export.100k` is **7.1 s** against a **60 s** budget, `within`. The page carried **840 s (14
-  minutes)** from 30/11, 118 times today's reading, because the tree and blob caches landed after that
-  measurement and nobody re-ran the row. Three runs on 07/12 read 7,415 / 7,082 / 6,982 ms; `git fsck`
+- `git.export.100k` is **6.0 s** against a **20 s** budget, `within`. Three runs on 08/12 read 5,933 /
+  6,081 / 5,971 ms after the blob writes were spread across cores; `git add` plus `git commit` on the
+  same tree takes 3,995 ms, so the export is **1.47x** git rather than slower than it by a factor of
+  three. It read 7.1 s earlier the same day, and the page had carried **840 s (14 minutes)** from 30/11
+  because the tree and blob caches landed after that measurement and nobody re-ran the row. `git fsck`
   on the export is clean and `git ls-tree -r` counts exactly 100,000 paths. This is the row that shows
   why a stale measurement is worse than no measurement: it made the front door look unusable.
 

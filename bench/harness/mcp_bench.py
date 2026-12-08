@@ -392,6 +392,12 @@ def run_mcp_bench(
         solved = False
         not_run = False
         final_reply = ""
+        # How many tool calls actually reached the server. A model that invents a plausible result
+        # document without calling anything passed `_answer_matches`, because the expected word
+        # appeared in the text it made up. Measured on `openai/gpt-5-nano`: it answered
+        # `status_is_clean` with a fabricated `{"state":"clean","working_tree":[]}` and no tool call,
+        # and was scored as solved. A task is only solved if the server was asked.
+        calls_made = 0
 
         try:
             for turn in range(max_turns):
@@ -426,6 +432,7 @@ def run_mcp_bench(
                     tool_name = tc.get("name")
                     tool_args = tc.get("arguments", {})
                     result = session.call_tool(tool_name, tool_args)
+                    calls_made += 1
                     unknown = "unknown tool" in json.dumps(result)
                     if os.environ.get("MCP_BENCH_VERBOSE"):
                         print(f"  [turn {turn + 1}] {tool_name}({json.dumps(tool_args)[:120]}) -> {json.dumps(result)[:300]}", flush=True)
@@ -453,7 +460,7 @@ def run_mcp_bench(
                         })
 
                 # Check if task is solved by running its check
-                if _check_solved(task, tmp) or _answer_matches(task, reply):
+                if calls_made and _check_solved(task, tmp):
                     solved = True
                     final_reply = reply
                     break
@@ -470,7 +477,10 @@ def run_mcp_bench(
             if any(code in error for code in ("HTTP 429", "HTTP 401", "HTTP 402", "HTTP 403")):
                 not_run = True
 
-        if not solved and _answer_matches(task, final_reply):
+        # The final answer counts only when the task was actually asked of the server. The check
+        # above runs the task's own shell check; this one reads the reply, and a reply with no
+        # tool call behind it is a guess the model wrote, not an answer the tool gave.
+        if not solved and calls_made and _answer_matches(task, final_reply):
             solved = True
 
         session.close()
@@ -483,6 +493,7 @@ def run_mcp_bench(
             "seconds": round(elapsed, 2),
             "error": error,
             "not_run": not_run,
+            "tool_calls": calls_made,
         }
 
     finally:

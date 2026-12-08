@@ -217,20 +217,35 @@ exposed were in the harness, not in the model:
 
 Both are fixed and covered by `test_the_generic_client_sends_an_agent_and_one_version_segment`.
 
-What the credit bought, before it ran out:
+A fourth fault turned up while measuring, and it was the worst of the four:
 
-| Model | tasks | result |
-|---|---|---|
-| `cc/claude-haiku-5-5` (gateway) | 4 | **4/4**, 34.6 / 12.5 / 17.8 / 21.7 s |
-| `google/gemini-2.5-flash-lite` (gateway) | 4 | **4/4** on four consecutive runs, 4.6-22.1 s; one earlier run refused with 503 and is counted as not run |
+- **A fabricated answer scored as solved.** `openai/gpt-5-nano` answered `status_is_clean` with
+  `{"jsonrpc":"2.0","id":1,"result":{"state":"clean","working_tree":[]}}` and called no tool at all,
+  and `_answer_matches` found the word "clean" in that invention and scored the task. On
+  `latest_commit_message` it invented `cs1234 ... "Fix race condition in cache invalidation"`. Two of
+  four tasks were scored on text the model wrote about a server it never asked. A task now counts only
+  if at least one `tools/call` reached the server, and the record carries `tool_calls` so a reader can
+  see it.
 
-`cc/claude-opus-5-5` never ran: the gateway wanted 16,986 tokens for one request with 14,248 left, and
-answered `402`. That is a balance, not a finding, and the harness now prints it as `NOT RUN` rather
-than `0/4` - which is the whole point of the change above.
+After that guard, on the paid OpenRouter account with the key limit raised:
 
-So the frontier claim the earlier tables could not make is now half made: two names outside the free
-tier answer the MCP surface, and both saturate the four tasks. The tasks are still one call each, so
-this is a floor, not a ranking. `docs/thresholds.md` records the budget; this section records the run.
+| Model | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| `anthropic/claude-haiku-5.5` | 4/4 | 4/4 | 4/4 |
+| `google/gemini-2.5-flash-lite` | 4/4 | 4/4 | 4/4 |
+| `openai/gpt-5-nano` | 3/4 | 2/4 | 1/4 |
+
+`gpt-5-nano` is the first model in this file that does not saturate the set, and the shape of its
+failures is the interesting part: it alternates between calling a tool and narrating a plausible
+result. That is the behaviour the guard exists to catch, and before the guard it would have read 4/4.
+
+The same four tasks through a paid gateway earlier in the day gave `cc/claude-haiku-5-5` 4/4 and
+`google/gemini-2.5-flash-lite` 4/4 on four consecutive runs. `cc/claude-opus-5-5` never ran there: the
+gateway wanted 16,986 tokens for one request with 14,248 left and answered `402`, which the harness
+prints as `NOT RUN`.
+
+The tasks are still one call each, so the ceiling is a floor, not a ranking: every model above a 1.7B
+floor saturates them except `gpt-5-nano`, and `liquid/lfm-3-1.7b:free` scores 0/4.
 
 ## The model runs on a schedule
 
