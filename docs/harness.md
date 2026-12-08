@@ -164,6 +164,74 @@ that survives the budget as `provider` rather than as a wrong answer. The same r
 **no provider failures** and eight real attempts. A 400 or a 403 is not retried: repeating a
 malformed request only makes the mistake slower.
 
+## Measured through MCP on 07/12/2026, and what it took to make the number honest
+
+The MCP benchmark asks four tasks that the server's own tools can answer, with no shell. Before any
+of it meant anything, three instrument faults had to be fixed, and each one had been turning a
+working tool into a wrong number:
+
+- **A reasoning model's reply is `content: null`.** The OpenRouter client read
+  `message.content` and returned `None`; the run then indexed into it. `nvidia/nemotron-3-ultra-550b-a55b:free`
+  answers with its words in `reasoning`, so every turn produced `None` and the run ended in a crash or
+  a zero. `reply_text` now handles four shapes in one place: plain content, native `tool_calls`, a
+  reasoning-only reply, and an empty `choices` list, which raises with the reply it could not read.
+- **The session was never initialised.** `initialize` was sent, its reply was left in the stream, and
+  `protocolVersion` was `2024-11-05` while the server answers `2026-07-28`. A model that answered "no
+  tools were provided" was reported as a model failure. The harness now reads the initialize reply,
+  raises on an error there, and refuses to score a session whose `tools/list` is empty.
+- **A provider refusal was scored as a wrong answer.** `google/gemma-4-31b-it:free` answered every
+  task with `HTTP 429 ... temporarily rate-limited upstream` and the summary read `0/4 solved`. A 429
+  or an auth failure says nothing about the model or the tool; those tasks now print `NOT RUN` and the
+  summary counts them apart, and the exit code is not a failure when the only misses are refusals.
+
+Three consecutive runs after the fixes, 4 tasks each, free models only:
+
+| Model | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| `nvidia/nemotron-3-ultra-550b-a55b:free` | 4/4 | 4/4 | 4/4 |
+| `nvidia/nemotron-3.5-lightning:free` | 4/4 | 4/4 | 4/4 |
+| `nvidia/nemotron-3.5-super-vl:free` | 4/4 | 4/4 | 4/4 |
+| `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` | 4/4 | 4/4 | 4/4 |
+| `liquid/lfm-3-1.7b:free` | 0/4 | 0/4 | 0/4 |
+
+Read this as a ceiling, not a ranking. The four tasks are one call each for a model that can follow
+the JSON-RPC instruction, so 4/4 means "the tool answers and the protocol is discoverable", which is
+exactly what the previous paragraphs could not establish. It does not separate a strong model from a
+weak one: a 1.7B model scores 0/4 on the same tasks, so the floor is real, but every model above that
+floor saturates. A frontier number needs tasks with more than one decision in them, and that is a
+different benchmark.
+
+A provider that refuses the request (rate limit, auth, credit) is not a data point about the model.
+The previous tables in this file mixed the two, and this section exists so the next person does not.
+
+## A paid gateway, measured before its credit ran out
+
+Two more gateways were tried because a free-tier number is not a frontier number. Both faults they
+exposed were in the harness, not in the model:
+
+- **`403 error code 1010`.** A gateway behind Cloudflare refuses `Python-urllib/3.x`. The same call
+  with `gesta-harness/1.0` succeeds, so the client now sends an agent.
+- **`https://host/v1/v1/chat/completions`.** The base URL already carries the version segment, and
+  the harness appended another. The gateway answered with an HTML page and the run reported a JSON
+  decode error, which reads like a bad model reply.
+
+Both are fixed and covered by `test_the_generic_client_sends_an_agent_and_one_version_segment`.
+
+What the credit bought, before it ran out:
+
+| Model | tasks | result |
+|---|---|---|
+| `cc/claude-haiku-5-5` (gateway) | 4 | **4/4**, 34.6 / 12.5 / 17.8 / 21.7 s |
+| `google/gemini-2.5-flash-lite` (gateway) | 4 | **4/4** on four consecutive runs, 4.6-22.1 s; one earlier run refused with 503 and is counted as not run |
+
+`cc/claude-opus-5-5` never ran: the gateway wanted 16,986 tokens for one request with 14,248 left, and
+answered `402`. That is a balance, not a finding, and the harness now prints it as `NOT RUN` rather
+than `0/4` - which is the whole point of the change above.
+
+So the frontier claim the earlier tables could not make is now half made: two names outside the free
+tier answer the MCP surface, and both saturate the four tasks. The tasks are still one call each, so
+this is a floor, not a ranking. `docs/thresholds.md` records the budget; this section records the run.
+
 ## The model runs on a schedule
 
 `.github/workflows/frontier.yml` runs `bench/harness/mcp_bench.py` on the free OpenRouter matrix every

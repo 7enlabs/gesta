@@ -19,6 +19,79 @@ import run as harness
 import tasks
 
 
+def test_the_generic_client_sends_an_agent_and_one_version_segment():
+    """A gateway behind Cloudflare answers a bare urllib request with `403 error code 1010`.
+
+    Measured on anymodel.org on 07/12: every task came back `Generic HTTP 403: error code: 1010`,
+    because urllib sends `Python-urllib/3.x` and the edge blocks it. The same call with any other
+    agent string succeeds. The endpoint also has to be relative to the base URL: the base already
+    carries `/v1`, and appending `/v1/chat/completions` produced `/v1/v1/chat/completions`, an HTML
+    error page and a JSON decode failure that read like a model problem.
+    """
+    import mcp_bench
+
+    client = mcp_bench.GenericClient("m", "k", "https://host/v1")
+    assert client.base_url + client.endpoint == "https://host/v1/chat/completions", (
+        "the endpoint must not repeat the version segment"
+    )
+    assert client.USER_AGENT and "urllib" not in client.USER_AGENT.lower(), (
+        "the default urllib agent is what the edge refuses"
+    )
+    assert '"User-Agent": self.USER_AGENT' in open(mcp_bench.__file__, encoding="utf-8").read()
+
+
+def test_a_provider_refusal_is_not_scored_as_a_wrong_answer():
+    """A 429 or a 400 from the provider produced no model answer.
+
+    Measured on 07/12: `google/gemma-4-31b-it:free` answered every task with
+    `HTTP 429 ... temporarily rate-limited upstream`, and the summary read `0/4 solved`. Two free
+    models were charged with four failures each for an outage, and those numbers were one API call
+    away from being quoted as capability.
+    """
+    import mcp_bench
+
+    source = open(mcp_bench.__file__, encoding="utf-8").read()
+    assert '"not_run": not_run' in source, "the result record must carry the not-run flag"
+    for code in ("HTTP 429", "HTTP 401", "HTTP 402", "HTTP 403"):
+        assert code in source, f"{code} must be classified as a provider refusal"
+    assert "=== {not_run} task(s) were not run" in source, (
+        "the summary must count refusals apart from wrong answers"
+    )
+    assert 'status = "NOT RUN" if result.get("not_run")' in source, (
+        "a refused task must not print FAILED"
+    )
+
+
+def test_a_reasoning_reply_is_read_instead_of_crashing_on_null_content():
+    """A reasoning model answers with `content: null` and its words in `reasoning`.
+
+    The OpenRouter client returned `message.content` directly. A model that reasons before answering
+    therefore gave None, and the task was scored against a reply that was not a string: measured on
+    `nvidia/nemotron-3-ultra-550b-a55b:free`, whose reply was `content: null` with the answer in
+    `reasoning`. The instrument, not the model, was wrong.
+    """
+    import mcp_bench
+
+    assert mcp_bench.reply_text(
+        {"choices": [{"message": {"content": None, "reasoning": "the token is zephyr-42"}}]}
+    ) == "the token is zephyr-42"
+
+    assert mcp_bench.reply_text({"choices": [{"message": {"content": "plain"}}]}) == "plain"
+
+    shaped = mcp_bench.reply_text(
+        {"choices": [{"message": {"content": None, "tool_calls": [
+            {"function": {"name": "gesta_status", "arguments": "{}"}}]}}]}
+    )
+    assert '"method": "tools/call"' in shaped and "gesta_status" in shaped
+
+    try:
+        mcp_bench.reply_text({"choices": []})
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("an empty choices list must name the reply it could not read")
+
+
 def test_a_secret_shaped_variable_is_dropped_even_when_named_for_function():
     """The allowlist is about function and the scrub is about risk; they are separate checks.
 

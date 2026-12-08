@@ -35,10 +35,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Free models only: the job must not spend the repository's credit, and a paid model in
+        # the matrix would make a scheduled run a cost decision nobody approved. The list was
+        # measured on 07/12/2026; three models that appear here previously were removed because
+        # they no longer exist as free (`particle-1` rate-limits upstream) or are paid now
+        # (`ernie-5.5-flash-preview` costs $0.28/M prompt).
         model:
           - nvidia/nemotron-3-ultra-550b-a55b:free
-          - baidu/ernie-5.5-flash-preview
-          - particle-ai/particle-1:free
+          - nvidia/nemotron-3.5-lightning:free
+          - nvidia/nemotron-3.5-super-vl:free
+          - nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
     steps:
       - uses: actions/checkout@v5
 

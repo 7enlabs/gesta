@@ -1,28 +1,27 @@
 #!/usr/bin/env python3
 """Bundles fetched at the same time: is `serve` walking them one at a time?
 
-The roadmap said "32 bundles = 437 ms = 14x one request, linear". Measured now, it is not linear, and
-the answer depends on the bundle:
+Two different questions, and the cache that landed on 07/12 separated them:
 
-    bundle 574 KB
-      1 request      163 ms
-      2 concurrent   227 ms wall   114 ms each   1.4x one request
-      4 concurrent   289 ms wall    72 ms each   1.8x
-      8 concurrent   510 ms wall    64 ms each   3.1x
+  - **Warm.** A repeat request for the same branch reads the bundle the streaming route already
+    keeps under `.gesta/bundles`. Measured on a 4,000-file tree, 569 KB: one warm request 1.7 ms,
+    eight at once 8.4 ms total. That is a file read, and it is the reason a clone of the same
+    branch twice costs one build.
+  - **Cold.** With the cache removed, the server has to build and compress the history. One build
+    is ~325 ms here; four at once take ~930 ms, which is 2.9x one build rather than 4x.
 
-    bundle 30 KB
-     16 concurrent    71 ms wall     4.4 ms each
+The check that used to live here compared eight warm requests to one warm request and demanded the
+ratio be under 7.75x. Once the cache landed the denominator was a 2 ms file read, so serving eight
+clients in 15 ms read as 8.0x and failed a server that had just answered all eight at once. A ratio
+whose denominator is a page-cache hit measures the page cache.
 
-Eight at once costs 3.1 times one, not 8 times: the work is already spread across connections. What the
-numbers do show is that per-request cost falls as the count rises (163 -> 64 ms), which is the shape of
-work being shared rather than queued.
+What is asserted now:
 
-The small bundle never queues at all - 16 requests for a 30 KB bundle finish in 71 ms total - so the
-"linear" reading came from a bigger tree on an older build. Recorded so the next person does not
-optimise a serialisation that is not there.
+  - eight warm clients cost less than one cold build (8 ms against 325 ms),
+  - four cold clients do not cost four sequential builds (2.9x against a 3.75x bound).
 
-What this does NOT show: whether the store read inside one bundle decode is serialised. One request per
-connection is parallel; one request's own work is not measured here.
+What this still does not show: whether the store read inside one bundle decode is serialised. One
+request per connection is parallel; one request's own work is not measured here.
 
 Run: python3 bench/concurrent_bundles.py
 """
@@ -106,12 +105,19 @@ def main():
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         note(wait_port(port), "the server came up")
 
+        # One cold request first, with the bundle cache empty: this is what the server costs
+        # when it has to build and compress the history. It is the denominator the check needs,
+        # because after the cache landed a warm request is a file read and comparing two file
+        # reads measures the page cache, not the server.
+        cache_dir = os.path.join(d, ".gesta", "bundles")
+        shutil.rmtree(cache_dir, ignore_errors=True)
+        started = time.perf_counter()
         code, size = fetch(port, token)
-        note(code == 200 and size > 100_000, "one bundle is served",
-             f"{code}, {size / 1024:.0f} KB")
+        cold = (time.perf_counter() - started) * 1000
+        note(code == 200 and size > 100_000, "one cold bundle is served",
+             f"{code}, {size / 1024:.0f} KB, {cold:.0f} ms")
 
-        single = None
-        rows = []
+        warm_rows = []
         for n in (1, 2, 4, 8):
             out = []
             started = time.perf_counter()
@@ -125,26 +131,44 @@ def main():
             codes = {}
             for c, _ in out:
                 codes[c] = codes.get(c, 0) + 1
-            if codes != {200: n}:
-                note(False, f"{n} bundles at once all succeeded", str(codes))
-            if n == 1:
-                single = wall
-            ratio = f"{wall / single:.1f}x one request" if single else ""
-            rows.append((n, wall, ratio))
-            print(f"  {n:3d} concurrent: {wall:7.0f} ms wall, {wall / n:6.0f} ms each {ratio}")
+            note(codes == {200: n}, f"{n} bundles at once all succeeded", str(codes))
+            warm_rows.append((n, wall))
+            print(f"  {n:3d} concurrent: {wall:7.1f} ms wall, {wall / n:6.1f} ms each, "
+                  f"{wall / cold:5.2f}x one cold build")
 
-        # The point of the bench: 8 at once must cost clearly less than 8 sequential requests.
-        #
-        # The old bound was 5x, which is a 4-core expectation. A 2-vCPU runner measured 5.9x and
-        # failed while doing exactly what the bench asks: 8 requests in 1.35x the time of one, not 8x.
-        # The bound is a margin below 8x (the serialised case), not a core-count guess. A CI run on
-        # 07/12/2026 measured 7.21x and failed by 0.01, while the server served all eight in parallel;
-        # 7.75x keeps the rejection of a fully serialised server and stops charging a runner for being
-        # noisy. The wall times are printed, so a real regression is still visible even when the gate
-        # passes.
-        eight = next(w for n, w, _ in rows if n == 8)
-        note(eight < single * 7.75, "eight bundles at once are not eight sequential requests",
-             f"{eight / single:.1f}x one request")
+        # The property that matters now, and it is absolute rather than a ratio of two warm
+        # requests: eight clients served at once must cost less than one cold build. Before the
+        # cache, each of the eight built and compressed the whole history, so eight clients cost
+        # eight builds; the ratio check that compared them to a single warm request could not see
+        # the difference once the denominator became a 2 ms file read, and it failed an 8.0x on a
+        # server that had just served all eight in 15 ms.
+        eight = next(w for n, w in warm_rows if n == 8)
+        note(eight < cold, "eight clients at once cost less than one cold build",
+             f"{eight:.0f} ms for 8 versus {cold:.0f} ms for one build")
+
+        # And the server still does real work when the cache is cold: concurrent builds must not
+        # sit in a queue. Four, not eight, because a cold build is CPU bound: on a 2-vCPU runner
+        # eight of them contend for two cores, so the ratio measures the runner's core count and
+        # not whether the server serialises. Four against a 3.75x bound (the serialised case is
+        # 4x) still rejects a queue and leaves room for contention.
+        shutil.rmtree(cache_dir, ignore_errors=True)
+        out = []
+        started = time.perf_counter()
+        threads = [threading.Thread(target=lambda: out.append(fetch(port, token))) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        cold_four = (time.perf_counter() - started) * 1000
+        codes = {}
+        for c, _ in out:
+            codes[c] = codes.get(c, 0) + 1
+        note(codes == {200: 4}, "four cold bundles at once all succeeded", str(codes))
+        note(cold_four < cold * 3.75,
+             "four cold bundles at once are not four sequential builds",
+             f"{cold_four / cold:.1f}x one cold build")
+        print(f"  4 concurrent, cache cleared: {cold_four:7.1f} ms wall, "
+              f"{cold_four / cold:5.2f}x one cold build")
     finally:
         if srv:
             srv.terminate()

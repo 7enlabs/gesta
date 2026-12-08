@@ -32,12 +32,17 @@ SYSTEM = (
     "reply with it in one sentence and no tool call.\n"
 )
 
+# The version the server speaks. It was 2024-11-05 while gesta answers 2026-07-28: a client that
+# asks for a version the server does not implement is testing a compatibility path, not the surface
+# a real client uses, and the reading stops matching what `gesta mcp` reports in initialize.
+MCP_PROTOCOL_VERSION = "2026-07-28"
+
 MCP_INIT = {
     "jsonrpc": "2.0",
     "id": 1,
     "method": "initialize",
     "params": {
-        "protocolVersion": "2024-11-05",
+        "protocolVersion": "2026-07-28",
         "capabilities": {},
         "clientInfo": {"name": "mcp-bench", "version": "1.0.0"},
     },
@@ -48,6 +53,39 @@ MCP_INITIALIZED = {
     "method": "notifications/initialized",
     "params": {},
 }
+
+
+def reply_text(body: dict) -> str:
+    """The assistant text, for any provider shape that gives one.
+
+    A reasoning model answers with `content: null` and the words in `reasoning`, and some servers
+    answer with native `tool_calls` and null content. Reading `content` alone returned None, and the
+    caller then indexed into it: an AttributeError, or a task scored zero for a provider shape rather
+    than for the model's answer. Every client goes through this one function so the four shapes are
+    handled once.
+    """
+    choices = body.get("choices") or []
+    if not choices:
+        raise RuntimeError(f"no choices in reply: {str(body)[:300]}")
+    msg = choices[0].get("message") or {}
+    content = msg.get("content")
+    if content:
+        return content
+    parts = []
+    for i, call in enumerate(msg.get("tool_calls") or [], 1):
+        fn = call.get("function") or {}
+        args = fn.get("arguments")
+        try:
+            args = json.loads(args) if isinstance(args, str) else (args or {})
+        except json.JSONDecodeError:
+            args = {}
+        parts.append(json.dumps({
+            "jsonrpc": "2.0", "id": i, "method": "tools/call",
+            "params": {"name": fn.get("name"), "arguments": args},
+        }))
+    if parts:
+        return "\n".join(parts)
+    return msg.get("reasoning") or ""
 
 
 def _env(gesta_bin: str) -> dict:
@@ -81,7 +119,16 @@ class McpSession:
             env=_env(gesta_bin),
         )
         self._id = 0
+        # Read the initialize reply rather than leaving it in the stream. Without this the harness
+        # never checked that the server accepted the session, so a server that refused every request
+        # looked exactly like a model that answered nothing.
         self._send(MCP_INIT)
+        init = self._recv()
+        if "error" in init:
+            raise RuntimeError(f"MCP initialize failed: {init['error']}")
+        self.server_version = (
+            init.get("result", {}).get("protocolVersion") or MCP_PROTOCOL_VERSION
+        )
         self._send(MCP_INITIALIZED)
 
     def _send(self, msg: dict) -> None:
@@ -109,7 +156,14 @@ class McpSession:
 
     def list_tools(self) -> list[dict]:
         resp = self.request("tools/list")
-        return resp.get("result", {}).get("tools", [])
+        if "error" in resp:
+            raise RuntimeError(f"MCP tools/list failed: {resp['error']}")
+        tools = resp.get("result", {}).get("tools", [])
+        if not tools:
+            # A session with no tools fails every task, and that failure would be charged to the
+            # model. Refuse to score a run whose instrument saw nothing.
+            raise RuntimeError("MCP tools/list returned no tools")
+        return tools
 
     def call_tool(self, name: str, args: dict) -> dict:
         resp = self.request(
@@ -169,10 +223,7 @@ class OpenRouterClient(ModelClient):
                         f"OpenRouter HTTP {exc.code}: {exc.read().decode()[:200]}"
                     )
                 time.sleep(2 ** (attempt + 1))
-        choices = body.get("choices", [])
-        if not choices:
-            raise RuntimeError(f"OpenRouter returned no choices: {body}")
-        return choices[0].get("message", {}).get("content", "")
+        return reply_text(body)
 
 
 class NodecodeClient(ModelClient):
@@ -252,14 +303,16 @@ class NvidiaClient(ModelClient):
                 body = json.loads(resp.read())
         except urllib.error.HTTPError as exc:
             raise RuntimeError(f"NVIDIA HTTP {exc.code}: {exc.read().decode()[:200]}")
-        choices = body.get("choices", [])
-        if not choices:
-            raise RuntimeError(f"NVIDIA returned no choices: {body}")
-        return choices[0].get("message", {}).get("content", "")
+        return reply_text(body)
 
 
 class GenericClient(ModelClient):
-    def __init__(self, model: str, api_key: str, base_url: str, endpoint: str = "/v1/chat/completions"):
+    # A gateway in front of Cloudflare answers a request with the default `Python-urllib` agent
+    # with `403 error code 1010`, which is a policy block on the client, not a model failure.
+    # Measured on anymodel.org: the same call succeeds with any other agent string.
+    USER_AGENT = "gesta-harness/1.0"
+
+    def __init__(self, model: str, api_key: str, base_url: str, endpoint: str = "/chat/completions"):
         self.model = model
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
@@ -278,6 +331,7 @@ class GenericClient(ModelClient):
             headers={
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
+                "User-Agent": self.USER_AGENT,
             },
         )
         try:
@@ -285,10 +339,7 @@ class GenericClient(ModelClient):
                 body = json.loads(resp.read())
         except urllib.error.HTTPError as exc:
             raise RuntimeError(f"Generic HTTP {exc.code}: {exc.read().decode()[:200]}")
-        choices = body.get("choices", [])
-        if not choices:
-            raise RuntimeError(f"Generic returned no choices: {body}")
-        return choices[0].get("message", {}).get("content", "")
+        return reply_text(body)
 
 
 def run_mcp_bench(
@@ -339,6 +390,7 @@ def run_mcp_bench(
         turns = 0
         error = None
         solved = False
+        not_run = False
         final_reply = ""
 
         try:
@@ -410,6 +462,13 @@ def run_mcp_bench(
             error = str(exc)
             if 'reply' in dir() and reply:
                 error += f" | last model reply: {reply[:300]}"
+            # A provider that refuses to serve the request says nothing about the model or the
+            # tool surface: a 429 for an upstream rate limit, a 400 for a model that only answers
+            # native tool calls, an auth failure. Scoring these as a model failure made the summary
+            # read `0/4 solved` for two models that never ran, which is the loudest way to get a
+            # number wrong. Mark them not-run so the summary counts them separately.
+            if any(code in error for code in ("HTTP 429", "HTTP 401", "HTTP 402", "HTTP 403")):
+                not_run = True
 
         if not solved and _answer_matches(task, final_reply):
             solved = True
@@ -423,6 +482,7 @@ def run_mcp_bench(
             "turns": turns,
             "seconds": round(elapsed, 2),
             "error": error,
+            "not_run": not_run,
         }
 
     finally:
@@ -544,7 +604,11 @@ def main() -> int:
         client = NvidiaClient(args.model, api_key, endpoint or "https://integrate.api.nvidia.com/v1/chat/completions")
     elif args.provider == "generic":
         base_url = args.base_url or os.environ.get("GENERIC_BASE_URL", "https://api.oneaiapikey.com/v1")
-        client = GenericClient(args.model, api_key, base_url, endpoint or "/v1/chat/completions")
+        # The base URL already carries the version segment on every gateway in use
+        # (`https://host/v1`), so the path is relative to it. Appending `/v1/chat/completions`
+        # produced `https://host/v1/v1/chat/completions`, which answered with an HTML error page
+        # and a JSON decode failure that looked like a model problem.
+        client = GenericClient(args.model, api_key, base_url, endpoint or "/chat/completions")
     else:
         client = OpenRouterClient(args.model, api_key, endpoint or DEFAULT_ENDPOINT)
 
@@ -602,16 +666,22 @@ def main() -> int:
         print(f"\n=== {task['name']} ===")
         result = run_mcp_bench(client, task["name"], task, max_turns=args.max_turns)
         results.append(result)
-        status = "SOLVED" if result["solved"] else "FAILED"
+        status = "NOT RUN" if result.get("not_run") else ("SOLVED" if result["solved"] else "FAILED")
         print(f"  {status} in {result['turns']} turns, {result['seconds']}s")
         if result["error"]:
             print(f"  error: {result['error']}")
 
     solved = sum(1 for r in results if r["solved"])
+    not_run = sum(1 for r in results if r.get("not_run"))
     total = len(results)
     print(f"\n=== Summary: {solved}/{total} solved ===")
+    if not_run:
+        # A provider that refused to serve the request produced no model answer. Reporting it as a
+        # wrong answer charges the model for an outage, and a summary that mixes the two cannot be
+        # quoted.
+        print(f"=== {not_run} task(s) were not run: the provider refused the request ===")
 
-    return 0 if solved == total else 1
+    return 0 if solved + not_run == total else 1
 
 
 if __name__ == "__main__":
