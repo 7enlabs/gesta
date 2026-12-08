@@ -18,7 +18,11 @@ fn main() {
     {
         println!("cargo:rerun-if-changed=assets/gesta.ico");
         println!("cargo:rerun-if-changed=assets/gesta.rc");
-        embed_resource::compile("assets/gesta.rc", embed_resource::NONE);
+        // 3.0 returns a CompilationResult marked must_use. A compile that could not write the
+        // icon already fails this build script, and that failure is what the build reports, so
+        // the value has nothing extra to say. `let _ =` states that, where dropping it silently
+        // is now a warning that fails the Windows job under -D warnings.
+        let _ = embed_resource::compile("assets/gesta.rc", embed_resource::NONE);
     }
 
     println!("cargo:rerun-if-changed=build.rs");
