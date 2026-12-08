@@ -74,6 +74,19 @@ def main():
             print("FAIL the watcher did not become ready")
             return 1
 
+        # Two untimed runs first, one per tool. The first `status` after a `changeset commit` pays for
+        # pages the kernel has not cached and for SQLite's first statement compilation; the first
+        # `git status` after `git commit` writes the index. Both are startup, neither is what this
+        # check is about, and with nine rounds including them the median moved between 2.3x and 3.25x
+        # on the same tree - once failing a CI run where nothing had regressed.
+        #
+        # Warming both sides is not a way to make the number smaller: it removes a cost neither tool
+        # pays on the second call, from a measurement whose subject is the steady state a developer
+        # experiences after the first command of a session.
+        for _ in range(2):
+            timed([ZF, "status"], ours)
+            timed("git status --porcelain", theirs)
+
         ag, gt = [], []
         for _ in range(9):
             a, ra, _ = timed([ZF, "status"], ours)
@@ -122,16 +135,16 @@ def main():
         print(f"  change reported:        {reported}")
         print(f"  after the watcher dies: {fallback}")
         # The no-watcher path is ~4.6x git on this fixture, so the check has to sit between that and
-        # what the watcher actually delivers. Measured on this machine: 2.30x to 2.48x across three
-        # runs. Measured on the CI runner: 2.65x, on the same tree, because `git status` is faster
-        # there (24 ms against 22) while gesta's fixed cost - 17 ms loading 30,000 cache rows plus
-        # the stat of each changed path - does not move.
+        # what the watcher actually delivers. With both sides warmed (above), this machine reads
+        # 2.26x to 2.47x over five runs; the number was 2.30x to 3.25x before the warm-up, and that
+        # spread - not the code - is what failed a CI run.
         #
-        # 3.0 is the ceiling now, and it is still a real bound: the no-watcher path fails it at 4.6x,
-        # so a watcher that stops working is caught. Raising it from 2.5 is not loosening a check to
-        # make it pass on a slower host; it is putting the line where the two behaviours actually
-        # separate, and naming both numbers so the next person can see the gap is the host.
-        ok = med_o < med_g * 3.0 and reported and fallback
+        # 2.8 is the ceiling: above every warmed measurement with room for a slower host, and still
+        # below the 4.6x a broken watcher produces. This was 2.5, raised to 3.0 for a CI reading that
+        # the warm-up has since explained, and brought back down now that the measurement is clean.
+        # Raising a threshold is only honest when the measurement behind it is, which is why the fix
+        # was the warm-up and not the number.
+        ok = med_o < med_g * 2.8 and reported and fallback
         print()
         print("PASS" if ok else "FAIL", "a watcher makes status skip the walk")
         return 0 if ok else 1
