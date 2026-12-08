@@ -97,7 +97,8 @@ a fresh host and a fresh repository reads the file back; a second repository can
 one's path; `--prune-before` removes old audit lines and keeps damaged ones; `--expires` refuses a
 typo instead of creating a permanent token; `/v1/metrics` reports from the same store the commands
 read. High availability is out of scope until the single-host model is measured, and that is stated
-rather than implied.
+rather than implied. Read replication is implemented and measured (`gesta remote replicate`, below);
+only the writer side is open.
 
 ## P10.1 to P10.5 (done): what the operating model could not see
 
@@ -152,9 +153,16 @@ cosmetic. Each one is now either fixed or written down with the number that boun
 - **Capacity was undefined.** `docs/operations.md` now names the 128-connection ceiling, the single
   writer, the bundle cache and the 2 GiB bundle-apply cap, with the measured numbers beside each.
 
-What stays open, by name: high availability and cross-host replication need a different storage model;
-the SQLite single-writer is the design, not a bug, and parallel agents split by `--path`, `worktree`
-or branch; a repository past 2 GiB of inflated bundle needs `GESTA_MAX_INFLATED_BYTES` raised.
+What stays open, by name: high availability and active-active **writers** need a different storage
+model, because two hosts accepting writes into their own SQLite files need a conflict protocol to
+decide whose history wins; the SQLite single-writer is the design, not a bug, and parallel agents split
+by `--path`, `worktree` or branch; a repository past 2 GiB of inflated bundle needs
+`GESTA_MAX_INFLATED_BYTES` raised.
+
+Cross-host **read** replication is not open. `gesta remote replicate <remote> --branch <name>` follows
+a branch and publishes it under the origin's name, so a client clones the replica with no `--branch`;
+`bench/replicate.py` drives the chain and `docs/operations.md` states what it does and does not
+promise. The writer side is the part that needs the different model, and it is the part still out.
 
 ## What this order deliberately leaves out
 
