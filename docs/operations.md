@@ -147,7 +147,22 @@ commands read, so a dashboard cannot drift from `gesta status` or `gesta remote 
   is capped by the inflate guard (1 GiB per object, 2 GiB total). A repository past that needs
   `GESTA_MAX_INFLATED_BYTES` and `GESTA_MAX_INFLATED_TOTAL_BYTES` raised, plus the memory to match.
 
-## 7. Failure model and what is not promised
+## 7. The one dependency warning that is accepted, and why
+
+`cargo audit` reports `paste` as unmaintained (`RUSTSEC-2024-0436`, no fixed upgrade). The gate reads
+only vulnerabilities, so this is a warning rather than a failure, and this section is the reason it
+stays one instead of someone silencing it with an `ignore` nobody can explain later.
+
+`paste` is not a dependency of gesta. `cargo tree -i paste --target all` puts it under `winfsp`, which
+is a **build** dependency for `cfg(windows)` only: it generates the FUSE mount shim. It is not linked
+into the shipped binary on any platform, and the Unix builds never compile it. There is no version to
+move to, and the crate it comes from does not offer a feature to drop it.
+
+If `winfsp` ever loses the dependency, `cargo audit` goes quiet on its own. If either one gains an
+actual vulnerability rather than a maintenance warning, the gate fails and this section is wrong -
+which is the point of writing down what was accepted rather than leaving it to memory.
+
+## 8. Failure model and what is not promised
 
 - The process is the unit of failure. If it exits, clients retry; SQLite recovery applies.
 - A backup is the unit of disaster recovery. Test the restore, not only the backup.
@@ -155,7 +170,7 @@ commands read, so a dashboard cannot drift from `gesta status` or `gesta remote 
 - High availability, active-active writers and cross-host replication are not implemented. They are
   not a small flag; they require a different storage model.
 
-## 8. Checklist for a new deployment
+## 9. Checklist for a new deployment
 
 1. Create the repository and commit the first changeset.
 2. Generate a read token and a write token, with expiry dates.

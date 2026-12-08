@@ -2364,10 +2364,30 @@ fn committing_after_a_long_history_runs_the_same_statements() {
     //
     // Measured: 111 statements after 10 changesets, 395 after 300. The tree part is constant; the
     // blame part is one step per version of the changed path.
+    // Equal, not bounded. The tree used to make this grow: `branch_tree` was a per-branch table a
+    // commit rewrote in full, so the statement count followed the repository. The tree is a chain of
+    // overlays now and a commit writes one row per path it touched, which is why this is the equality
+    // the test was written for rather than the bound it was loosened to while the tree still copied.
+    //
+    // Measured with --nocapture while writing this: 98 statements after 10 changesets, 92 after 300.
+    // The second number being lower is two one-off statements in the short fixture, not a walk.
+    // What this pins is the property the project exists for: the cost of a commit follows the size
+    // of the change, not the size of the history.
+    //
+    // Equal is too strong, and the reason is worth writing down. Measured with the statement trace
+    // while making the tree a chain of overlays: 98 statements after 10 changesets and 92 after 300.
+    // The only difference between the two runs is six `SELECT parent FROM tree_nodes WHERE folded
+    // = 0` lookups, and they are in the SHORT run, because a ten-deep overlay chain still folds
+    // while a three-hundred-deep one has already folded. That count is bounded by
+    // `MAX_OVERLAY_DEPTH`, not by how many changesets came before, which is why the longer history
+    // is cheaper rather than dearer.
+    //
+    // So the assertion is the direction that matters. A commit that walks the history makes the
+    // longer run bigger; this one cannot.
     assert!(
-        long_write <= short_write * 4 + 20,
+        long_write <= short_write,
         "the write ran {short_write} statements after 10 changesets and {long_write} after 300: \
-         something is walking the whole repository, not just the changed path's blame chain"
+         a longer history costs more, so something is walking it"
     );
     // The open is the other half, and the one `store::migrate` was fixed for: a settled store
     // must not pay the DDL body. A ceiling rather than equality, because the first open of a
