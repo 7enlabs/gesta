@@ -916,6 +916,17 @@ impl Repo {
                 }
             }
         }
+        // Objects in a pack, which is where an export puts them now that it writes packfiles rather
+        // than a loose file per object. Reading only the two-character directories answered "no
+        // objects" for a repository that was complete, and a test caught it by asking an export
+        // what it held.
+        for pack in self.packs() {
+            for sha in pack.names() {
+                if let Ok(obj) = self.read_object(&sha) {
+                    out.push((sha, kind_code(&obj.kind), obj.body));
+                }
+            }
+        }
         Ok(out)
     }
 }
