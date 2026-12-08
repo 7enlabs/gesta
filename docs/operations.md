@@ -1,8 +1,9 @@
 # Operating gesta
 
 P10 defines the operating model for the one-binary, one-process design. It is a written contract
-plus the checks that make the contract true. High availability is out of scope until the single-host
-model is measured; this page does not pretend otherwise.
+plus the checks that make the contract true. Active-active writers are out of scope until the
+single-host model is measured; this page does not pretend otherwise, and section 8 states the read
+replica that is implemented beside it.
 
 ## 1. Boundary: one repository, one store, one process
 

@@ -545,7 +545,7 @@ pub enum Cmd {
         #[command(subcommand)]
         sub: WorktreeCmd,
     },
-    /// Remote operations (push, pull, clone)
+    /// Remote operations (push, pull, clone, replicate)
     Remote {
         #[command(subcommand)]
         sub: RemoteCmd,

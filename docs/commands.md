@@ -57,7 +57,7 @@ parse yet - a nested enum (`Cmd::Remote { cmd: RemoteCmd::Push { .. } }`) rather
 | `branch` | Branch operations | `src/cli/branch.rs` |
 | `notes` | Annotations attached to a changeset, kept apart from it | `src/cli/cmd_ops.rs` |
 | `worktree` | Additional working trees that share this repository's store | `src/cli/cmd_ops.rs` |
-| `remote` | Remote operations (push, pull, clone) | `(not found)` |
+| `remote` | Remote operations (push, pull, clone, replicate) | `(not found)` |
 | `forge` | Push to a forge (GitHub, GitLab, Gitea, Gitee) without the git binary | `(not found)` |
 | `secret` | Manage stored credentials for remotes | `src/cli/backup.rs` |
 | `fetch-object` | Fetch one object by its hash, through a cache, instead of the whole bundle | `src/cli/objects.rs` |
