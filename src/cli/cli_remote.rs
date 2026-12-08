@@ -1452,6 +1452,17 @@ pub(super) fn clone_http(
         pin,
         &bundle_tmp,
     )?;
+    // A branch with no changeset is served as a 200 with an empty body, so a decode of it reports
+    // `incomplete deflate stream`. That is the wrong sentence for a question about which branch was
+    // named, and it was the visible half of a clone picking an empty `main` over the only branch that
+    // had anything in it. Named here so the message says what happened.
+    if std::fs::metadata(&bundle_tmp).map(|m| m.len()).unwrap_or(0) == 0 {
+        let _ = std::fs::remove_file(&bundle_tmp);
+        return Err(bad(format!(
+            "branch `{branch}` has no changeset on the remote, so there is nothing to clone; \
+             `gesta remote branches <url>` lists what is there"
+        )));
+    }
     let zf = repo_dir(target);
     fs::create_dir_all(&zf)?;
     let conn = open_db(target)?;
