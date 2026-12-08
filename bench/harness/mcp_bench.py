@@ -664,6 +664,57 @@ def main() -> int:
                      "/work/gesta/target/release/gesta changeset commit \"$CS\" >/dev/null 2>&1 || true",
             "expect": "clean",
         },
+        # The nine tools added on 07/12 had never been measured. Each task below needs one of them
+        # to succeed and cannot be answered from the prompt: the setup commits a file the model is
+        # not told about, so a call is the only way to learn its name. A task whose expected value
+        # appears in the prompt would pass on a fabricated answer, which is the fault the guard in
+        # `calls_made` exists to catch.
+        {
+            "name": "list_branches",
+            "goal": "Use the gesta MCP tools to report the exact number of branches in this repository.",
+            "setup": "printf 'a\n' > a.txt "
+                     "&& /work/gesta/target/release/gesta branch create feature-b >/dev/null 2>&1; "
+                     "/work/gesta/target/release/gesta branch create release-c >/dev/null 2>&1; true",
+            "expect": "3",
+        },
+        {
+            "name": "create_a_branch",
+            "goal": "Use the gesta MCP tools to create a branch named survey-k, then report its name.",
+            "setup": "printf 'a\n' > a.txt "
+                     "&& CS=$(/work/gesta/target/release/gesta changeset create seed --author t --json | grep -o 'cs[0-9a-f]*' | head -1); "
+                     "/work/gesta/target/release/gesta changeset commit \"$CS\" >/dev/null 2>&1 || true",
+            "check": "/work/gesta/target/release/gesta branch list | grep -q survey-k",
+        },
+        {
+            "name": "stash_then_list",
+            "goal": "Use the gesta MCP tools to set the uncommitted work aside, then report how many stashes exist.",
+            "setup": "printf 'a\n' > a.txt "
+                     "&& CS=$(/work/gesta/target/release/gesta changeset create seed --author t --json | grep -o 'cs[0-9a-f]*' | head -1); "
+                     "/work/gesta/target/release/gesta changeset commit \"$CS\" >/dev/null 2>&1 || true; "
+                     "printf 'changed\n' >> a.txt",
+            # `grep -q .` matched the line "no stashes", so a model that called nothing but printed
+            # its own summary still looked solved. The check asks for a stash row, which only exists
+            # when `gesta_stash_save` reached the server.
+            "check": "/work/gesta/target/release/gesta stash list | grep -q '^stash '",
+        },
+        {
+            "name": "undo_the_branch",
+            "goal": "Use the gesta MCP tools to create a branch named temp-x, then undo that operation with the undo tool, then report what the undo returned.",
+            "setup": "printf 'a\n' > a.txt "
+                     "&& CS=$(/work/gesta/target/release/gesta changeset create seed --author t --json | grep -o 'cs[0-9a-f]*' | head -1); "
+                     "/work/gesta/target/release/gesta changeset commit \"$CS\" >/dev/null 2>&1 || true",
+            # The branch must be gone AND the log must hold a branch-create row for it: a model that
+            # never created it passes the first half trivially.
+            "check": "! /work/gesta/target/release/gesta branch list | grep -q temp-x "
+                     "&& /work/gesta/target/release/gesta ops --json | grep -q temp-x",
+        },
+        {
+            "name": "read_the_operation_log",
+            "goal": "Use the gesta MCP tools to report what the most recent operation recorded in the log was about.",
+            "setup": "printf 'a\n' > a.txt "
+                     "&& /work/gesta/target/release/gesta branch create audit-marker >/dev/null 2>&1; true",
+            "expect": "audit-marker",
+        },
     ]
 
     if args.task:
