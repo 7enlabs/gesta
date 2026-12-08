@@ -307,7 +307,12 @@ class NvidiaClient(ModelClient):
 
 
 class GenericClient(ModelClient):
-    def __init__(self, model: str, api_key: str, base_url: str, endpoint: str = "/v1/chat/completions"):
+    # A gateway in front of Cloudflare answers a request with the default `Python-urllib` agent
+    # with `403 error code 1010`, which is a policy block on the client, not a model failure.
+    # Measured on anymodel.org: the same call succeeds with any other agent string.
+    USER_AGENT = "gesta-harness/1.0"
+
+    def __init__(self, model: str, api_key: str, base_url: str, endpoint: str = "/chat/completions"):
         self.model = model
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
@@ -326,6 +331,7 @@ class GenericClient(ModelClient):
             headers={
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
+                "User-Agent": self.USER_AGENT,
             },
         )
         try:
@@ -598,7 +604,11 @@ def main() -> int:
         client = NvidiaClient(args.model, api_key, endpoint or "https://integrate.api.nvidia.com/v1/chat/completions")
     elif args.provider == "generic":
         base_url = args.base_url or os.environ.get("GENERIC_BASE_URL", "https://api.oneaiapikey.com/v1")
-        client = GenericClient(args.model, api_key, base_url, endpoint or "/v1/chat/completions")
+        # The base URL already carries the version segment on every gateway in use
+        # (`https://host/v1`), so the path is relative to it. Appending `/v1/chat/completions`
+        # produced `https://host/v1/v1/chat/completions`, which answered with an HTML error page
+        # and a JSON decode failure that looked like a model problem.
+        client = GenericClient(args.model, api_key, base_url, endpoint or "/chat/completions")
     else:
         client = OpenRouterClient(args.model, api_key, endpoint or DEFAULT_ENDPOINT)
 

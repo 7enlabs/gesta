@@ -204,6 +204,34 @@ different benchmark.
 A provider that refuses the request (rate limit, auth, credit) is not a data point about the model.
 The previous tables in this file mixed the two, and this section exists so the next person does not.
 
+## A paid gateway, measured before its credit ran out
+
+Two more gateways were tried because a free-tier number is not a frontier number. Both faults they
+exposed were in the harness, not in the model:
+
+- **`403 error code 1010`.** A gateway behind Cloudflare refuses `Python-urllib/3.x`. The same call
+  with `gesta-harness/1.0` succeeds, so the client now sends an agent.
+- **`https://host/v1/v1/chat/completions`.** The base URL already carries the version segment, and
+  the harness appended another. The gateway answered with an HTML page and the run reported a JSON
+  decode error, which reads like a bad model reply.
+
+Both are fixed and covered by `test_the_generic_client_sends_an_agent_and_one_version_segment`.
+
+What the credit bought, before it ran out:
+
+| Model | tasks | result |
+|---|---|---|
+| `cc/claude-haiku-5-5` (gateway) | 4 | **4/4**, 34.6 / 12.5 / 17.8 / 21.7 s |
+| `google/gemini-2.5-flash-lite` (gateway) | 4 | **4/4** on four consecutive runs, 4.6-22.1 s; one earlier run refused with 503 and is counted as not run |
+
+`cc/claude-opus-5-5` never ran: the gateway wanted 16,986 tokens for one request with 14,248 left, and
+answered `402`. That is a balance, not a finding, and the harness now prints it as `NOT RUN` rather
+than `0/4` - which is the whole point of the change above.
+
+So the frontier claim the earlier tables could not make is now half made: two names outside the free
+tier answer the MCP surface, and both saturate the four tasks. The tasks are still one call each, so
+this is a floor, not a ranking. `docs/thresholds.md` records the budget; this section records the run.
+
 ## The model runs on a schedule
 
 `.github/workflows/frontier.yml` runs `bench/harness/mcp_bench.py` on the free OpenRouter matrix every

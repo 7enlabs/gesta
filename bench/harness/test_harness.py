@@ -19,6 +19,27 @@ import run as harness
 import tasks
 
 
+def test_the_generic_client_sends_an_agent_and_one_version_segment():
+    """A gateway behind Cloudflare answers a bare urllib request with `403 error code 1010`.
+
+    Measured on anymodel.org on 07/12: every task came back `Generic HTTP 403: error code: 1010`,
+    because urllib sends `Python-urllib/3.x` and the edge blocks it. The same call with any other
+    agent string succeeds. The endpoint also has to be relative to the base URL: the base already
+    carries `/v1`, and appending `/v1/chat/completions` produced `/v1/v1/chat/completions`, an HTML
+    error page and a JSON decode failure that read like a model problem.
+    """
+    import mcp_bench
+
+    client = mcp_bench.GenericClient("m", "k", "https://host/v1")
+    assert client.base_url + client.endpoint == "https://host/v1/chat/completions", (
+        "the endpoint must not repeat the version segment"
+    )
+    assert client.USER_AGENT and "urllib" not in client.USER_AGENT.lower(), (
+        "the default urllib agent is what the edge refuses"
+    )
+    assert '"User-Agent": self.USER_AGENT' in open(mcp_bench.__file__, encoding="utf-8").read()
+
+
 def test_a_provider_refusal_is_not_scored_as_a_wrong_answer():
     """A 429 or a 400 from the provider produced no model answer.
 
