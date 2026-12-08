@@ -31,7 +31,7 @@ pub fn cmd_changeset_create_paths(
         store::with_retry(|| repo::create_changeset_scoped(&conn, &root, message, author, paths))?;
     let outcome = match &snapshot {
         Some(cs) => SnapshotOutcome::Created(cs.id.clone()),
-        None => SnapshotOutcome::Nothing,
+        None => SnapshotOutcome::Nothing(skipped_directories(&conn, &root, &branch)),
     };
     create_outcome(&branch, outcome)?;
 
@@ -80,7 +80,15 @@ pub fn cmd_changeset_create_paths(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SnapshotOutcome {
     Created(String),
-    Nothing,
+    /// Nothing to snapshot, and the directories the walk refused to read.
+    ///
+    /// The list is why this is not a unit variant. A file written into `node_modules/`, `target/` or
+    /// another convention directory is not on the path the snapshot walks, so `create` answers
+    /// "nothing to snapshot" for a tree the user just edited - true, and useless: the reason is that
+    /// a directory was skipped, not that the files match. Measured on a fresh repository holding only
+    /// `node_modules/pkg/index.js`: `changeset create` exited 1 and `status` said
+    /// `working tree clean (0 files tracked)`, with the skip mentioned only in a trailing note.
+    Nothing(Vec<String>),
 }
 
 /// The status a snapshot outcome reports, and the one line that changed for #338.
@@ -93,13 +101,43 @@ pub(crate) enum SnapshotOutcome {
 pub(crate) fn create_outcome(branch: &str, outcome: SnapshotOutcome) -> ZResult<()> {
     match outcome {
         SnapshotOutcome::Created(_) => Ok(()),
-        SnapshotOutcome::Nothing => Err(Box::new(crate::error::Error::new(
-            crate::error::Code::Other,
-            format!(
-                "nothing to snapshot: working tree matches branch {}",
-                branch
-            ),
-        ))),
+        SnapshotOutcome::Nothing(skipped) => {
+            // A skip is named first when there is one, because it is the answer that tells the caller
+            // what to do next. "Nothing to snapshot" beside a tree the user just wrote into reads as
+            // a bug in that command; "a directory was not read" reads as what happened, and names the
+            // flag that records a path from it anyway.
+            let message = if skipped.is_empty() {
+                format!("nothing to snapshot: working tree matches branch {branch}")
+            } else {
+                let names = skipped.join(", ");
+                format!(
+                    "nothing to snapshot: working tree matches branch {branch}, and {names} \
+                     {} not read because convention directories are skipped. If the change is \
+                     inside one, name it: `gesta changeset create <message> --path <that/path>`",
+                    if skipped.len() == 1 { "was" } else { "were" }
+                )
+            };
+            Err(Box::new(crate::error::Error::new(
+                crate::error::Code::Other,
+                message,
+            )))
+        }
+    }
+}
+
+/// The convention directories the walk refused to read, for the message a failed `create` prints.
+///
+/// Called only on the `Nothing` path, so a successful snapshot pays nothing for it. A failure here is
+/// not worth failing the command over twice: the message that matters is "nothing to snapshot", and
+/// this list only says which reason to name beside it.
+fn skipped_directories(
+    conn: &rusqlite::Connection,
+    root: &std::path::Path,
+    branch: &str,
+) -> Vec<String> {
+    match crate::repo::diff_worktree(conn, root, branch) {
+        Ok(d) => d.skipped_dirs,
+        Err(_) => Vec::new(),
     }
 }
 
@@ -811,6 +849,36 @@ mod find_tests {
         );
         assert_eq!(changeset_for_commit(&conn, "ccccdddd").unwrap(), None);
     }
+    /// The reason a tree that was just written into can still be "nothing to snapshot".
+    ///
+    /// Measured before this: a fresh repository holding only `node_modules/pkg/index.js` answered
+    /// `nothing to snapshot: working tree matches branch main`, which is true and tells the caller
+    /// nothing they can act on. The skip was in a trailing note on a different command.
+    #[test]
+    fn a_skip_by_convention_is_named_in_the_refusal() {
+        let e = create_outcome(
+            "main",
+            SnapshotOutcome::Nothing(vec!["node_modules".to_string()]),
+        )
+        .expect_err("nothing to snapshot must not report success")
+        .to_string();
+        assert!(e.contains("node_modules"), "{e}");
+        assert!(
+            e.contains("--path"),
+            "the message must name the way out: {e}"
+        );
+        assert!(e.contains("was not read"), "{e}");
+
+        // Two directories read as English, not as a list with the wrong verb.
+        let two = create_outcome(
+            "main",
+            SnapshotOutcome::Nothing(vec!["node_modules".to_string(), "target".to_string()]),
+        )
+        .expect_err("nothing to snapshot must not report success")
+        .to_string();
+        assert!(two.contains("were not read"), "{two}");
+    }
+
     #[test]
     fn a_create_with_nothing_to_snapshot_reports_failure() {
         // #338: a `create` that snapshotted nothing used to print a note and exit 0. Twenty parallel
@@ -820,7 +888,7 @@ mod find_tests {
         //
         // `create_outcome` is the decision the command makes, called here directly: the command opens
         // the repository from the working directory, which a test process cannot change safely.
-        let e = create_outcome("main", SnapshotOutcome::Nothing)
+        let e = create_outcome("main", SnapshotOutcome::Nothing(Vec::new()))
             .expect_err("nothing to snapshot must not report success");
         assert!(
             e.to_string().contains("nothing to snapshot"),

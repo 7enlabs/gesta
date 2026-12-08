@@ -51,6 +51,23 @@ path inside it. `changeset create --path build/Makefile` now descends into that 
 directory, so an explicit path is committed; a path is not a request to scan every convention, and
 `target/` or `node_modules/` stay out unless named.
 
+**And the refusal names the skip.** A repository holding only `node_modules/pkg/index.js` used to
+answer `nothing to snapshot: working tree matches branch main` - true, and useless to a person who
+just wrote that file. The skip was mentioned only by `status`, a command they had no reason to run.
+The message now reads:
+
+```
+$ gesta changeset create one
+gesta: nothing to snapshot: working tree matches branch main, and node_modules was not read
+because convention directories are skipped. If the change is inside one, name it:
+`gesta changeset create <message> --path <that/path>`
+```
+
+The exit status was already 1 and stays 1; what changed is that the refusal says which directory was
+not read and which command records a path from it. A repository with nothing changed and no
+convention directory to blame still gets the short sentence, because naming a skip that did not
+happen would be worse than saying less.
+
 **You expect `pull` to leave untouched files alone.** Both `materialise` and `restore_worktree` skip a
 path whose bytes already match, so a pull with nothing new writes nothing and a merge writes only the
 paths whose content changed. Measured on 200 files: `restore .` on a clean tree reports `0 file(s)`
