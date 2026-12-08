@@ -422,7 +422,16 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             name        TEXT PRIMARY KEY,
             head        TEXT,
             created_at  INTEGER NOT NULL,
-            from_branch TEXT
+            from_branch TEXT,
+            -- The tree this branch's head holds, named by its own content.
+            --
+            -- A branch used to own a row per path in `branch_tree_bin`, so creating one on a
+            -- 100,000-file tree copied 100,000 rows through a view with three subqueries per row:
+            -- measured 10.4 s and 6.4 MB, against git's 197 bytes for the same branch. The tree is
+            -- immutable and content-addressed now, and a branch just names one, which is how git,
+            -- jujutsu and Dolt all model it. NULL means the branch predates this column; its tree is
+            -- filled from its head on first read.
+            tree_id     TEXT
         );
         -- A protected branch refuses a write that no approve token has signed off. The refusal lives
         -- beside the push rather than in a hook, because a hook is a program an operator has to
@@ -529,39 +538,164 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
         -- Rebuilding it from the whole history costs about 2 ms on a 2000 file
         -- repository and `status` needs it on every run. `fsck` compares this
         -- table against a rebuild, so a drift is detectable rather than silent.
+        -- The committed tree, as an immutable value addressed by its own name.
+        --
+        -- Keyed by `tree_id` rather than by branch. Two branches holding the same tree share these
+        -- rows, and a commit writes a new tree that differs from its parent in the paths it touched.
+        -- The old shape keyed by branch meant every branch owned a full copy, and the copy ran
+        -- through a view trigger with three subqueries per row.
+        CREATE TABLE IF NOT EXISTS tree_entries (
+            tree_id TEXT NOT NULL,
+            path    TEXT NOT NULL,
+            hash_id INTEGER NOT NULL,
+            PRIMARY KEY (tree_id, path)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS tree_entry_modes (
+            tree_id TEXT NOT NULL,
+            path    TEXT NOT NULL,
+            mode    TEXT NOT NULL DEFAULT '100644',
+            PRIMARY KEY (tree_id, path)
+        ) WITHOUT ROWID;
+
+        -- One commit's changes, as an overlay over its parent's tree.
+        --
+        -- A tree is a chain of these. `hash_id` NULL is a deletion, which is what stops a read from
+        -- walking past a removed path into the parent and resurrecting it. A commit writes one row
+        -- per path it touched, so the statement count follows the change rather than the tree, which
+        -- is the property `committing_after_a_long_history_runs_the_same_statements` pins.
+        CREATE TABLE IF NOT EXISTS tree_nodes (
+            tree_id TEXT PRIMARY KEY,
+            parent  TEXT,
+            -- The changeset whose tree this is, when it is a head's tree. A refresh reads this to
+            -- answer "does the branch already name its head's tree" without walking history.
+            head_changeset TEXT,
+            -- 1 once the chain has been folded into `tree_entries`, so a read stops here.
+            folded  INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS tree_delta (
+            tree_id TEXT NOT NULL,
+            path    TEXT NOT NULL,
+            hash_id INTEGER,
+            mode    TEXT NOT NULL DEFAULT '100644',
+            PRIMARY KEY (tree_id, path)
+        ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS branch_tree_bin (
             branch  TEXT NOT NULL,
             path    TEXT NOT NULL,
             hash_id INTEGER NOT NULL,
             PRIMARY KEY (branch, path)
         ) WITHOUT ROWID;
+        -- The view's definition changed when the tree became a value. A database created before
+        -- that keeps the old definition, which reads `branch_tree_bin` only and would answer an
+        -- empty tree for every branch that names a `tree_id`, so it is dropped and recreated rather
+        -- than left to `CREATE VIEW IF NOT EXISTS` to skip.
+        DROP TRIGGER IF EXISTS branch_tree_insert;
+        DROP TRIGGER IF EXISTS branch_tree_delete;
+        DROP TRIGGER IF EXISTS branch_tree_update;
+        DROP VIEW IF EXISTS branch_tree;
+        -- The committed tree of each branch, resolved through a chain of overlays.
+        --
+        -- A branch names a `tree_id`. That tree is a chain: the rows this commit changed, then its
+        -- parent's, until a folded tree or the root. The view walks the chain and keeps the first
+        -- row seen for each path, because that is the newest one. A deletion is carried as a row
+        -- with no hash, so it wins the ranking and the parent's version never comes back.
+        --
+        -- Every caller still says `SELECT path, hash FROM branch_tree WHERE branch = ?1` and gets
+        -- the right answer, which is why the shape was kept instead of rewriting twelve readers.
+        -- The old `branch_tree_bin` rows of a pre-v8 store are the last branch of the UNION, for a
+        -- branch that has not been read since the upgrade.
         CREATE VIEW IF NOT EXISTS branch_tree AS
-            SELECT bt.branch AS branch, bt.path AS path,
-                   COALESCE(o.hash, t.hash, d.hash) AS hash
-            FROM branch_tree_bin bt
-            LEFT JOIN objects o ON o.id = bt.hash_id
-            LEFT JOIN object_tombstones t ON t.id = bt.hash_id
-            LEFT JOIN dangling_names d ON d.entry_id = -bt.hash_id;
+        WITH RECURSIVE chain(branch, tree_id, depth) AS (
+            SELECT name, tree_id, 0 FROM branches WHERE tree_id IS NOT NULL
+            UNION ALL
+            SELECT c.branch, n.parent, c.depth + 1
+              FROM tree_nodes n
+              JOIN chain c ON n.tree_id = c.tree_id
+             WHERE n.parent IS NOT NULL AND n.folded = 0 AND c.depth < 256
+        ),
+        cand AS (
+            SELECT c.branch AS branch, c.depth AS depth, d.path AS path, d.hash_id AS hash_id
+              FROM chain c JOIN tree_delta d ON d.tree_id = c.tree_id
+            UNION ALL
+            SELECT c.branch AS branch, c.depth AS depth, e.path AS path, e.hash_id AS hash_id
+              FROM chain c JOIN tree_entries e ON e.tree_id = c.tree_id
+            UNION ALL
+            SELECT bt.branch AS branch, 0 AS depth, bt.path AS path, bt.hash_id AS hash_id
+              FROM branch_tree_bin bt
+              JOIN branches b ON b.name = bt.branch AND b.tree_id IS NULL
+        ),
+        ranked AS (
+            SELECT branch, path, hash_id,
+                   ROW_NUMBER() OVER (PARTITION BY branch, path ORDER BY depth) AS rn
+              FROM cand
+        )
+        SELECT r.branch AS branch, r.path AS path,
+               COALESCE(o.hash, t.hash, g.hash) AS hash
+          FROM ranked r
+          LEFT JOIN objects o ON o.id = r.hash_id
+          LEFT JOIN object_tombstones t ON t.id = r.hash_id
+          LEFT JOIN dangling_names g ON g.entry_id = -r.hash_id
+         WHERE r.rn = 1 AND r.hash_id IS NOT NULL;
+
+        -- A write to the view edits the tree the branch names, which keeps every existing writer
+        -- working: `INSERT OR REPLACE INTO branch_tree(branch, path, hash)` still means "this branch
+        -- holds this content at this path now".
         CREATE TRIGGER IF NOT EXISTS branch_tree_insert INSTEAD OF INSERT ON branch_tree BEGIN
             INSERT INTO dangling_names(hash)
                 SELECT NEW.hash WHERE NOT EXISTS (SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(NEW.hash, 1, 32)) AND hash = NEW.hash)
                 ON CONFLICT(hash) DO NOTHING;
-            INSERT OR REPLACE INTO branch_tree_bin(branch, path, hash_id)
-            VALUES (NEW.branch, NEW.path,
-                    COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(NEW.hash, 1, 32)) AND hash = NEW.hash),
-                             -(SELECT entry_id FROM dangling_names WHERE hash = NEW.hash)));
+            UPDATE branches SET tree_id = 'direct:' || NEW.branch
+             WHERE name = NEW.branch AND tree_id IS NULL;
+            INSERT INTO tree_nodes(tree_id, parent, folded)
+                SELECT DISTINCT COALESCE((SELECT tree_id FROM branches WHERE name = NEW.branch),
+                                         'direct:' || NEW.branch), NULL, 1
+                ON CONFLICT(tree_id) DO NOTHING;
+            INSERT OR REPLACE INTO tree_delta(tree_id, path, hash_id, mode)
+            VALUES(COALESCE((SELECT tree_id FROM branches WHERE name = NEW.branch), 'direct:' || NEW.branch),
+                   NEW.path,
+                   COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(NEW.hash, 1, 32)) AND hash = NEW.hash),
+                            -(SELECT entry_id FROM dangling_names WHERE hash = NEW.hash)),
+                   '100644');
         END;
         CREATE TRIGGER IF NOT EXISTS branch_tree_delete INSTEAD OF DELETE ON branch_tree BEGIN
-            DELETE FROM branch_tree_bin WHERE branch = OLD.branch AND path = OLD.path;
+            DELETE FROM tree_delta
+             WHERE tree_id = (SELECT tree_id FROM branches WHERE name = OLD.branch)
+               AND path = OLD.path;
+            DELETE FROM tree_entries
+             WHERE tree_id = (SELECT tree_id FROM branches WHERE name = OLD.branch)
+               AND path = OLD.path;
         END;
-        CREATE TRIGGER IF NOT EXISTS branch_tree_update INSTEAD OF UPDATE ON branch_tree BEGIN
-            INSERT INTO dangling_names(hash)
-                SELECT NEW.hash WHERE NOT EXISTS (SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(NEW.hash, 1, 32)) AND hash = NEW.hash)
-                ON CONFLICT(hash) DO NOTHING;
-            UPDATE branch_tree_bin SET hash_id = COALESCE((SELECT id FROM objects WHERE hash_prefix = unhex(substr(NEW.hash, 1, 32)) AND hash = NEW.hash),
-                                      -(SELECT entry_id FROM dangling_names WHERE hash = NEW.hash))
-             WHERE branch = OLD.branch AND path = OLD.path;
-        END;
+
+        -- The mode beside the content name, resolved the same way.
+        CREATE VIEW IF NOT EXISTS branch_tree_modes_v AS
+        WITH RECURSIVE chain(branch, tree_id, depth) AS (
+            SELECT name, tree_id, 0 FROM branches WHERE tree_id IS NOT NULL
+            UNION ALL
+            SELECT c.branch, n.parent, c.depth + 1
+              FROM tree_nodes n
+              JOIN chain c ON n.tree_id = c.tree_id
+             WHERE n.parent IS NOT NULL AND n.folded = 0 AND c.depth < 256
+        ),
+        cand AS (
+            SELECT c.branch AS branch, c.depth AS depth, d.path AS path, d.mode AS mode
+              FROM chain c JOIN tree_delta d ON d.tree_id = c.tree_id
+            UNION ALL
+            SELECT c.branch AS branch, c.depth AS depth, e.path AS path,
+                   COALESCE(m.mode, '100644') AS mode
+              FROM chain c JOIN tree_entries e ON e.tree_id = c.tree_id
+              LEFT JOIN tree_entry_modes m ON m.tree_id = e.tree_id AND m.path = e.path
+            UNION ALL
+            SELECT bt.branch AS branch, 0 AS depth, bt.path AS path, bt.mode AS mode
+              FROM branch_tree_modes bt
+              JOIN branches b ON b.name = bt.branch AND b.tree_id IS NULL
+        ),
+        ranked AS (
+            SELECT branch, path, mode,
+                   ROW_NUMBER() OVER (PARTITION BY branch, path ORDER BY depth) AS rn
+              FROM cand
+        )
+        SELECT branch, path, mode FROM ranked WHERE rn = 1;
+
         -- The mode of each path in a branch tree. `branch_tree` stores the content name only; a
         -- mode is not content, and recomputing the whole tree from history on every commit made the
         -- cost of a commit grow with the history (the gate caught 93 statements at 10 changesets
@@ -641,6 +775,14 @@ pub fn migrate(conn: &Connection) -> ZResult<bool> {
         return Ok(false);
     }
     let _t_idx = std::time::Instant::now();
+
+    // The tree a branch names. A store written before this shape has no column, and
+    // `CREATE TABLE IF NOT EXISTS` above does not add one to a table that already exists, so the
+    // column is added here. Every branch then starts with `tree_id` NULL, which the read path fills
+    // from its head on first access.
+    if !table_columns(conn, "branches")?.contains(&"tree_id".to_string()) {
+        conn.execute_batch("ALTER TABLE branches ADD COLUMN tree_id TEXT")?;
+    }
 
     // Tables added after a database was created. Each is created once and then
     // filled from history, so an existing repository upgrades on first open

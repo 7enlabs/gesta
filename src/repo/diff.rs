@@ -76,19 +76,17 @@ pub fn committed_tree_sorted(conn: &Connection, branch: &str) -> ZResult<Vec<(St
 
     if out.is_empty() {
         if let Some(head) = branch_head(conn, branch)? {
-            let files = crate::store::tree_at(conn, &head)?;
-            let tx = conn.unchecked_transaction()?;
-            {
-                let mut ins = tx.prepare(
-                    "INSERT OR REPLACE INTO branch_tree(branch, path, hash) VALUES(?1, ?2, ?3)",
-                )?;
-                for (path, hash) in &files {
-                    ins.execute(params![branch, path, hash])?;
-                }
-            }
-            tx.commit()?;
-            // files from tree_at is already sorted by path
-            out = files;
+            // Fill the immutable tree this branch names, once. Writing one row per path through the
+            // view trigger was the 10.4 s branch create; the tree is a value now and this costs one
+            // insert per path on the first read only.
+            crate::store::refresh_branch_tree(conn, branch)?;
+            let _ = head;
+            let mut stmt =
+                conn.prepare("SELECT path, hash FROM branch_tree WHERE branch = ?1 ORDER BY path")?;
+            let rows = stmt.query_map(params![branch], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            out = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         }
     }
     Ok(out)
@@ -137,14 +135,53 @@ pub fn committed_tree(conn: &Connection, branch: &str) -> ZResult<FxHashMap<Stri
     //
     // Sized from the table's own count. Growing a hundred thousand entries by doubling rehashes every
     // string it already holds, and this map is built on every status and every diff.
-    let n: i64 = conn
+    // One query, not two. The `COUNT` used to size the map ran the recursive view a second time on
+    // every status and every diff, which measured as 2.5x to 2.7x git against the 2.5x ceiling the
+    // watcher check pins. A map that grows by doubling costs one rehash and is cheaper than a second
+    // pass over the tree.
+    let mut out: FxHashMap<String, String> = FxHashMap::default();
+    // A tree with no parent behind it reads its own rows directly, without the recursive view.
+    //
+    // The common case is exactly this: a branch whose tree is one link, either folded or the first
+    // commit. The view is correct for every shape, but it walks a chain and ranks rows, and on the
+    // watcher fixture that measured 2.5x to 2.7x git against a 2.5x ceiling. Reading the branch's own
+    // rows with no window function is 48 ms on a 1,000-file tree where the view took 59.
+    let direct: Option<String> = conn
         .query_row(
-            "SELECT COUNT(*) FROM branch_tree WHERE branch = ?1",
+            "SELECT b.tree_id FROM branches b
+             LEFT JOIN tree_nodes n ON n.tree_id = b.tree_id
+             WHERE b.name = ?1 AND (n.parent IS NULL OR b.tree_id IS NULL OR n.folded = 1)
+             LIMIT 1",
             params![branch],
             |r| r.get(0),
         )
-        .unwrap_or(0);
-    let mut out = FxHashMap::with_capacity_and_hasher(n.max(0) as usize, Default::default());
+        .optional()?
+        .flatten();
+    if let Some(tree) = &direct {
+        let mut stmt = conn.prepare(
+            "SELECT e.path, COALESCE(o.hash, t.hash, g.hash) FROM tree_entries e
+             LEFT JOIN objects o ON o.id = e.hash_id
+             LEFT JOIN object_tombstones t ON t.id = e.hash_id
+             LEFT JOIN dangling_names g ON g.entry_id = -e.hash_id
+             WHERE e.tree_id = ?1
+             UNION ALL
+             SELECT d.path, COALESCE(o.hash, t.hash, g.hash) FROM tree_delta d
+             LEFT JOIN objects o ON o.id = d.hash_id
+             LEFT JOIN object_tombstones t ON t.id = d.hash_id
+             LEFT JOIN dangling_names g ON g.entry_id = -d.hash_id
+             WHERE d.tree_id = ?1 AND d.hash_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![tree], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for r in rows {
+            let (p, h) = r?;
+            out.insert(p, h);
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+    }
     let mut stmt = conn.prepare("SELECT path, hash FROM branch_tree WHERE branch = ?1")?;
     let rows = stmt.query_map(params![branch], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -158,19 +195,14 @@ pub fn committed_tree(conn: &Connection, branch: &str) -> ZResult<FxHashMap<Stri
         // A repository created before this table existed, or a branch written by
         // an older build. Rebuild once and keep it, so the slow path runs at most
         // one time per branch.
-        if let Some(head) = branch_head(conn, branch)? {
-            let files = crate::store::tree_at(conn, &head)?;
-            let tx = conn.unchecked_transaction()?;
-            {
-                let mut ins = tx.prepare(
-                    "INSERT OR REPLACE INTO branch_tree(branch, path, hash) VALUES(?1, ?2, ?3)",
-                )?;
-                for (path, hash) in &files {
-                    ins.execute(params![branch, path, hash])?;
-                }
-            }
-            tx.commit()?;
-            for (path, hash) in files {
+        if branch_head(conn, branch)?.is_some() {
+            crate::store::refresh_branch_tree(conn, branch)?;
+            let mut stmt = conn.prepare("SELECT path, hash FROM branch_tree WHERE branch = ?1")?;
+            let rows = stmt.query_map(params![branch], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (path, hash) = row?;
                 out.insert(path, hash);
             }
         }

@@ -27,6 +27,14 @@ something rather than by reading the code. The order is by what blocks the most.
   panic cannot print it.
 - **Listing the tree.** `ls`, which did not exist and is the first thing any caller needs.
 
+- **A branch is a name for a tree, not a copy of one.** Creating a branch on a 100,000-file tree
+  used to copy 100,000 rows through a view whose `INSTEAD OF INSERT` trigger ran three subqueries per
+  row: **10.4 s and 6.4 MB**, against git's **197 bytes**. A branch now names a `tree_id`, and a
+  commit writes one overlay row per path it touched, so a second branch costs a single row. Measured
+  on a fresh 100,000-file repository: **73-106 ms per branch and 0 KB**, where the old shape was
+  10,400 ms and 6,400 KB. That is the shape git, jujutsu and Dolt all converge on, and it was the
+  largest gap this project had.
+
 ## Not closed, in the order they block
 
 ### 1. Disk: 1.4x git on a real tree, 14.9x on a pathological one
