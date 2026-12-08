@@ -404,14 +404,36 @@ pub fn cmd_token_list() -> ZResult<()> {
             .rev()
             .collect();
         let kind = entry_kind(l);
+        // Field 4 is the expiry, and it was never printed. A token that stopped working was
+        // indistinguishable from one that was misconfigured, and an operator had to open the auth
+        // file and count colons to find out. `expired` is called out by name because a row that says
+        // only a past date reads as a date, not as a cause.
+        let expiry = fields.get(off + 4).copied().unwrap_or("").trim();
+        let when = match expiry {
+            "" | "never" => "never expires".to_string(),
+            at => match crate::transport::auth::parse_expiry(at) {
+                Some(secs) => {
+                    let expired = secs <= crate::support::clock::unix_now();
+                    let clock = crate::support::clock::format_rfc3339(secs);
+                    if expired {
+                        format!("EXPIRED {clock}")
+                    } else {
+                        format!("expires {clock}")
+                    }
+                }
+                // An unparseable expiry is treated as `never` by the reader, so saying so here keeps
+                // the list honest about what the server will do rather than echoing the raw field.
+                None => format!("unreadable ({at}), treated as never"),
+            },
+        };
         match last_used.get(&name) {
             Some(at) => println!(
-                "{:<10} {:<18} {:<7} ...{}  last used {}",
-                role, name, kind, tail, at
+                "{:<10} {:<18} {:<7} ...{}  {:<26}  last used {}",
+                role, name, kind, tail, when, at
             ),
             None => println!(
-                "{:<10} {:<18} {:<7} ...{}  never used",
-                role, name, kind, tail
+                "{:<10} {:<18} {:<7} ...{}  {:<26}  never used",
+                role, name, kind, tail, when
             ),
         }
         shown += 1;

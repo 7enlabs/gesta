@@ -99,6 +99,40 @@ typo instead of creating a permanent token; `/v1/metrics` reports from the same 
 read. High availability is out of scope until the single-host model is measured, and that is stated
 rather than implied.
 
+## P10.1 to P10.5 (done): what the operating model could not see
+
+P10 wrote the model down and tested restore and isolation. Measured afterwards, five things it
+described were either not observable or not level with git, and a description nobody can check is the
+part of an operating model that fails first.
+
+**P10.1 - the export is level with git.** Writing packfiles instead of 100,102 loose objects took the
+100,000-file export from 5,980 ms to 4,414 ms; reading the object bodies on the worker threads, each
+with its own read-only SQLite connection, took it to **3,787-3,820 ms** against git's 3,562-3,684 ms on
+the same tree. That is **1.05x**, which is level in practice and still not faster, and both the table
+and the page say 1.05x rather than "faster". The 4,423 ms on four cores against 4,780 ms on one was
+what named the body read as the remaining cost: compression was not the bottleneck, and a change that
+only added cores would have measured almost nothing.
+
+**P10.2 - readiness is a route of its own.** `/v1/health` returned a constant, which is right for
+liveness: a probe that fails while the repository is briefly locked would restart a working server, and
+`health_needs_no_repository` pins that. What was missing was the other question. `/v1/ready` reads one
+row through a read-only connection and answers `503` when the store cannot answer, so a load balancer
+can tell "up" from "able to serve". `readiness_reports_a_store_that_cannot_be_read` removes the
+database under a live directory and checks the two answers differ.
+
+**P10.3 - the capacity ceiling is observable.** 128 connections with `503` and `Retry-After` is a
+refusal a client sees once and a human never sees. `/v1/metrics` now reports `refused_over_ceiling`
+and `max_connections`, so raising the ceiling can be argued from a number instead of from a complaint.
+
+**P10.4 - a dead token names itself.** `remote token list` did not print the expiry field, so a token
+that had stopped working looked identical to one that was misconfigured. It prints `never expires`,
+`expires <date>` or **`EXPIRED <date>`**, and an unparseable field is reported as
+`unreadable (...), treated as never` rather than echoed, because that is what the server will do.
+
+**P10.5 - the page and the numbers are checked against each other.** `bench/thresholds_doc.py` fails
+the gate when `docs/thresholds.md` and `bench/thresholds.py` disagree about which rows are over budget;
+`bench/mcp_coverage.py --check` does the same for the command table. Both are gate steps, not habits.
+
 ## P11 (done): the gaps the outside review named, closed where code can close them
 
 An external read of this repository on 08/12 named four weaknesses that were real rather than

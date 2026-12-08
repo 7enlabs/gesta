@@ -1097,26 +1097,38 @@ fn write_tree_for(
             .unwrap_or(1)
             .clamp(1, 8);
         for chunk in wanted.chunks(BATCH) {
-            let mut bodies: Vec<(String, bool, Vec<u8>)> = Vec::with_capacity(chunk.len());
-            for (hash, is_pointer) in chunk {
-                if let Ok(body) = store::get_object_bytes(conn, hash) {
-                    bodies.push((hash.clone(), *is_pointer, body));
+            // The bodies are read on the workers, each with its own read-only connection.
+            //
+            // Reading them here first was the shape this had: the connection is not `Sync`, so a
+            // worker could not share it, and the read stayed on one thread while the compression it
+            // fed ran on four. Measured, that showed as 4,423 ms on four cores against 4,780 on one -
+            // almost no benefit from the extra cores, because the half that was not parallel was the
+            // half that cost the time. WAL lets readers run beside the writer, so each worker opens
+            // its own and the read is parallel too.
+            let root = store::db_root(conn);
+            // The body is fetched by whichever worker gets that hash, not here. A store with no path
+            // (the in-memory database a test uses) has no second connection to open, so for that case
+            // the bodies are read first and handed over.
+            let mut work: Vec<Vec<(String, bool)>> = (0..threads).map(|_| Vec::new()).collect();
+            let mut prefetched: std::collections::HashMap<(String, bool), Vec<u8>> =
+                std::collections::HashMap::new();
+            for (i, (hash, is_pointer)) in chunk.iter().enumerate() {
+                if root.is_none() {
+                    match store::get_object_bytes(conn, hash) {
+                        Ok(body) => {
+                            prefetched.insert((hash.clone(), *is_pointer), body);
+                        }
+                        Err(_) => continue,
+                    }
                 }
+                work[i % threads].push((hash.clone(), *is_pointer));
             }
-            let parts: Vec<Vec<(String, bool, Vec<u8>)>> = {
-                let mut buckets: Vec<Vec<(String, bool, Vec<u8>)>> =
-                    (0..threads).map(|_| Vec::new()).collect();
-                for (i, item) in bodies.into_iter().enumerate() {
-                    buckets[i % threads].push(item);
-                }
-                buckets
-            };
             // Hand each worker its bucket outright. The previous shape shared one `Vec` behind a
             // mutex and copied every body out of it, which on a 100,000-file tree is 100,000 clones
             // of the whole content - the same mistake the blob cache key used to make. `take` leaves
             // an empty `Vec` in each slot, so nothing is cloned and the results come back in one
             // chained iterator with no lock.
-            let mut owned: Vec<Vec<(String, bool, Vec<u8>)>> = parts;
+            let mut owned: Vec<Vec<(String, bool)>> = work;
             // Workers compress; the main thread packs. The split is deliberate: the sink is a
             // `&mut Vec` and cannot be shared, while compression is the CPU-bound half. Measured on
             // a 100,000-file tree, 100,102 loose objects cost 3.2 s of create+write+rename against
@@ -1129,9 +1141,26 @@ fn write_tree_for(
                 let mut handles = Vec::with_capacity(owned.len());
                 for bucket in owned.drain(..) {
                     let hash = repo.hash;
+                    let root = root.clone();
+                    let prefetched = &prefetched;
                     handles.push(scope.spawn(move || {
+                        // Each worker opens its own read-only connection. `None` means the bodies
+                        // were already read on this thread, which is the in-memory case.
+                        let own = root
+                            .as_ref()
+                            .and_then(|r| crate::store::open_db_read_only(r).ok());
                         let mut local: Vec<Produced> = Vec::with_capacity(bucket.len());
-                        for (hash_key, is_pointer, body) in bucket {
+                        for (hash_key, is_pointer) in bucket {
+                            let body = match prefetched.get(&(hash_key.clone(), is_pointer)) {
+                                Some(b) => b.clone(),
+                                None => match own
+                                    .as_ref()
+                                    .and_then(|c| crate::store::get_object_bytes(c, &hash_key).ok())
+                                {
+                                    Some(b) => b,
+                                    None => continue,
+                                },
+                            };
                             let bytes: Vec<u8> = if is_pointer {
                                 let pointer = crate::transport::lfs::Pointer {
                                     oid: hash_key.clone(),

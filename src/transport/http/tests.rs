@@ -1456,6 +1456,65 @@ fn a_second_bundle_request_is_served_from_the_file_the_first_one_built() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Liveness and readiness are two questions, and answering one for the other is how a probe lies.
+///
+/// `/v1/health` returns a constant on purpose: a probe that fails while the repository is briefly
+/// locked would restart a working server. `/v1/ready` asks whether the store can be read, which is
+/// what a load balancer needs before it sends traffic. This removes the database under a live
+/// directory and checks that the two answers differ.
+#[test]
+fn readiness_reports_a_store_that_cannot_be_read() {
+    let dir = std::env::temp_dir().join(format!("gesta-health-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    {
+        let conn = crate::store::open_db(&dir).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+    }
+    let req = Request {
+        method: "GET".to_string(),
+        path: "/v1/health".to_string(),
+        query: Vec::new(),
+        body: Vec::new(),
+        host: None,
+        authorization: None,
+        git_protocol: None,
+        body_file: None,
+        _body_budget: None,
+    };
+    let auth = crate::transport::auth::Auth::from_entries(&[]);
+    let ready_req = Request {
+        method: "GET".to_string(),
+        path: "/v1/ready".to_string(),
+        query: Vec::new(),
+        body: Vec::new(),
+        host: None,
+        authorization: None,
+        git_protocol: None,
+        body_file: None,
+        _body_budget: None,
+    };
+    let ok = route(&dir, &ready_req, &auth, None);
+    assert_eq!(ok.status, 200, "a store that reads must answer 200");
+    assert_eq!(String::from_utf8_lossy(&ok.body), "ready");
+    // Liveness stays a constant even when the store is down; that is the point of it.
+    assert_eq!(route(&dir, &req, &auth, None).status, 200);
+
+    std::fs::remove_file(dir.join(".gesta").join("gesta.db")).unwrap();
+    std::fs::write(dir.join(".gesta").join("gesta.db"), "not a database").unwrap();
+    let broken = route(&dir, &ready_req, &auth, None);
+    assert_eq!(
+        broken.status, 503,
+        "a database that cannot be read is not ready, and 200 told a load balancer it was"
+    );
+    assert_eq!(
+        route(&dir, &req, &auth, None).status,
+        200,
+        "liveness must not fail because the store is unreadable, or a working process gets restarted"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn metrics_names_the_branch_and_counts_the_store() {
     let dir = std::env::temp_dir().join(format!("gesta-metrics-{}", std::process::id()));
@@ -1492,6 +1551,15 @@ fn metrics_names_the_branch_and_counts_the_store() {
         Some("main")
     );
     assert!(crate::support::json::field(&doc, "audit_decisions").is_some());
+    // The capacity ceiling has to be observable, or nobody can tell whether it is the right number.
+    assert_eq!(
+        crate::support::json::field(&doc, "max_connections").and_then(crate::support::json::as_i64),
+        Some(128)
+    );
+    assert!(
+        crate::support::json::field(&doc, "refused_over_ceiling").is_some(),
+        "a refusal count that is not reported cannot be used to tune the ceiling"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

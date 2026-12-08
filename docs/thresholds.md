@@ -40,13 +40,14 @@ Read `python3 bench/thresholds.py` for the whole table; these are the rows a rea
 - `git.import.100k` is **55.4 s** against a **120 s** budget, `within`. It carried no number for two
   days: the import did not finish in thirty minutes while writing 100,102 objects. Three fixes later it
   does, at 0.55 ms per file against 0.36 at 20,000, which is the number to watch.
-- `git.export.100k` is **4.4 s** against a **20 s** budget, `within`. Three runs on 08/12 after the
-  export writes packfiles instead of 100,102 loose objects read 4,434 / 4,426 / 4,382 ms. `git add`
-  plus `git commit` on the same tree takes 3,642 ms, so the export is **1.21x** git, still slower and
-  said so rather than rounded away. Before the pack writer it was 5,980 ms (1.47x), and earlier the
-  same day 7.1 s. One core reads 4,780 ms against 4,423 on four, so what is left is the sequential
-  store read, not compression. `git fsck` is silent, `git index-pack --verify` passes on every pack,
-  and `git ls-tree -r` counts exactly 100,000 paths.
+- `git.export.100k` is **3.8 s** against a **20 s** budget, `within`. Three runs on 08/12 after the
+  export writes packfiles and reads object bodies on the worker threads read 3,820 / 3,787 / 3,786 ms.
+  `git add` plus `git commit` reads 3,684 / 3,562 / 3,594 ms on the same tree, so the export is
+  **1.05x** git - level in practice, and still not faster, which the row says rather than rounding.
+  It was 5,980 ms with loose objects and 4,414 ms with packs alone; the change from 4,414 to 3,787 was
+  the body read, not compression, because each worker now opens its own read-only connection instead
+  of waiting on one `Connection` that is not `Sync`. `git fsck` is silent, `git index-pack --verify`
+  passes on every pack, and `git ls-tree -r` counts exactly 100,000 paths.
 
 A thresholds file that only lists the numbers that pass is a marketing page. A thresholds file that
 keeps saying a row fails after it started passing is the same lie in the other direction, which is why

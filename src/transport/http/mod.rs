@@ -149,6 +149,21 @@ const MAX_BODIES_IN_FLIGHT: usize = 1024 * 1024 * 1024;
 /// How many bytes of request bodies are held right now, across every connection.
 static BODIES_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// How many requests have been refused for lack of a connection slot since this process started.
+///
+/// A ceiling nobody can observe is a ceiling nobody can tune. The 128 limit answers `503` with a
+/// `Retry-After`, which a client sees once and a human never sees at all: a server that refused
+/// four thousand requests looks exactly like one that refused none, and the first sign of trouble is
+/// a complaint rather than a number. This counter is reported by `/v1/metrics` so the ceiling can be
+/// raised on evidence.
+static REFUSED_OVER_CEILING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The number of requests refused for lack of a slot since this process started.
+pub(crate) fn refused_over_ceiling() -> usize {
+    REFUSED_OVER_CEILING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Reserve `bytes` of the in-flight body budget, or report that it is spent.
 ///
 /// The reservation is a guard: dropping it gives the bytes back, including on a panic or an early
@@ -209,6 +224,7 @@ fn take_slot(slots: &Arc<std::sync::Mutex<usize>>) -> Option<SlotGuard> {
 /// socket nothing would ever write to, which from the client side is a hang.
 fn refuse_over_ceiling(mut stream: std::net::TcpStream) {
     use std::io::Write;
+    REFUSED_OVER_CEILING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let body = format!(
         "the server is handling {} connections, its ceiling; retry shortly\n",
