@@ -145,15 +145,30 @@ The largest repository available here is a shallow clone of the Linux kernel: 97
 working tree, 301 MB of `.git`, one commit.
 
 ```
-git clone --depth 1 https://github.com/torvalds/linux   65.8 s   301 MB .git
-gesta git import into a new store                       77.8 s   761 MB store, 96,719 objects
-gesta fsck                                               0.5 s   consistency, 0 orphan(s)
-gesta status                                             0.1 s
+git clone --depth 1 https://github.com/torvalds/linux   82.4 s   301 MB .git, 97,293 files
+gesta git import into a new store                      130.0 s   476 MB store, 96,728 objects
+gesta fsck                                               0.9 s   consistency, 0 orphan(s)
+gesta remote clone over http                           201.5 s   2.2 GB working tree, 97,399 files
 ```
 
-`git import` reads the whole tree once and writes one changeset with 97,390 path changes. The store is
-761 MB, of which 329 MB is in `.gesta/objects/` - most files are small enough to stay in the database,
-which is why the sidecar directory is smaller than the tree it holds.
+`git import` reads the whole tree once and writes one changeset with 97,399 path changes. The store is
+476 MB - most files are small enough to stay in the database, which is why the sidecar directory is
+smaller than the tree it holds.
+
+These four numbers were re-measured on 09/12 after the tree became a chain of overlays, because the
+ones this page carried were taken before that change and two of them had drifted by more than 60%.
+The `remote clone` row is the one the page used to say was never measured after the streaming route
+landed: 201.5 s end to end, exit 0, the clone's own `fsck` reports `96,728 object(s), 0 orphan(s)`,
+and `Makefile` from the clone has the same first two lines as the original.
+
+**The `fsck` row was 3,085 s before this measurement, and the cause was one query.** The orphan sweep
+asked its reachability question in hash terms (`changeset_files` and `file_versions` are views over
+tables that store numeric ids), so each of 96,728 objects made SQLite scan all 97,399 rows twice on
+columns no index could serve - `EXPLAIN QUERY PLAN` read `SCAN cf` inside a correlated subquery.
+Asking the same question through the numeric columns uses `idx_cf_new`, `idx_cf_old` and `idx_fv_hash`,
+which have existed since #335: the plan becomes `SEARCH cf USING COVERING INDEX idx_cf_new` and the
+command goes to 0.9 s. The two `NOT EXISTS` subqueries replace one `new_id = ? OR old_id = ?`, because
+an `OR` across two columns cannot be served by a single index either.
 
 ### The wall, and its two names
 

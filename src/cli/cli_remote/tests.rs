@@ -747,3 +747,37 @@ fn fsck_answers_presence_cheaply_and_content_only_when_asked() {
         assert_eq!(n, 1, "the orphan sweep needs {idx} or it scans per object");
     }
 }
+
+/// The orphan query has to ask through the numeric id columns, or it scans.
+///
+/// This is the assertion a store-scale measurement makes and a correctness test cannot: the query is
+/// right either way, so only its *plan* separates 0.9 s from 3,085 s on the 97,390-path Linux import.
+/// Reading `EXPLAIN QUERY PLAN` in a test is unusual, and it is the only place a plan is visible
+/// without a 2 GB fixture.
+///
+/// The three indexes it looks for have existed since #335. What regressed was the question, not the
+/// schema: asking in hash terms forced a join before any comparison and made every index useless.
+#[test]
+fn the_orphan_sweep_asks_through_indexed_columns() {
+    let conn = crate::store::tests::mem_db();
+    crate::store::migrate(&conn).unwrap();
+    let query = orphan_objects_query(&conn).unwrap();
+    let plan: Vec<String> = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let joined = plan.join(" | ");
+    for wanted in ["idx_cf_new", "idx_cf_old", "idx_fv_hash"] {
+        assert!(
+            joined.contains(wanted),
+            "the orphan sweep must reach {wanted}; plan was: {joined}"
+        );
+    }
+    assert!(
+        !joined.contains("SCAN cf"),
+        "a full scan of changeset_files per object is the 3,085 s shape; plan was: {joined}"
+    );
+}
