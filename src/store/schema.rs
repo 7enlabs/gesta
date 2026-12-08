@@ -598,10 +598,20 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
         -- finishes its read between the drop and the create. Measured on
         -- `bench/concurrency.py`: 3/8 checks passed with the bare drop, 8/8 with the view created in
         -- the same statement batch below.
+        -- The view is redefined only when it is the OLD definition. A blanket `DROP` here is
+        -- destructive to a reader on another connection: `init_schema` runs on every open, so a
+        -- second server or a second process removes `branch_tree` while the first is reading it and
+        -- the client sees `no such table: main.branch_tree`. Measured on the gate step
+        -- `two servers write one store without loss`: 23 of 24 writes landed and one answered 500.
+        --
+        -- `branch_tree` is created with `CREATE VIEW IF NOT EXISTS` a few hundred lines below, so
+        -- the drop only has to happen for a store whose view still reads `branch_tree_bin` alone.
+        -- A view at the current definition is left untouched, which makes this statement safe to run
+        -- beside a reader.
+        DROP VIEW IF EXISTS branch_tree_old_shape;
         DROP TRIGGER IF EXISTS branch_tree_insert;
         DROP TRIGGER IF EXISTS branch_tree_delete;
         DROP TRIGGER IF EXISTS branch_tree_update;
-        DROP VIEW IF EXISTS branch_tree;
         -- The committed tree of each branch, resolved through a chain of overlays.
         --
         -- A branch names a `tree_id`. That tree is a chain: the rows this commit changed, then its
@@ -807,6 +817,30 @@ pub fn migrate(conn: &Connection) -> ZResult<bool> {
 fn migrate_body(conn: &Connection) -> ZResult<bool> {
     let obj_cols = table_columns(conn, "objects")?;
     let _t_idx = std::time::Instant::now();
+
+    // A store whose `branch_tree` view still reads `branch_tree_bin` alone predates the tree being
+    // a value. That definition has to go before `init_schema` creates the current one, and this is
+    // the only place it can safely happen: `migrate` runs once, inside a write transaction, while
+    // `init_schema` runs on every open and dropping from there removes a view another connection may
+    // be reading. The gate step `two servers write one store without loss` is what found that:
+    // 23 of 24 writes landed and one answered `no such table: main.branch_tree`.
+    let old_shape: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='view' AND name='branch_tree'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(sql) = old_shape {
+        if !sql.contains("tree_delta") {
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS branch_tree_insert;
+                 DROP TRIGGER IF EXISTS branch_tree_delete;
+                 DROP TRIGGER IF EXISTS branch_tree_update;
+                 DROP VIEW IF EXISTS branch_tree;",
+            )?;
+        }
+    }
 
     // The tree a branch names. A store written before this shape has no column, and
     // `CREATE TABLE IF NOT EXISTS` above does not add one to a table that already exists, so the
