@@ -676,24 +676,73 @@ fn pick_main_branch(conn: &Connection) -> ZResult<String> {
 /// The server returns one `name\\thead` per line, ordered by name.
 /// Prefer `main` if present, otherwise the first line.
 pub(super) fn pick_main_from_listing(listing: &str) -> ZResult<String> {
-    let mut first: Option<String> = None;
+    // A listing names a branch and its head, tab separated, with `-` for a branch that has none. A
+    // store created here starts with an empty `main`, so `main<TAB>-` and `feature<TAB>cs...` can sit
+    // in one listing: choosing by name alone picked the empty one, the server answered that branch's
+    // bundle as 200 with zero bytes, and the decode reported `incomplete deflate stream` - a message
+    // about compression for a question about which branch was asked for.
+    //
+    // So `main` wins only when it has a head. With exactly one other branch that has one, that branch
+    // is the answer whatever it is called. With none, an empty repository is still an honest answer.
+    let mut with_head: Vec<String> = Vec::new();
     for line in listing.lines() {
-        let name = line.split('\t').next().filter(|s| !s.is_empty());
-        if let Some(n) = name {
-            if n == "main" {
-                return Ok(n.to_string());
-            }
-            if first.is_none() {
-                first = Some(n.to_string());
-            }
+        let mut parts = line.split('\t');
+        let Some(name) = parts.next().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let head = parts.next().unwrap_or("-").trim();
+        if head == "-" || head.is_empty() {
+            continue;
         }
+        if name == "main" {
+            return Ok(name.to_string());
+        }
+        with_head.push(name.to_string());
     }
-    first.ok_or_else(|| bad("remote has no branches"))
+    match with_head.len() {
+        1 => Ok(with_head.remove(0)),
+        0 => Ok("main".to_string()),
+        _ => Err(bad(format!(
+            "the remote has no changeset on `main` and {} other branch(es) with one ({}); name the \
+             branch to clone with --branch",
+            with_head.len(),
+            with_head.join(", ")
+        ))),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The listing a store created here produces before anything is committed: an empty `main`
+    /// beside a branch that has a head. Choosing by name alone picked the empty one, and the clone
+    /// then reported `incomplete deflate stream` for a bundle that was simply zero bytes.
+    #[test]
+    fn a_clone_prefers_the_branch_that_has_a_changeset_over_an_empty_main() {
+        let listing = "feature\tcsdfaeb0ac8027\nmain\t-\n";
+        assert_eq!(pick_main_from_listing(listing).unwrap(), "feature");
+    }
+
+    #[test]
+    fn a_main_that_has_a_changeset_still_wins_over_another_branch() {
+        let listing = "feature\tcsaaa\nmain\tcsbbb\n";
+        assert_eq!(pick_main_from_listing(listing).unwrap(), "main");
+    }
+
+    #[test]
+    fn an_empty_remote_answers_main_and_lets_the_caller_say_so() {
+        let listing = "main\t-\n";
+        assert_eq!(pick_main_from_listing(listing).unwrap(), "main");
+    }
+
+    #[test]
+    fn several_branches_with_no_main_names_them_instead_of_guessing() {
+        let listing = "one\tcsaaa\ntwo\tcsbbb\nmain\t-\n";
+        let e = pick_main_from_listing(listing).unwrap_err().to_string();
+        assert!(e.contains("one") && e.contains("two"), "{e}");
+        assert!(e.contains("--branch"), "{e}");
+    }
     use std::io::{Read, Write};
     use std::net::{Shutdown, TcpListener};
     use std::sync::atomic::{AtomicBool, Ordering};
