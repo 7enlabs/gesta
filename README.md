@@ -395,7 +395,7 @@ gesta remote push origin
 gesta remote pull origin
 ```
 
-Endpoints: `GET /v1/health`, `GET /v1/branches`, `GET /v1/bundle?branch=X&have=...`, `POST /v1/bundle?branch=X`, `GET /v1/file?path=&rev=`, `POST /v1/changeset`.
+Endpoints: `GET /v1/health`, `GET /v1/ready`, `GET /v1/branches`, `GET /v1/bundle?branch=X&have=...`, `POST /v1/bundle?branch=X`, `GET /v1/file?path=&rev=`, `POST /v1/changeset`.
 
 A push that would move the server's branch to a head not containing its current head gets a 409 and the branch stays where it was.
 
@@ -427,7 +427,7 @@ rustls with the ring backend is used rather than OpenSSL, so the build gains no 
 
 ## Access control
 
-The server has two roles. A read token may clone and pull. A write token may also push. `/v1/health` is open so a monitor can check liveness without a credential.
+The server has two roles. A read token may clone and pull. A write token may also push. `/v1/health` is open so a monitor can check liveness without a credential; `/v1/ready` answers whether the store can be read.
 
 ```bash
 # on the serving machine

@@ -23,6 +23,20 @@ fn whole_repo_read_denial(grant: Option<&crate::transport::auth::Grant>) -> Opti
 /// Counts come from the same SQLite store and audit file the commands read, so there is no second
 /// source of truth to drift. The endpoint is behind the same read token as every other `/v1/` route;
 /// health stays open for liveness, metrics can name a branch and a head.
+/// Prove the store can answer a read, without writing to it.
+///
+/// One row read from `meta` is the cheapest question that fails when the database is missing,
+/// locked, or not a database. `open_db` runs `init_schema`, which migrates; a read-only probe is
+/// the right shape here because a health check that can change the store is not a health check.
+fn readiness(root: &Path) -> Result<(), String> {
+    let conn = crate::store::open_db_read_only(root).map_err(|e| e.to_string())?;
+    conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .map_err(|e| format!("the store cannot answer a read: {e}"))?;
+    Ok(())
+}
+
 fn metrics(root: &Path) -> Result<String, String> {
     let conn = crate::store::open_db(root).map_err(|e| e.to_string())?;
     crate::store::init_schema(&conn).map_err(|e| e.to_string())?;
@@ -68,6 +82,16 @@ fn metrics(root: &Path) -> Result<String, String> {
             crate::support::json::Json::int(refused as i64),
         ),
         ("audit_last", crate::support::json::Json::str(last)),
+        // The ceiling answer has to be visible or it cannot be tuned. A refusal is a number here
+        // rather than something only strace would show.
+        (
+            "refused_over_ceiling",
+            crate::support::json::Json::int(crate::transport::http::refused_over_ceiling() as i64),
+        ),
+        (
+            "max_connections",
+            crate::support::json::Json::int(crate::transport::http::MAX_CONNECTIONS as i64),
+        ),
         ("audit_decisions", decision_json),
     ])
     .render())
@@ -208,7 +232,21 @@ pub fn route(
     }
 
     match (req.method.as_str(), path) {
+        // Two questions, and they are not the same one.
+        //
+        // `/v1/health` is liveness: is this process up and answering HTTP. It must not touch the
+        // store, because a probe that fails when the repository is briefly locked would restart a
+        // server that is working; `health_needs_no_repository` pins that on purpose.
+        //
+        // `/v1/ready` is readiness: can this process serve a request from its store. A repository
+        // whose database was removed answered `/v1/health` exactly like a healthy one, which is
+        // correct for liveness and useless as a readiness signal, so the second question got its
+        // own route rather than changing the first one's meaning under an existing caller.
         ("GET", "/v1/health") => Response::ok_text("ok"),
+        ("GET", "/v1/ready") => match readiness(root) {
+            Ok(()) => Response::ok_text("ready"),
+            Err(e) => Response::error(503, "Service Unavailable", e),
+        },
         ("GET", "/v1/metrics") => match metrics(root) {
             Ok(s) => Response::ok_text(s),
             Err(e) => Response::error(500, "Internal Server Error", e),

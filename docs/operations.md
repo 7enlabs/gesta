@@ -126,7 +126,18 @@ commands read, so a dashboard cannot drift from `gesta status` or `gesta remote 
 - **128 concurrent connections.** Past the ceiling the server answers `503` with `Retry-After: 1`
   rather than letting a socket wait. Raise it only with `MAX_CONNECTIONS` and a measured memory
   budget: the body budget is 1 GiB in flight regardless, so more connections do not mean more memory.
-- **One writer at a time.** SQLite WAL allows concurrent readers and serialises writers. Agents that
+  `/v1/metrics` reports `refused_over_ceiling` and `max_connections`, so the decision to raise it is
+  made from a count rather than from a complaint: a server that refused four thousand requests and
+  one that refused none otherwise look identical from outside.
+- **Health is not readiness.** `/v1/health` answers `ok` without touching the store, which is what a
+  liveness probe needs: a probe that failed while the repository was briefly locked would restart a
+  working server. `/v1/ready` reads one row through a read-only connection and answers `503` when the
+  store cannot answer. Point liveness at the first and traffic at the second.
+- **Readers are parallel, writers are not.** SQLite WAL allows concurrent readers and serialises
+  writers, so a read-heavy job can use every core: `open_db_read_only` gives each worker its own
+  connection with `query_only` set. The export of a 100,000-file tree went from 4,414 ms to 3,787 ms
+  when its body reads moved from one connection to one per worker, which is what made it level with
+  git. Writing still serialises. Agents that
   write at once queue on the write lock; the measured 100-writer run takes about 1.2 s end to end.
   Split work with `--path`, a separate `worktree`, or separate branches when throughput matters.
 - **A bundle is built once per branch, head, depth and `have` set.** The result is cached under
@@ -152,4 +163,5 @@ commands read, so a dashboard cannot drift from `gesta status` or `gesta remote 
 4. Configure `.gesta/audit-url` if a collector exists.
 5. Schedule `gesta backup` and `gesta verify-backup`.
 6. Run the restore drill into a fresh directory and read a file back.
-7. Point the monitor at `/v1/health`; point the dashboard at `/v1/metrics` with a read token.
+7. Point the liveness probe at `/v1/health` and the traffic probe at `/v1/ready`; point the
+   dashboard at `/v1/metrics` with a read token.

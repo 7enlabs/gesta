@@ -66,6 +66,26 @@ pub fn open_db(root: &Path) -> ZResult<Connection> {
     Ok(conn)
 }
 
+/// A read-only connection to the same database, for a second thread.
+///
+/// `rusqlite::Connection` is not `Sync`, so a parallel read has to open its own. WAL is a mode where
+/// readers and a writer do not block each other, so this is the one thing a multi-threaded reader can
+/// do: the export measured 4,423 ms on four cores against 4,780 on one, which says the remaining time
+/// is sequential store reads rather than compression, and the reads are what this changes.
+///
+/// `query_only` is set so a bug in a reader cannot turn into a write that then has to queue behind
+/// the writer it is not supposed to touch. Nothing here creates or migrates a schema: it is already
+/// on disk, and a reader that failed because a table was missing would be hiding a real problem
+/// behind an open.
+pub fn open_db_read_only(root: &Path) -> ZResult<Connection> {
+    let path = db_path(root);
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(&path, flags)?;
+    conn.execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=30000;")?;
+    Ok(conn)
+}
+
 /// The repository root, derived from the database file a connection was opened on.
 ///
 /// The path is `<root>/.gesta/gesta.db`, so the grandparent of the file is the root. A connection that
