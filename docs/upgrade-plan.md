@@ -4,6 +4,14 @@
 below are the v0.2.0 baseline that motivated the work; the "Result" section at the
 end records what changed and what is still missing.
 
+**This page is history, and the prose in it describes v0.2.0.** Sentences here
+like "there is no `undo`, `revert`, `restore`, `gc` or `fsck`" were true when
+they were written and are false now - all six except `reset` exist, checked
+against `gesta --help` on `main`. They are left in place because the plan is a
+record of what was decided and why, and rewriting the record to match the outcome
+would make it useless as a record. `docs/limits.md` is the page that describes
+what gesta does and does not do today; read that one for the current state.
+
 Every number here was measured, not estimated. The harness is `bench/bench.py`
 (baseline) and `bench/replace_git.py` (20 end-to-end capability checks).
 
@@ -226,9 +234,13 @@ them.
 4. **Conflicts are not interactively resolved.** You edit the files and commit.
 5. **Blame is sequence-based.** A line moved and edited in the same commit loses
    its original author.
-6. **Performance is measured to 5,000 files and 200 changesets.** Beyond that it
-   is unmeasured. The quadratic path in `status` and `changeset create` was found
-   and fixed at this size: 3,166 ms per commit dropped to 117 ms.
+6. **Performance was measured to 5,000 files and 200 changesets when this page
+   was written.** It has since been measured at 97,293 files - a shallow clone of
+   the Linux kernel - with every number in `docs/limits.md`, and the quadratic
+   path in `status` and `changeset create` that was found and fixed at 5,000
+   files was found again at 97,000: `fsck` ran 3,085 s against a store whose
+   correctness was never in doubt, because its orphan query asked in hash terms
+   and could not use the indexes that exist. It now runs in 0.9 s.
 
 ### Judgement
 
@@ -237,14 +249,37 @@ agents on one machine or on a trusted network. Every daily operation exists,
 merges are safe, and nothing is lost silently. A second machine can clone, push
 and pull over HTTP.
 
-It still cannot replace git for a team outside a trusted network. There is no
-TLS and no authentication, so anyone who can reach the port can push. Small file
-heavy trees cost 6.08x git in disk. Both are real blockers for shared use, and
-neither is a small change.
+**Two claims that stood in this section are no longer true, and both were about
+security, which is the worst kind of stale.** They are corrected here rather than
+deleted, because a reader who saw the old text deserves to know it changed:
+
+- *"There is no TLS"* - wrong. `gesta serve --tls self-signed` generates a
+  certificate and prints a pin for clients; `--tls <cert.pem> --key <key.pem>`
+  takes an existing pair. `gesta remote clone --pin <fingerprint>` is what a
+  client uses against a self-signed one.
+- *"no authentication, so anyone who can reach the port can push"* - wrong, and
+  wrong in the dangerous direction: it reads as "you must not expose this",
+  which stopped being the whole story once tokens landed. Measured on this
+  commit: a store with no token file answers `access: open, loopback only` and
+  the endpoint returns **200** without credentials; after
+  `gesta remote token add read reader` the same request without a header
+  returns **401** and with the token **200**. Roles, branch scope and path scope
+  are per token, `remote token list` shows only the last four characters, and
+  `remote token audit` says what the server allowed or refused and why.
+  `docs/credentials.md` is the reference.
+
+What is still true: exposure is a decision the operator makes. A server with no
+`.gesta/auth` is open to whoever can reach the bind address, so the default
+`--bind 127.0.0.1` is doing real work and should not be changed casually.
+
+Small-file heavy trees still cost **6.08x git in disk** on the v0.2.0 baseline
+this page measured. `docs/storage.md` records where that stands now, and it
+remains a real blocker for shared use.
 
 Calling it a git replacement today would be wrong. Calling it usable for agent
-work on a trusted network is accurate, and that claim now rests on 67 unit tests,
-20 end-to-end checks and 11 checks over a real socket.
+work on a trusted network is accurate, and that claim now rests on 1,084 unit
+tests and a 425-step gate, not the 67 unit tests and 20 end-to-end checks the
+first version of this paragraph cited.
 
 
 ## 8. v0.3.1: HTTP remote

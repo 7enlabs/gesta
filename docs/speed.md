@@ -289,9 +289,30 @@ If the cost were per file, 20,000 files would take about a quarter of the 97,000
 directory, 2,000 directories would be slower than one. If it were file size, the 76 MB copy would be slow.
 If it were ignore rules, the 201 `.gitignore` files would move the number. None of them do.
 
-So the cause is somewhere this page cannot show: the cache-miss path of a store holding 97,000 rows in
-`worktree_cache` and 761 MB of objects, or a property of that particular tree. It has not been profiled,
-which means the honest status is "reproducible, cause unknown", and the fix cannot be chosen yet.
+**Profiled since, and the cause has a name.** `GESTA_PROFILE=1 gesta status` on a 97,399-path store
+splits the 925 ms the command now takes:
+
+| phase | measured |
+|---|---|
+| the recursive `branch_tree` view | 262 ms |
+| `load_cache`, 97,396 rows | 260 ms |
+| the walk, 97,181 entries in 6,318 directories | 206 ms |
+| `checked_out_tree`, to tell a deleted file from one never written | 189 ms |
+
+The figure this page used to quote, 7,900 ms, was from before the tree became a chain of overlays and
+before the cache split; the command is now about 8x faster and still ~6x the 150 ms budget.
+
+**The view is not most of it, which is the part worth knowing before choosing a fix.** `EXPLAIN QUERY
+PLAN` shows it materialises `chain` (recursive), `cand` and `ranked`, with `ROW_NUMBER() OVER
+(PARTITION BY branch, path)` and a temporary B-tree for the order. That looks like the expensive part.
+Folding the tree by hand and re-measuring says otherwise: the view still took 228 ms, and a flat read of
+`tree_entries` with the same object joins took 180 ms against 276 ms for the view. The view costs about
+96 ms; the rest is reading 97,000 rows and joining each to its object, which every design pays.
+
+`maybe_fold` only fires past `MAX_OVERLAY_DEPTH` (32), and a single 97,399-path changeset sits at depth
+0, so a store built by `git import` never folds at all. That is why the view still walks it after all
+this time, and it is a storage decision rather than a patch: materialising on write moves the cost
+somewhere a commit pays it instead, and no measurement yet says which side is better at this size.
 
 ### Why that changes the obvious fix
 
