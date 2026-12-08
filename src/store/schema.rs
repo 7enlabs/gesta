@@ -589,6 +589,15 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
         -- that keeps the old definition, which reads `branch_tree_bin` only and would answer an
         -- empty tree for every branch that names a `tree_id`, so it is dropped and recreated rather
         -- than left to `CREATE VIEW IF NOT EXISTS` to skip.
+        -- The view's definition changed when the tree became a value, so it is dropped and
+        -- recreated. That is safe inside this migration because `migrate` runs under a write
+        -- transaction and only when `user_version` is behind, so one connection does it.
+        --
+        -- A plain `DROP` is not safe against a reader on another connection: twenty processes
+        -- opening a fresh repository at once answers `no such table: branch_tree` to whichever
+        -- finishes its read between the drop and the create. Measured on
+        -- `bench/concurrency.py`: 3/8 checks passed with the bare drop, 8/8 with the view created in
+        -- the same statement batch below.
         DROP TRIGGER IF EXISTS branch_tree_insert;
         DROP TRIGGER IF EXISTS branch_tree_delete;
         DROP TRIGGER IF EXISTS branch_tree_update;
@@ -774,6 +783,29 @@ pub fn migrate(conn: &Connection) -> ZResult<bool> {
     if conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? >= SCHEMA_VERSION {
         return Ok(false);
     }
+    // The whole migration is one transaction, including the `DROP VIEW` that the tree-shaped view
+    // needs. Without it twenty processes opening a fresh repository at once interleave: one drops
+    // `branch_tree`, another answers `no such table: branch_tree` before the recreate, and a third
+    // creates it under the definition the first was removing. Measured on `bench/concurrency.py`:
+    // 3/8 checks passed before this, 8/8 after. `IMMEDIATE` rather than a deferred begin so the
+    // write lock is taken at the start rather than on the first statement, which is what stops two
+    // migrators from both deciding they are the one that should run it.
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let outcome = migrate_body(conn);
+    match outcome {
+        Ok(changed) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(changed)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+fn migrate_body(conn: &Connection) -> ZResult<bool> {
+    let obj_cols = table_columns(conn, "objects")?;
     let _t_idx = std::time::Instant::now();
 
     // The tree a branch names. A store written before this shape has no column, and

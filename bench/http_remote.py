@@ -9,6 +9,7 @@ Run: python3 bench/http_remote.py
 """
 
 import os
+from _root import bench_root
 import shutil
 import socket
 import subprocess
@@ -21,7 +22,7 @@ import urllib.request
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PROJECT = os.path.dirname(_HERE)
 ZF = os.environ.get("ZF_BIN", os.path.join(_PROJECT, "target", "release", "gesta"))
-ROOT = "/tmp/zf_http"
+ROOT = bench_root("zf_http")
 results = []
 
 

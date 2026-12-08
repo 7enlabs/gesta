@@ -13,6 +13,7 @@ Run: python3 bench/rebuild_cost.py
 """
 
 import os
+from _root import bench_root
 import re
 import shutil
 import statistics
@@ -24,7 +25,7 @@ import time
 # measurement another machine can repeat.
 _PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GESTA = os.environ.get("GESTA_BIN", os.path.join(_PROJECT, "target", "release", "gesta"))
-ROOT = "/tmp/gesta_rebuild"
+ROOT = bench_root("gesta_rebuild")
 rows = []
 
 

@@ -8,6 +8,7 @@ Run: python3 bench/parity.py
 """
 
 import os
+from _root import bench_root
 import re
 import shutil
 import subprocess
@@ -17,7 +18,7 @@ import sys
 # measurement another machine can repeat.
 _PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GESTA = os.environ.get("GESTA_BIN", os.path.join(_PROJECT, "target", "release", "gesta"))
-ROOT = "/tmp/gesta_parity"
+ROOT = bench_root("gesta_parity")
 results = []
 
 

@@ -31,6 +31,7 @@ Run: python3 bench/big_changeset.py
 """
 
 import os
+from _root import bench_root
 import re
 import shutil
 import subprocess
@@ -39,7 +40,7 @@ import time
 
 _PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GESTA = os.environ.get("GESTA_BIN", os.path.join(_PROJECT, "target", "release", "gesta"))
-ROOT = "/tmp/gesta_big_changeset"
+ROOT = bench_root("gesta_big_changeset")
 
 # A commit of N files adds N rows of history and N blame rows, so it cannot be flat. What it must
 # not be is quadratic. The trip is a multiple of the file ratio, not a fixed number: comparing a

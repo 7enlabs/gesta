@@ -8,6 +8,7 @@ Run: python3 bench/e2e.py
 """
 
 import os
+from _root import bench_root
 import shutil
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PROJECT = os.path.dirname(_HERE)
 ZF = os.environ.get("ZF_BIN", os.path.join(_PROJECT, "target", "release", "gesta"))
-ROOT = "/tmp/zf_replace"
+ROOT = bench_root("zf_replace")
 results = []
 
 

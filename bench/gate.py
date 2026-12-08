@@ -162,6 +162,21 @@ def sh_out(cmd, cwd=ZF_DIR, timeout=900):
     return r.returncode, r.stdout.strip()
 
 
+# A directory this run owns, so a second gate on the same machine cannot corrupt the fixtures.
+#
+# Nineteen benches used a fixed path under `/tmp`, and two runs at once wrote into the same tree:
+# measured, a second run started while the first was still going turned three steps red -
+# `every end to end suite passes`, `mcp json still holds`, `concurrency still holds` - and all three
+# pass when run alone. A gate whose red can mean "somebody else was running" cannot be trusted to say
+# a tree is releasable, which is the one thing this script exists to say.
+#
+# The lock below serialises runs on one machine, and this makes the fixtures distinct even when the
+# lock is bypassed (a different container, a stale lock file, CI running two jobs on one runner).
+import os as _os
+import tempfile as _tempfile
+if not _os.environ.get("GESTA_BENCH_ROOT"):
+    _os.environ["GESTA_BENCH_ROOT"] = _tempfile.mkdtemp(prefix=f"gesta-bench-{_os.getpid()}-")
+
 # A backup is sealed, so every command that writes, checks or reads one needs the passphrase (#340).
 BACKUP_PASS = "gate-backup-passphrase"
 

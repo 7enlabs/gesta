@@ -9,6 +9,7 @@ Run: python3 bench/http_auth.py
 """
 
 import os
+from _root import bench_root
 import shutil
 import socket
 import subprocess
@@ -22,7 +23,7 @@ import urllib.request
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PROJECT = os.path.dirname(_HERE)
 ZF = os.environ.get("ZF_BIN", os.path.join(_PROJECT, "target", "release", "gesta"))
-ROOT = "/tmp/zf_auth"
+ROOT = bench_root("zf_auth")
 results = []
 
 

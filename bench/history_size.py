@@ -9,6 +9,7 @@ Run: python3 bench/history_size.py
 """
 
 import os
+from _root import bench_root
 import shutil
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import sys
 # measurement another machine can repeat.
 _PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZF = os.environ.get("ZF_BIN", os.path.join(_PROJECT, "target", "release", "gesta"))
-ROOT = "/tmp/zf_vs_git"
+ROOT = bench_root("zf_vs_git")
 EDIT_COUNT = 50
 results = []
 

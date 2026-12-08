@@ -10,6 +10,7 @@ Run: python3 bench/concurrency.py
 """
 
 import os
+from _root import bench_root
 import shutil
 import sqlite3
 import subprocess
@@ -20,7 +21,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PROJECT = os.path.dirname(_HERE)
 ZF = os.environ.get("ZF_BIN", os.path.join(_PROJECT, "target", "release", "gesta"))
-ROOT = "/tmp/zf_concurrency"
+ROOT = bench_root("zf_concurrency")
 WORKERS = 20
 results = []
 
