@@ -17,6 +17,7 @@ Run: python3 bench/long_history.py [--max N]
 """
 
 import os
+from _root import bench_root
 import shutil
 import subprocess
 import sys
@@ -25,7 +26,7 @@ import time
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PROJECT = os.path.dirname(_HERE)
 ZF = os.environ.get("ZF_BIN", os.path.join(_PROJECT, "target", "release", "gesta"))
-ROOT = "/tmp/gesta_long_history"
+ROOT = bench_root("gesta_long_history")
 
 # The sizes to sample. Between them the history grows tenfold twice, which is enough to see a slope
 # and not so many points that the run takes an afternoon.

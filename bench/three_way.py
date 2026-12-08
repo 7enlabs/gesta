@@ -8,6 +8,7 @@ Run: python3 bench/three_way.py
 """
 
 import os
+from _root import bench_root
 import re
 import shutil
 import statistics
@@ -19,7 +20,7 @@ import time
 # measurement another machine can repeat.
 _PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GESTA = os.environ.get("GESTA_BIN", os.path.join(_PROJECT, "target", "release", "gesta"))
-ROOT = "/tmp/three_way"
+ROOT = bench_root("three_way")
 results = []
 
 

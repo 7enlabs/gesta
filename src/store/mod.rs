@@ -22,6 +22,8 @@ pub mod sparse;
 // Compiled on every platform so its tests run everywhere, but only the two mount drivers use it:
 // on a platform with neither, every item is dead and clippy is right to say so.
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub mod tree_overlay;
+pub mod tree_value;
 pub mod treeindex;
 #[cfg(windows)]
 pub mod vfs;
@@ -48,7 +50,7 @@ pub fn db_path(root: &Path) -> PathBuf {
 /// stamped with an older value runs the migration body once; one stamped with this value skips it.
 /// Forgetting to bump it does not corrupt anything, but a repository created by an older build keeps
 /// paying the migration cost on every open.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 pub fn open_db(root: &Path) -> ZResult<Connection> {
     let conn = Connection::open(db_path(root))?;

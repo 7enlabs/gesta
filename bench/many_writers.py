@@ -17,6 +17,7 @@ Run: python3 bench/many_writers.py [--writers 20,50,100]
 """
 
 import os
+from _root import bench_root
 import shutil
 import statistics
 import subprocess
@@ -26,7 +27,7 @@ import time
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PROJECT = os.path.dirname(_HERE)
 ZF = os.environ.get("ZF_BIN", os.path.join(_PROJECT, "target", "release", "gesta"))
-ROOT = "/tmp/gesta_many_writers"
+ROOT = bench_root("gesta_many_writers")
 
 
 def run(cmd, cwd=None, timeout=600):

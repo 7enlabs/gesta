@@ -9,6 +9,7 @@ Run: python3 bench/api_changeset.py
 
 import json
 import os
+from _root import bench_root
 import shutil
 import subprocess
 import sys
@@ -21,7 +22,7 @@ import urllib.request
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PROJECT = os.path.dirname(_HERE)
 ZF = os.environ.get("ZF_BIN", os.path.join(_PROJECT, "target", "release", "gesta"))
-ROOT = "/tmp/zf_api"
+ROOT = bench_root("zf_api")
 PORT = 8791
 BASE = f"http://127.0.0.1:{PORT}"
 results = []

@@ -96,10 +96,33 @@ pub fn branch_create(conn: &Connection, name: &str, from: &str) -> ZResult<Branc
         "INSERT INTO branches(name, head, created_at, from_branch) VALUES(?1, ?2, ?3, ?4)",
         rusqlite::params![name, head, now(), from],
     )?;
-    // A new branch points at the same changeset, so it starts with the same
-    // committed tree. Without this the branch reads as an empty tree until its
-    // first commit, and `status` on it reports every file as new.
-    crate::store::refresh_branch_tree(conn, name)?;
+    // A new branch points at the same changeset, so it starts with the same committed tree. Without
+    // this the branch reads as an empty tree until its first commit, and `status` on it reports
+    // every file as new.
+    //
+    // It inherits the source branch's tree rather than building one. Building was the 10.4 s, and
+    // inheriting is the whole point of naming a tree instead of copying it: the two branches hold the
+    // same name, so they hold the same rows. `refresh_branch_tree` is the fallback for a source that
+    // has no tree yet, which is a store upgraded from before the column existed.
+    let inherited: Option<String> = conn
+        .query_row(
+            "SELECT tree_id FROM branches WHERE name = ?1",
+            rusqlite::params![from],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    match inherited {
+        Some(tree) => {
+            conn.execute(
+                "UPDATE branches SET tree_id = ?2 WHERE name = ?1",
+                rusqlite::params![name, &tree],
+            )?;
+        }
+        None => {
+            crate::store::refresh_branch_tree(conn, name)?;
+        }
+    }
     ops::record(conn, "branch create", Some(name), Some(from))?;
     Ok(BranchCreated {
         name: name.to_string(),

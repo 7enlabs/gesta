@@ -1666,7 +1666,10 @@ fn a_head_move_that_cannot_rebuild_the_tree_is_rolled_back() {
     );
 
     conn.execute_batch(
-        "CREATE TRIGGER refuse_tree BEFORE INSERT ON branch_tree_bin
+        // A commit writes the immutable tree now, so the refusal has to sit on `tree_entries`.
+        // Guarding `branch_tree_bin` was left behind by the change and made this test pass for a
+        // reason that no longer existed.
+        "CREATE TRIGGER refuse_tree BEFORE INSERT ON tree_delta
              BEGIN SELECT RAISE(ABORT, 'the tree refuses'); END;",
     )
     .unwrap();

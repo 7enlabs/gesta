@@ -9,6 +9,7 @@ change to see whether the fix actually moved the metric instead of trusting it.
 """
 
 import os
+from _root import bench_root
 import shutil
 import subprocess
 import sys
@@ -18,7 +19,7 @@ import time
 # measurement another machine can repeat.
 _PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZF = os.environ.get("ZF_BIN", os.path.join(_PROJECT, "target", "release", "gesta"))
-ROOT = "/tmp/zf_bench"
+ROOT = bench_root("zf_bench")
 
 
 def run(*args, cwd=None, check=True):

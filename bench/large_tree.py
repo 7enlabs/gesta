@@ -19,6 +19,7 @@ Run: python3 bench/large_tree.py
 """
 
 import os
+from _root import bench_root
 import re
 import shutil
 import subprocess
@@ -27,7 +28,7 @@ import time
 
 _PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GESTA = os.environ.get("GESTA_BIN", os.path.join(_PROJECT, "target", "release", "gesta"))
-ROOT = "/tmp/gesta_large_tree"
+ROOT = bench_root("gesta_large_tree")
 
 FILES = 100_000
 COMMIT_BOUND_MS = 60_000

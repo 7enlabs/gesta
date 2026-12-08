@@ -11,6 +11,7 @@ Run: python3 bench/tls.py
 import base64
 import hashlib
 import os
+from _root import bench_root
 import shutil
 import ssl
 import subprocess
@@ -23,7 +24,7 @@ import urllib.request
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PROJECT = os.path.dirname(_HERE)
 ZF = os.environ.get("ZF_BIN", os.path.join(_PROJECT, "target", "release", "gesta"))
-ROOT = "/tmp/zf_tls_bench"
+ROOT = bench_root("zf_tls_bench")
 PORT = 8793
 TOKEN = "tls-bench-token-0123456789abcdef"
 results = []
