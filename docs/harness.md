@@ -258,6 +258,42 @@ With nine tasks:
 The spread is the point. Four tasks read 4/4 for every model above a 1.7B floor; nine tasks separate
 them, and the failures land on the tasks that need a write tool rather than a read tool.
 
+Nine tasks still saturated every frontier model: `claude-opus-5.5`, `claude-sonnet-5.5`, `gpt-5.6-luna`
+and `gemini-3.5-flash-lite` each scored **9/9**. The nine are all one call each, so a model that can
+follow the JSON-RPC instruction reaches the ceiling. Four tasks were added where the answer has to be
+composed across calls and no single reply holds it:
+
+| Task | What it needs |
+|---|---|
+| `read_an_older_version` | `gesta_log` to find the previous changeset, then `gesta_read_file` at that changeset |
+| `find_deleted_text_in_history` | `gesta_grep` with `history: true`; the line is gone from every file |
+| `name_the_conflict` | `gesta_merge_conflicts` after two branches changed one file |
+| `commit_only_one_path` | stash the other path, snapshot, commit, pop, and report what is left |
+
+One of these was wrong when it was written, and the model said so: the setup for
+`commit_only_one_path` used `mv a.txt wanted.txt`, which produces three changes - an add, a delete and
+a modify - while the question says two. `claude-opus-5.5` reported "three changes, not the two the task
+describes" and refused to guess, and was scored as a failure for being right. The setup now edits two
+committed files. That is the second time in this file a failing score was the instrument's fault, and
+the lesson is the same each time: read the transcript before believing the summary.
+
+Thirteen tasks, paid key:
+
+| Model | Result |
+|---|---|
+| `anthropic/claude-opus-5.5` | **13/13** |
+| `anthropic/claude-sonnet-5.5` | **13/13** |
+| `anthropic/claude-haiku-5.5` | **13/13** |
+| `google/gemini-3.5-flash-lite` | **13/13** |
+| `openai/gpt-5.6-luna` | **12/13** |
+| `openai/gpt-5-nano` | **10/13** |
+
+Every frontier model still saturates, so the set is a floor for them and a real measurement only for
+the small models. The honest statement is: gesta's MCP surface is reachable and usable by any model
+above `gpt-5-nano`, and `gpt-5-nano` is where it starts to break. A ranking among frontier models needs
+tasks with more open-ended composition than four fixed shapes, and this file does not claim to have
+them.
+
 The same four tasks through a paid gateway earlier in the day gave `cc/claude-haiku-5-5` 4/4 and
 `google/gemini-2.5-flash-lite` 4/4 on four consecutive runs. `cc/claude-opus-5-5` never ran there: the
 gateway wanted 16,986 tokens for one request with 14,248 left and answered `402`, which the harness

@@ -708,6 +708,63 @@ def main() -> int:
             "check": "! /work/gesta/target/release/gesta branch list | grep -q temp-x "
                      "&& /work/gesta/target/release/gesta ops --json | grep -q temp-x",
         },
+        # The nine above are still one call each, and every frontier model saturates them. These
+        # four need the answer composed across calls: the value is not in any single reply.
+        {
+            "name": "read_an_older_version",
+                "goal": "The file config.txt was changed twice. Use the gesta MCP tools to report the "
+                        "value that was written to config.txt BEFORE the most recent change.",
+                "setup": "printf 'value=alpha\n' > config.txt "
+                         "&& CS=$(/work/gesta/target/release/gesta changeset create first --author t --json | grep -o 'cs[0-9a-f]*' | head -1); "
+                         "/work/gesta/target/release/gesta changeset commit \"$CS\" >/dev/null 2>&1 || true; "
+                         "printf 'value=beta\n' > config.txt && CS=$(/work/gesta/target/release/gesta changeset create second --author t --json | grep -o 'cs[0-9a-f]*' | head -1); "
+                         "/work/gesta/target/release/gesta changeset commit \"$CS\" >/dev/null 2>&1 || true; "
+                         "printf 'value=gamma\n' > config.txt && CS=$(/work/gesta/target/release/gesta changeset create third --author t --json | grep -o 'cs[0-9a-f]*' | head -1); "
+                         "/work/gesta/target/release/gesta changeset commit \"$CS\" >/dev/null 2>&1 || true",
+                # Needs log (to find the previous changeset) then read_file at that changeset.
+                "expect": "beta",
+            },
+        {
+            "name": "find_deleted_text_in_history",
+                "goal": "Use the gesta MCP tools to find which changeset last recorded a line "
+                        "containing GRANDFATHER_CLOCK, and report its author.",
+                "setup": "printf 'line one\nGRANDFATHER_CLOCK is here\n' > legacy.txt "
+                         "&& CS=$(/work/gesta/target/release/gesta changeset create with-the-clock --author marguerite --json | grep -o 'cs[0-9a-f]*' | head -1); "
+                         "/work/gesta/target/release/gesta changeset commit \"$CS\" >/dev/null 2>&1 || true; "
+                         "printf 'line one\n' > legacy.txt && CS=$(/work/gesta/target/release/gesta changeset create removed-it --author t --json | grep -o 'cs[0-9a-f]*' | head -1); "
+                         "/work/gesta/target/release/gesta changeset commit \"$CS\" >/dev/null 2>&1 || true",
+                # Only `gesta_grep` with history=true can answer: the line is gone from every file.
+                "expect": "marguerite",
+            },
+        {
+            "name": "name_the_conflict",
+            "goal": "Two branches changed the same file. Use the gesta MCP tools to report the "
+                    "name of the file that a merge of branch side into main would conflict on.",
+            "setup": "printf 'common\\n' > shared.txt "
+                     "&& CS=$(/work/gesta/target/release/gesta changeset create base --author t --json | grep -o 'cs[0-9a-f]*' | head -1); "
+                     "/work/gesta/target/release/gesta changeset commit \"$CS\" >/dev/null 2>&1 || true; "
+                     "/work/gesta/target/release/gesta branch create side >/dev/null 2>&1; "
+                     "/work/gesta/target/release/gesta branch switch side >/dev/null 2>&1; "
+                     "printf 'from-side\\n' > shared.txt && /work/gesta/target/release/gesta changeset create side-change --author t --commit >/dev/null 2>&1; "
+                     "/work/gesta/target/release/gesta branch switch main >/dev/null 2>&1; "
+                     "printf 'from-main\\n' > shared.txt && /work/gesta/target/release/gesta changeset create main-change --author t --commit >/dev/null 2>&1; true",
+            "expect": "shared.txt",
+        },
+        {
+            "name": "commit_only_one_path",
+            # A model that obeys gets three changes if the setup renames, and the question becomes
+            # wrong rather than hard: measured, Opus reported "three changes, not the two the task
+            # describes" and refused to guess. Two existing files, both modified, is the shape the
+            # question needs.
+            "goal": "wanted.txt and b.txt were both committed and both were edited since. Use the "
+                    "gesta MCP tools to snapshot and commit ONLY wanted.txt, then report the name of "
+                    "the file that is still uncommitted.",
+            "setup": "printf 'one\\n' > wanted.txt && printf 'one\\n' > b.txt "
+                     "&& CS=$(/work/gesta/target/release/gesta changeset create base --author t --json | grep -o 'cs[0-9a-f]*' | head -1); "
+                     "/work/gesta/target/release/gesta changeset commit \"$CS\" >/dev/null 2>&1 || true; "
+                     "printf 'two\\n' >> wanted.txt && printf 'two\\n' >> b.txt; true",
+            "expect": "b.txt",
+        },
         {
             "name": "read_the_operation_log",
             "goal": "Use the gesta MCP tools to report what the most recent operation recorded in the log was about.",
