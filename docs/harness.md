@@ -239,6 +239,25 @@ After that guard, on the paid OpenRouter account with the key limit raised:
 failures is the interesting part: it alternates between calling a tool and narrating a plausible
 result. That is the behaviour the guard exists to catch, and before the guard it would have read 4/4.
 
+Four tasks were also a ceiling because every one of them is a single read. The nine tools added on
+07/12 - branch create, switch and list, stash save, list and pop, undo, redo, the operation log -
+had never been measured. Five tasks now cover them, and each one is written so the answer cannot come
+from the prompt: the setup creates a branch or a stash the model is not told the name of, and the check
+reads the repository rather than the reply. Two checks had to be tightened after the first run
+(`stash list | grep -q .` matched the line `no stashes`, and the undo check passed without the branch
+ever existing), which is the same lesson as the fabricated-answer guard: a check that can pass on an
+absent tool call measures nothing.
+
+With nine tasks:
+
+| Model | Result |
+|---|---|
+| `anthropic/claude-haiku-5.5` | **9/9**, every task in 1-2 turns, 1.0-4.2 s |
+| `openai/gpt-5-nano` | **5/9**, failing `latest_commit_message`, `status_is_clean`, `stash_then_list` and `read_the_operation_log` |
+
+The spread is the point. Four tasks read 4/4 for every model above a 1.7B floor; nine tasks separate
+them, and the failures land on the tasks that need a write tool rather than a read tool.
+
 The same four tasks through a paid gateway earlier in the day gave `cc/claude-haiku-5-5` 4/4 and
 `google/gemini-2.5-flash-lite` 4/4 on four consecutive runs. `cc/claude-opus-5-5` never ran there: the
 gateway wanted 16,986 tokens for one request with 14,248 left and answered `402`, which the harness
