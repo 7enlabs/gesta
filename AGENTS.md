@@ -14,10 +14,15 @@ command line, because that is how a tool's own name gets into a commit that a hu
 after it is public.
 
 ```sh
-git config user.name     # must be a person
-git config user.email    # must be that person's address
+git config user.name     # 7enlabs
+git config user.email    # 7enlab@gmail.com
 git commit               # no -c overrides
 ```
+
+The address is `7enlab@gmail.com`, not `7enltd@gmail.com`. Both appeared in this repository's history,
+which is how the wrong one kept being copied: 636 commits carry `zencli <7enltd@gmail.com>` and the
+configured identity was `zencli` until this was corrected. `7enlabs <7enlab@gmail.com>` is the identity
+the contributions are supposed to carry.
 
 For a commit that has already gone out, amend with `--author` **and** committer variables, then verify -
 `--amend` alone keeps the old author:
