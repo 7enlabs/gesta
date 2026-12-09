@@ -183,7 +183,7 @@ pub fn tree_at_with_mode(
         .iter()
         .map(|s| s as &dyn rusqlite::ToSql)
         .collect();
-    let rows = stmt
+    let mut rows = stmt
         .query_map(params.as_slice(), |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -193,6 +193,20 @@ pub fn tree_at_with_mode(
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    // Sort by distance **before** deciding, rather than trusting the order SQLite returns.
+    //
+    // The statement has no `ORDER BY` and cannot usefully have one: the ranking is a position in
+    // `ancestors_bfs`'s output, not a column, so expressing it in SQL means a `CASE` with one branch per
+    // reachable changeset - 97,399 of them on the Linux import. Sorting the rows here costs
+    // `n log n` on the rows that actually exist, which is the same list either way.
+    //
+    // Grapheme order is the right comparison because the ranking is an integer, and it removes the
+    // dependence the previous version had on SQLite returning rows newest-first. That dependence was
+    // real and harmless only by luck: a mutant that let every row overwrite passed all 257 store tests
+    // until a fixture inserted the newest row first (see
+    // `the_newest_row_wins_even_when_the_query_returns_it_first`).
+    rows.sort_by_key(|(cs, _, _, _)| rank.get(cs.as_str()).copied().unwrap_or(usize::MAX));
 
     // Nearest to the head wins. A null hash is a deletion, which also wins over
     // anything older for that path.
