@@ -193,18 +193,31 @@ type Lookup = (
     std::sync::mpsc::Sender<Result<std::net::SocketAddr, String>>,
 );
 
-static RESOLVER: std::sync::OnceLock<SyncSender<Lookup>> = std::sync::OnceLock::new();
+static RESOLVER: std::sync::OnceLock<Slot> = std::sync::OnceLock::new();
 
 /// How many lookups may be queued behind the one in flight.
 const RESOLVER_QUEUE: usize = 8;
 
-fn resolver() -> &'static SyncSender<Lookup> {
-    RESOLVER.get_or_init(|| {
+fn resolver() -> Option<&'static SyncSender<Lookup>> {
+    // `None` when the process cannot start another thread. That is reachable: `spawn` fails with
+    // EAGAIN once the thread limit or the memory for the stack is gone, and this used to
+    // `.expect("a resolver thread has to start")` - a panic on a request path, taking down the process
+    // for the crime of being out of threads.
+    //
+    // The caller falls back to resolving inline. It loses the deadline guarantee for that request
+    // only: a lookup on a dead DNS server blocks the caller instead of being abandoned at `limit`. A
+    // slow audit line is worth less than a crashed process, and the caller's own timeout still applies
+    // to the TCP connect that follows.
+    static FAILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FAILED.get_or_init(|| false) {
+        return None;
+    }
+    let slot = RESOLVER.get_or_init(|| {
         let (tx, rx) = sync_channel::<(
             String,
             std::sync::mpsc::Sender<Result<std::net::SocketAddr, String>>,
         )>(RESOLVER_QUEUE);
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("gesta-audit-resolve".to_string())
             // A small stack: this thread runs `getaddrinfo` and nothing else, and the default 8 MiB
             // is what a stuck lookup would be holding for the whole of a dead-DNS timeout.
@@ -222,10 +235,23 @@ fn resolver() -> &'static SyncSender<Lookup> {
                     // The caller may have given up; that is the expected case at a deadline.
                     let _ = reply.send(answer);
                 }
-            })
-            .expect("a resolver thread has to start");
-        tx
-    })
+            });
+        if spawned.is_err() {
+            let _ = FAILED.set(true);
+            return Slot::Unavailable;
+        }
+        Slot::Ready(tx)
+    });
+    match slot {
+        Slot::Ready(tx) => Some(tx),
+        Slot::Unavailable => None,
+    }
+}
+
+/// Whether the resolver thread started.
+enum Slot {
+    Ready(SyncSender<Lookup>),
+    Unavailable,
 }
 
 /// Resolve a `host:port` string, giving up after `limit`.
@@ -242,7 +268,17 @@ fn resolve_with_deadline(
     let (tx, rx) = std::sync::mpsc::channel();
     // A full queue means the resolver is already behind. Reporting that is better than blocking the
     // caller past its own deadline, and the caller turns it into a dropped event either way.
-    match resolver().try_send((addr.clone(), tx)) {
+    // No resolver thread: resolve here instead. This is the out-of-threads path, where the old code
+    // panicked. The deadline is not enforced for this one request, which is the lesser cost.
+    let Some(resolver) = resolver() else {
+        return std::net::ToSocketAddrs::to_socket_addrs(&addr)
+            .map_err(|e| format!("resolve {}: {}", addr, e))
+            .and_then(|mut it| {
+                it.next()
+                    .ok_or_else(|| format!("resolve {}: no address", addr))
+            });
+    };
+    match resolver.try_send((addr.clone(), tx)) {
         Ok(()) => {}
         Err(std::sync::mpsc::TrySendError::Full(_)) => {
             return Err(format!(

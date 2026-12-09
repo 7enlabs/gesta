@@ -836,6 +836,27 @@ type ToolError = (i64, String);
 /// prefix is stripped before the message reaches the client, so it never appears in an error.
 const PARAM_ERROR: &str = "params: ";
 
+/// Turn a repository error into a tool error, keeping the distinction the exit codes already make.
+///
+/// A tool that returns `-32603` tells a client "the server broke"; `-32602` tells it "fix the call".
+/// The CLI has carried that distinction for longer than the MCP surface has existed - `Code::Usage`
+/// exits 2, everything else exits 1 - and three tools dropped it by calling `.map_err(|e|
+/// e.to_string())` and losing the code. Measured before this: `stash pop`, `undo` and `redo` with
+/// nothing to act on each answered `-32603`, while the same three commands on the command line exit 2
+/// with a message a person is meant to read and act on.
+///
+/// Only `Code::Usage` is remapped. A missing argument is already carried as a `params:` prefix by the
+/// tool functions; this makes the state-shaped usage failures travel the same way.
+fn state_error(e: Box<dyn std::error::Error>) -> String {
+    let code = crate::support::error::code_of(e.as_ref());
+    let text = e.to_string();
+    if matches!(code, crate::support::error::Code::Usage) {
+        format!("{PARAM_ERROR}{text}")
+    } else {
+        text
+    }
+}
+
 fn call_tool(root: &Path, params: &Json) -> Result<Json, ToolError> {
     let name = field(params, "name")
         .and_then(json::as_str)
@@ -957,7 +978,7 @@ fn tool_fix(conn: &Connection, root: &Path, args: &Json) -> Result<Json, String>
 fn tool_grep(conn: &Connection, root: &Path, args: &Json) -> Result<Json, String> {
     let needle = field(args, "pattern")
         .and_then(json::as_str)
-        .ok_or("gesta_grep needs a pattern".to_string())?;
+        .ok_or("params: gesta_grep needs a pattern".to_string())?;
     let history = field(args, "history")
         .and_then(json::as_bool)
         .unwrap_or(false);
@@ -1393,8 +1414,7 @@ fn tool_stash_list(conn: &Connection) -> Result<Json, String> {
 
 fn tool_stash_pop(conn: &Connection, root: &Path, args: &Json) -> Result<Json, String> {
     let id = field(args, "id").and_then(json::as_i64);
-    let (stash, written, blocked) =
-        crate::repo::stash::pop(conn, root, id).map_err(|e| e.to_string())?;
+    let (stash, written, blocked) = crate::repo::stash::pop(conn, root, id).map_err(state_error)?;
     Ok(Json::obj(vec![
         ("id", Json::int(stash.id)),
         ("written", Json::int(written as i64)),
@@ -1407,12 +1427,12 @@ fn tool_stash_pop(conn: &Connection, root: &Path, args: &Json) -> Result<Json, S
 
 fn tool_undo(conn: &Connection, root: &Path, args: &Json) -> Result<Json, String> {
     let keep = field(args, "keep").and_then(json::as_bool).unwrap_or(false);
-    let message = crate::support::ops::undo_with(conn, root, keep).map_err(|e| e.to_string())?;
+    let message = crate::support::ops::undo_with(conn, root, keep).map_err(state_error)?;
     Ok(Json::obj(vec![("message", Json::str(message))]))
 }
 
 fn tool_redo(conn: &Connection, root: &Path) -> Result<Json, String> {
-    let message = crate::support::ops::redo(conn, root).map_err(|e| e.to_string())?;
+    let message = crate::support::ops::redo(conn, root).map_err(state_error)?;
     Ok(Json::obj(vec![("message", Json::str(message))]))
 }
 
@@ -1473,6 +1493,35 @@ mod tests {
 
     fn rpc(root: &Path, text: &str) -> Json {
         handle_line(root, text).expect("expected a response")
+    }
+
+    /// A tool that cannot act because the repository has nothing to act on is the caller's cue to fix
+    /// the call, not a server fault. The CLI has said so for longer than this surface existed:
+    /// `gesta undo` with nothing to undo exits 2 (`Code::Usage`), and so do `stash pop` and `redo`.
+    ///
+    /// Three tools dropped that when they translated the error with `.map_err(|e| e.to_string())`,
+    /// which loses the code, so all three answered **-32603** - the code a client reads as "the server
+    /// broke, stop and report a fault". Measured before the fix, on an empty repository:
+    ///
+    ///     gesta_undo: -32603   gesta_stash_pop: -32603   gesta_redo: -32603
+    ///
+    /// -32602 is what they answer now, and `gesta_grep` with no pattern joined them: it was the one
+    /// argument error built without the `params:` prefix the dispatcher keys on.
+    #[test]
+    fn a_tool_with_nothing_to_act_on_answers_invalid_params_not_server_fault() {
+        let d = tmp_repo("stateerr");
+        for tool in ["gesta_undo", "gesta_stash_pop", "gesta_redo", "gesta_grep"] {
+            let req = format!(
+                r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"{tool}","arguments":{{}}}}}}"#
+            );
+            let resp = rpc(&d, &req);
+            let err = field(&resp, "error").expect("an error");
+            let code = field(err, "code").and_then(json::as_i64).unwrap_or(0);
+            assert_eq!(
+                code, -32602,
+                "{tool} must answer invalid params, not -32603; got {resp:?}"
+            );
+        }
     }
 
     #[test]
