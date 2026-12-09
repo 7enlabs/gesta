@@ -52,3 +52,9 @@ bench/harness/runs/
 
 # llvm-cov writes one profraw per test binary into the tree it was run from.
 *.profraw
+
+# Helper scripts written into the tree by an agent are not source. Two of these reached main
+# in #770 because a commit used `git add -A`; the pattern refuses the shape rather than the name.
+/.[a-z]*.py
+/.patch_*.py
+/.commitmsg
