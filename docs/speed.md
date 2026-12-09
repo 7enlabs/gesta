@@ -7,8 +7,8 @@ cache.
 
 ## The short version
 
-A commit costs about **4x** what git costs. A status costs about **1.5x** at 500 files and **2.4x** at
-2000. `blame` and `log` are level with git, and `blame` is often faster.
+A commit costs about **13x** what git costs at 500 files and **7x** at 2000. A status costs about **3.6x**
+at 500 files and **3.3x** at 2000. `blame` is level with git, and `log` is about 1.6x.
 
 The commit gap is a design cost, not a defect, and it is worth knowing what buys it:
 
@@ -26,26 +26,29 @@ tool's choice is the wrong one.
 
 ## The numbers
 
-500 files, one file edited per operation:
+500 files, one file edited per operation (measured 10/12; `commit` is `changeset create` plus
+`changeset commit`, two processes, which is the shape `bench/throughput.py` drives):
 
 ```
-status, 500 files clean            gesta  3.4 ms | git  2.1 ms |  1.58x slower
-status, 1 file edited              gesta  3.6 ms | git  2.7 ms |  1.32x slower
-diff, 1 file                       gesta  3.3 ms | git  2.1 ms |  1.54x slower
-commit, 1 file                     gesta 19.9 ms | git  4.8 ms |  4.18x slower
-log, last 10                       gesta  1.8 ms | git  1.7 ms |  1.05x slower
-blame, small file                  gesta  2.1 ms | git  2.2 ms |  0.94x faster
+status, 500 files clean            gesta  6.1 ms | git  1.7 ms |  3.59x slower
+status, 1 file edited              gesta  6.2 ms | git  1.8 ms |  3.35x slower
+diff, 1 file                       gesta  5.9 ms | git  1.6 ms |  3.70x slower
+commit, 1 file                     gesta 63.0 ms | git  4.6 ms | 13.61x slower
+status, right after a write        gesta  5.7 ms | (no baseline)
+log, last 10                       gesta  2.1 ms | git  1.3 ms |  1.61x slower
+blame, small file                  gesta  2.1 ms | git  2.0 ms |  1.06x slower
 ```
 
 2000 files:
 
 ```
-status, 2000 files clean           gesta  8.3 ms | git  3.5 ms |  2.36x slower
-status, 1 file edited              gesta  8.0 ms | git  3.2 ms |  2.48x slower
-diff, 1 file                       gesta  8.2 ms | git  3.1 ms |  2.62x slower
-commit, 1 file                     gesta 23.2 ms | git  7.8 ms |  2.99x slower
-log, last 10                       gesta  2.1 ms | git  1.9 ms |  1.11x slower
-blame, small file                  gesta  2.1 ms | git  3.1 ms |  0.67x faster
+status, 2000 files clean           gesta  8.6 ms | git  2.6 ms |  3.25x slower
+status, 1 file edited              gesta  7.9 ms | git  2.7 ms |  2.94x slower
+diff, 1 file                       gesta  8.1 ms | git  2.0 ms |  4.05x slower
+commit, 1 file                     gesta 70.5 ms | git  9.5 ms |  7.39x slower
+status, right after a write        gesta  8.1 ms | (no baseline)
+log, last 10                       gesta  2.2 ms | git  1.3 ms |  1.64x slower
+blame, small file                  gesta  2.2 ms | git  2.1 ms |  1.07x slower
 ```
 
 ## What the commit cost depends on
@@ -408,9 +411,11 @@ Measured on 30,000 files, `bench/watch_status.py`, interleaved:
 status, watcher running    gesta 41.8 ms | git 23.0 ms | 1.82x
 ```
 
-A clean `status` without a watcher on 100,000 files is now a **149 ms median** (five runs, 146-166 ms)
-against git's 53 ms; the worktree-cache read and the committed-tree read run concurrently with the
-walk. The watcher
+A clean `status` without a watcher on 100,000 files is a **209.5 ms median** on 10/12 (three bench runs,
+minimums 193.3, 196.2 and 180.1 ms) against git's 53 ms; the worktree-cache read and the committed-tree
+read run concurrently with the walk. The 149 ms this sentence used to carry was measured on 06/12, and
+the same fixture on the same container now reads 200-210 ms, which is over the 150 ms budget - see
+`docs/limits.md`. The watcher
 is what removes that, and it has to be running in the tree that is being edited. Cold `status`, and
 `commit`/`merge` paths that must not risk a missed event, keep the full scan.
 

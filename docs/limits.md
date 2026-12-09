@@ -115,13 +115,17 @@ The changesets no branch, tag, remote ref, pending snapshot, bisect or rebase ca
 before the object sweep. The one cost: `undo` cannot restore that branch afterwards, and it says so
 instead of writing a head with no changeset behind it.
 
-**Speed at 100,000 files.** `status` measured a **149.0 ms median** (five runs, 146-166 ms) against a
-150 ms budget on 06/12, with the worktree-cache read and the committed-tree read running on separate
-SQLite connections while the walk stats the tree. `GESTA_PROFILE=1` still reports the individual
-pieces: 48 ms loading the cache, 75 ms walking and stating, 29-35 ms reading the branch tree, and
-6 ms sorting. The tree read was never the 121.7 ms that `bench/status_breakdown.py` used to print;
-that line is `ls` on 100,000 files minus `ls` on one, and `ls` also builds a 100,000-entry map and
-prints 100,000 lines. Import no longer rebuilds all blame: `bench/import_lazy_blame.py` imports 2,000
+**Speed at 100,000 files.** `status` measured a **209.5 ms median** (three bench runs: minimums 193.3,
+196.2 and 180.1 ms) against a 150 ms budget on 10/12. That is **over budget**, and the row in
+`bench/thresholds.py` records it as over rather than keeping the 149.0 ms this sentence carried before:
+the 149 ms was measured on 06/12, and the same fixture on the same container now reads 200-210 ms, with
+`bench/status_breakdown.py --files 100000` printing the same figure. The worktree-cache read and the
+committed-tree read still run on separate SQLite connections while the walk stats the tree.
+`GESTA_PROFILE=1` reports the individual pieces: 30.9 ms fixed cost, 143.8 ms building `ls` over the tree
+(the 100,000-entry map plus 100,000 printed lines), 30.0 ms database and the rest, and 6 ms sorting. The
+walk cannot be isolated by subtraction: deleting the worktree makes every path missing, so that run pays
+the largest lookup, which is why the "walk and compare" line prints a negative number.
+Import no longer rebuilds all blame: `bench/import_lazy_blame.py` imports 2,000
 files x 12
 commits in 4.0 s, and the first `blame` of one file takes 0.04 s. `serve` handles bundles on one
 connection at a time.

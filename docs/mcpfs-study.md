@@ -94,7 +94,7 @@ access by accident.
 ## 6. Where gesta stands
 
 gesta is one binary, no daemon, embedded SQLite and a sidecar object/chunk store. MCP is stdio,
-protocol `2026-07-28`, with 12 tools. P9 added a coverage table for 66 commands: 11 commands travel
+protocol `2026-07-28`, with 21 tools. P9 added a coverage table for 66 commands: 16 commands travel
 through MCP, and the rest are operator actions, long-running servers or reports that belong in a shell.
 
 Existing strengths:
