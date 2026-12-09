@@ -24,6 +24,16 @@ which is how the wrong one kept being copied: 636 commits carry `zencli <7enltd@
 configured identity was `zencli` until this was corrected. `7enlabs <7enlab@gmail.com>` is the identity
 the contributions are supposed to carry.
 
+**A squash merge overrides it, and this repository cannot fix that from inside.** `7enlabs` is a separate
+GitHub account from `zencli`, and the token used here belongs to `zencli`. A merge made through the API is
+created by that account, so it carries `zencli <7enltd@gmail.com>` no matter what the branch commit says.
+Measured on #776: the branch commit was `7enlabs <7enlab@gmail.com>`, and the squash that landed on `main`
+was `zencli <7enltd@gmail.com>`.
+
+The correct attribution only survives a merge this repository makes itself. `main` has no branch
+protection and no ruleset, so that is available - merge locally with the right identity and push the
+result, rather than pressing the button in the web UI.
+
 For a commit that has already gone out, amend with `--author` **and** committer variables, then verify -
 `--amend` alone keeps the old author:
 
