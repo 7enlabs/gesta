@@ -134,12 +134,25 @@ def main():
     tree = rows["main.ls"][0] - rows["fixed.ls"][0]
     walk = rows["main.status"][0] - rows["main.status_no_worktree"][0]
     rest = rows["main.status"][0] - rows["main.ls"][0]
+
+    # "status minus status-without-tree" was the walk, on the reasoning that a command with nothing to
+    # walk measures the fixed cost. That stopped being true when the missing-path lookup moved from
+    # `tree_at` (whole tree, constant cost) to `paths_in_tree` (only the missing paths): delete the
+    # working tree and every path in the repository is missing, so the "without tree" run does the
+    # largest lookup the code can be asked to do. The subtraction now comes out negative, which is the
+    # measurement telling the truth rather than a bug - so it is reported as what it is.
+    walk_note = (
+        "status minus status-without-tree"
+        if walk > 0
+        else "negative: deleting the tree makes every path missing, so that run pays the largest\n"
+        "                                         lookup; this subtraction cannot isolate the walk"
+    )
     print(f"    fixed cost            {fixed:7.1f} ms   (status on a one-file repository)")
     # `ls` over the tree read, built a 100,000-entry map and printed 100,000 lines. Only the first
     # of those is the branch-tree read, and `GESTA_PROFILE` reports it directly (29-33 ms at 100k).
     print(f"    ls over the tree      {tree:7.1f} ms   (ls 100k minus ls on one file: tree read,\n"
           "                                         the 100k-entry map, and 100k printed lines)")
-    print(f"    walk and compare      {walk:7.1f} ms   (status minus status-without-tree)")
+    print(f"    walk and compare      {walk:7.1f} ms   ({walk_note})")
     print(f"    database and the rest {rest:7.1f} ms   (status minus ls, a remainder)")
     print(f"    floor, tree not on disk {rows['main.status_no_worktree'][0]:5.1f} ms   "
           f"(status with the worktree deleted)")
