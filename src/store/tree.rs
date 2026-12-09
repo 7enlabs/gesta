@@ -1,5 +1,139 @@
 use super::*;
 
+/// Which of `paths` the tree at `changeset` names.
+///
+/// `tree_at` answers "what is in this tree" and costs the whole tree: on the 97,399-path Linux import
+/// it is **244 ms**. `status` needs the opposite question - are these missing paths in the tree the
+/// disk was written from, so they were deleted rather than never checked out - and asking it with
+/// `tree_at` meant building 97,399 rows to look at a handful.
+///
+/// Measured on that store: 0.8 ms for three paths.
+///
+/// It reads through `changeset_files` over the reachable changesets, exactly as `tree_at` does, rather
+/// than through the overlay tables. The first version used the overlay and disagreed: a tree written
+/// before the overlay existed has no `tree_delta` rows, and the helper answered two paths as absent
+/// that the slow function called present. A faster answer that disagrees with the slow one is not a
+/// speed-up.
+///
+/// **The paths are not bound as parameters.** They are inserted into a temporary table and joined,
+/// because a caller can pass every path in the repository: when a working tree is deleted wholesale,
+/// `status` finds all 100,000 of them missing, and 100,000 bound parameters exceed SQLite's variable
+/// limit (`bench/status_breakdown.py` deletes the tree on purpose and caught exactly that:
+/// `... AND cf.changeset_id IN (?)` reported as an error with 66,000 characters of `?` in it).
+/// `tree_at` never hit this because the only thing it binds is the changeset list.
+pub fn paths_in_tree(
+    conn: &Connection,
+    changeset: &str,
+    paths: &[String],
+) -> ZResult<std::collections::HashSet<String>> {
+    use std::collections::{HashMap, HashSet};
+    let mut out = HashSet::new();
+    if paths.is_empty() {
+        return Ok(out);
+    }
+    let reachable = ancestors_bfs(conn, changeset)?;
+    if reachable.is_empty() {
+        return Ok(out);
+    }
+
+    // The same ranking `tree_at` uses: distance from the changeset, newest first.
+    let rank: HashMap<&str, usize> = reachable
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+
+    // Two shapes, because the two callers differ by four orders of magnitude.
+    //
+    // A handful of paths - what `status` asks on a healthy tree, three on the Linux import - goes in
+    // the WHERE clause: one statement, no temporary table, 0.8 ms measured. Every path in the
+    // repository - what `status` asks when the working tree has been deleted, 100,000 of them - would
+    // blow SQLite's variable limit bound as parameters, so those go through a temporary table.
+    //
+    // Both were needed: the bound version alone cost 98 ms on the three-path case (creating and
+    // dropping a temp table for three rows), and the parameters alone failed outright at 100,000 with
+    // `... AND cf.changeset_id IN (?)` and 66,000 characters of `?` in the error.
+    const BOUND_LIMIT: usize = 500;
+    let use_table = paths.len() > BOUND_LIMIT;
+    let (sql, mut params): (String, Vec<&dyn rusqlite::ToSql>) = if use_table {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS asked_path(path TEXT PRIMARY KEY);
+             DELETE FROM asked_path;",
+        )?;
+        {
+            let mut ins = tx.prepare("INSERT OR IGNORE INTO asked_path(path) VALUES(?1)")?;
+            for p in paths {
+                ins.execute(rusqlite::params![p])?;
+            }
+        }
+        tx.commit()?;
+        (
+            format!(
+                "SELECT cf.changeset_id, cf.path, cf.new_hash
+                   FROM changeset_files cf
+                   JOIN asked_path a ON a.path = cf.path
+                  WHERE cf.changeset_id IN ({})",
+                in_placeholders(reachable.len())
+            ),
+            Vec::new(),
+        )
+    } else {
+        (
+            format!(
+                "SELECT cf.changeset_id, cf.path, cf.new_hash
+                   FROM changeset_files cf
+                  WHERE cf.path IN ({}) AND cf.changeset_id IN ({})",
+                in_placeholders(paths.len()),
+                in_placeholders(reachable.len())
+            ),
+            Vec::new(),
+        )
+    };
+    let mut stmt = conn.prepare(&sql)?;
+
+    if !use_table {
+        for p in paths {
+            params.push(p);
+        }
+    }
+    for id in &reachable {
+        params.push(id);
+    }
+
+    // For each path, the row nearest the changeset decides: present when it names a new hash, absent
+    // when that row is a deletion.
+    let mut best: HashMap<String, (usize, Option<String>)> = HashMap::new();
+    let rows = stmt.query_map(params.as_slice(), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (cs, path, new_hash) = row?;
+        let Some(&d) = rank.get(cs.as_str()) else {
+            continue;
+        };
+        let entry = best.entry(path).or_insert((usize::MAX, None));
+        if d < entry.0 {
+            *entry = (d, new_hash);
+        }
+    }
+    drop(stmt);
+    if use_table {
+        conn.execute_batch("DELETE FROM asked_path;")?;
+    }
+
+    for (path, (_, new_hash)) in best {
+        if new_hash.is_some() {
+            out.insert(path);
+        }
+    }
+    Ok(out)
+}
+
 pub fn tree_at(conn: &Connection, changeset: &str) -> ZResult<Vec<(String, String)>> {
     Ok(tree_at_with_mode(conn, changeset)?
         .into_iter()

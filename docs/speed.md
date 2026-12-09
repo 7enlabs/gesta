@@ -290,7 +290,7 @@ directory, 2,000 directories would be slower than one. If it were file size, the
 If it were ignore rules, the 201 `.gitignore` files would move the number. None of them do.
 
 **Profiled since, and the cause has a name.** `GESTA_PROFILE=1 gesta status` on a 97,399-path store
-splits the 925 ms the command now takes:
+splits the 925 ms the command took when this was first measured:
 
 | phase | measured |
 |---|---|
@@ -298,6 +298,20 @@ splits the 925 ms the command now takes:
 | `load_cache`, 97,396 rows | 260 ms |
 | the walk, 97,181 entries in 6,318 directories | 206 ms |
 | `checked_out_tree`, to tell a deleted file from one never written | 189 ms |
+
+**The fourth line is gone.** It built the whole tree the disk was last written from - 97,399 rows -
+to answer a question about the three paths that were missing: was each of them on disk before, so it
+was deleted, or was it never checked out here? `paths_in_tree` asks that same tree for those three
+paths by primary key, and the phase measures **0 ms**. `status` goes from 995 ms to **709-727 ms** over
+five runs, with the same answer (`deleted (3)`, not `not checked out`).
+
+Two things had to be right for that to be safe, and the first version of it got one wrong:
+`paths_in_tree` must read through `changeset_files` over the reachable changesets, exactly as
+`tree_at` does, rather than through the overlay tables - a tree written before the overlay existed has
+no `tree_delta` rows, and the helper answered two paths as absent that the slow function called
+present. The regression test
+`a_file_the_user_removed_and_one_that_never_arrived_are_not_both_deleted` caught it, and
+`asking_a_tree_about_a_few_paths_matches_building_it` now pins the equivalence directly.
 
 The figure this page used to quote, 7,900 ms, was from before the tree became a chain of overlays and
 before the cache split; the command is now about 8x faster and still ~6x the 150 ms budget.

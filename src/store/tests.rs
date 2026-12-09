@@ -2246,3 +2246,115 @@ fn a_store_from_before_signed_tags_gains_its_columns() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Asking a tree about a few paths answers the same as building it and looking.
+///
+/// `tree_at` costs the whole tree - 244 ms on the 97,399-path Linux import - and `status` used it to
+/// answer a question about the three paths that were missing. `paths_in_tree` asks the same tree for
+/// those paths by primary key. This pins the equivalence, because a faster answer that disagrees with
+/// the slow one is not a speed-up: an earlier version of the helper walked `tree_delta` instead of
+/// `changeset_files` and disagreed on a tree written before the overlay existed.
+///
+/// The fixture is built with store primitives only. `src/store` may not call into `src/repo`; the
+/// layering test enforces it, and the first version of this called `repo::create_changeset`.
+#[test]
+fn asking_a_tree_about_a_few_paths_matches_building_it() {
+    use rusqlite::params;
+    let conn = crate::store::tests::mem_db();
+    crate::store::migrate(&conn).unwrap();
+
+    let kept = crate::store::put_object(&conn, "kept\n").unwrap();
+    let gone = crate::store::put_object(&conn, "gone\n").unwrap();
+    conn.execute(
+        "INSERT INTO changesets(id, message, author, created_at, status, parent, generation)
+         VALUES('cs1', 'm', 't', 1, 'committed', NULL, 1)",
+        [],
+    )
+    .unwrap();
+    for (path, hash) in [("kept.txt", &kept), ("gone.txt", &gone)] {
+        conn.execute(
+            "INSERT INTO changeset_files(changeset_id, path, new_hash) VALUES('cs1', ?1, ?2)",
+            params![path, hash],
+        )
+        .unwrap();
+    }
+
+    let whole = crate::store::tree_at(&conn, "cs1").unwrap();
+    assert_eq!(whole.len(), 2, "the fixture must hold both paths");
+
+    let asked: Vec<String> = ["kept.txt", "gone.txt", "never-there.txt"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let found = crate::store::paths_in_tree(&conn, "cs1", &asked).unwrap();
+    let expected: std::collections::HashSet<String> =
+        whole.iter().map(|(p, _)| p.clone()).collect();
+
+    assert_eq!(
+        found, expected,
+        "paths_in_tree and tree_at must agree on the same tree"
+    );
+    assert!(
+        !found.contains("never-there.txt"),
+        "a path the tree never named must not be answered"
+    );
+
+    // An unknown changeset answers nothing rather than failing: that is what `tree_at` does, and the
+    // caller reads an empty set as "was never checked out".
+    let none = crate::store::paths_in_tree(&conn, "cs-does-not-exist", &asked).unwrap();
+    assert!(none.is_empty(), "{none:?}");
+}
+
+/// A path deleted by the newest changeset that names it is not in the tree, even though an older
+/// changeset put it there. `tree_at` resolves this by taking the first row seen in distance order, and
+/// `paths_in_tree` has to make the same choice or `status` will call a deleted file one that never
+/// arrived.
+#[test]
+fn a_path_deleted_by_the_newest_changeset_is_not_in_the_tree() {
+    use rusqlite::params;
+    let conn = crate::store::tests::mem_db();
+    crate::store::migrate(&conn).unwrap();
+
+    let blob = crate::store::put_object(&conn, "content\n").unwrap();
+    conn.execute(
+        "INSERT INTO changesets(id, message, author, created_at, status, parent, generation)
+         VALUES('cs1', 'add', 't', 1, 'committed', NULL, 1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO changeset_files(changeset_id, path, new_hash) VALUES('cs1', 'x.txt', ?1)",
+        params![blob],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO changesets(id, message, author, created_at, status, parent, generation)
+         VALUES('cs2', 'remove', 't', 2, 'committed', 'cs1', 2)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO changeset_files(changeset_id, path, old_hash) VALUES('cs2', 'x.txt', ?1)",
+        params![blob],
+    )
+    .unwrap();
+
+    let asked = vec!["x.txt".to_string()];
+    let at_one = crate::store::paths_in_tree(&conn, "cs1", &asked).unwrap();
+    assert!(at_one.contains("x.txt"), "cs1 added it: {at_one:?}");
+
+    let at_two = crate::store::paths_in_tree(&conn, "cs2", &asked).unwrap();
+    let whole_two: std::collections::HashSet<String> = crate::store::tree_at(&conn, "cs2")
+        .unwrap()
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    assert!(
+        !at_two.contains("x.txt"),
+        "cs2 deleted it, and tree_at agrees: {whole_two:?}"
+    );
+    assert!(
+        !whole_two.contains("x.txt"),
+        "tree_at must agree: {whole_two:?}"
+    );
+}

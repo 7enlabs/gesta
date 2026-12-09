@@ -279,14 +279,20 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
         // repository - and then a missing path is called deleted, as before: that is the safe
         // answer for a user who did remove the file, and it is the only one available.
         let t_co0 = std::time::Instant::now();
-        let checked_out_tree: Option<Vec<(String, String)>> =
+        // Only the missing paths are asked about, not the whole tree.
+        //
+        // This was `tree_at(conn, &head)` - build all 97,399 rows to answer a question about the three
+        // that are missing. Measured on the Linux import: 187 ms of a 995 ms `status`, and the answer
+        // is one set membership per missing path. `paths_in_tree` asks the same tree for those paths by
+        // primary key: 0.8 ms on the same store.
+        let missing_paths: Vec<String> = missing.iter().map(|p| (*p).to_string()).collect();
+        let checked_out_set: Option<std::collections::HashSet<String>> =
             match crate::store::get_state(conn, &format!("checkout_head:{branch}"))? {
-                Some(head) if !head.is_empty() => Some(crate::store::tree_at(conn, &head)?),
+                Some(head) if !head.is_empty() => {
+                    Some(crate::store::paths_in_tree(conn, &head, &missing_paths)?)
+                }
                 _ => None,
             };
-        let checked_out_set: Option<std::collections::HashSet<&str>> = checked_out_tree
-            .as_ref()
-            .map(|tree| tree.iter().map(|(p, _)| p.as_str()).collect());
         if std::env::var_os("GESTA_PROFILE").is_some() {
             eprintln!(
                 "[p] compare {} ms, checked_out_tree {} ms for {} missing of {}",
