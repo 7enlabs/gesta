@@ -43,6 +43,12 @@ pub enum Code {
     Usage,
     /// The store or a remote object failed its own integrity check.
     Corrupt,
+    /// The store was written by a newer version than this binary understands.
+    ///
+    /// Separate from `Corrupt` because the advice differs and the advice is what a person reads
+    /// first: nothing is damaged, the binary is old. Telling someone to run `fsck` on a healthy
+    /// store written by tomorrow's release sends them to look for corruption that is not there.
+    TooNew,
     /// Something else. Kept so a failure is still reported, never silent.
     Other,
 }
@@ -59,6 +65,7 @@ impl Code {
             Code::Remote => "remote",
             Code::Usage => "usage",
             Code::Corrupt => "corrupt",
+            Code::TooNew => "store-too-new",
             Code::Other => "error",
         }
     }
@@ -86,6 +93,9 @@ impl Code {
             Code::Remote => 502,
             // The store or an object failed its own integrity check: the data is damaged.
             Code::Corrupt => 500,
+            // The caller's build and the store disagree about the shape. 409 says the request was
+            // understood and the state is the obstacle, which is what happened.
+            Code::TooNew => 409,
             Code::NotARepo | Code::Other => 500,
         }
     }
@@ -106,6 +116,7 @@ impl Code {
             Code::Remote => "check the URL and the network, then try again",
             Code::Usage => "run the command with --help",
             Code::Corrupt => "run `gesta fsck` to see what is damaged before writing more",
+            Code::TooNew => "install the gesta version that wrote this repository, or newer",
             Code::Other => "read the message",
         }
     }

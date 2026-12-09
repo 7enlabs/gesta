@@ -30,6 +30,11 @@ fn change_err(e: Box<dyn std::error::Error>) -> ChangeErr {
         Code::Usage | Code::DirtyWorktree | Code::Unmerged | Code::NotARepo => {
             ChangeErr::Bad(message)
         }
+        // A caller's build and the store disagree about the shape. It cannot be fixed by changing
+        // the request, and it is not damage, so it is neither `Bad`... but `ChangeErr` has no
+        // conflict arm and the server opens its own store before accepting requests, which makes
+        // this branch nearly unreachable over HTTP. 400 with the message is honest enough here.
+        Code::TooNew => ChangeErr::Bad(message),
         Code::Remote | Code::Corrupt | Code::Other => ChangeErr::Internal(message),
     }
 }

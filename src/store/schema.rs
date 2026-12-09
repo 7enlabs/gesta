@@ -790,7 +790,23 @@ pub fn migrate(conn: &Connection) -> ZResult<bool> {
     //
     // user_version records the shape this code already produced. A database at SCHEMA_VERSION skips
     // the body; anything older runs it and is stamped.
-    if conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? >= SCHEMA_VERSION {
+    let found: i64 = conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
+    // A store written by a newer binary is refused, not opened. Without this the two numbers compare
+    // in one direction only, so downgrading reads a shape this code does not know as if it were its
+    // own: the tables it inherits happen to exist, the columns it selects happen to be there, and the
+    // rows it writes land in a shape the newer binary will not expect back. Silently is the problem;
+    // a message naming both numbers is the whole fix.
+    if found > SCHEMA_VERSION {
+        return Err(Box::new(crate::support::error::Error::new(
+            crate::support::error::Code::TooNew,
+            format!(
+                "this repository was written by a newer gesta (store schema {found}); this binary \
+                 understands up to {SCHEMA_VERSION}. Upgrade gesta, or open the repository with the \
+                 version that wrote it"
+            ),
+        )));
+    }
+    if found >= SCHEMA_VERSION {
         return Ok(false);
     }
     // The whole migration is one transaction, including the `DROP VIEW` that the tree-shaped view

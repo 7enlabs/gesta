@@ -2546,3 +2546,42 @@ fn the_newest_row_wins_even_when_the_query_returns_it_first() {
         "cs2 changed x to B; the older row from cs1 must not win regardless of row order"
     );
 }
+
+/// A store written by a newer binary is refused, and a store at the current version is not re-migrated.
+///
+/// `migrate` compared the two numbers in one direction only: `user_version >= SCHEMA_VERSION` returned
+/// early and said false. A store from a future version therefore took the same branch as a store that
+/// was already current - no error, no migration, no message - and the older binary then read tables and
+/// columns it had never written as if they were its own shape. Downgrading is the case that reaches
+/// this, and it is the one case where doing nothing is worse than refusing.
+///
+/// The other half matters as much: a store at exactly `SCHEMA_VERSION` must still skip the body, because
+/// running 28 idempotent CREATE statements on every open is what made the cost of opening grow with the
+/// database.
+#[test]
+fn a_store_from_a_newer_binary_is_refused_and_a_current_one_is_not_re_migrated() {
+    let conn = mem_db();
+    init_schema(&conn).unwrap();
+
+    // At the current version: no migration, no error.
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .unwrap();
+    assert!(
+        !migrate(&conn).unwrap(),
+        "a current store must not re-migrate"
+    );
+
+    // One past the current version: refused, and the message names both numbers so a reader can act.
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
+    let e = migrate(&conn).expect_err("a newer store must be refused");
+    let msg = e.to_string();
+    assert!(msg.contains(&(SCHEMA_VERSION + 1).to_string()), "{msg}");
+    assert!(msg.contains(&SCHEMA_VERSION.to_string()), "{msg}");
+    assert!(msg.contains("newer"), "{msg}");
+
+    // And an older store still migrates rather than being refused with it.
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+        .unwrap();
+    assert!(migrate(&conn).unwrap(), "an older store must still migrate");
+}
