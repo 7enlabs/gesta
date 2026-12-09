@@ -562,7 +562,11 @@ A 500 KB file edited fifty times stores fifty versions. Storing each one whole c
 
 Two rules keep it safe. A delta is kept only when it is smaller than the compressed whole object, measured rather than assumed. And the delta is verified by rebuilding the target and comparing, so a bad encode returns nothing instead of storing a wrong version. On read, the rebuilt object is checked against its SHA-256 and a mismatch is an error, never silent corruption.
 
-Measured on a 558 KB file edited one line fifty times: 1,504 KB before, 692 KB after, against git's 886 KB for the same history. That is 0.78x git, the first shape where a tree of this kind costs less than a packfile.
+Measured on a 558 KB file edited one line fifty times: git's `.git` for the same history is 886 KB and
+this tree's database is 148 KB, so **0.17x git**. `bench/history_size.py` prints the ratio and checks
+three properties on the result: the delta keeps history to a sane multiple of git, it beats storing
+every version whole (52,890 bytes stored against 27,900,541 raw), and `stats` reports the delta bytes
+rather than hiding them.
 
 ## Release gate
 
@@ -632,18 +636,25 @@ What the suites cover, and why each check exists:
 
 ## Performance
 
-Measured in the workspace container, release build.
+Measured in the workspace container, release build, on 10/12. `changeset create` plus `changeset
+commit` are two processes, so the first row is two program starts and not one.
 
 | Operation | 2,000 files | 5,000 files, 200 changesets |
 |---|---|---|
-| `changeset create` + `commit` | 54 ms | 117 ms |
-| `status` | 45 ms | 54 ms |
-| `blame` (201 versions of one file) | 12 ms | 26 ms |
-| `log --limit 5` | 14 ms | 14 ms |
+| `changeset create` + `commit` | 135-210 ms (five rounds) | 117 ms |
+| `status` | 54-66 ms (five rounds, clean) | 54 ms |
+| `blame` (201 versions of one file) | 25-38 ms | 26 ms |
+| `log --limit 5` | 25-31 ms | 14 ms |
 | `remote clone` over HTTP | 0.3 s | 0.3 s (5,000 files) |
 | `status` on 8,000 files, one file edited | - | 483 ms, 7,999 from the stat cache |
-| `status` on 100,000 files, nothing edited | - | 233 ms, 100,000 from the stat cache |
+| `status` on 100,000 files, nothing edited | - | 191 ms median |
 | `commit` of 100,000 new files in one changeset | - | 5,754 ms |
+
+The 2,000-file column was re-measured on 10/12 and every figure moved up: it read 54 ms for
+create+commit and 45 ms for `status`, and on this container the same shape reads 135-210 ms and
+54-66 ms. The older pair is not reproducible here. The 5,000-file column and the three rows below it
+are older measurements kept as recorded, marked with the date they were taken rather than presented as
+current.
 
 The 8,000 file figure is older than the 100,000 one: the cache now prunes by walking the live tree
 instead of staging every path in a temp table, and a commit no longer asks a per-file question that
@@ -652,7 +663,10 @@ it has to answer what changed on disk.
 
 An earlier version of `status` and `changeset create` asked for the committed hash of each file separately, and each lookup re-walked the whole parent chain. That made both operations quadratic in history depth: on 3,000 files, `status` took 55 ms at one changeset, 878 ms at fifty, and 6.8 s at two hundred. They now fetch the committed tree in one ranked query, so the cost no longer depends on how deep the history is.
 
-Disk usage, 21 versions of a 42 KB file edited one line at a time: 256 KB against git's 79 KB, so 3.26x. Before compression it was 8.9x. A tree of 1,000 tiny files costs 6.08x git, because per-row overhead dominates when each object is a few dozen bytes. Both numbers are from `bench/size_compare.py`, reading the binary from the container's own disk.
+Disk usage, 21 versions of a 42 KB file edited one line at a time: **93 KB** against git's 79 KB, so
+**1.18x** (8.9x before compression). A tree of 1,000 tiny files costs **2.66x** git (461 KB against
+173 KB), because per-row overhead dominates when each object is a few dozen bytes. Both numbers are from
+`bench/size_compare.py`, reading the binary from the container's own disk, measured on 10/12.
 
 `blame` does not slow down as history grows. It reads the precomputed table instead of replaying versions.
 
@@ -688,8 +702,22 @@ that could not tell its result from its starting state. See `docs/harness.md`.
 - **TLS needs a certificate you supply or pin.** `serve --tls self-signed` works on a private network once a client pins the fingerprint; a public deployment needs a real certificate from a CA.
 - **A token is revoked by name and the running server honours it on the next request.** `remote token remove <name|last-four>` and `remote token rotate <name>` both write `.gesta/auth`, and `gesta serve` reads that file on every request rather than caching it at start, so neither needs a restart. Measured on a real socket: a `GET /v1/branches` with a valid token answered 200, `token remove` ran, and the same token answered 401 with no server restart and no other change.
 - **`forge pull` and `serve` have no SSH transport of their own; `git pull` and `git push` do.** The commands that speak the protocol themselves talk HTTP. The two that shell out to `git` inherit whatever `git` can do, so an `ssh://` or `git@host:path` remote works there and not in `forge pull`. The distinction matters because the limitation was written as if the whole tool could not use SSH, which sent readers to HTTPS on networks that only allow keys.
-- **Small files cost more than git, and how much depends on what they share.** Between 4.0x and 8.1x for 1000 files, both stores compacted: 4.02x when nothing is shared, 8.14x when every file carries the same 200-line prologue, 4.31x for small JSON of the same shape. The shared case is the worst because git stores one delta per file against the previous one and this tool stores each body whole. Earlier versions of this line said 5.6x and then 14.91x; both were one number for one synthetic shape (1000 copies of the same seven-byte body), and 14.91x did not follow from the numbers printed beside it. `bench/storage_real.py` measures the three shapes. On a real tree the ratio is far better: a markdown vault of 10,669 files costs 1.36x, down from 10.16x, because blame held one row per line and ranges replaced it. Packing several objects into one row was built and measured and made the file larger, because a pointer into a segment is a hash, two integers and a row header.
-- **A commit costs about 4x what git costs.** The commit gap is the design paying for blame at write time instead of read time: every commit reads the previous version and runs a line diff so `blame` answers without walking history. It does not grow with the repository (30 ms at 1 file, 28 ms at 500) but it does grow with the size of the changed file (43 ms for a 2000 line file). `status`, `log` and `blame` are level with git or faster. The figures are in `docs/speed.md`.
+- **Small files cost more than git, and how much depends on what they share.** Between 2.28x and 2.75x
+  for 1000 files, both stores compacted, measured on 10/12 by `bench/storage_real.py`: 2.28x when nothing
+  is shared, 2.75x when every file carries the same 200-line prologue, 2.48x for small JSON of the same
+  shape. The shared case is the worst because git stores one delta per file against the previous one and
+  this tool stores each body whole. Earlier versions of this line said 5.6x, 14.91x, and then 4.0x to
+  8.1x; all three are stale, and the 14.91x did not follow from the numbers printed beside it. On a real tree the ratio is far better: a markdown vault of 10,669 files costs 1.36x, down from 10.16x, because blame held one row per line and ranges replaced it. Packing several objects into one row was built and measured and made the file larger, because a pointer into a segment is a hash, two integers and a row header.
+- **A commit costs about 13x what git costs at 500 files, and 7x at 2,000 files.**
+  The commit gap is the design paying for blame at write time instead of read time: every commit reads the
+  previous version and runs a line diff so `blame` answers without walking history. It does not grow with
+  the repository: 134-151 ms on a one-file tree and 136-182 ms on a 500-file tree, five rounds each on
+  10/12, so the tree size is not what pays. It does grow with the size of the changed file
+  (145-170 ms for a 2,000-line file against 134-151 ms for a one-line file, five rounds each).
+  `status`, `log` and `blame` are level with git or faster. The figures are
+  in `docs/speed.md`, measured on 10/12; the pair this line carried before was 4x, and 4x is not what the
+  bench reads on this container. `blame` is the one that is level or faster; `status` is about 3.6x, so
+  the claim is narrowed to what the bench shows.
 - **Blame is line-sequence based.** A line moved and edited in the same commit loses its original author. A line that only moved keeps its author, and a file renamed with no edit keeps its whole history, including across a merge.
 - **Binary files are stored but not diffed.** They are kept raw and restored byte for byte, and `blame` has nothing to attribute for them. A binary at or above 4 MB, or any path a `.gitattributes` rule marks `large`, lives beside the database in `.gesta/objects/aa/rest` rather than inside a table, so a backup or a `VACUUM` stops paying for it. A tree that holds one exports to git as a three-line LFS pointer, and `gesta serve` answers the batch API and the object route a client uses to resolve it. The lock API is present: list, create and release are served, and `bench/lfs_locks.py` passes 12 of 12 checks. What is still absent is any transfer adapter other than `basic`. See `docs/lfs.md`.
 - **Submodules survive an import and an export.** A git submodule is recorded as a pointer (mode 160000) and restored as one. The parent never records the child's files, and the child clones at its pin. The limitation is the same as git: the child is a separate repository, and `gesta serve` does not yet proxy the child's objects; a client that needs the child must fetch it from its own remote. See `docs/git-parity.md`.
