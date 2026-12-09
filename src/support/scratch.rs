@@ -70,8 +70,10 @@ pub fn scratch(prefix: &str) -> ZResult<PathBuf> {
 /// filesystem between them. None of it was a forgotten `remove_dir_all`; it was directories nobody was
 /// ever going to remove.
 ///
-/// Removal is best effort and on a normal process exit. A process killed with SIGKILL leaves its
-/// directory behind, which is the same guarantee a destructor gives.
+/// No `libc::atexit`: `libc` is a `cfg(unix)` dependency here, so an atexit hook does not build for
+/// Windows - the first version of this failed `build (windows)` with `cannot find module or crate
+/// libc`. A `Drop` on a value owned by a process-wide holder runs at exit on every platform, and on a
+/// panic it still runs while unwinding, which atexit does not.
 #[cfg(test)]
 pub use on_exit::remove_on_exit;
 
@@ -80,36 +82,26 @@ mod on_exit {
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, OnceLock};
 
-    /// The directories `remove_on_exit` was told about. Module scope, so the registration and the exit
-    /// handler read the same variable - two `static`s declared one per function are two variables that
-    /// never meet, which is how the first version of this cleaned up nothing.
-    static SCRATCH_ON_EXIT: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+    /// Holds the directories so their `Drop` runs when the process ends. Module scope, so the
+    /// registration and the drop see the same value - two `static`s declared one per function are two
+    /// variables that never meet, which is how the first version of this cleaned up nothing.
+    static SCRATCH_ON_EXIT: OnceLock<Mutex<Vec<Scratch>>> = OnceLock::new();
+
+    /// A directory that deletes itself.
+    pub struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     pub fn remove_on_exit(dir: &Path) {
-        static REGISTERED: OnceLock<()> = OnceLock::new();
-
         if let Ok(mut v) = SCRATCH_ON_EXIT
             .get_or_init(|| Mutex::new(Vec::new()))
             .lock()
         {
-            v.push(dir.to_path_buf());
-        }
-        REGISTERED.get_or_init(|| {
-            // `libc::atexit` rather than a `Drop` on a zero-sized static: the callback takes no
-            // argument and runs after every other destructor, which is what the files need.
-            unsafe {
-                libc::atexit(clean_up);
-            }
-        });
-    }
-
-    extern "C" fn clean_up() {
-        if let Some(dirs) = SCRATCH_ON_EXIT.get() {
-            if let Ok(v) = dirs.lock() {
-                for d in v.iter() {
-                    let _ = std::fs::remove_dir_all(d);
-                }
-            }
+            v.push(Scratch(dir.to_path_buf()));
         }
     }
 }
