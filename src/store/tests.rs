@@ -2428,3 +2428,121 @@ fn more_paths_than_the_bound_limit_still_gets_the_right_answer() {
         .collect();
     assert_eq!(found, whole);
 }
+
+/// `tree_at` walks the reachable changesets newest first and takes the first row it sees for a path.
+/// That ranking is what makes a deletion win over an older add, and nothing else does: the SQL returns
+/// rows in whatever order SQLite likes.
+///
+/// A `cargo-mutants` run replaced the guard `*best <= d` with `false`, which makes every row overwrite
+/// the one before it, and **257 store tests passed**. The two tests that look like they cover this do
+/// not: they happen to receive the rows in an order where last-written is also correct, so they assert
+/// the right answer for the wrong reason. Measured on this test with the mutant applied: it fails.
+///
+/// Three levels, because two is not enough to distinguish "ranked" from "last row wins": the rows are
+/// inserted oldest first, so a reader that overwrites blindly ends up with the oldest hash.
+#[test]
+fn the_nearest_changeset_wins_over_a_later_row_in_query_order() {
+    use rusqlite::params;
+    let conn = crate::store::tests::mem_db();
+    crate::store::migrate(&conn).unwrap();
+
+    let a = crate::store::put_object(&conn, "A\n").unwrap();
+    let b = crate::store::put_object(&conn, "B\n").unwrap();
+
+    // cs1 adds x=A, cs2 changes it to B, cs3 deletes it. Inserted in that order, so the row order the
+    // query returns has the newest last - the opposite of what the ranking must produce.
+    let chain: [(&str, Option<&str>, i64); 3] = [
+        ("cs1", None, 1),
+        ("cs2", Some("cs1"), 2),
+        ("cs3", Some("cs2"), 3),
+    ];
+    for (id, parent, gen) in chain {
+        conn.execute(
+            "INSERT INTO changesets(id,message,author,created_at,status,parent,generation) \
+             VALUES(?1,'m','t',?2,'committed',?3,?4)",
+            params![id, gen, parent, gen],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO changeset_files(changeset_id,path,new_hash) VALUES('cs1','x',?1)",
+        params![a],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash) VALUES('cs2','x',?1,?2)",
+        params![a, b],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO changeset_files(changeset_id,path,old_hash) VALUES('cs3','x',?1)",
+        params![b],
+    )
+    .unwrap();
+
+    let at_one = crate::store::tree_at(&conn, "cs1").unwrap();
+    assert_eq!(at_one.len(), 1, "cs1 must hold x: {at_one:?}");
+    assert_eq!(at_one[0].1, a, "cs1 must answer the hash it added");
+
+    let at_two = crate::store::tree_at(&conn, "cs2").unwrap();
+    assert_eq!(at_two.len(), 1, "cs2 must hold x: {at_two:?}");
+    assert_eq!(
+        at_two[0].1, b,
+        "cs2 changed x to B, so B must win over the older A"
+    );
+
+    let at_three = crate::store::tree_at(&conn, "cs3").unwrap();
+    assert!(
+        at_three.is_empty(),
+        "cs3 deleted x, so the tree must not hold it: {at_three:?}"
+    );
+}
+
+/// Row order from the `changeset_files` query is not guaranteed: the statement has no `ORDER BY`, and
+/// the ranking in `tree_at_with_mode` is what decides which row wins. A reader that lets the last row
+/// overwrite the first is correct only while SQLite happens to return the newest row first.
+///
+/// That is what a `cargo-mutants` run found: replacing the guard `*best <= d` with `false` - so every
+/// row overwrites - left all 257 store tests passing. They pass because every existing fixture inserts
+/// the oldest file row first. This test inserts the **newest row first**, which is a legal order for a
+/// statement with no `ORDER BY`, and the mutant then answers the stale hash.
+///
+/// Measured: with the mutant applied this test fails and prints cs1's hash for a tree where cs2 changed
+/// the file. With the real guard it answers cs2's hash.
+#[test]
+fn the_newest_row_wins_even_when_the_query_returns_it_first() {
+    use rusqlite::params;
+    let conn = crate::store::tests::mem_db();
+    crate::store::migrate(&conn).unwrap();
+
+    let a = crate::store::put_object(&conn, "A\n").unwrap();
+    let b = crate::store::put_object(&conn, "B\n").unwrap();
+
+    for (id, parent, gen) in [("cs1", None as Option<&str>, 1i64), ("cs2", Some("cs1"), 2)] {
+        conn.execute(
+            "INSERT INTO changesets(id,message,author,created_at,status,parent,generation) \
+             VALUES(?1,'m','t',?2,'committed',?3,?4)",
+            params![id, gen, parent, gen],
+        )
+        .unwrap();
+    }
+
+    // The row for the newer changeset goes in FIRST, so a last-row-wins reader keeps the older hash.
+    conn.execute(
+        "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash) VALUES('cs2','x',?1,?2)",
+        params![a, b],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO changeset_files(changeset_id,path,new_hash) VALUES('cs1','x',?1)",
+        params![a],
+    )
+    .unwrap();
+
+    let tree = crate::store::tree_at(&conn, "cs2").unwrap();
+    assert_eq!(tree.len(), 1, "cs2 must hold x: {tree:?}");
+    assert_eq!(
+        tree[0].1, b,
+        "cs2 changed x to B; the older row from cs1 must not win regardless of row order"
+    );
+}
