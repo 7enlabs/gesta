@@ -639,4 +639,35 @@ mod tests {
         let e = parse("main feature").unwrap_err();
         assert!(e.contains("after the expression"), "{e}");
     }
+
+    /// A prefix that is the whole input must still lex as that prefix.
+    ///
+    /// `lex("date:")` answers `[DateColon]`, and nothing in this file asserted it: the three prefix
+    /// guards are the only place the lexer looks ahead, and a mutant that turns any of them into
+    /// `false` sends the characters to the word rule instead. `date:` then still fails - as
+    /// "unexpected character ':'" rather than "expected date expression" - which is why the wrong
+    /// branch was invisible. `branch:` and `author:` have no error at all on the wrong branch: they
+    /// quietly become the words `branch` and `author`.
+    ///
+    /// Found by `cargo-mutants` on `src/repo/revset.rs`.
+    #[test]
+    fn a_prefix_that_ends_the_input_is_still_a_prefix() {
+        let toks = lex("date:").expect("a bare prefix lexes");
+        assert!(
+            toks == vec![Tok::DateColon],
+            "`date:` must lex as exactly [DateColon], got {toks:?}"
+        );
+
+        // A lone letter is still a word, not the start of a prefix.
+        let toks = lex("d").expect("a word lexes");
+        assert!(
+            !toks.iter().any(|t| matches!(t, Tok::DateColon)),
+            "a lone `d` must not become date:, got {toks:?}"
+        );
+
+        // The forms with an operand keep working.
+        for text in ["date:2026", "date:1", "branch:main", "author:me"] {
+            assert!(lex(text).is_ok(), "{text} must lex");
+        }
+    }
 }
