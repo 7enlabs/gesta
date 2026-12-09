@@ -208,15 +208,35 @@ They are a defence against a decompression bomb: 128 connections times 1 GiB is 
 uploads. Do not raise them on a server other people can reach; raise them on the client that is cloning
 its own store, which is the case measured above.
 
-### What is still not done
+### Ten gigabytes, measured
 
-Ten gigabytes was not measured. A clone now fetches the bundle in 8 MiB parts; the server builds it
-once into `.gesta/bundles/` (keyed by branch, head, depth and the `have` list) and each part reads a
-range from that file, so later parts do not re-compress the history. A response that dies halfway
-resumes from the bytes on disk, and `gesta gc` removes the cache files. `bench/resume_bundle.py`
-drops the first response after one complete chunk and clones 400 files through three part requests.
-A repository much past two gigabytes still needs the ceilings raised to match its size, and enough
-memory to hold the decompressed bundle.
+This section used to say ten gigabytes had not been measured. It has now, twice, on one machine with
+7 GB of RAM:
+
+```
+the store        500 files, 9.9 GB of working tree, 13 GB of .gesta, 500 objects
+2.5 GB clone     253 s   rc=0   250/250 files byte-identical, fsck clean
+11 GB clone      ~410 s  rc=0   500/500 files byte-identical, fsck clean
+```
+
+**No ceiling had to be raised.** The note this replaces expected `GESTA_MAX_INFLATED_TOTAL_BYTES` to
+bite, and it does not, because that budget bounds the bytes *in flight at once*, not the size of the
+history: `InflateBudget` is claimed per object as it inflates and released on `Drop`, so a bundle of
+500 objects arrives as 500 inflations of 10 MB each, never as one 11 GB allocation. The `claim` in
+`src/store/objects.rs` is against `INFLATED_IN_FLIGHT`, which is exactly that. A clone that failed here
+would have meant an object larger than the 2 GiB in-flight budget, not a repository larger than it.
+
+The clone also does not need memory to hold the decompressed bundle: the streaming route writes it to a
+temporary file first. Measured with `VmHWM` sampled every ten seconds across the whole 11 GB clone:
+**76 MB peak, flat from the first sample to the last.** That is the number to hold this page to - not
+"a few megabytes", which is what the first draft of this paragraph said before it was measured, and not
+`GESTA_MAX_INFLATED_TOTAL_BYTES`, which this run never approached.
+
+The per-object ceiling still applies and can still bite: a single file above 1 GiB needs
+`GESTA_MAX_INFLATED_BYTES` raised, and that is a real bound on a real path, not a note about size.
+
+What is still not measured: a store past ~20 GB, where part assembly and the checkout pass, rather
+than inflation, are the likely limits. Nothing here claims that works.
 
 ## A gigabyte of binaries
 
