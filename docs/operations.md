@@ -172,6 +172,27 @@ If `winfsp` ever loses the dependency, `cargo audit` goes quiet on its own. If e
 actual vulnerability rather than a maintenance warning, the gate fails and this section is wrong -
 which is the point of writing down what was accepted rather than leaving it to memory.
 
+**A pull request upstream is open and unmerged, which means the warning is still ours.**
+`SnowflakePowered/winfsp-rs#62` changes the one line to `pastey`, the maintained fork, and reports
+`mergeable: True` - but it sits in a fork awaiting a maintainer. An earlier note in this repository
+said `cargo tree -i paste` no longer matched after that change; it was measured on the fork, not here.
+Measured here today: `paste v1.0.15 -> winfsp v0.13.2+winfsp-2.1 -> gesta`, and `cargo audit` still
+reports `RUSTSEC-2024-0436`. The claim is withdrawn.
+
+### The three that were yanked, and are not any more
+
+`cargo audit` used to report **four** warnings: this one and `serde`, `serde_core`, `serde_derive`
+1.0.229, each `yanked`. A yanked crate is one the publisher withdrew; the trustworthy version is the
+one next to it. 1.0.228 was clean, 1.0.230 was newer still, so `cargo update -p serde --precise
+1.0.230` both cleared the warning and moved forward:
+
+```
+4 allowed warnings found   ->   1 allowed warning found
+```
+
+`serde` was never declared in this `Cargo.toml` - it arrives through the dependencies - which is why
+the yanked version survived until something looked at the audit output rather than the build result.
+
 ## 8. Failure model and what is not promised
 
 - The process is the unit of failure. If it exits, clients retry; SQLite recovery applies.
