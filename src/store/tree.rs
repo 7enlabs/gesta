@@ -15,12 +15,13 @@ use super::*;
 /// that the slow function called present. A faster answer that disagrees with the slow one is not a
 /// speed-up.
 ///
-/// **The paths are not bound as parameters.** They are inserted into a temporary table and joined,
-/// because a caller can pass every path in the repository: when a working tree is deleted wholesale,
-/// `status` finds all 100,000 of them missing, and 100,000 bound parameters exceed SQLite's variable
-/// limit (`bench/status_breakdown.py` deletes the tree on purpose and caught exactly that:
-/// `... AND cf.changeset_id IN (?)` reported as an error with 66,000 characters of `?` in it).
-/// `tree_at` never hit this because the only thing it binds is the changeset list.
+/// **The paths are not all bound as parameters.** A caller can pass every path in the repository:
+/// when a working tree is deleted wholesale, `status` finds all 100,000 of them missing, and 100,000
+/// bound parameters exceed SQLite's variable limit (`bench/status_breakdown.py` deletes the tree on
+/// purpose and caught exactly that: `... AND cf.changeset_id IN (?)` reported as an error with 66,000
+/// characters of `?` in it). `tree_at` never hit this because the only thing it binds is the changeset
+/// list. Above `BOUND_LIMIT` the paths go through a temporary table; at or below it they are bound,
+/// because that path measured 98 ms against 0 ms for the same three paths.
 pub fn paths_in_tree(
     conn: &Connection,
     changeset: &str,

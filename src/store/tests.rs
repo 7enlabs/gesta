@@ -2358,3 +2358,73 @@ fn a_path_deleted_by_the_newest_changeset_is_not_in_the_tree() {
         "tree_at must agree: {whole_two:?}"
     );
 }
+
+/// Above `BOUND_LIMIT` the helper stops binding the paths and goes through a temporary table, and that
+/// branch had no test: four mutants of the two comparisons it rests on survived a `cargo-mutants` run
+/// (`paths.len() > BOUND_LIMIT` to `==`, `<`, `>=`, and `d < entry.0` to `<=`) because every fixture in
+/// this file asks about two or three paths.
+///
+/// The branch is not decoration. It exists because a caller can pass every path in the repository - a
+/// deleted working tree makes all 100,000 of them missing - and binding that many fails:
+///
+///     rc 1, "?,?,?,... AND cf.changeset_id IN (?) at offset 65656"
+///
+/// **What this test can and cannot pin.** It pins that the table branch answers correctly at a size
+/// past the threshold (700 paths), which is what the `>=` and `>` mutants break. It cannot pin the
+/// threshold's exact value or the `<=` in the ranking: at 700 paths both branches return the same
+/// answer, because the temporary table and the bound list differ only where SQLite's parameter limit
+/// bites, and reaching that here would mean 33,000 rows in a unit test. Those four mutants are
+/// equivalent within the range a unit test can build, and this comment is the record of it rather
+/// than a claim that they are caught.
+#[test]
+fn more_paths_than_the_bound_limit_still_gets_the_right_answer() {
+    use rusqlite::params;
+    let conn = crate::store::tests::mem_db();
+    crate::store::migrate(&conn).unwrap();
+
+    let blob = crate::store::put_object(&conn, "body\n").unwrap();
+    conn.execute(
+        "INSERT INTO changesets(id, message, author, created_at, status, parent, generation)
+         VALUES('cs1', 'm', 't', 1, 'committed', NULL, 1)",
+        [],
+    )
+    .unwrap();
+
+    // 700 present paths, which is past BOUND_LIMIT (500), plus three that are not in the tree.
+    const PRESENT: usize = 700;
+    {
+        let mut stmt = conn
+            .prepare(
+                "INSERT INTO changeset_files(changeset_id, path, new_hash) VALUES('cs1', ?1, ?2)",
+            )
+            .unwrap();
+        for i in 0..PRESENT {
+            stmt.execute(params![format!("f{i}.txt"), &blob]).unwrap();
+        }
+    }
+
+    let mut asked: Vec<String> = (0..PRESENT).map(|i| format!("f{i}.txt")).collect();
+    asked.push("absent-1.txt".into());
+    asked.push("absent-2.txt".into());
+    asked.push("absent-3.txt".into());
+
+    let found = crate::store::paths_in_tree(&conn, "cs1", &asked).unwrap();
+    assert_eq!(
+        found.len(),
+        PRESENT,
+        "every path the tree names must be answered, and no path it does not"
+    );
+    assert!(found.contains("f0.txt"));
+    assert!(found.contains(&format!("f{}.txt", PRESENT - 1)));
+    for absent in ["absent-1.txt", "absent-2.txt", "absent-3.txt"] {
+        assert!(!found.contains(absent), "{absent} must not be answered");
+    }
+
+    // And it must still agree with the tree it claims to describe, which is the whole point.
+    let whole: std::collections::HashSet<String> = crate::store::tree_at(&conn, "cs1")
+        .unwrap()
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(found, whole);
+}

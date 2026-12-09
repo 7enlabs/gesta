@@ -58,6 +58,96 @@ pub fn scratch(prefix: &str) -> ZResult<PathBuf> {
     Ok(dir)
 }
 
+/// Test-only: one scratch directory per process, named after that process.
+///
+/// `scratch` gives the caller ownership and says the caller must remove it. A test helper that writes a
+/// file, hands back a handle, and is called thousands of times cannot remove it per call - the handle
+/// would dangle.
+///
+/// Measured before this existed: one afternoon of gate runs left **7,413** `gesta-pkvar-*` directories
+/// and, across all prefixes, 39,746 `gesta-*` entries plus 721 `zf_*` in `/tmp` - 41 GB between them.
+///
+/// **Three attempts, and the first two are the interesting part.** (1) `libc::atexit`: `libc` is a
+/// `cfg(unix)` dependency here, so `build (windows)` failed with `cannot find module or crate libc`.
+/// (2) A `Drop` on a value in a `static`: a `static` is never dropped, so the destructor never ran and
+/// one directory per test process survived. (3) An age-based sweep, at most an hour old: measured
+/// `1, 2, 3` directories after three runs, because three runs an hour apart never reach the age. So
+/// neither running code at exit nor waiting for a clock works.
+///
+/// What does work: name the directory after the process and delete the directories of processes that
+/// no longer exist. The pid is the handle on the owner, and `kill(pid, 0)` answers whether the owner is
+/// still there. On Linux `/proc/<pid>` is the same question without a signal.
+#[cfg(test)]
+pub use on_exit::scratch_dir;
+
+#[cfg(test)]
+mod on_exit {
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    /// This process's directory, created on first use.
+    pub fn scratch_dir() -> PathBuf {
+        static DIR: OnceLock<PathBuf> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let base = std::env::temp_dir();
+            sweep_dead(&base);
+            let dir = base.join(format!("gesta-pkvar-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(&dir);
+            dir
+        })
+        .clone()
+    }
+
+    /// Delete `gesta-pkvar-<pid>` directories whose pid is gone.
+    fn sweep_dead(base: &std::path::Path) {
+        let Ok(entries) = std::fs::read_dir(base) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(pid) = name.strip_prefix("gesta-pkvar-") else {
+                continue;
+            };
+            let Ok(pid) = pid.parse::<u32>() else {
+                continue;
+            };
+            // Our own directory is handled by the caller; never sweep it.
+            if pid == std::process::id() {
+                continue;
+            }
+            if !alive(pid) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+
+    /// Is a process with this pid still running?
+    ///
+    /// `/proc/<pid>` on Linux, which is the cheapest and needs no permissions. Elsewhere the answer is
+    /// "assume alive", because deleting a directory another live test process is writing into is worse
+    /// than leaving one behind - the age-based sweep this replaces proved that leaving it behind for
+    /// good is not acceptable either, so the unix cases cover the hosts the gate runs on.
+    #[cfg(target_os = "linux")]
+    fn alive(pid: u32) -> bool {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn alive(pid: u32) -> bool {
+        // Signal 0 asks "may I signal this process" without sending anything.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+
+    #[cfg(not(unix))]
+    fn alive(_pid: u32) -> bool {
+        // Windows has no signal 0 without a handle; leaving a stale directory is the safe half of this.
+        // `build (windows)` has to compile, which is what the first attempt failed.
+        true
+    }
+}
+
 /// A number that differs between runs of the same process id.
 ///
 /// `RandomState` is seeded from the OS on first use and, per std's contract, gives different values

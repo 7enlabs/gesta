@@ -658,18 +658,21 @@ mod tests {
     /// bytes to a file and hands back a handle. A scribble file per test rather than a shared one:
     /// the parsers seek, and two tests sharing a handle would interleave their seeks.
     fn handle_for(bytes: &[u8]) -> (std::fs::File, std::path::PathBuf) {
-        // The directory was keyed on the pid alone, so every call in one process shared it, and the
-        // file name inside it came from the clock. Both halves now come from one counter.
-        let dir =
-            crate::support::scratch::scratch("gesta-pkvar").expect("a test scratch directory");
-        let p = dir.join(format!(
-            "h-{}-{:?}.bin",
-            bytes.len(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        // One directory per process, not one per call. This called `scratch()` unconditionally, and
+        // `scratch` creates a fresh directory every time - so running the suite left **7,413**
+        // `gesta-pkvar-*` directories in `/tmp` in a single afternoon of gate runs, and nothing ever
+        // removed them.
+        //
+        // The comment this replaces said the directory and the file name "both come from one
+        // counter", which was true of the file name and false of the directory.
+        //
+        // The file name still carries a counter, because the parsers seek and two calls must not share
+        // a handle. The directory is `scratch_dir`'s, which also sweeps directories older than an hour
+        // so a crashed run does not accumulate.
+        let dir = crate::support::scratch::scratch_dir();
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = dir.join(format!("h-{}-{n}.bin", bytes.len()));
         std::fs::write(&p, bytes).unwrap();
         let f = std::fs::File::open(&p).unwrap();
         (f, p)

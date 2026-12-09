@@ -1400,7 +1400,17 @@ pub enum TokenCmd {
     /// Generate a token and write it to .gesta/auth
     Add {
         /// read or write
-        #[arg(default_value = "write")]
+        //
+        // Required, not `default_value = "write"`. This positional sits before `name`, and clap refuses
+        // a non-required positional followed by a required one - in debug builds it panics in
+        // `debug_asserts`, which `cargo test` hits and the release gate does not:
+        //
+        //     Found non-required positional argument with a lower index than a required positional
+        //     argument: "role" index Some(1)
+        //
+        // The default was also unreachable: with it, `token add agent` consumed `agent` as the role
+        // and then reported that NAME was missing. Every call in the tree already passes both - the
+        // docs, the tests and the benches all say `token add write <name>`.
         role: String,
         /// Label shown in `token list`
         name: String,
