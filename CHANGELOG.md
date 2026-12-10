@@ -18,6 +18,15 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Changed
 
+- The gate's "no panic path in production code" step walked the two files directly in `src/` and
+  skipped the 123 under `src/store`, `src/repo`, `src/cli`, `src/transport` and `src/support`, so it
+  reported zero while five panic paths were in the tree. It now walks the whole tree, skips `tests.rs`
+  (a test module included under `cfg(test)`), ignores a match that follows `//` on its line, and cuts
+  a file at `#[cfg(test)]` or `#[cfg(all(test, ...))]`, which it previously missed in `safe_write.rs`.
+  Planted `unwrap` fails it; removing it passes.
+- Three panic paths it then found are gone rather than allowlisted. `derive_key` returns an error when
+  the HMAC output is not 32 bytes instead of asserting it, and the hook runner reports a missing pipe
+  instead of expecting one, so a commit that has already started a hook cannot abort inside it.
 - Every GitHub Action moved to the current major and stayed pinned by commit SHA: `checkout` v7.0.1,
   `upload-artifact` v7.0.2, `download-artifact` v8.0.2, and the attestation step from
   `attest-build-provenance@v2` to `actions/attest@v4.2.2`, which is the action the platform's own

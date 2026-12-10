@@ -716,19 +716,40 @@ def main():
         record("line coverage stays above 55%", pct >= 55.0, f"{pct}%")
 
     if want("panics"):
-        # Production code must not carry a panic path. Tests are excluded because
-        # an assertion that panics is how a test reports failure.
+        # Production code must not carry a panic path. Tests are excluded because an assertion that
+        # panics is how a test reports failure.
+        #
+        # This walked `os.listdir("src")` and so read the two files directly in `src/`, while 125
+        # production files live under `src/store`, `src/repo`, `src/cli`, `src/transport` and
+        # `src/support`. The step said "no panic path in production code" while examining two percent
+        # of it, and reported 0 with 5 real ones in the tree. It could not see a `expect` in the key
+        # derivation or the two in the hook runner.
+        #
+        # Two rules make the answer mean what the name says: a file called `tests.rs` is a test module
+        # included under `cfg(test)` and is skipped whole, and a match that follows `//` on its line is
+        # prose about a panic rather than one.
         bad = []
-        for f in sorted(os.listdir(os.path.join(ZF_DIR, "src"))):
-            if not f.endswith(".rs"):
-                continue
-            text = open(os.path.join(ZF_DIR, "src", f), encoding="utf-8").read()
-            prod = text.split("#[cfg(test)]")[0]
-            for pat in (".unwrap()", ".expect(", "panic!", "unreachable!", "todo!"):
-                for m in re.finditer(re.escape(pat), prod):
-                    line = prod[: m.start()].count("\n") + 1
-                    bad.append(f"{f}:{line} {pat}")
-        record("no panic path in production code", not bad, "\n".join(bad[:10]))
+        for dirpath, _dirs, files in os.walk(os.path.join(ZF_DIR, "src")):
+            for f in sorted(files):
+                if not f.endswith(".rs") or f == "tests.rs":
+                    continue
+                path = os.path.join(dirpath, f)
+                text = open(path, encoding="utf-8").read()
+                cut = re.search(r"#\[cfg\((?:all\()?test", text)
+                prod = text[: cut.start()] if cut else text
+                for pat in (".unwrap()", ".expect(", "panic!", "unreachable!", "todo!"):
+                    for m in re.finditer(re.escape(pat), prod):
+                        line_start = prod.rfind("\n", 0, m.start()) + 1
+                        if "//" in prod[line_start : m.start()]:
+                            continue
+                        line = prod[: m.start()].count("\n") + 1
+                        rel = os.path.relpath(path, ZF_DIR)
+                        bad.append(f"{rel}:{line} {pat}")
+        record(
+            "no panic path in production code",
+            not bad,
+            f"{len(bad)} found\n" + "\n".join(bad[:10]),
+        )
 
     if want("secrets"):
         # A hardcoded credential in the source is a release blocker. The patterns

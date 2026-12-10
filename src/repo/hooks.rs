@@ -615,8 +615,21 @@ fn run_with_bound(
 
     // Both pipes are drained on their own threads: a hook that writes more than a pipe buffer holds
     // would block forever in `wait`, and the timeout would fire on a process that was working fine.
-    let mut out_pipe = child.stdout.take().expect("stdout was piped above");
-    let mut err_pipe = child.stderr.take().expect("stderr was piped above");
+    // `Stdio::piped()` above makes these Some. Handled rather than asserted because a panic here
+    // would abort a commit that had already started a hook, and the message it printed would name
+    // neither the hook nor the reason.
+    let Some(mut out_pipe) = child.stdout.take() else {
+        return Err(bad(format!(
+            "hook {}: the stdout pipe was not created",
+            name
+        )));
+    };
+    let Some(mut err_pipe) = child.stderr.take() else {
+        return Err(bad(format!(
+            "hook {}: the stderr pipe was not created",
+            name
+        )));
+    };
     let out_reader = std::thread::spawn(move || {
         let mut b = Vec::new();
         let _ = out_pipe.read_to_end(&mut b);

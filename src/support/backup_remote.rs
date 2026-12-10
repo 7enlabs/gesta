@@ -61,7 +61,7 @@ pub fn seal(mut plain: Vec<u8>, passphrase: &str) -> ZResult<Vec<u8>> {
     rng.fill(&mut nonce_bytes)
         .map_err(|_| bad("the system random source failed".to_string()))?;
 
-    let key_bytes = crate::support::secrets::derive_key(passphrase, &salt);
+    let key_bytes = crate::support::secrets::derive_key(passphrase, &salt)?;
     let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes)
         .map_err(|_| bad("cannot build the cipher key".to_string()))?;
     let key = LessSafeKey::new(unbound);
@@ -180,7 +180,7 @@ pub fn unseal(sealed: &[u8], passphrase: &str) -> ZResult<Vec<u8>> {
     let mut nonce_arr = [0u8; NONCE_LEN];
     nonce_arr.copy_from_slice(&nonce_bytes);
 
-    let key_bytes = crate::support::secrets::derive_key(passphrase, &salt);
+    let key_bytes = crate::support::secrets::derive_key(passphrase, &salt)?;
     let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes)
         .map_err(|_| bad("cannot build the cipher key".to_string()))?;
     let key = LessSafeKey::new(unbound);
@@ -606,7 +606,7 @@ mod tests {
             .unwrap()
             .try_into()
             .unwrap();
-        let key_bytes = crate::support::secrets::derive_key(passphrase, &salt);
+        let key_bytes = crate::support::secrets::derive_key(passphrase, &salt).unwrap();
         let key = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &key_bytes).unwrap());
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
         let mut ct = plain.clone();

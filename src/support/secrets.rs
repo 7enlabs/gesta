@@ -202,16 +202,26 @@ pub fn default_path() -> ZResult<PathBuf> {
 }
 
 /// Derive the 32 byte key from a passphrase and a salt.
-pub(crate) fn derive_key(passphrase: &str, salt: &[u8]) -> [u8; 32] {
+pub(crate) fn derive_key(passphrase: &str, salt: &[u8]) -> ZResult<[u8; 32]> {
     // HMAC-SHA256 with the salt as the key and the passphrase as the message. One
     // pass is enough here: the passphrase is chosen with real entropy and this is
     // opened on every push, so stretching it would be paid constantly to slow an
     // attacker who already has the file.
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, salt);
     let tag = ring::hmac::sign(&key, passphrase.as_bytes());
-    tag.as_ref()
-        .try_into()
-        .expect("HMAC-SHA256 always produces 32 bytes")
+    let bytes = tag.as_ref();
+    // SHA-256 output is 32 bytes by definition, and this is checked rather than asserted: a panic
+    // in the key path would end the process before it could say which key and why, and an error can
+    // be reported by the caller that asked for it.
+    if bytes.len() != 32 {
+        return Err(bad(format!(
+            "HMAC-SHA256 produced {} bytes where 32 were expected",
+            bytes.len()
+        )));
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(bytes);
+    Ok(key)
 }
 
 pub(crate) fn random_bytes(n: usize) -> ZResult<Vec<u8>> {
@@ -226,7 +236,7 @@ pub(crate) fn random_bytes(n: usize) -> ZResult<Vec<u8>> {
 pub fn encode(plain: &str, passphrase: &str) -> ZResult<String> {
     let salt = random_bytes(SALT_LEN)?;
     let nonce_bytes = random_bytes(NONCE_LEN)?;
-    let key_bytes = derive_key(passphrase, &salt);
+    let key_bytes = derive_key(passphrase, &salt)?;
 
     let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes)
         .map_err(|_| bad("cannot build the cipher key".to_string()))?;
@@ -283,7 +293,7 @@ pub fn decode(sealed: &str, passphrase: &str) -> ZResult<BTreeMap<String, String
         ));
     }
 
-    let key_bytes = derive_key(passphrase, &salt);
+    let key_bytes = derive_key(passphrase, &salt)?;
     let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes)
         .map_err(|_| bad("cannot build the cipher key".to_string()))?;
     let key = LessSafeKey::new(unbound);
