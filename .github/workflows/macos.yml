@@ -30,7 +30,13 @@ jobs:
   test:
     name: test (macos)
     if: github.event_name != 'pull_request'
-    runs-on: macos-latest
+    # `macos-latest` is the arm64 pool, and it queued for six hours on two separate runs on 10/12: run
+    # 48459106804 from 02:45 and the scheduled run from 09/12 16:32 were both still `queued` when they
+    # were cancelled, while the release workflow's arm64 jobs were cancelled and retried on the same
+    # day. `macos-15-intel` answered on the first try for the PR job and for this workflow's earlier
+    # runs, so the scheduled job uses it too. What that costs: no test runs on Apple silicon, which
+    # this file already says is unavailable rather than merely untested.
+    runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
