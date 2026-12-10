@@ -133,16 +133,32 @@ try_prebuilt() {
     plat=$(platform)
     ext=$(archive_ext)
     # The tag carries a `v` and the asset name does not: `v0.11.1` is the tag, `gesta-0.11.1-...` is
-    # the file. Stripping it here is what makes the URL resolve, and getting it wrong produced a 404
-    # that read as "no release for your machine".
+    # the file. Stripping it here is what makes the asset name resolve.
+    #
+    # The tag segment of the URL is a separate question, and getting it wrong reads as "no release for
+    # your machine": `GESTA_VERSION=0.12.3` used to build `.../download/0.12.3/gesta-...`, which is a
+    # 404 because the tag is `v0.12.3`, and the fallback then asked cargo for `--tag 0.12.3` and failed
+    # too. Both forms are tried rather than guessed: GitHub answers the `v` form, a mirror or the test
+    # server may serve the bare one, and the request that succeeds decides which is used for the
+    # checksum file as well.
     bare=${VERSION#v}
+    case "$VERSION" in
+        v*) tag="$VERSION" ;;
+        *) tag="v$VERSION" ;;
+    esac
     name="gesta-$bare-$plat$ext"
-    url="$BASE/$VERSION/$name"
     tmpdir=$(mktemp -d)
     say "Trying $name"
-    if curl -fsSL --retry 2 --max-time 300 -o "$tmpdir/$name" "$url" 2>/dev/null; then
+    ref=""
+    for cand in "$tag" "$bare"; do
+        if curl -fsSL --retry 2 --max-time 300 -o "$tmpdir/$name" "$BASE/$cand/$name" 2>/dev/null; then
+            ref="$cand"
+            break
+        fi
+    done
+    if [ -n "$ref" ]; then
         # Before unpacking: unpacking is where a tampered archive starts producing files.
-        verify_checksum "$tmpdir/$name" "$VERSION" "$name"
+        verify_checksum "$tmpdir/$name" "$ref" "$name"
         case "$ext" in
             .zip)
                 command -v unzip >/dev/null 2>&1 || { rm -rf "$tmpdir"; say "unzip is missing; building from source"; return 1; }
@@ -185,7 +201,13 @@ Then run this installer again."
     if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then
         ref=""
     else
-        ref="--tag $VERSION"
+        # The same `v` question as the download URL: `cargo install --tag 0.12.3` fails against a
+        # repository whose tag is `v0.12.3`, and the failure surfaced as "cargo install failed", which
+        # names the tool rather than the typo.
+        case "$VERSION" in
+            v*) ref="--tag $VERSION" ;;
+            *) ref="--tag v$VERSION" ;;
+        esac
     fi
     # --locked first, so a build gets the dependency versions the project was tested with.
     # shellcheck disable=SC2086

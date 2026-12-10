@@ -14,6 +14,16 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [Unreleased]
+
+### Fixed
+
+- `install.sh` installs a version written without the leading `v`. `GESTA_VERSION=0.12.3` built the
+  download URL from a tag that does not exist (`v0.12.3` is the tag) and then asked cargo for
+  `--tag 0.12.3`, so both the archive and the source fallback failed while the release had the
+  asset. The tag segment is now tried both ways and the checksum file comes from the one that
+  answered.
+
 ## [0.12.3] - 2026-12-10
 
 ### Fixed
