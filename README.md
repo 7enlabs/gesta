@@ -17,6 +17,24 @@ gesta keeps the repository server side and answers questions about it directly. 
 One command. It downloads a prebuilt binary where one exists for this machine and builds from
 source otherwise, then prints the next steps ([docs/install.md](docs/install.md)).
 
+Both installers check what they downloaded against the release's `SHA256SUMS.txt` before unpacking it,
+and stop on a mismatch instead of falling back to a source build. A release that predates the
+checksum file says so once and continues, because there is nothing to compare.
+
+To verify by hand, or to check an archive before running any script:
+
+```sh
+BASE=https://github.com/7enlabs/gesta/releases/download/v0.12.0
+curl -fsSLO "$BASE/SHA256SUMS.txt"
+curl -fsSLO "$BASE/gesta-0.12.0-x86_64-unknown-linux-gnu.tar.gz"
+sha256sum --ignore-missing -c SHA256SUMS.txt      # prints OK, or FAILED and exits 1
+```
+
+`--ignore-missing` is there because the file lists every target and a machine downloads one. If you
+have the GitHub CLI, `gh attestation verify gesta-0.12.0-x86_64-unknown-linux-gnu.tar.gz --repo
+7enlabs/gesta` answers a different question: not "is this the file the release published" but "did
+this workflow build it from this commit".
+
 Linux and macOS:
 
 ```sh
