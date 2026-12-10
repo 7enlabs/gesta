@@ -35,7 +35,7 @@ as breaking, is exactly five things:
    older stores on open; see the downgrade gap below.
 2. **The JSON contract.** Every document carries `"schema": "gesta@1"`. Changing a field name, or
    removing one, is breaking.
-3. **MCP tool names and their input shapes.** 21 tools today, protocol `2026-07-28`.
+3. **MCP tool names and their input shapes.** 22 tools today, protocol `2026-07-28`.
 4. **CLI flags and exit codes.** An exit code that changes meaning is breaking even when the output
    looks the same.
 5. **The git-facing behaviour.** Export, import, bundle and LFS routes that a real `git` client calls.

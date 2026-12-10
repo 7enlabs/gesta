@@ -278,6 +278,21 @@ pub fn tool_definitions() -> Json {
                 ("required", Json::arr(vec![Json::str("id")])),
             ]),
         ),
+        tool(
+            "gesta_history",
+            "Every version of one path, newest first, following renames: what changed it, when, and by whom.",
+            Json::obj(vec![
+                ("type", Json::str("object")),
+                (
+                    "properties",
+                    Json::obj(vec![("path", Json::obj(vec![
+                        ("type", Json::str("string")),
+                        ("description", Json::str("Path relative to the repository root.")),
+                    ]))]),
+                ),
+                ("required", Json::arr(vec![Json::str("path")])),
+            ]),
+        ),
     ])
 }
 
@@ -295,6 +310,7 @@ fn annotations(name: &str) -> Json {
             | "gesta_merge_conflicts"
             | "gesta_brief"
             | "gesta_grep"
+            | "gesta_history"
             | "gesta_branch_list"
             | "gesta_stash_list"
             | "gesta_ops"
@@ -897,6 +913,7 @@ fn call_tool(root: &Path, params: &Json) -> Result<Json, ToolError> {
         "gesta_undo" => tool_undo(&conn, root, &args),
         "gesta_redo" => tool_redo(&conn, root),
         "gesta_ops" => tool_ops(&conn, &args),
+        "gesta_history" => tool_history(&conn, &args),
         other => return Err((-32602, format!("unknown tool: {}", other))),
     }
     .map_err(|e| {
@@ -1436,6 +1453,12 @@ fn tool_redo(conn: &Connection, root: &Path) -> Result<Json, String> {
     Ok(Json::obj(vec![("message", Json::str(message))]))
 }
 
+/// One path's versions, from the same query the command prints.
+fn tool_history(conn: &Connection, args: &Json) -> Result<Json, String> {
+    let path = arg_str(args, "path").ok_or("params: history needs a path")?;
+    crate::cli::cmd_history::history_json(conn, &path).map_err(|e| e.to_string())
+}
+
 fn tool_ops(conn: &Connection, args: &Json) -> Result<Json, String> {
     let limit = field(args, "limit").and_then(json::as_i64).unwrap_or(20);
     let limit = limit.clamp(1, 500) as usize;
@@ -1562,6 +1585,44 @@ mod tests {
             assert!(field(t, "name").is_some());
             assert!(field(t, "inputSchema").is_some());
         }
+        let names: Vec<String> = tools
+            .iter()
+            .filter_map(|t| match field(t, "name") {
+                Some(Json::Str(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            names.iter().any(|n| n == "gesta_history"),
+            "the history tool is missing from a set of {}",
+            names.len()
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_history_tool_answers_with_the_shape_the_command_prints() {
+        // Same query as `history --json`, reached over the protocol: a client that reads `versions`
+        // here and `versions` from the command must not have to know which it is holding.
+        let d = tmp_repo("history-tool");
+        let v = call_for_cli(
+            &d,
+            "gesta_history",
+            &Json::obj(vec![("path", Json::str("a.txt"))]),
+        )
+        .unwrap();
+        assert!(field(&v, "versions").is_some(), "no versions in {v:?}");
+        assert!(field(&v, "rename_chain").is_some());
+        assert_eq!(field(&v, "path"), Some(&Json::str("a.txt")));
+
+        // A path that was never committed is an empty history, not a failure: the command answers the
+        // same way, and an agent asking about a new file should not get an error it has to special-case.
+        let missing = call_for_cli(
+            &d,
+            "gesta_history",
+            &Json::obj(vec![("path", Json::str("never.txt"))]),
+        );
+        assert!(missing.is_ok(), "an unknown path must answer, not fail");
         let _ = std::fs::remove_dir_all(&d);
     }
 

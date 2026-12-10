@@ -26,13 +26,13 @@ MCP = {
     "undo": "gesta_undo",
     "redo": "gesta_redo",
     "ops": "gesta_ops",
+    "history": "gesta_history",
 }
 CLI = {
     "resolve": "interactive stdin; a person chooses each region",
     "switch": "changes the working directory of a shell session",
     "init": "creates the repository the server is started in",
     "anonymise": "rewrites author identity; an explicit operator action",
-    "history": "per-path history is broader than the MCP daily loop",
     "format-patch": "writes a file for a mail client",
     "describe": "naming a revision is covered by gesta_log/gesta_ls",
     "archive": "writes a tar file",

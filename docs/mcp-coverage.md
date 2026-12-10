@@ -18,7 +18,7 @@ no longer appears in `src/transport/mcp.rs`.
 | `log` | `gesta_log` | daily agent path |
 | `changeset` | `gesta_create_changeset` | daily agent path |
 | `blame` | `gesta_blame` | daily agent path |
-| `history` | CLI | per-path history is broader than the MCP daily loop |
+| `history` | `gesta_history` | daily agent path |
 | `show` | `gesta_read_file` | daily agent path |
 | `ls` | `gesta_ls` | daily agent path |
 | `format-patch` | CLI | writes a file for a mail client |

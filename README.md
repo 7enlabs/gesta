@@ -480,7 +480,7 @@ An empty scope means every path. A pattern without a slash matches the file name
 
 ## MCP server
 
-`gesta mcp` speaks JSON-RPC 2.0 on stdin and stdout, one message per line, which is the stdio transport of the Model Context Protocol. A client discovers twenty-one tools:
+`gesta mcp` speaks JSON-RPC 2.0 on stdin and stdout, one message per line, which is the stdio transport of the Model Context Protocol. A client discovers twenty-two tools:
 
 | Tool | Returns |
 |---|---|
@@ -505,8 +505,9 @@ An empty scope means every path. A pattern without a slash matches the file name
 | `gesta_undo` | undoes the newest operation, optionally keeping the files |
 | `gesta_redo` | puts back the most recently undone operation |
 | `gesta_ops` | the operation log, newest first |
+| `gesta_history` | every version of one path, newest first, following renames |
 
-Every tool carries MCP annotations: the twelve read tools set `readOnlyHint: true`, and the tools that
+Every tool carries MCP annotations: the thirteen read tools set `readOnlyHint: true`, and the tools that
 move the working tree or the head (commit, fix, branch switch, stash save and pop, undo, redo) set
 `destructiveHint: true`. All set `openWorldHint: false`. A client can let a
 read tool run without asking a person, and must ask before a tool that moves the head.

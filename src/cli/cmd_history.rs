@@ -614,10 +614,13 @@ fn read_blame_rows(conn: &Connection, rel: &str) -> ZResult<Vec<BlameRow>> {
     Ok(out)
 }
 
-pub fn cmd_history_json(file: &str) -> YResultAlias {
-    let (_root, conn) = open_repo()?;
+/// The versions of `file`, following renames, as the structure `history --json` prints.
+///
+/// Split out of the command so the MCP tool answers with exactly what the command prints: two copies
+/// of this query would drift, and a client reading the two would have no way to tell which was wrong.
+pub fn history_json(conn: &rusqlite::Connection, file: &str) -> ZResult<Json> {
     let rel = normalise(file);
-    let chain = history::rename_history(&conn, &rel, 10)?;
+    let chain = history::rename_history(conn, &rel, 10)?;
 
     let mut versions = Vec::new();
     for name in &chain {
@@ -642,14 +645,19 @@ pub fn cmd_history_json(file: &str) -> YResultAlias {
         }
     }
 
-    emit(Json::obj(vec![
+    Ok(Json::obj(vec![
         ("path", Json::str(rel)),
         (
             "rename_chain",
             Json::arr(chain.into_iter().map(Json::str).collect()),
         ),
         ("versions", Json::arr(versions)),
-    ]));
+    ]))
+}
+
+pub fn cmd_history_json(file: &str) -> YResultAlias {
+    let (_root, conn) = open_repo()?;
+    emit(history_json(&conn, file)?);
     Ok(())
 }
 

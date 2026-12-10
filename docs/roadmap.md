@@ -141,7 +141,7 @@ cosmetic. Each one is now either fixed or written down with the number that boun
 
 - **The MCP surface stopped at the daily loop.** 11 of 66 commands had a tool. Branch create, switch
   and list, stash save, list and pop, undo, redo and the operation log now have tools, so a caller can
-  do the whole session through MCP. 21 tools, catalog 9,173 bytes against the 256 KiB cap, and
+  do the whole session through MCP. 22 tools, catalog 9,173 bytes against the 256 KiB cap, and
   `docs/mcp-coverage.md` reports 16 commands reached.
 - **The full-bundle route rebuilt the bundle on every request.** The streaming route already kept one
   built bundle under `.gesta/bundles` keyed by branch, head, depth and `have`; the JSON route ignored
