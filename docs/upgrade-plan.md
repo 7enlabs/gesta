@@ -277,8 +277,8 @@ this page measured. `docs/storage.md` records where that stands now, and it
 remains a real blocker for shared use.
 
 Calling it a git replacement today would be wrong. Calling it usable for agent
-work on a trusted network is accurate, and that claim now rests on 1,084 unit
-tests and a 425-step gate, not the 67 unit tests and 20 end-to-end checks the
+work on a trusted network is accurate, and that claim now rests on 1,094 unit
+tests and a 426-step gate, not the 67 unit tests and 20 end-to-end checks the
 first version of this paragraph cited.
 
 

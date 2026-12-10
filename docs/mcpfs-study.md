@@ -102,7 +102,7 @@ Existing strengths:
 - `tools/list` already returns `ttlMs` 3,600,000 and `cacheScope` `private`.
 - Tool schemas are written by hand and are stable, with no generated code dependency.
 - The CLI and MCP share one repository core, so there are not two definitions of "commit".
-- A coverage check and a 425-step gate mean a new surface must come with tests.
+- A coverage check and a 426-step gate mean a new surface must come with tests.
 
 Gaps against mcpfs:
 

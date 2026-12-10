@@ -603,6 +603,45 @@ def main():
             out[-600:],
         )
 
+    if want("version"):
+        # Three places say which release this is, and two of them were wrong at once on 10/12: the
+        # manifest said 0.12.1 while the tree was 0.12.2, and `docs/releases.md` still said "11 tags,
+        # latest v0.12.1" after the tag was pushed. Both were found by reading, not by a check.
+        #
+        # The tag only has to agree when HEAD is exactly a tag: on a push to `main` nothing is tagged,
+        # and a step that demanded one there would fail every ordinary commit.
+        problems = []
+        manifest = re.search(
+            r'(?m)^version = "([0-9]+\.[0-9]+\.[0-9]+)"$',
+            open(os.path.join(ZF_DIR, "Cargo.toml"), encoding="utf-8").read(),
+        )
+        changelog = re.search(
+            r"(?m)^## \[([0-9]+\.[0-9]+\.[0-9]+)\]",
+            open(os.path.join(ZF_DIR, "CHANGELOG.md"), encoding="utf-8").read(),
+        )
+        if not manifest:
+            problems.append("Cargo.toml has no version line")
+        if not changelog:
+            problems.append("CHANGELOG.md has no released section")
+        if manifest and changelog and manifest.group(1) != changelog.group(1):
+            problems.append(
+                f"Cargo.toml says {manifest.group(1)}, the newest CHANGELOG section says {changelog.group(1)}"
+            )
+        if manifest:
+            v = sh(f"'{ZF}' --version", cwd=ZF_DIR)
+            printed = (v[1] or "").strip()
+            if printed != f"gesta {manifest.group(1)}":
+                problems.append(f"the binary prints {printed!r}, the manifest says {manifest.group(1)}")
+            tag = sh("git describe --tags --exact-match 2>/dev/null", cwd=ZF_DIR)
+            name = (tag[1] or "").strip()
+            if tag[0] == 0 and name and name != f"v{manifest.group(1)}":
+                problems.append(f"HEAD is tag {name} and the manifest says {manifest.group(1)}")
+        record(
+            "the manifest, the changelog and the tag name the same release",
+            not problems,
+            "\n".join(problems),
+        )
+
     if want("docs"):
         # `bench/docs.py` existed and answered a real question - does every command the docs name
         # still parse and run - but nothing ran it, so the docs drifted: a pack reader shipped while
