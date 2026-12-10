@@ -125,8 +125,9 @@ commands read, so a dashboard cannot drift from `gesta status` or `gesta remote 
 ## 6. Capacity, and what the numbers mean
 
 - **128 concurrent connections.** Past the ceiling the server answers `503` with `Retry-After: 1`
-  rather than letting a socket wait. Raise it only with `MAX_CONNECTIONS` and a measured memory
+  rather than letting a socket wait. Raise it with `GESTA_MAX_CONNECTIONS` and a measured memory
   budget: the body budget is 1 GiB in flight regardless, so more connections do not mean more memory.
+  The variable is read once at startup, and `/v1/metrics` reports the ceiling in force.
   `/v1/metrics` reports `refused_over_ceiling` and `max_connections`, so the decision to raise it is
   made from a count rather than from a complaint: a server that refused four thousand requests and
   one that refused none otherwise look identical from outside.

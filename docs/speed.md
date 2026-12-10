@@ -24,6 +24,44 @@ pays at read time and at collection time, and this tool pays at write time. Neit
 which is better; a session that writes a thousand times and never reads blame is a session where this
 tool's choice is the wrong one.
 
+## Where a commit's 63 ms goes
+
+The table above says the commit gap is a design cost. Most of it is not. Measured on a container whose
+filesystem charges about 8.5 ms per fsync, four binaries built from the same tree and run in turn
+against the same 500-file repository:
+
+```
+                              median
+as shipped                     58.2 ms
+no checkpoint on close         18.7 ms
+database mapped (mmap)         52.1 ms
+both                           12.9 ms
+```
+
+Removing the close-time checkpoint accounts for 39.5 ms of 58.2. The delta, the line diff and the blame
+ranges, the work the table above credits, are in the remaining 18.7 ms, which is close to what git
+spends on the same commit without them.
+
+**That change is not in the tree, and should not be added without care.** It was written and reverted:
+`clearing_a_stale_token_takes_the_bytes_with_it` failed, because the close-time checkpoint is what makes
+a cleared credential disappear from the filesystem. With the checkpoint skipped, the token is `NULL` in
+the table, `VACUUM` has run, and the old page is still readable in `-wal`. A 39 ms saving is not worth a
+secret that survives its own deletion.
+
+The shape of a correct fix is one explicit `PRAGMA wal_checkpoint(TRUNCATE)` at the end of a command
+that wrote, with the close-time checkpoint off on every connection, and the token path keeping its own
+checkpoint next to the `VACUUM`. That is a change to durability semantics and needs the tests that
+describe them rewritten first, which is why it is separate work rather than a pragma.
+
+Two smaller hypotheses were measured and are false, so they do not need retrying:
+
+- `mmap_size=256MB` alone: 64.4 ms against 64.8, no difference. 1,949 `pread` calls appear in `strace`
+  and look expensive, but `strace` adds about 20 microseconds per syscall, so that figure is the tracer.
+- `wal_autocheckpoint=8192` alone: 62.9 ms against 62.6, no difference.
+
+Both were measured as two binaries alternating on the same repository, never one build against another
+build's run on a repository that had drifted.
+
 ## The numbers
 
 500 files, one file edited per operation (measured 10/12; `commit` is `changeset create` plus

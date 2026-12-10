@@ -14,6 +14,23 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [Unreleased]
+
+### Added
+
+- `GESTA_MAX_CONNECTIONS` names the connection ceiling. `serve` refused the 129th socket with `503`,
+  and 128 was a compile-time constant: the number a deployment needs depends on how long its requests
+  run, which this code cannot know. The variable is read once at startup; a value that is absent, zero
+  or unparseable keeps 128, because a server that refuses every connection reads as down. `/v1/metrics`
+  reports the ceiling in force as `max_connections`.
+
+### Changed
+
+- `docs/speed.md` says what a commit actually spends its time on. Most of the 13.6x is the close-time
+  checkpoint, not the delta and blame work the page credited: four binaries built from one tree measured
+  58.2 ms as shipped against 18.7 ms with the checkpoint removed. The change itself is not in this
+  release, because disabling the checkpoint leaves a cleared credential readable in `-wal`.
+
 ## [0.12.1] - 2026-12-10
 
 ### Changed

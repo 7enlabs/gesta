@@ -90,7 +90,7 @@ fn metrics(root: &Path) -> Result<String, String> {
         ),
         (
             "max_connections",
-            crate::support::json::Json::int(crate::transport::http::MAX_CONNECTIONS as i64),
+            crate::support::json::Json::int(crate::transport::http::max_connections() as i64),
         ),
         ("audit_decisions", decision_json),
     ])

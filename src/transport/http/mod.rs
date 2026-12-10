@@ -129,6 +129,32 @@ fn build_request_head(
 /// answer a team stops answering anyone.
 const MAX_CONNECTIONS: usize = 128;
 
+/// The connection ceiling, unless the operator raised it.
+///
+/// The 128 in this file is a default, and a wall: the server refuses the 129th socket with `503`,
+/// and the number a deployment actually needs depends on how long its requests run rather than on
+/// anything this code can know. Measured on the box this was tuned for, a clone holds a slot for
+/// seconds while a `status` holds one for milliseconds, so the same 128 is generous for one workload
+/// and tight for the other.
+///
+/// `GESTA_MAX_CONNECTIONS` names the ceiling so it can be raised without a rebuild. A value that is
+/// absent, unparseable or zero keeps the built-in number: zero would refuse every connection, and a
+/// server that refuses everything reads as down rather than as misconfigured.
+pub(crate) fn max_connections() -> usize {
+    parse_connections(std::env::var("GESTA_MAX_CONNECTIONS").ok())
+}
+
+/// The number a value names, or the built-in one.
+///
+/// Split from the environment read so it can be checked without setting a process-wide variable:
+/// a test that sets one is a test that races every other test in the binary.
+fn parse_connections(value: Option<String>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(MAX_CONNECTIONS)
+}
+
 /// How many bytes of request bodies may be held at once, across every connection.
 ///
 /// `MAX_BODY` caps one body and `MAX_CONNECTIONS` caps how many are in flight, and nothing capped
@@ -210,7 +236,7 @@ impl Drop for BodyReservation {
 /// refusal itself, which is what `refuse_over_ceiling` is for.
 fn take_slot(slots: &Arc<std::sync::Mutex<usize>>) -> Option<SlotGuard> {
     let mut n = slots.lock().unwrap_or_else(|e| e.into_inner());
-    if *n >= MAX_CONNECTIONS {
+    if *n >= max_connections() {
         return None;
     }
     *n += 1;
@@ -228,7 +254,7 @@ fn refuse_over_ceiling(mut stream: std::net::TcpStream) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let body = format!(
         "the server is handling {} connections, its ceiling; retry shortly\n",
-        MAX_CONNECTIONS
+        max_connections()
     );
     let _ = write!(
         stream,

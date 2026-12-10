@@ -1592,3 +1592,24 @@ fn a_streamed_upload_with_content_length_is_written_to_a_file() {
     assert_eq!(std::fs::read(&path).unwrap(), body);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn the_connection_ceiling_can_be_named_and_keeps_a_sane_default() {
+    // The default is the number the file ships with, so a deployment that names nothing keeps the
+    // behaviour it had.
+    assert_eq!(parse_connections(None), MAX_CONNECTIONS);
+    assert_eq!(MAX_CONNECTIONS, 128);
+
+    // A named value is the ceiling for this run.
+    assert_eq!(parse_connections(Some("512".to_string())), 512);
+    // Surrounding space is what an operator pastes from a shell profile, and it should not be
+    // read as a parse failure that silently leaves the default in place.
+    assert_eq!(parse_connections(Some(" 64 \n".to_string())), 64);
+
+    // A ceiling of zero would refuse every connection, and a server that refuses everything is
+    // indistinguishable from one that is down; unparseable input is a typo, not a request for
+    // zero. Both fall back rather than take the server off the network.
+    assert_eq!(parse_connections(Some("0".to_string())), MAX_CONNECTIONS);
+    assert_eq!(parse_connections(Some("-4".to_string())), MAX_CONNECTIONS);
+    assert_eq!(parse_connections(Some("many".to_string())), MAX_CONNECTIONS);
+}

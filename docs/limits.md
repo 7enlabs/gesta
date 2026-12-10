@@ -79,8 +79,8 @@ still the tool when you need its remote-tracking refs and every git remote shape
 
 ## Costs, measured
 
-**Connections.** `serve` holds 128 connections at once. Past that a request is answered `503` rather
-than queued, and the socket is reaped if the client never sends a request:
+**Connections.** `serve` holds 128 connections at once by default. Past that a request is answered
+`503` rather than queued, and the socket is reaped if the client never sends a request:
 
 ```
 0 idle sockets     200
@@ -88,6 +88,11 @@ than queued, and the socket is reaped if the client never sends a request:
 130 idle sockets   503
 closing them       200 again
 ```
+
+`GESTA_MAX_CONNECTIONS` names a different ceiling: it is read at startup, and it exists because the
+number a deployment needs depends on how long its requests run, which this code cannot know. A value
+that is absent, zero or unparseable keeps 128. `/v1/metrics` reports the ceiling actually in force as
+`max_connections`, so the number a server is enforcing can be read rather than assumed.
 
 A thousand idle connections cost about 9 MB of resident memory and turn every request into `503` until
 they are reaped, which is the trade a fixed ceiling makes - see `bench/connection_ceiling.py`.
