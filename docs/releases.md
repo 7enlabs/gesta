@@ -8,10 +8,10 @@ Measured on 10/12/2026 against `main` at `ebe4d23`.
 
 | Fact | Value | What it means |
 |---|---|---|
-| Tags | 11, latest `v0.12.1` | 0.12.1 is a patch: the gate fix and the action majors, nothing user-facing in the CLI |
-| Last release | 2026-12-10, `v0.12.1`, seven assets | the release run is the test of `upload-artifact@v7`, `download-artifact@v8` and `actions/attest@v4.2.2` |
+| Tags | 12, latest `v0.12.2` | 0.12.2 carries the connection ceiling and the 100k status read path |
+| Last release | 2026-12-10, `v0.12.2`, seven assets | the release run is the test of `upload-artifact@v7`, `download-artifact@v8` and `actions/attest@v4.2.2` |
 | Commits in `v0.12.0` | **554** since `v0.11.2` (71 feat, 225 fix, 36 perf, 60 docs, 34 bench) | released, not carried |
-| Version in `Cargo.toml` | `0.12.1` | matches the tag, which is the check the checklist names |
+| Version in `Cargo.toml` | `0.12.2` | matches the tag, which is the check the checklist names |
 | Assets per release | 7: six archives plus `SHA256SUMS.txt` | linux gnu, linux musl, linux arm64, macOS Intel, macOS arm64, windows |
 | `CHANGELOG.md` | no `[Unreleased]` section | entries are written per version, after the fact |
 | Checksums | 0.12.0 carries `SHA256SUMS.txt` with six lines | verified by downloading one archive and running `sha256sum -c`: OK, and FAILED after a byte was appended |
@@ -170,6 +170,18 @@ Mapped to the team release process, so this page and that process cannot disagre
 | Attestation | `gh attestation verify <archive> --repo` passes | command output |
 | Install | `install.sh` on a clean machine, checksum enforced | transcript |
 | Rollback | previous tag still downloadable | release list |
+
+## A cancelled Apple job is the pool, not the workflow
+
+`v0.12.2` needed three attempts. The first run cancelled both `build (…-apple-darwin)` jobs while the
+four Linux and Windows jobs finished; the second cancelled only the arm64 one, with the x86_64 Apple job
+on the same `macos-latest` label succeeding. Nothing in the workflow changed between attempts, and
+`POST /repos/{owner}/{repo}/actions/runs/{id}/rerun-failed-jobs` completed everything on the third: seven
+assets, `sha256sum -c` OK on the arm64 archive.
+
+So a cancelled Apple job is worth one rerun before it is worth an edit. The archive that proves the
+point is the arm64 macOS one, which is exactly the job that kept being cancelled and cannot be built
+locally here.
 
 ## Rollback
 
