@@ -30,6 +30,11 @@ reading aid applied afterwards, not a claim about how the change was described a
   checkpoint, not the delta and blame work the page credited: four binaries built from one tree measured
   58.2 ms as shipped against 18.7 ms with the checkpoint removed. The change itself is not in this
   release, because disabling the checkpoint leaves a cleared credential readable in `-wal`.
+- `docs/speed.md` also carries the root cause of `status` at 100,000 files running over budget. The
+  committed tree costs 148 ms inside `sqlite3` with no gesta code in the path, because `branch_tree` is
+  a recursive CTE that assembles the tree from its chain; the flat table it unions in holds no rows
+  since the tree became a value. Naming that here is the point: it is a schema change with an
+  invalidation rule, not a pragma.
 
 ## [0.12.1] - 2026-12-10
 

@@ -62,6 +62,37 @@ Two smaller hypotheses were measured and are false, so they do not need retrying
 Both were measured as two binaries alternating on the same repository, never one build against another
 build's run on a repository that had drifted.
 
+## Why `status` at 100,000 files is over its budget
+
+`status` on a 100,000-file tree takes 175 to 190 ms here against a 150 ms budget. `GESTA_PROFILE` puts
+98 ms in `load_cache` and 110 ms in walk and stat, which run in parallel, so neither is the wall. The
+wall is the committed tree, and it is not the Rust allocation:
+
+```
+measured in sqlite3 alone, no gesta code in the path
+SELECT count(*)   FROM branch_tree WHERE branch='main'       87 ms
+SELECT path       FROM branch_tree WHERE branch='main'      106 ms
+SELECT path, hash FROM branch_tree WHERE branch='main' ORDER BY path   148 ms
+```
+
+That query is `committed_tree_sorted` (`src/repo/diff.rs`), and the cost is the view. `branch_tree` is a
+recursive CTE that walks the branch's tree chain, materialises the candidate set and sorts it in a temp
+B-tree, which `EXPLAIN QUERY PLAN` shows five times over. `branch_tree_bin`, the flat per-branch table
+the view also unions in, holds zero rows for a current store: `src/store/tree_value.rs` records that a
+branch stopped owning a row per path when the tree became a value, so every read assembles the tree
+from the chain instead.
+
+The fix is not a pragma. It is a flat copy of a tree keyed by `tree_id`, written lazily the first time
+that tree is read and reused for as long as the id is current, so a commit writes nothing extra and a
+read is one ordered scan. That is a schema change with an invalidation rule, and it belongs with the
+`schema` work rather than in a release patch.
+
+Two cheaper shapes were ruled out by reading the code rather than by measuring. `refresh_branch_tree`
+cannot be used to populate the flat table: it always rebuilds through `tree_at_with_mode`, which reads
+the history, and its comment says why an early return was wrong twice. The legacy `branch_tree_bin`
+cannot simply be filled from `tree_entries` either, because the tree a branch names may be a delta whose
+parent chain still has to be folded.
+
 ## The numbers
 
 500 files, one file edited per operation (measured 10/12; `commit` is `changeset create` plus
