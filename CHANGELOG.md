@@ -14,7 +14,7 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
-## [Unreleased]
+## [0.12.3] - 2026-12-10
 
 ### Fixed
 

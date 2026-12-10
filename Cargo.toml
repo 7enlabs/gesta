@@ -1,6 +1,6 @@
 [package]
 name = "gesta"
-version = "0.12.2"
+version = "0.12.3"
 edition = "2021"
 description = "Source control for AI agents"
 license = "MIT"
