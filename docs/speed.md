@@ -24,34 +24,32 @@ pays at read time and at collection time, and this tool pays at write time. Neit
 which is better; a session that writes a thousand times and never reads blame is a session where this
 tool's choice is the wrong one.
 
-## Where a commit's 63 ms goes
+## Where a commit's 60 ms goes
 
-The table above says the commit gap is a design cost. Most of it is not. Measured on a container whose
-filesystem charges about 8.5 ms per fsync, four binaries built from the same tree and run in turn
-against the same 500-file repository:
+An earlier version of this section said the commit gap was mostly one pragma: 58.2 ms as shipped
+against 18.7 ms with the close-time checkpoint off. **That does not reproduce, and the pair was
+measured wrong.** Both binaries shared one repository, so each one started from the state the other
+had left: the build that keeps its log hands the next run a 400 KB log to index, and the build that
+truncates it hands the next run nothing. The two were timing each other's leftovers.
+
+Measured again with each binary against its own 500-file repository, alternating, twelve rounds:
 
 ```
-                              median
-as shipped                     58.2 ms
-no checkpoint on close         18.7 ms
-database mapped (mmap)         52.1 ms
-both                           12.9 ms
+                              median     min
+as shipped                     60.0 ms   59.1
+no checkpoint on close         81.5 ms   61.9
 ```
 
-Removing the close-time checkpoint accounts for 39.5 ms of 58.2. The delta, the line diff and the blame
-ranges, the work the table above credits, are in the remaining 18.7 ms, which is close to what git
-spends on the same commit without them.
+At best the two are equal; the build that keeps its log is slower, because a process that opens a
+store with an un-checkpointed log rebuilds the log index before it can read anything. The pragma is
+not in the tree and is not on a list of things to try again.
 
-**That change is not in the tree, and should not be added without care.** It was written and reverted:
-`clearing_a_stale_token_takes_the_bytes_with_it` failed, because the close-time checkpoint is what makes
-a cleared credential disappear from the filesystem. With the checkpoint skipped, the token is `NULL` in
-the table, `VACUUM` has run, and the old page is still readable in `-wal`. A 39 ms saving is not worth a
-secret that survives its own deletion.
-
-The shape of a correct fix is one explicit `PRAGMA wal_checkpoint(TRUNCATE)` at the end of a command
-that wrote, with the close-time checkpoint off on every connection, and the token path keeping its own
-checkpoint next to the `VACUUM`. That is a change to durability semantics and needs the tests that
-describe them rewritten first, which is why it is separate work rather than a pragma.
+What the number does show is that a two-process commit is two process starts, and the start is not
+free here. `gesta --version` takes **0.9 ms** from the container's own filesystem and **14.9 ms** from
+the bind mount this repository lives on, because the 10.9 MB binary has to be paged in across the
+mount. Two starts is therefore about 30 ms of the 60 before any store work happens. That is the part
+a live MCP server removes: it does not exec anything, which is why the same commit costs 0.36 to 0.4 ms
+over the protocol instead of 60 over the command line.
 
 Two smaller hypotheses were measured and are false, so they do not need retrying:
 
@@ -59,8 +57,17 @@ Two smaller hypotheses were measured and are false, so they do not need retrying
   and look expensive, but `strace` adds about 20 microseconds per syscall, so that figure is the tracer.
 - `wal_autocheckpoint=8192` alone: 62.9 ms against 62.6, no difference.
 
-Both were measured as two binaries alternating on the same repository, never one build against another
-build's run on a repository that had drifted.
+**A measurement of a binary across a mount boundary measures the mount.** Every figure in this section
+is taken with both binaries copied into the same directory, and that directory is the container's own
+filesystem rather than the bind-mounted working copy. The first attempt at the pragma above compared a
+binary in `/tmp` against one in the working tree and read a 2.5x difference that belonged entirely to
+the mount: the same code, copied, read 55 ms.
+
+The token test drove one real change, which is in the tree: `store::vacuum` runs `VACUUM` and then
+`PRAGMA wal_checkpoint(TRUNCATE)` as one operation, so `remote` clear-token no longer depends on the
+close-time checkpoint to make the bytes disappear. Verified both ways: with the checkpoint inside
+`vacuum` the test passes, and with that one line removed it fails with `the token is NULL in the table
+but still on disk`.
 
 ## Why `status` at 100,000 files is over its budget
 

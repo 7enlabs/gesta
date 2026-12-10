@@ -1500,8 +1500,16 @@ fn readiness_reports_a_store_that_cannot_be_read() {
     // Liveness stays a constant even when the store is down; that is the point of it.
     assert_eq!(route(&dir, &req, &auth, None).status, 200);
 
-    std::fs::remove_file(dir.join(".gesta").join("gesta.db")).unwrap();
-    std::fs::write(dir.join(".gesta").join("gesta.db"), "not a database").unwrap();
+    // Both the database and its log, because the log is a durable part of the store between
+    // processes now: a valid log over a damaged file still reads, which is WAL recovery working as
+    // intended, and a fixture that only wrecks the file no longer describes a store that cannot be
+    // read.
+    for f in ["gesta.db", "gesta.db-wal", "gesta.db-shm"] {
+        let p = dir.join(".gesta").join(f);
+        if p.exists() {
+            std::fs::write(&p, "not a database").unwrap();
+        }
+    }
     let broken = route(&dir, &ready_req, &auth, None);
     assert_eq!(
         broken.status, 503,

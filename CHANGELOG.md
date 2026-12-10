@@ -18,6 +18,14 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Fixed
 
+- `remote` clear-token no longer depends on the close-time checkpoint to erase a token. `VACUUM` rewrites
+  the database, but in WAL mode the pages it replaces are still in the log, and the erase only completed
+  because closing the last connection checkpoints. `store::vacuum` now runs the vacuum and a `TRUNCATE`
+  checkpoint as one operation, and the test that scans the directory for the marker fails if that line
+  is removed.
+- `docs/speed.md` claimed a 58.2 to 18.7 ms commit from disabling the close-time checkpoint. It does not
+  reproduce: measured with each binary against its own repository, 60.0 ms against 81.5. Both figures
+  are now in the page along with what made the first pair wrong.
 - `install.sh` installs a version written without the leading `v`. `GESTA_VERSION=0.12.3` built the
   download URL from a tag that does not exist (`v0.12.3` is the tag) and then asked cargo for
   `--tag 0.12.3`, so both the archive and the source fallback failed while the release had the

@@ -198,7 +198,7 @@ pub fn cmd_remote_token_clear(name: &str) -> ZResult<()> {
             // down - that process had exited, and closing a connection checkpoints and rewrites the
             // page. The same statement through this connection, without a checkpoint, leaves the
             // credential on disk.
-            conn.execute("VACUUM", [])?;
+            crate::store::vacuum(&conn)?;
             println!(
                 "cleared the plaintext token for {} and vacuumed the database",
                 name
@@ -496,7 +496,7 @@ pub fn cmd_gc() -> ZResult<()> {
     let (g_all, packed_bytes, raw_bytes) = crate::store::pack::group_stats(&conn)?;
     // Vacuum once, after everything that writes has finished. `gc` used to vacuum inside itself,
     // before the group existed, so the file grew while the command reported a reclaim.
-    conn.execute("VACUUM", [])?;
+    crate::store::vacuum(&conn)?;
     // Bundle cache files are regenerated from the store; they are not history. Removing them here
     // keeps a repository that has been cloned many times from growing a second copy of its history
     // under `.gesta/bundles/`.

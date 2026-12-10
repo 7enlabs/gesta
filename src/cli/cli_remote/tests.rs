@@ -389,7 +389,7 @@ fn clearing_a_stale_token_takes_the_bytes_with_it() {
         );
         conn.execute("UPDATE remotes SET token = NULL WHERE name = 'origin'", [])
             .unwrap();
-        conn.execute("VACUUM", []).unwrap();
+        crate::store::vacuum(&conn).unwrap();
     }
     assert!(
         !contains_any(&d.join(".gesta"), b"CLEARME"),

@@ -68,6 +68,28 @@ pub fn open_db(root: &Path) -> ZResult<Connection> {
     Ok(conn)
 }
 
+/// Copy the log back into the database and truncate it.
+///
+/// The close-time checkpoint does this on a normal exit, which is why most commands never call it. A
+/// command that is about to be followed by a scan of the directory cannot wait for that: it wants the
+/// bytes gone while it can still report that they are, and `TRUNCATE` sets the log to zero bytes
+/// rather than merely dropping the reference.
+pub fn checkpoint_now(conn: &Connection) -> ZResult<()> {
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    Ok(())
+}
+
+/// Rewrite the database, then make that rewrite the file on disk.
+///
+/// `VACUUM` copies the live pages into a new database, but in WAL mode the pages it replaces are still
+/// in the log, and the log is what a scan of the directory reads. A `TRUNCATE` checkpoint after the
+/// vacuum is the step that actually removes them, so the two are one operation here rather than two
+/// statements a caller can forget to pair.
+pub fn vacuum(conn: &Connection) -> ZResult<()> {
+    conn.execute_batch("VACUUM;")?;
+    checkpoint_now(conn)
+}
+
 /// A read-only connection to the same database, for a second thread.
 ///
 /// `rusqlite::Connection` is not `Sync`, so a parallel read has to open its own. WAL is a mode where
