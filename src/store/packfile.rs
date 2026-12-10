@@ -199,7 +199,7 @@ impl Pack {
         let (kind, size, at) = self.entry_header(f, offset)?;
         match kind {
             Kind::Commit | Kind::Tree | Kind::Blob | Kind::Tag => {
-                let body = inflate_at(f, at)?;
+                let body = inflate_at(f, at, size.saturating_add(1))?;
                 if body.len() != size {
                     return Err(bad(format!(
                         "object at offset {} claims {} bytes and holds {}",
@@ -214,7 +214,7 @@ impl Pack {
                 // The base is `distance` bytes before this entry, encoded as a varint where the
                 // first byte carries one fewer bit.
                 let (base_distance, after) = ofs_delta_base(f, at as u64)?;
-                let delta = inflate_at(f, after)?;
+                let delta = inflate_at(f, after, size.saturating_add(1))?;
                 let base_offset = offset
                     .checked_sub(base_distance)
                     .ok_or_else(|| bad("delta points before the start of the pack"))?;
@@ -228,7 +228,7 @@ impl Pack {
             Kind::RefDelta => {
                 let name = read_at(f, at as u64, 20)?;
                 let after = at + 20;
-                let delta = inflate_at(f, after)?;
+                let delta = inflate_at(f, after, size.saturating_add(1))?;
                 let base_hash = hex::encode(&name);
                 // A base can be in this pack or, after a fetch, in another one. The caller has a
                 // list of packs, but a REF_DELTA inside a pack is nearly always against a base in
@@ -347,13 +347,16 @@ fn ofs_delta_base(f: &mut std::fs::File, at: u64) -> ZResult<(u64, usize)> {
 /// The decoder wraps the file handle rather than a slice of the whole pack, so a delta chain costs
 /// the decoded objects and one zlib window instead of the pack's size. The handle is left at an
 /// unspecified position, which is why every read here seeks first.
-fn inflate_at(f: &mut std::fs::File, at: usize) -> ZResult<Vec<u8>> {
+fn inflate_at(f: &mut std::fs::File, at: usize, cap: usize) -> ZResult<Vec<u8>> {
     use flate2::read::ZlibDecoder;
     use std::io::{Seek, SeekFrom};
-    // A pack file arrives from a remote, so its entries get the same ceiling as any other compressed
-    // input (#156). `inflate_at` is the one place a pack entry becomes bytes.
+    // A pack file arrives from a remote, so its entries get a ceiling (#156), and the ceiling is the
+    // size the entry header declares rather than a flat gigabyte: the header is one varint ahead of the
+    // stream, so a blob that really is 1.1 GiB is allowed through while an entry that declares ten bytes
+    // and then expands is stopped at eleven. The global in-flight budget is what bounds a header that
+    // lies, and it is claimed as the output grows.
     f.seek(SeekFrom::Start(at as u64))?;
-    crate::store::inflate_capped(ZlibDecoder::new(f), crate::store::MAX_INFLATED)
+    crate::store::inflate_capped(ZlibDecoder::new(f), cap)
 }
 
 /// Apply a git delta to its base.

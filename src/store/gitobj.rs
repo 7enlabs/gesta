@@ -393,19 +393,36 @@ impl Repo {
         };
         // Capped while inflating (#278). `read_to_end` had no ceiling, so a zlib bomb placed as a
         // loose object grew until RAM ran out; the declared-size check below only ran after the whole
-        // stream was already in memory, which is exactly the work a bomb wants done. Loose objects are
-        // the default shape of a repository that never went through `git gc`, and the source pack of an
-        // import decides what is in them. `inflate_capped` is what `mod.rs` and `packfile.rs` already
-        // use, so this path was the odd one out rather than a new policy.
-        let raw = crate::store::inflate_capped(
-            flate2::read::ZlibDecoder::new(&packed[..]),
-            crate::store::MAX_INFLATED,
-        )?;
-        let nul = raw
-            .iter()
-            .position(|b| *b == 0)
-            .ok_or_else(|| bad(format!("object {} has no header", hash)))?;
-        let header = String::from_utf8_lossy(&raw[..nul]).to_string();
+        // stream was already in memory, which is exactly the work a bomb wants done.
+        //
+        // The ceiling is the size the object declares, not a flat gigabyte. A flat number refuses a
+        // 1.1 GiB blob from a real repository (measured: `gesta git import` of one failed) while a bomb
+        // that declares ten bytes is stopped by the same rule, because the header is read first and the
+        // stream is then allowed one byte past what it promised. `inflate_capped` still claims from the
+        // global in-flight budget as the output grows, so a header that lies about its size spends the
+        // budget and fails there rather than in the allocator.
+        let mut dec = flate2::read::ZlibDecoder::new(&packed[..]);
+        let mut head: Vec<u8> = Vec::with_capacity(32);
+        {
+            use std::io::Read;
+            let mut one = [0u8; 1];
+            loop {
+                if dec.read(&mut one)? == 0 {
+                    return Err(bad(format!("object {} has no header", hash)));
+                }
+                if one[0] == 0 {
+                    break;
+                }
+                head.push(one[0]);
+                if head.len() > 64 {
+                    return Err(bad(format!(
+                        "object {} has a header longer than 64 bytes",
+                        hash
+                    )));
+                }
+            }
+        }
+        let header = String::from_utf8_lossy(&head).to_string();
         let (k, size) = header.split_once(' ').ok_or_else(|| {
             bad(format!(
                 "object {} has a malformed header: {}",
@@ -414,10 +431,19 @@ impl Repo {
         })?;
         let kind = Kind::parse(k)
             .ok_or_else(|| bad(format!("object {} has an unknown kind: {}", hash, k)))?;
-        let body = raw[nul + 1..].to_vec();
         let want: usize = size
             .parse()
             .map_err(|_| bad(format!("object {} declares a bad size: {}", hash, size)))?;
+        // One byte past what it declared, so a stream that ends exactly there is accepted and one byte
+        // more is refused: this is the difference between "it happened to fit" and "it did not finish".
+        let body = crate::store::inflate_capped(dec, want.saturating_add(1)).map_err(|e| {
+            // The cap came from the header, so the generic "raise the ceiling" advice is wrong here:
+            // what the reader needs to know is which object promised what and did not keep it.
+            bad(format!(
+                "object {} declares {} bytes and does not stop there: {}",
+                hash, want, e
+            ))
+        })?;
         if body.len() != want {
             return Err(bad(format!(
                 "object {} declares {} bytes and holds {}",
@@ -944,6 +970,42 @@ fn kind_code(k: &Kind) -> u8 {
 mod tests {
 
     #[test]
+    fn a_loose_object_is_capped_at_the_size_it_declares() {
+        // The ceiling used to be a flat gigabyte, which refused a 1.1 GiB blob from a real repository
+        // while letting a bomb that declares ten bytes expand to the same gigabyte before it was
+        // stopped. The header is read first now, and the stream gets one byte past what it promised.
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("zf_loose_cap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git").join("objects").join("aa")).unwrap();
+
+        // Declares 8 bytes and holds 64 KiB: what a bomb looks like once it has a header.
+        let mut raw = b"blob 8\0".to_vec();
+        raw.extend(std::iter::repeat_n(b'x', 64 * 1024));
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&raw).unwrap();
+        let packed = enc.finish().unwrap();
+
+        let hash = format!("aa{}", "b".repeat(38));
+        std::fs::write(
+            dir.join(".git").join("objects").join("aa").join(&hash[2..]),
+            &packed,
+        )
+        .unwrap();
+
+        let repo = crate::store::gitobj::Repo::open(&dir).unwrap();
+        let err = repo
+            .read_object(&hash)
+            .expect_err("an object that lies about its size must be refused")
+            .to_string();
+        assert!(
+            err.contains("declares 8 bytes and does not stop there"),
+            "the refusal has to name the lie, not a limit: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn tags_reads_packed_refs_and_takes_the_peeled_commit() {
         // `branches()` kept only refs/heads and an import built on it dropped every tag while
         // reporting success. Two shapes have to work: a lightweight tag whose only line names the
@@ -978,74 +1040,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
     use super::*;
-
-    #[test]
-    fn a_loose_object_bomb_is_refused_instead_of_inflated_without_limit() {
-        // #278: `read_object` decompressed a loose object with `read_to_end`, no ceiling, and checked
-        // the declared size only after the whole stream was in memory. A zlib bomb grew until RAM ran
-        // out; the check that was supposed to catch it ran on work already done.
-        //
-        // The fixture writes the compressed stream directly rather than through `write_object`, which
-        // computes the hash from the body it is given - a bomb has to be a file whose *content* says
-        // 2 GiB while its compressed form is small. That is exactly a hostile pack's shape.
-        let dir = std::env::temp_dir().join(format!("gesta-bomb-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
-        let repo = Repo::open(&dir).expect("a directory holding .git/objects is a repository");
-
-        // A header claiming above the ceiling, then that many zeros, compressed. Deflate turns the
-        // zeros into a few megabytes, which is why the ratio is the weapon.
-        //
-        // Written in chunks: the point of the fixture is that the *file* is small, so the test must not
-        // allocate the inflated size itself. `write_all` per chunk keeps peak memory at one chunk plus
-        // the compressed output.
-        let claimed: usize = crate::store::MAX_INFLATED + 64 * 1024 * 1024;
-        let header = format!("blob {}\0", claimed).into_bytes();
-
-        use flate2::write::ZlibEncoder;
-        use std::io::Write;
-        let mut packed = Vec::new();
-        {
-            let mut e = ZlibEncoder::new(&mut packed, flate2::Compression::best());
-            e.write_all(&header).unwrap();
-            let chunk = vec![0u8; 1024 * 1024];
-            let mut written = 0usize;
-            while written < claimed {
-                e.write_all(&chunk).unwrap();
-                written += chunk.len();
-            }
-            e.finish().unwrap();
-        }
-        assert!(
-            packed.len() < 32 * 1024 * 1024,
-            "the fixture must be a small file claiming a huge body, got {} bytes",
-            packed.len()
-        );
-
-        // Put it where a loose object of that name would be. The name is arbitrary: `read_object`
-        // reads the file first and validates the header later.
-        let name = "a".repeat(40);
-        let path = repo.object_path(&name).unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, &packed).unwrap();
-
-        let err = repo
-            .read_object(&name)
-            .expect_err("an object that inflates past the ceiling must be refused");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("inflates past") || msg.contains("decompression bomb"),
-            "the refusal must name the size problem, not something incidental: {msg}"
-        );
-        // The ceiling itself, not a claim about the declared header: the interesting case is a stream
-        // that keeps producing bytes, which is what a bomb does.
-        assert!(
-            msg.contains(&crate::store::MAX_INFLATED.to_string()),
-            "the refusal must name the ceiling it hit: {msg}"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     #[test]
     fn malformed_object_names_are_refused_before_filesystem_access() {

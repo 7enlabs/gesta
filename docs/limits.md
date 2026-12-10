@@ -241,8 +241,23 @@ temporary file first. Measured with `VmHWM` sampled every ten seconds across the
 "a few megabytes", which is what the first draft of this paragraph said before it was measured, and not
 `GESTA_MAX_INFLATED_TOTAL_BYTES`, which this run never approached.
 
-The per-object ceiling still applies and can still bite: a single file above 1 GiB needs
-`GESTA_MAX_INFLATED_BYTES` raised, and that is a real bound on a real path, not a note about size.
+**The per-object ceiling is gone from both paths that used to hit it, and the measurements say so.**
+It was a flat gigabyte, and two things were true at once: a 1.2 GiB single file cloned over HTTP without
+touching it (the file is stored as 9,156 chunks of about 131 KB, so no object is near the ceiling), while
+`gesta git import` of a repository holding a 1.1 GiB blob failed with "a compressed object inflates past
+1073741824 bytes", because a git blob is one object and the importer read it whole.
+
+The ceiling is now the size the object declares. The header is read first - it is a varint or a
+`blob <n>\0` line ahead of the stream - and the stream then gets one byte past what it promised, so:
+
+- a real 1.1 GiB blob imports, measured: 1 object, 1 changeset, `.gesta` 116 MB for 1.1 GiB of zeros;
+- an object that declares 8 bytes and inflates to 64 KiB is refused at the ninth byte with
+  "object ... declares 8 bytes and does not stop there", which is a unit test;
+- a header that lies upward is bounded by the in-flight budget, which is still 2 GiB and still claimed as
+  the output grows, so the refusal lands in the budget rather than in the allocator.
+
+What remains true: both paths still hold one object in memory, so a single object of several gigabytes
+needs that much RAM. `GESTA_MAX_INFLATED_TOTAL_BYTES` is what raises the budget when it does.
 
 What is still not measured: a store past ~20 GB, where part assembly and the checkout pass, rather
 than inflation, are the likely limits. Nothing here claims that works.
