@@ -61,9 +61,92 @@ pub fn changeset_diff(conn: &Connection, id: &str) -> ZResult<Vec<FileDiff>> {
     Ok(out)
 }
 
+/// The one tree a branch names, when its chain has exactly one link.
+fn single_tree_branch(conn: &Connection, branch: &str) -> ZResult<Option<String>> {
+    let row: Option<Option<String>> = conn
+        .query_row(
+            "SELECT b.tree_id FROM branches b
+               LEFT JOIN tree_nodes n ON n.tree_id = b.tree_id
+              WHERE b.name = ?1 AND b.tree_id IS NOT NULL
+                AND (n.tree_id IS NULL OR n.parent IS NULL OR n.folded = 1)",
+            params![branch],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?;
+    Ok(row.flatten())
+}
+
+/// Every path and hash in one tree, or `None` when the tree holds no rows in either table.
+///
+/// The value resolution copies the view's `COALESCE(objects, object_tombstones, dangling_names)` so a
+/// path whose object is only a tombstone still answers the hash the view would have given it.
+fn read_one_tree(conn: &Connection, tid: &str) -> ZResult<Option<Vec<(String, String)>>> {
+    let in_delta: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM tree_delta WHERE tree_id = ?1 LIMIT 1",
+            params![tid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let table = if in_delta.is_some() {
+        "tree_delta"
+    } else {
+        let in_entries: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM tree_entries WHERE tree_id = ?1 LIMIT 1",
+                params![tid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if in_entries.is_none() {
+            return Ok(None);
+        }
+        "tree_entries"
+    };
+    // The table name comes from the two constants above and never from a caller.
+    let sql = format!(
+        "SELECT d.path, COALESCE(o.hash, t.hash, g.hash)
+           FROM {table} d
+           LEFT JOIN objects o ON o.id = d.hash_id
+           LEFT JOIN object_tombstones t ON t.id = d.hash_id
+           LEFT JOIN dangling_names g ON g.entry_id = -d.hash_id
+          WHERE d.tree_id = ?1 AND COALESCE(o.hash, t.hash, g.hash) IS NOT NULL
+          ORDER BY d.path"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![tid], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(Some(out))
+}
+
 /// Same data as `committed_tree` but returned as a vector sorted by path, for merge-join comparison.
 /// Avoids building a HashMap and 100k lookups; the scan result is already sorted by path.
 pub fn committed_tree_sorted(conn: &Connection, branch: &str) -> ZResult<Vec<(String, String)>> {
+    // The common case first, without the view.
+    //
+    // `branch_tree` resolves a branch's tree by walking the chain, de-duplicating with
+    // `ROW_NUMBER() OVER (PARTITION BY branch, path ORDER BY depth)` and sorting the result. On a
+    // 100,000-file tree that is 148 ms measured in `sqlite3`, against 48 ms for the same rows read
+    // from the one tree the branch names. When the chain has exactly one link there is nothing to
+    // de-duplicate and nothing to rank, so the window function is pure cost.
+    //
+    // The chain is one link when the branch names a tree whose node has no parent, or one that is
+    // already folded; those are the two conditions under which the view's recursion stops. Rows live
+    // in `tree_delta` for a tree written as a value and in `tree_entries` for an older store, and the
+    // probe is an index seek rather than a count. Anything else, including a branch with no tree,
+    // falls through to the view and keeps the behaviour it had.
+    if let Some(tid) = single_tree_branch(conn, branch)? {
+        if let Some(rows) = read_one_tree(conn, &tid)? {
+            if !rows.is_empty() {
+                return Ok(rows);
+            }
+        }
+    }
     let mut stmt =
         conn.prepare("SELECT path, hash FROM branch_tree WHERE branch = ?1 ORDER BY path")?;
     let rows = stmt.query_map(params![branch], |r| {

@@ -6,6 +6,71 @@
 use super::*;
 use crate::store::tests::mem_db;
 
+/// The fast path in `committed_tree_sorted` must answer exactly what the view answers.
+///
+/// The fast path skips `branch_tree` and reads the tree the branch names, which is only the same
+/// answer when the chain has one link. Equality is the property: a differential check against the
+/// view costs nothing here and fails the moment the shortcut starts inventing or dropping a path.
+#[test]
+fn the_single_tree_shortcut_answers_the_same_rows_as_the_view() {
+    let dir = std::env::temp_dir().join(format!("gesta-fasttree-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    std::fs::write(dir.join("in/b.txt"), "b\n").unwrap();
+
+    let conn = crate::store::open_db(&dir).unwrap();
+    crate::store::init_schema(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO branches(name, created_at) VALUES('main', 0)",
+        [],
+    )
+    .unwrap();
+    let cs = create_changeset(&conn, &dir, "all", "t").unwrap().unwrap();
+    commit_one(&conn, &cs.id).unwrap();
+
+    // A branch that does not exist is an error rather than an empty tree, and the shortcut must not
+    // change that: `single_tree_branch` answers None for it, so the view path runs exactly as before.
+    let missing = committed_tree_sorted(&conn, "a-branch-that-does-not-exist");
+    assert!(
+        missing.is_err(),
+        "an unknown branch must be an error, not an empty tree"
+    );
+
+    let fast = committed_tree_sorted(&conn, "main").unwrap();
+    assert!(fast.len() >= 2, "the fixture tracked {} paths", fast.len());
+
+    // The fixture has to be the shortcut's case, or the comparison below proves nothing: a branch
+    // whose tree has a parent takes the view, and then both sides are the view.
+    let parent: Option<String> = conn
+        .query_row(
+            "SELECT n.parent FROM branches b JOIN tree_nodes n ON n.tree_id = b.tree_id
+              WHERE b.name = 'main'",
+            [],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .unwrap();
+    assert!(
+        parent.is_none(),
+        "the fixture's tree has a parent, so the shortcut would not be taken"
+    );
+
+    let mut stmt = conn
+        .prepare("SELECT path, hash FROM branch_tree WHERE branch = 'main' ORDER BY path")
+        .unwrap();
+    let view: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        fast, view,
+        "the single-tree shortcut and the view disagree about the branch's contents"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_mount_index_includes_a_path_the_sparse_checkout_leaves_out() {
     // P6: the mount is a view of the branch tree, not of the working tree. A sparse scope controls
