@@ -58,7 +58,7 @@ jobs:
             winfsp: true
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Install the toolchain
         shell: bash
@@ -164,7 +164,7 @@ jobs:
           fi
           ls -la dist/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: gesta-${{ matrix.target }}
           path: |
@@ -179,22 +179,55 @@ jobs:
     # branch name would publish a release nobody named.
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
+    # `id-token` mints the OIDC token Sigstore signs with, `attestations` lets the job write the
+    # result back. Both are scoped to this job, which only runs on a tag.
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       # The notes come from CHANGELOG.md, so this job needs the repository. Before this step existed
       # the job only downloaded artifacts, and the changelog was not there to read: the publish step
       # failed with `No such file or directory: 'CHANGELOG.md'` after every target had built.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           sparse-checkout: CHANGELOG.md
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
 
       - name: List what was built
         run: find artifacts -type f | sort
+
+      # One directory holding exactly the files that ship, so the checksum file names the archives
+      # the way a user sees them rather than the way the artifact upload nested them.
+      - name: Collect the archives
+        run: |
+          set -e
+          mkdir -p dist
+          find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} dist/ \;
+          test "$(ls -1 dist | wc -l)" -eq 6 || { echo "expected six archives, found $(ls -1 dist | wc -l)"; ls -la dist; exit 1; }
+          ls -la dist
+
+      # A release nobody can check is a release trusted on faith. This is the file the team process
+      # requires, and the one `install.sh` reads before it runs anything.
+      - name: Write the checksums
+        run: |
+          set -e
+          cd dist
+          # Bare file names, sorted, no `./` prefix: `sha256sum -c` resolves each name against the
+          # directory it runs in, so a prefix written by the build would only verify from `dist`.
+          find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) -printf '%f\n'             | sort | xargs sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 6
+
+      # SLSA Build Level 2 from the platform: no key to hold, and `gh attestation verify` answers
+      # whether this archive was produced by this workflow at this commit.
+      - name: Attest the build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: "dist/*"
 
       - name: Attach to the release
         env:
@@ -217,7 +250,7 @@ jobs:
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "gesta $VERSION" --notes-file /tmp/notes.md
           fi
-          find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) -print0 |
+          find dist -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name 'SHA256SUMS.txt' \) -print0 |
             xargs -0 gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Confirm they are there
@@ -225,9 +258,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # Self-reports are not evidence. The assets are read back from the API, and the step fails
-          # when fewer than six arrived.
+          # when fewer than seven arrived: six archives plus SHA256SUMS.txt.
           gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets \
             --jq '.assets[].name' | sort
           N=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')
           echo "assets: $N"
-          test "$N" -ge 6
+          test "$N" -ge 7
+
+          # And the checksum file has to name every archive that shipped, which is the property a user
+          # relies on. Counting files alone would pass a release whose sums cover five of six.
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.txt --dir /tmp/verify
+          test "$(wc -l < /tmp/verify/SHA256SUMS.txt)" -eq 6

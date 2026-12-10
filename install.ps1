@@ -10,6 +10,9 @@
 $ErrorActionPreference = 'Stop'
 
 $Repo    = '7enlabs/gesta'
+# Where release assets are read from. Overridable so the checksum path can be exercised against a
+# local server instead of the next published release being the first thing that tests it.
+$Base    = if ($env:GESTA_RELEASE_BASE) { $env:GESTA_RELEASE_BASE } else { "https://github.com/$Repo/releases/download" }
 $Version = if ($env:GESTA_VERSION) { $env:GESTA_VERSION } else { '' }
 $BinDir  = Join-Path $env:LOCALAPPDATA 'gesta\bin'
 $Target  = Join-Path $BinDir 'gesta.exe'
@@ -146,6 +149,54 @@ function Get-LatestTag {
     } catch { return $null }
 }
 
+function Get-Sha256($path) {
+    # Get-FileHash is present on PowerShell 4 and later, which is every machine that can run this.
+    return (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+# Refuse an archive that does not match the release's SHA256SUMS.txt.
+#
+# A failed check exits the script rather than throwing. `Try-Prebuilt` catches everything to fall back
+# to a source build when a release has no asset for this machine, and a tampered download falling into
+# that catch would turn a supply-chain failure into a slower install. `exit` cannot be caught.
+#
+# A release with no SHA256SUMS.txt predates the file. Nothing to compare, so it says so and continues:
+# refusing would block every version already published, and blocking is not verifying.
+function Confirm-Checksum($file, $version, $name) {
+    $sumsUrl = "$Base/$version/SHA256SUMS.txt"
+    $sums = "$file.sums"
+    try {
+        $ProgressPreference = 'SilentlyContinue'
+        Invoke-WebRequest -Uri $sumsUrl -OutFile $sums -UseBasicParsing -TimeoutSec 60
+    } catch {
+        Write-Step "WARNING: $version carries no SHA256SUMS.txt, so this download cannot be checked."
+        Write-Step "         Compare it against the release page yourself before running gesta."
+        return
+    }
+    $want = $null
+    foreach ($line in Get-Content -Path $sums) {
+        $parts = $line -split '\s+', 2
+        if ($parts.Count -ge 2 -and $parts[1].Trim() -eq $name) {
+            $want = $parts[0].Trim().ToLowerInvariant()
+            break
+        }
+    }
+    if (-not $want) {
+        Write-Host "ERROR: SHA256SUMS.txt for $version does not name $name." -ForegroundColor Red
+        Write-Host "Refusing to install an archive the release publishes no checksum for." -ForegroundColor Red
+        exit 1
+    }
+    $got = Get-Sha256 $file
+    if ($want -ne $got) {
+        Write-Host "ERROR: checksum mismatch for $name" -ForegroundColor Red
+        Write-Host "  SHA256SUMS.txt says $want" -ForegroundColor Red
+        Write-Host "  the download is  $got" -ForegroundColor Red
+        Write-Host "Refusing to install it. The download is corrupt or was tampered with." -ForegroundColor Red
+        exit 1
+    }
+    Write-Step "Checksum matches SHA256SUMS.txt ($want)"
+}
+
 function Try-Prebuilt {
     if ($env:GESTA_FROM -eq 'source') { return $false }
     if (-not $Version) { $script:Version = Get-LatestTag }
@@ -159,7 +210,7 @@ function Try-Prebuilt {
     # make the URL resolve; without them every machine got a 404 that read as "no build for you".
     $bare = $Version -replace '^v', ''
     $name = "gesta-$bare-$plat.zip"
-    $url  = "https://github.com/$Repo/releases/download/$Version/$name"
+    $url  = "$Base/$Version/$name"
     $tmp  = Join-Path $env:TEMP "gesta-$PID.zip"
     $dir  = Join-Path $env:TEMP "gesta-$PID-unpack"
     Write-Step "Trying $name"
@@ -168,6 +219,9 @@ function Try-Prebuilt {
         $ProgressPreference = 'SilentlyContinue'
         Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing -TimeoutSec 300
         $ProgressPreference = $old
+        # Before unpacking: unpacking is where a tampered archive starts producing files. This exits
+        # the script on a mismatch, so it cannot fall into the catch below.
+        Confirm-Checksum $tmp $Version $name
         Expand-Archive -Path $tmp -DestinationPath $dir -Force
         $exe = Get-ChildItem -Path $dir -Filter 'gesta.exe' -Recurse -ErrorAction SilentlyContinue |
                Select-Object -First 1

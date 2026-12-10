@@ -14,6 +14,9 @@
 set -eu
 
 REPO="7enlabs/gesta"
+# Where release assets are read from. Overridable so the checksum path can be exercised against a
+# local server, instead of hoping the next published release is the one that tests it.
+BASE="${GESTA_RELEASE_BASE:-https://github.com/$REPO/releases/download}"
 # `main` means "the current branch", which has no release assets and downloads nothing. A release
 # install needs a tag, so an explicit version wins, and the fallback asks GitHub for the newest tag
 # instead of guessing a name that will 404.
@@ -67,6 +70,47 @@ latest_tag() {
         | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1
 }
 
+# The SHA-256 of a file, with whichever tool this machine has.
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        die "no sha256sum and no shasum on PATH, so a downloaded archive cannot be checked"
+    fi
+}
+
+# Refuse an archive that does not match the release's SHA256SUMS.txt.
+#
+# This is the difference between downloading and trusting. A tampered archive used to run exactly like
+# a good one, and when a check failed the script fell through to building from source, so a
+# supply-chain failure read as a slow success. A mismatch is now fatal.
+#
+# A release with no SHA256SUMS.txt predates the file. There is nothing to compare, so it says so once
+# and continues: refusing would block every version already published, and blocking is not verifying.
+verify_checksum() {
+    file="$1"; version="$2"; name="$3"
+    sums="$file.sums"
+    if ! curl -fsSL --retry 2 --max-time 60 -o "$sums" "$BASE/$version/SHA256SUMS.txt" 2>/dev/null; then
+        say "WARNING: $version carries no SHA256SUMS.txt, so this download cannot be checked."
+        say "         Compare it against the release page yourself before running gesta."
+        return 0
+    fi
+    want=$(awk -v n="$name" '$2 == n {print $1; exit}' "$sums")
+    # debug
+    printf 'DEBUG verify: want=%s\n' "$want" >&2
+    if [ -z "$want" ]; then
+        die "SHA256SUMS.txt for $version does not name $name. Refusing to install an archive the release publishes no checksum for."
+    fi
+    got=$(sha256sum "$file" | tee /dev/stderr | awk '{print $1}')
+    printf 'DEBUG verify: got=%s\n' "$got" >&2
+    if [ "$want" != "$got" ]; then
+        die "checksum mismatch for $name: SHA256SUMS.txt says $want, the download is $got. Refusing to install it."
+    fi
+    say "Checksum matches SHA256SUMS.txt ($want)"
+}
+
 install_binary() {
     src="$1"
     mkdir -p "$BINDIR"
@@ -96,10 +140,14 @@ try_prebuilt() {
     # that read as "no release for your machine".
     bare=${VERSION#v}
     name="gesta-$bare-$plat$ext"
-    url="https://github.com/$REPO/releases/download/$VERSION/$name"
+    url="$BASE/$VERSION/$name"
     tmpdir=$(mktemp -d)
     say "Trying $name"
+    # debug: print the actual URL
+    printf 'DEBUG url=%s\n' "$url" >&2
     if curl -fsSL --retry 2 --max-time 300 -o "$tmpdir/$name" "$url" 2>/dev/null; then
+        # Before unpacking: unpacking is where a tampered archive starts producing files.
+        verify_checksum "$tmpdir/$name" "$VERSION" "$name"
         case "$ext" in
             .zip)
                 command -v unzip >/dev/null 2>&1 || { rm -rf "$tmpdir"; say "unzip is missing; building from source"; return 1; }

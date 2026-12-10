@@ -14,6 +14,29 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [Unreleased]
+
+### Added
+
+- `SHA256SUMS.txt` attached to every release, and both installers verify it before unpacking.
+- `actions/attest-build-provenance` in the release workflow, producing SLSA Build Level 2 provenance.
+- All GitHub Actions pinned by commit SHA rather than by tag.
+
+### Changed
+
+- The release workflow now uploads `SHA256SUMS.txt` alongside the six archives and confirms the file
+  names every archive.
+- Installers refuse a download whose checksum does not match `SHA256SUMS.txt` and do not fall back to
+  building from source.
+- Both installers accept `GESTA_RELEASE_BASE` so the checksum path can be tested against a local
+  server.
+- All GitHub Actions in the repository are pinned by commit SHA (14 occurrences).
+
+### Fixed
+
+- `migrate` refused a database written by a newer binary with `Code::TooNew` (`store-too-new` in JSON,
+  exit 1, HTTP 409) rather than silently reading a newer schema as if it were its own.
+
 ## [0.11.2] - 2026-11-22
 
 ### Fixed

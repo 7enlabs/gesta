@@ -11,22 +11,142 @@ This checks the two ends of the name still agree: the tag a release publishes, a
 release actually carries. It reads the published release through the API, so it needs a network; without
 one it skips rather than failing, because a runner with no egress should not report a defect.
 
+It also runs a live verification of the checksum path: a local HTTP server serves a fake release, the
+installer downloads and verifies it, and mismatched checksums are refused without falling back to a
+source build.
+
 Run: python3 bench/installer.py
 """
 
+import hashlib
+import http.server
 import json
 import os
 import re
+import shutil
+import socketserver
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
 
 _PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = "7enlabs/gesta"
 SCRIPT = os.path.join(_PROJECT, "install.sh")
+SCRIPT_PS1 = os.path.join(_PROJECT, "install.ps1")
 
 results = []
+
+
+def record(name, ok, detail=""):
+    results.append((name, ok, detail))
+    print(f"  [{'PASS' if ok else 'FAIL'}] {name}")
+    if not ok and detail:
+        for line in str(detail).strip().splitlines()[:6]:
+            print(f"         {line}")
+
+
+def fetch(url):
+    r = urllib.request.Request(url, headers={"User-Agent": "gesta-installer-check"})
+    with urllib.request.urlopen(r, timeout=45) as x:
+        return json.loads(x.read().decode("utf-8", "replace"))
+
+
+def platform_for(script_text):
+    """The platform string install.sh would compute on this machine, from its own case arms."""
+    m_os = re.search(r"Linux\)\s*os_part=([a-z-]+)", script_text)
+    linux = m_os.group(1) if m_os else "unknown-linux-gnu"
+    m_arch = re.search(r"x86_64\|amd64\)\s*arch_part=([a-z0-9_]+)", script_text)
+    arch = m_arch.group(1) if m_arch else "x86_64"
+    return f"{arch}-{linux}"
+
+
+class _FakeServer:
+    """A throwaway HTTP server that serves a tiny release with a checksum file."""
+
+    def __init__(self):
+        self.root = tempfile.mkdtemp(prefix="installer_check_")
+        # Version without the leading 'v' so that archive_dir and URL path agree.
+        self.version = "0.12.0"
+        self.plat = "x86_64-unknown-linux-gnu"
+        self.name = f"gesta-{self.version}-{self.plat}.tar.gz"
+        self.good_body = b"fake gesta binary\n"
+        self.bad_body = b"tampered\n"
+        self._build_assets()
+        self.server = None
+        self.thread = None
+        self.url = None
+
+    def _build_assets(self):
+        # good archive
+        archive_dir = os.path.join(self.root, self.version.lstrip("v"))
+        os.makedirs(archive_dir, exist_ok=True)
+        # create the binary file at root level (what the archive will contain)
+        binary_at_root = os.path.join(self.root, "gesta")
+        with open(binary_at_root, "wb") as f:
+            f.write(self.good_body)
+        # make it executable so install.sh's find -perm -u+x can find it
+        os.chmod(binary_at_root, 0o755)
+        # create the .tar.gz with the binary as the only member named "gesta"
+        archive_path = os.path.join(archive_dir, self.name)
+        import tarfile
+        with tarfile.open(archive_path, "w:gz") as tar:
+            tar.add(binary_at_root, arcname="gesta")
+        # verify it exists
+        assert os.path.exists(archive_path), f"archive not created at {archive_path}"
+        print(f"[DEBUG] archive created at {archive_path}")
+        # sums file
+        h = hashlib.sha256(open(archive_path, "rb").read()).hexdigest()
+        with open(os.path.join(archive_dir, "SHA256SUMS.txt"), "w", newline="\n") as f:
+            f.write(f"{h}  {self.name}\n")
+        print(f"[DEBUG] sums written at {os.path.join(archive_dir, 'SHA256SUMS.txt')}")
+        # bad archive for mismatch test
+        bad_archive = os.path.join(archive_dir, self.name + ".bad")
+        with tarfile.open(bad_archive, "w:gz") as tar:
+            bad_binary = os.path.join(self.root, "gesta.bad")
+            with open(bad_binary, "wb") as f:
+                f.write(self.bad_body)
+            tar.add(bad_binary, arcname="gesta")
+        assert os.path.exists(bad_archive), f"bad archive not created at {bad_archive}"
+
+    def start(self):
+        # Use a handler that serves from self.root regardless of cwd.
+        handler = lambda *args, **kwargs: http.server.SimpleHTTPRequestHandler(
+            *args, directory=self.root, **kwargs
+        )
+        self.server = socketserver.TCPServer(("127.0.0.1", 0), handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        # wait for socket
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(self.url, timeout=1)
+                break
+            except Exception:
+                time.sleep(0.05)
+        print(f"[DEBUG] server started at {self.url}, root={self.root}")
+        # verify the file is reachable
+        test_url = f"{self.url}/{self.version}/{self.name}"
+        try:
+            r = urllib.request.urlopen(test_url, timeout=2)
+            print(f"[DEBUG] test GET {test_url} -> {r.status}")
+        except Exception as e:
+            print(f"[DEBUG] test GET {test_url} failed: {e}")
+            # list directory
+            archive_dir = os.path.join(self.root, self.version)
+            print(f"[DEBUG] dir {archive_dir} contents: {os.listdir(archive_dir) if os.path.exists(archive_dir) else 'NOT FOUND'}")
+
+    def stop(self):
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+        if self.thread:
+            self.thread.join(timeout=1)
+        shutil.rmtree(self.root, ignore_errors=True)
 
 
 def record(name, ok, detail=""):
@@ -103,6 +223,99 @@ def main() -> int:
         print(f"  [SKIP] the published release could not be read: {e}")
         passed = sum(1 for _, ok, _ in results if ok)
         print(f"\n{passed}/{len(results)} static installer checks pass; the live check did not run")
+        return 0 if passed == len(results) else 1
+
+    tag = rel.get("tag_name", "")
+    assets = [a.get("name", "") for a in rel.get("assets", [])]
+    plat = platform_for(text)
+    expected = f"gesta-{tag.lstrip('v')}-{plat}.tar.gz"
+
+    record(
+        f"the release {tag} carries the name the installer builds",
+        expected in assets,
+        f"installer would ask for {expected}\nrelease carries: {sorted(assets)}",
+    )
+    record(
+        "no asset is named without its version",
+        not any(re.fullmatch(r"gesta-[a-z0-9_]+-unknown-linux-gnu(\.tar\.gz)?", a) for a in assets),
+        f"{sorted(assets)}",
+    )
+
+    # --- Live checksum verification (no network; uses the fake server) ---
+    server = _FakeServer()
+    server.start()
+    try:
+        # 1. Good archive + matching sums -> install succeeds
+        os.environ["GESTA_RELEASE_BASE"] = server.url
+        os.environ["GESTA_VERSION"] = server.version
+        os.environ["GESTA_PREFIX"] = os.path.join(tempfile.gettempdir(), "installer_check_pfx1")
+        # debug: print the URL that will be requested
+        print(f"[DEBUG] test 1: GESTA_VERSION={os.environ['GESTA_VERSION']}, URL will be {server.url}/{server.version}/{server.name}")
+        rc = subprocess.run(
+            ["bash", "-c", open(SCRIPT, "r").read()],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        record(
+            "install.sh verifies a matching checksum and installs",
+            rc.returncode == 0 and "Checksum matches" in rc.stdout,
+            f"rc={rc.returncode} stdout={rc.stdout[:200]} stderr={rc.stderr[:200]}",
+        )
+
+        # 2. Tampered archive + matching sums -> refused, no fallback
+        # replace the good archive with the bad one
+        bad_path = os.path.join(server.root, server.version.lstrip("v"), server.name + ".bad")
+        good_path = os.path.join(server.root, server.version.lstrip("v"), server.name)
+        shutil.copy2(bad_path, good_path)
+        os.environ["GESTA_PREFIX"] = os.path.join(tempfile.gettempdir(), "installer_check_pfx2")
+        rc = subprocess.run(
+            ["bash", "-c", open(SCRIPT, "r").read()],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        record(
+            "install.sh refuses a tampered archive and does not fall back to source",
+            rc.returncode != 0 and "checksum mismatch" in (rc.stdout + rc.stderr).lower(),
+            f"rc={rc.returncode} stdout={rc.stdout[:200]} stderr={rc.stderr[:200]}",
+        )
+        # restore good archive
+        os.unlink(good_path)
+        os.rename(bad_path, good_path)
+
+        # 3. No sums file -> warning + install
+        os.rename(
+            os.path.join(server.root, server.version.lstrip("v"), "SHA256SUMS.txt"),
+            os.path.join(server.root, "SHA256SUMS.txt.bak"),
+        )
+        os.environ["GESTA_PREFIX"] = os.path.join(tempfile.gettempdir(), "installer_check_pfx3")
+        rc = subprocess.run(
+            ["bash", "-c", open(SCRIPT, "r").read()],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        record(
+            "install.sh warns on a release with no sums and still installs",
+            rc.returncode == 0 and "WARNING" in rc.stdout and "Installed" in rc.stdout,
+            f"rc={rc.returncode} stdout={rc.stdout[:200]}",
+        )
+        # restore sums
+        os.rename(
+            os.path.join(server.root, "SHA256SUMS.txt.bak"),
+            os.path.join(server.root, server.version.lstrip("v"), "SHA256SUMS.txt"),
+        )
+    finally:
+        server.stop()
+
+    # Live check against the published release, when the network allows it.
+    try:
+        rel = fetch(f"https://api.github.com/repos/{REPO}/releases/latest")
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, json.JSONDecodeError) as e:
+        print(f"  [SKIP] the published release could not be read: {e}")
+        passed = sum(1 for _, ok, _ in results if ok)
+        print(f"\n{passed}/{len(results)} installer checks pass; the live check did not run")
         return 0 if passed == len(results) else 1
 
     tag = rel.get("tag_name", "")
