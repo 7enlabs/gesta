@@ -111,12 +111,15 @@ merge, chain of four   131.1 ms
 ```
 
 `status` at 100,000 files is therefore **125 ms on a fresh tree and 131 ms on a branch with history,
-against a 150 ms budget**. The wall is the working tree: walk 35 ms plus stat 39 to 46 ms, which is the
-cost of asking the kernel about 100,000 files and does not go away.
+against a 150 ms budget**. How deep the chain is barely matters, because the merge is one pass and the
+newer trees hold one row each: the same 100,000-file store after twelve commits, twelve links, reads
+**124.7 ms**. Past 32 links the code falls through to the view, and that boundary is not one a real
+store approaches: 120 commits on a small repository measured a chain of 22 links.
+The wall is the working tree: walk 35 ms plus stat 39 to 46 ms, which is the cost of asking the kernel
+about 100,000 files and does not go away.
 
-Beyond 32 links the merge falls back to the view. A linear scan per emitted path is fine at eight and
-wasteful at a hundred, and a store in that shape is rare enough that the view's cost is the safer of the
-two.
+Beyond 32 links the merge falls back to the view. That is a guard rather than a boundary anything
+reaches, and the view's cost is the safer of the two when a store does.
 
 ## The numbers
 

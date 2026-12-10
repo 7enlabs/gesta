@@ -23,6 +23,12 @@ reading aid applied afterwards, not a claim about how the change was described a
   because closing the last connection checkpoints. `store::vacuum` now runs the vacuum and a `TRUNCATE`
   checkpoint as one operation, and the test that scans the directory for the marker fails if that line
   is removed.
+- A chain of trees stays in the twenties: 120 commits on a small repository measured 22 links, and the
+  32-link boundary after which `status` falls back to the view is a guard rather than a limit anything
+  reaches. The same 100,000-file store at twelve links reads 124.7 ms, so chain depth is not what the
+  command spends its time on. Recorded because the alternative reading, that the shortcut only helps a
+  one-link chain, is what an evaluation of this repository concluded and it is wrong for a different
+  reason than it looked.
 - `docs/speed.md` claimed a 58.2 to 18.7 ms commit from disabling the close-time checkpoint. It does not
   reproduce: measured with each binary against its own repository, 60.0 ms against 81.5. Both figures
   are now in the page along with what made the first pair wrong.
