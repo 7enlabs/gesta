@@ -8,10 +8,10 @@ Measured on 10/12/2026 against `main` at `ebe4d23`.
 
 | Fact | Value | What it means |
 |---|---|---|
-| Tags | 10, latest `v0.12.0` | |
-| Last release | 2026-12-10, `v0.12.0`, seven assets | |
+| Tags | 11, latest `v0.12.1` | 0.12.1 is a patch: the gate fix and the action majors, nothing user-facing in the CLI |
+| Last release | 2026-12-10, `v0.12.1`, seven assets | the release run is the test of `upload-artifact@v7`, `download-artifact@v8` and `actions/attest@v4.2.2` |
 | Commits in `v0.12.0` | **554** since `v0.11.2` (71 feat, 225 fix, 36 perf, 60 docs, 34 bench) | released, not carried |
-| Version in `Cargo.toml` | `0.12.0` | matches the tag, which is the check the checklist names |
+| Version in `Cargo.toml` | `0.12.1` | matches the tag, which is the check the checklist names |
 | Assets per release | 7: six archives plus `SHA256SUMS.txt` | linux gnu, linux musl, linux arm64, macOS Intel, macOS arm64, windows |
 | `CHANGELOG.md` | no `[Unreleased]` section | entries are written per version, after the fact |
 | Checksums | 0.12.0 carries `SHA256SUMS.txt` with six lines | verified by downloading one archive and running `sha256sum -c`: OK, and FAILED after a byte was appended |
@@ -96,6 +96,20 @@ The named risks it carried:
   `paths_in_tree`; `status` on a 100,000-file tree measures 191 to 210 ms, which is over the 150 ms
   budget the previous release claimed.
 
+## The action majors, and how they were proven
+
+0.12.0 shipped pinned to `checkout@v5`, `upload-artifact@v4`, `download-artifact@v4` and
+`attest-build-provenance@v2`. Pinning by commit SHA answers "will this tag move under me"; it does not
+answer "is this the version with the fixes". Checked against the platform documentation and then
+against the API for the tag each major points at, four of those were behind, and `checkout@v5.1.0`
+carried a breaking backport about unsafe `pull_request_target` checkouts that the resolved pin
+predated.
+
+The current pins are `checkout@v7.0.1`, `upload-artifact@v7.0.2`, `download-artifact@v8.0.2` and
+`actions/attest@v4.2.2`. `checkout` is exercised on every push; the artifact and attestation actions
+only run when a release is built, so `v0.12.1` was cut partly to run them: it produced seven assets,
+`sha256sum -c` returns OK against the published file, and the archive carries one attestation.
+
 ## Pipeline changes, in the order they block a release
 
 Each item states what is missing and the smallest change that closes it.
@@ -107,13 +121,14 @@ Each item states what is missing and the smallest change that closes it.
    binary from it with no check. Fetch `SHA256SUMS.txt` alongside, compare before unpacking, and stop
    on a mismatch. A failed check must be an error, not a fallback to building from source, which is
    how a supply-chain failure would currently read as a slow success.
-3. **Artifact attestation.** One step, `actions/attest-build-provenance@v2` on the packaged archives,
-   with `id-token: write` and `attestations: write`. This is SLSA Build Level 2 from the platform, no
+3. **Artifact attestation.** One step, `actions/attest@v4.2.2` on the packaged archives, with
+   `id-token: write` and `attestations: write`. This is SLSA Build Level 2 from the platform, no
    key to manage, and it makes the archive's origin checkable with `gh attestation verify`. Level 3
    needs a reusable workflow; not worth it at this size.
-4. **Pin actions by commit SHA.** Three actions appear by tag in thirteen places today. A tag is a moving pointer its owner can
-   retarget, and this workflow is the one place where that means arbitrary code in a job holding
-   `contents: write`.
+4. **Pin actions by commit SHA, on current majors.** They were pinned by tag in thirteen places; they
+   are now pinned by SHA, and the SHA is the current major rather than the one that happened to be
+   resolved first. A tag is a moving pointer its owner can retarget, and this workflow is the one place
+   where that means arbitrary code in a job holding `contents: write`.
 5. **Sign the tag.** SSH signing (`git config gpg.format ssh`, `user.signingkey`) is less work than
    GPG and verifiable with the same key GitHub already has. A signed tag plus an attested archive
    covers both "who said to release" and "what the build produced".
