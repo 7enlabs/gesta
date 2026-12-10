@@ -19,7 +19,7 @@ Measured on 10/12/2026 against `main` at `ebe4d23`.
 | Provenance | 0.12.0 carries one attestation per archive | `GET /repos/7enlabs/gesta/attestations/sha256:<digest>` answers 1, payload `application/vnd.in-toto+json` |
 | Installer verification | `install.sh` ran against the published 0.12.0 | downloaded, matched `SHA256SUMS.txt`, installed, `gesta --version` printed 0.12.0 |
 | Actions pinning | by commit SHA, on current majors: checkout v7.0.1, upload-artifact v7.0.2, download-artifact v8.0.2, attest v4.2.2 | 14 uses across six workflows |
-| Tag signing | annotated only | `git tag -v` finds no signature |
+| Tag signing | all three tags signed: SSH, `ed25519`, fingerprint `SHA256:HExRUM8Gsc5sJTr6qlenUGF2jgqQ4lTsoir+oVyddBM` | `git tag -v` says Good signature for each; GitHub reports `verified: true` with `reason: valid`; the signing key is registered on the `7enlab` account, and the tagger email is `7enlab@gmail.com` |
 | Branch protection | two rulesets, both `active`: `main is protected` (deletions, non-fast-forward) and `release tags are not deleted` (`refs/tags/v*`, deletions) | verified live: a force-push that rewinds `main` was refused with `push declined due to repository rule violations`, and `main` did not move |
 
 The gap that matters most is not any single row: it is that `main` has carried 554 unreleased commits
@@ -140,7 +140,18 @@ Each item states what is missing and the smallest change that closes it.
    created by its first entry rather than opened empty, because the gate refuses a version section
    with no bullet in it, and it is right to: an empty heading is a version that says nothing.
 
-Status on 10/12: **items 1, 2, 3, 4, 6 and 7 are done**; item 5 is open, with its reason below.
+Status on 10/12: **items 1 to 7 are done.** Item 5 closed when the project key was created on
+`7en-server`, registered as a Signing Key on the `7enlab` account, and all three tags were signed and
+verified.
+
+- **Item 5 is done, and the first attempt at it was wrong in a way worth recording.** Re-signing an
+  existing tag with `git tag -f -s -m "<message>" <tag>` names the tag and tags `HEAD`: all three tags
+  ended up on the newest commit. Nothing routine caught it. `git tag -v` said Good signature, GitHub
+  said `verified: true`, the releases still showed seven assets, and the tag names had not changed. The
+  only check that sees it is comparing the peeled commit, `git rev-parse <tag>^{}`, against the commit
+  each release was built from. The correct form names the commit, `git tag -f -s -F <notes> <tag>
+  <commit>`, and the assets were checked afterwards by reading the git commit out of each archive's
+  attestation, which is the one place the file itself says which commit produced it.
 
 - **Item 1 is done in the workflow and proven by this release.** `release.yml` collects the six
   archives into `dist/`, writes `SHA256SUMS.txt` with bare file names, fails unless it names six
@@ -152,12 +163,6 @@ Status on 10/12: **items 1, 2, 3, 4, 6 and 7 are done**; item 5 is open, with it
   rather than by the string `main`, so renaming the branch does not quietly leave it unprotected. Both
   carry no bypass actors, which also means a mistaken tag cannot be deleted without editing the
   ruleset first.
-- **Item 5 is open and needs the maintainer.** Setting up SSH signing means choosing the key that
-  represents this project, and a tag signed by a key nobody registered verifies for nobody. The
-  commands are in `docs/operations.md` once the key exists; the mechanism is not the hard part. A key
-  generated inside this container would exist only here, could not be backed up by whoever owns the
-  project, and would put a private key through a chat log, so the key is the one thing that has to be
-  made where it will live.
 
 ## Checklist for a release
 
