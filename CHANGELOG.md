@@ -14,6 +14,24 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [Unreleased]
+
+### Fixed
+
+- The per-object inflate ceiling is the size the object declares, not a flat gigabyte. The flat number
+  refused a 1.1 GiB git blob on `git import` with advice to raise the ceiling, while a 1.2 GiB file
+  cloned over HTTP never came near it because it is stored as 9,156 chunks. Both readers now read the
+  header first and allow one byte past the declared size, so a real 1.1 GiB blob imports and an object
+  that declares 8 bytes and inflates to 64 KiB is refused at the ninth byte.
+
+### Changed
+
+- `docs/speed.md` records that the 709 to 727 ms `status` figure for a 97,000-file store was the ranking
+  view plus the cache load rather than the walk: a store built to the same shape, 97,181 files in 6,318
+  directories, reads 181.6 ms median. The kernel store itself was not re-measured and the page says so.
+- `docs/releases.md` states that requiring the gate is a ruleset setting rather than a code change, since
+  `gate.yml` already runs on `pull_request`, and that enabling it also refuses direct pushes.
+
 ## [0.13.0] - 2026-12-11
 
 ### Added

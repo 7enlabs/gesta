@@ -405,6 +405,13 @@ was deleted, or was it never checked out here? `paths_in_tree` asks that same tr
 paths by primary key, and the phase measures **0 ms**. `status` goes from 995 ms to **709-727 ms** over
 five runs, with the same answer (`deleted (3)`, not `not checked out`).
 
+**The view phase in that table is what a chain merge replaced, and the walk was never the expensive
+part.** Measured on a store built to the same shape - 97,181 files in 6,318 directories, one tree -
+`status` reads **181.6 ms median** (min 166.6) over seven runs. So 709 to 727 ms was not the cost of
+asking the kernel about 97,000 files; it was the ranking view and the cache load. The kernel store itself
+is not in this container and has not been re-measured, so this page records the synthetic number and
+does not claim the other one moved.
+
 Two things had to be right for that to be safe, and the first version of it got one wrong:
 `paths_in_tree` must read through `changeset_files` over the reachable changesets, exactly as
 `tree_at` does, rather than through the overlay tables - a tree written before the overlay existed has

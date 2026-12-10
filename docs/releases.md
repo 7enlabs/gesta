@@ -133,8 +133,11 @@ Each item states what is missing and the smallest change that closes it.
    GPG and verifiable with the same key GitHub already has. A signed tag plus an attested archive
    covers both "who said to release" and "what the build produced".
 6. **Protect `main` and the `v*` tags.** A ruleset refusing force pushes and tag deletion, done on
-   10/12 as two rulesets; requiring the gate to pass is not among them yet, because the gate runs after
-   the push rather than before it.
+   10/12 as two rulesets. **Requiring the gate before a merge is one setting away and not a code change**:
+   `gate.yml` already runs on `pull_request`, so the check exists on every PR; what a ruleset would add is
+   "this check must pass", and that setting also refuses a direct push to `main`, which is how every change
+   lands today. The choice is the workflow's, not the gate's: enable it when changes start arriving as
+   pull requests, and not before, or the next direct push is refused with no way to satisfy the check.
 7. **Write into `[Unreleased]` as work lands.** The `0.12.0` section should be assembled from the
    `[Unreleased]` section at cut time, not reconstructed from 554 commit subjects. The section is
    created by its first entry rather than opened empty, because the gate refuses a version section
