@@ -14,6 +14,27 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [Unreleased]
+
+### Fixed
+
+- `status` on a branch whose tree chain has more than one link merges the chain in a single pass instead
+  of ranking every candidate row through the `branch_tree` view. The previous repair read the one tree a
+  branch names, which only applies to a tree nothing has committed on top of yet: eight commits on a
+  500-file repository is eight links, so any repository with history took the view. Measured on a
+  four-link 100,000-file tree, interleaved: 148.4 ms through the view, 131.1 ms through the merge. At
+  one link the same command reads 125 ms.
+- The README badge said `zencli%2Fgesta`, the account that used to own the repository.
+- `docs/releases.md` ended with the same sentence twice, left by an edit that appended instead of
+  replacing.
+
+### Changed
+
+- The macOS workflow tests on `macos-15-intel` instead of `macos-latest` and no longer asks for
+  `macos-13`. Both labels left jobs `queued` for hours with no runner, which kept the whole workflow from
+  concluding; it had not completed since 09/12. The cost is stated where it applies: no test runs on
+  Apple silicon, because this repository cannot get an arm64 runner.
+
 ## [0.12.2] - 2026-12-10
 
 ### Added

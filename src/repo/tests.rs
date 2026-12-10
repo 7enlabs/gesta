@@ -6,19 +6,20 @@
 use super::*;
 use crate::store::tests::mem_db;
 
-/// The fast path in `committed_tree_sorted` must answer exactly what the view answers.
+/// The chain merge in `committed_tree_sorted` must answer exactly what the view answers.
 ///
-/// The fast path skips `branch_tree` and reads the tree the branch names, which is only the same
-/// answer when the chain has one link. Equality is the property: a differential check against the
-/// view costs nothing here and fails the moment the shortcut starts inventing or dropping a path.
+/// Equality is the property, and it has to hold on a chain more than one link deep, with a deletion
+/// in it: a merge that fell through to an older tree would resurrect a deleted path, and a fixture
+/// with a single tree would never exercise that.
 #[test]
-fn the_single_tree_shortcut_answers_the_same_rows_as_the_view() {
+fn the_chain_merge_answers_the_same_rows_as_the_view() {
     let dir = std::env::temp_dir().join(format!("gesta-fasttree-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join(".gesta")).unwrap();
     std::fs::create_dir_all(dir.join("in")).unwrap();
-    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    std::fs::write(dir.join("keep.txt"), "a\n").unwrap();
     std::fs::write(dir.join("in/b.txt"), "b\n").unwrap();
+    std::fs::write(dir.join("gone.txt"), "c\n").unwrap();
 
     let conn = crate::store::open_db(&dir).unwrap();
     crate::store::init_schema(&conn).unwrap();
@@ -30,30 +31,29 @@ fn the_single_tree_shortcut_answers_the_same_rows_as_the_view() {
     let cs = create_changeset(&conn, &dir, "all", "t").unwrap().unwrap();
     commit_one(&conn, &cs.id).unwrap();
 
-    // A branch that does not exist is an error rather than an empty tree, and the shortcut must not
-    // change that: `single_tree_branch` answers None for it, so the view path runs exactly as before.
-    let missing = committed_tree_sorted(&conn, "a-branch-that-does-not-exist");
+    // Two more commits, one of them a deletion, so the branch tree has a parent chain.
+    std::fs::write(dir.join("keep.txt"), "a changed\n").unwrap();
+    let cs = create_changeset(&conn, &dir, "all", "t").unwrap().unwrap();
+    commit_one(&conn, &cs.id).unwrap();
+    std::fs::remove_file(dir.join("gone.txt")).unwrap();
+    let cs = create_changeset(&conn, &dir, "all", "t").unwrap().unwrap();
+    commit_one(&conn, &cs.id).unwrap();
+
+    let chain = tree_chain(&conn, "main").unwrap().unwrap_or_default();
     assert!(
-        missing.is_err(),
-        "an unknown branch must be an error, not an empty tree"
+        chain.len() >= 2,
+        "the fixture's chain has {} link(s), so the merge is not exercised",
+        chain.len()
     );
 
     let fast = committed_tree_sorted(&conn, "main").unwrap();
-    assert!(fast.len() >= 2, "the fixture tracked {} paths", fast.len());
-
-    // The fixture has to be the shortcut's case, or the comparison below proves nothing: a branch
-    // whose tree has a parent takes the view, and then both sides are the view.
-    let parent: Option<String> = conn
-        .query_row(
-            "SELECT n.parent FROM branches b JOIN tree_nodes n ON n.tree_id = b.tree_id
-              WHERE b.name = 'main'",
-            [],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .unwrap();
     assert!(
-        parent.is_none(),
-        "the fixture's tree has a parent, so the shortcut would not be taken"
+        !fast.iter().any(|(p, _)| p == "gone.txt"),
+        "a deleted path came back through the merge"
+    );
+    assert!(
+        fast.iter().any(|(p, _)| p == "keep.txt"),
+        "a surviving path went missing"
     );
 
     let mut stmt = conn
@@ -66,7 +66,7 @@ fn the_single_tree_shortcut_answers_the_same_rows_as_the_view() {
         .unwrap();
     assert_eq!(
         fast, view,
-        "the single-tree shortcut and the view disagree about the branch's contents"
+        "the chain merge and the view disagree about the branch's contents"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

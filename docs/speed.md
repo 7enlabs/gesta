@@ -76,13 +76,15 @@ SELECT path, hash FROM branch_tree WHERE branch='main' ORDER BY path   148 ms
 
 `branch_tree` is a recursive CTE that walks the branch's tree chain, materialises the candidates, ranks
 them with `ROW_NUMBER() OVER (PARTITION BY branch, path ORDER BY depth)` and sorts into a temp B-tree.
-None of that is needed when the chain has one link, which is the ordinary case: the branch names a tree
-whose node has no parent.
+None of that is needed to answer the question. Each tree in the chain lists its own paths in order, and
+the newest tree that names a path is the one that decides it: that is what the ranking computes, and it
+is a merge away.
 
-`committed_tree_sorted` now reads that one tree directly when the chain is one link, and falls through
-to the view otherwise. The same rows then cost 48 ms instead of 148. The vector it fills also gets its
-capacity up front, because growing from `Vec::new()` to 100,000 tuples of two `String`s copies about
-5 MB on each doubling.
+`committed_tree_sorted` now walks the branch's chain shallowest first, reads one list per tree, and
+merges them in a single pass: the shallowest tree that names a path decides it, and a tombstone drops
+the path. That is the answer the ranking gives, without sorting every candidate or ranking it. The
+result vector's capacity is taken up front too, because growing from `Vec::new()` to 100,000 tuples of
+two `String`s copies about 5 MB on each doubling.
 
 Interleaved A/B on the same 100,000-file store, twenty rounds each:
 
@@ -92,9 +94,22 @@ no capacity hint 141.0   148.8   171.2
 with             118.4   125.2   134.1
 ```
 
-`status` at 100,000 files is now **125 ms median against a 150 ms budget**, and the wall is the working
-tree: walk 35 ms plus stat 39 to 46 ms, which is the cost of asking the kernel about 100,000 files and
-does not go away. The committed side is no longer the long pole.
+That pair is a tree with one link, which is a tree nothing has committed on top of yet. A real branch
+has a chain: eight commits on a 500-file repository is eight links. Measured on the same 100,000 files
+after four commits:
+
+```
+view, chain of four    148.4 ms
+merge, chain of four   131.1 ms
+```
+
+`status` at 100,000 files is therefore **125 ms on a fresh tree and 131 ms on a branch with history,
+against a 150 ms budget**. The wall is the working tree: walk 35 ms plus stat 39 to 46 ms, which is the
+cost of asking the kernel about 100,000 files and does not go away.
+
+Beyond 32 links the merge falls back to the view. A linear scan per emitted path is fine at eight and
+wasteful at a hundred, and a store in that shape is rare enough that the view's cost is the safer of the
+two.
 
 ## The numbers
 

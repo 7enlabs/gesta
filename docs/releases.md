@@ -210,5 +210,4 @@ The store is the part rollback cannot undo. A downgrade from 0.12.0 to 0.11.2 af
 
 No target dates. `0.12.0` is cut, and the pipeline changes are marked where each stands: five done
 and proven against the published artifacts, two open with the reason named. The measurements above are
-from this container on 10/12 and will drift, which is why they carry a date. The measurements above are from this
-container on 10/12 and will drift, which is why they carry a date.
+from this container on 10/12 and will drift, which is why they carry a date.

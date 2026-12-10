@@ -61,26 +61,54 @@ pub fn changeset_diff(conn: &Connection, id: &str) -> ZResult<Vec<FileDiff>> {
     Ok(out)
 }
 
-/// The one tree a branch names, when its chain has exactly one link.
-fn single_tree_branch(conn: &Connection, branch: &str) -> ZResult<Option<String>> {
-    let row: Option<Option<String>> = conn
+/// The chain of trees a branch names, newest first, stopping where the view's recursion stops.
+///
+/// `None` when the branch names no tree at all. The walk follows `tree_nodes.parent` only while the
+/// node is unfolded, which is the same condition the view's recursive term uses, and it caps at 256
+/// for the same reason: a cycle in a damaged store must end.
+pub(crate) fn tree_chain(conn: &Connection, branch: &str) -> ZResult<Option<Vec<String>>> {
+    let head: Option<String> = conn
         .query_row(
-            "SELECT b.tree_id FROM branches b
-               LEFT JOIN tree_nodes n ON n.tree_id = b.tree_id
-              WHERE b.name = ?1 AND b.tree_id IS NOT NULL
-                AND (n.tree_id IS NULL OR n.parent IS NULL OR n.folded = 1)",
+            "SELECT tree_id FROM branches WHERE name = ?1",
             params![branch],
             |r| r.get::<_, Option<String>>(0),
         )
-        .optional()?;
-    Ok(row.flatten())
+        .optional()?
+        .flatten();
+    let Some(mut cur) = head else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    loop {
+        if out.len() >= 256 {
+            break;
+        }
+        out.push(cur.clone());
+        let next: Option<(Option<String>, i64)> = conn
+            .query_row(
+                "SELECT parent, folded FROM tree_nodes WHERE tree_id = ?1",
+                params![&cur],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match next {
+            Some((Some(parent), 0)) => cur = parent,
+            _ => break,
+        }
+    }
+    Ok(Some(out))
 }
 
-/// Every path and hash in one tree, or `None` when the tree holds no rows in either table.
+/// One tree's rows: a path and the hash it names, or `None` for a path the tree records as deleted.
+type TreeRows = Vec<(String, Option<String>)>;
+
+/// Every path in one tree with its hash, or `None` when the tree holds no rows in either table.
 ///
-/// The value resolution copies the view's `COALESCE(objects, object_tombstones, dangling_names)` so a
-/// path whose object is only a tombstone still answers the hash the view would have given it.
-fn read_one_tree(conn: &Connection, tid: &str) -> ZResult<Option<Vec<(String, String)>>> {
+/// The hash is `None` for a deletion: the store records a removed path as a `tree_delta` row whose
+/// `hash_id` is null, and the view lets that row win the ranking and then drops it. Keeping the null
+/// here is what makes a merge able to drop the path instead of falling through to an older tree that
+/// still has it.
+fn read_tree_rows(conn: &Connection, tid: &str) -> ZResult<Option<TreeRows>> {
     let in_delta: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM tree_delta WHERE tree_id = ?1 LIMIT 1",
@@ -110,21 +138,58 @@ fn read_one_tree(conn: &Connection, tid: &str) -> ZResult<Option<Vec<(String, St
            LEFT JOIN objects o ON o.id = d.hash_id
            LEFT JOIN object_tombstones t ON t.id = d.hash_id
            LEFT JOIN dangling_names g ON g.entry_id = -d.hash_id
-          WHERE d.tree_id = ?1 AND COALESCE(o.hash, t.hash, g.hash) IS NOT NULL
+          WHERE d.tree_id = ?1
           ORDER BY d.path"
     );
     let mut stmt = conn.prepare(&sql)?;
-    // A tree of this size is the case this function exists for, and `Vec` doubling from 1,024 to
-    // 131,072 copies about 5 MB of tuples on the way. The estimate is a floor, not a claim: a smaller
-    // tree just carries the extra capacity for the length of one call.
-    let mut out: Vec<(String, String)> = Vec::with_capacity(4096);
+    let mut out: TreeRows = Vec::with_capacity(4096);
     let rows = stmt.query_map(params![tid], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
     })?;
     for r in rows {
         out.push(r?);
     }
     Ok(Some(out))
+}
+
+/// Merge one tree per depth into the answer, newest tree winning.
+///
+/// The view does this with `ROW_NUMBER() OVER (PARTITION BY branch, path ORDER BY depth)`, which sorts
+/// every candidate row and ranks it. The lists are already sorted by path and already in depth order,
+/// so the same answer costs one pass: take the smallest current path, let the shallowest tree that has
+/// it decide, and skip the path when that tree says it was deleted.
+fn merge_chain(lists: Vec<TreeRows>) -> Vec<(String, String)> {
+    let n = lists.len();
+    let mut idx = vec![0usize; n];
+    let mut out: Vec<(String, String)> =
+        Vec::with_capacity(lists.iter().map(|l| l.len()).sum::<usize>());
+    loop {
+        let mut minp: Option<&str> = None;
+        for (k, list) in lists.iter().enumerate() {
+            if let Some(row) = list.get(idx[k]) {
+                minp = Some(match minp {
+                    Some(m) if m <= row.0.as_str() => m,
+                    _ => row.0.as_str(),
+                });
+            }
+        }
+        let Some(path) = minp else { break };
+        let mut winner: Option<&Option<String>> = None;
+        for (k, list) in lists.iter().enumerate() {
+            if let Some(row) = list.get(idx[k]) {
+                if row.0 == path {
+                    if winner.is_none() {
+                        winner = Some(&row.1);
+                    }
+                    idx[k] += 1;
+                }
+            }
+        }
+        if let Some(Some(hash)) = winner {
+            out.push((path.to_string(), hash.clone()));
+        }
+    }
+    out
 }
 
 /// Same data as `committed_tree` but returned as a vector sorted by path, for merge-join comparison.
@@ -135,18 +200,32 @@ pub fn committed_tree_sorted(conn: &Connection, branch: &str) -> ZResult<Vec<(St
     // `branch_tree` resolves a branch's tree by walking the chain, de-duplicating with
     // `ROW_NUMBER() OVER (PARTITION BY branch, path ORDER BY depth)` and sorting the result. On a
     // 100,000-file tree that is 148 ms measured in `sqlite3`, against 48 ms for the same rows read
-    // from the one tree the branch names. When the chain has exactly one link there is nothing to
-    // de-duplicate and nothing to rank, so the window function is pure cost.
+    // from one tree. The chain is read shallowest first and merged in one pass, newest tree winning
+    // and a tombstone dropping the path, which is the same answer the ranking gives.
     //
-    // The chain is one link when the branch names a tree whose node has no parent, or one that is
-    // already folded; those are the two conditions under which the view's recursion stops. Rows live
-    // in `tree_delta` for a tree written as a value and in `tree_entries` for an older store, and the
-    // probe is an index seek rather than a count. Anything else, including a branch with no tree,
-    // falls through to the view and keeps the behaviour it had.
-    if let Some(tid) = single_tree_branch(conn, branch)? {
-        if let Some(rows) = read_one_tree(conn, &tid)? {
-            if !rows.is_empty() {
-                return Ok(rows);
+    // A chain longer than 32 links falls through to the view: a linear scan per emitted path is
+    // fine at eight links and wasteful at a hundred, and a store in that shape is rare enough that
+    // the view's cost is the safer of the two.
+    if let Some(chain) = tree_chain(conn, branch)? {
+        if !chain.is_empty() && chain.len() <= 32 {
+            let mut lists = Vec::with_capacity(chain.len());
+            let mut complete = true;
+            for tid in &chain {
+                match read_tree_rows(conn, tid)? {
+                    Some(rows) => lists.push(rows),
+                    None => {
+                        // A tree with no rows in either table is a shape this merge does not know;
+                        // let the view answer rather than guess.
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if complete {
+                let merged = merge_chain(lists);
+                if !merged.is_empty() {
+                    return Ok(merged);
+                }
             }
         }
     }
