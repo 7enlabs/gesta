@@ -88,7 +88,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel, macos-13]
+        # `macos-13` was the second entry and it never started: on 10/12 the job sat `queued` with an
+        # empty runner name while `macos-15-intel` picked up a machine in the same run, which is the
+        # same signature this file records for the arm64 pool. Intel is still covered by the entry
+        # below; arm64 macOS has no runner this repository can get, so it is not listed rather than
+        # listed and waited on.
+        os: [macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
