@@ -20,7 +20,7 @@ Measured on 10/12/2026 against `main` at `ebe4d23`.
 | Installer verification | `install.sh` ran against the published 0.12.0 | downloaded, matched `SHA256SUMS.txt`, installed, `gesta --version` printed 0.12.0 |
 | Actions pinning | by commit SHA, on current majors: checkout v7.0.1, upload-artifact v7.0.2, download-artifact v8.0.2, attest v4.2.2 | 14 uses across six workflows |
 | Tag signing | annotated only | `git tag -v` finds no signature |
-| Branch protection | none | blocked: the token has `admin: false`, and the ruleset API answers 404 |
+| Branch protection | two rulesets, both `active`: `main is protected` (deletions, non-fast-forward) and `release tags are not deleted` (`refs/tags/v*`, deletions) | verified live: a force-push that rewinds `main` was refused with `push declined due to repository rule violations`, and `main` did not move |
 
 The gap that matters most is not any single row: it is that `main` has carried 554 unreleased commits
 while the version string stayed at `0.11.2`. A version number that covers that much work is not a
@@ -132,26 +132,32 @@ Each item states what is missing and the smallest change that closes it.
 5. **Sign the tag.** SSH signing (`git config gpg.format ssh`, `user.signingkey`) is less work than
    GPG and verifiable with the same key GitHub already has. A signed tag plus an attested archive
    covers both "who said to release" and "what the build produced".
-6. **Protect `main` and the `v*` tags.** A ruleset requiring the gate to pass and refusing force
-   pushes and tag deletion. Today `main` accepts any push and has no protection at all.
+6. **Protect `main` and the `v*` tags.** A ruleset refusing force pushes and tag deletion, done on
+   10/12 as two rulesets; requiring the gate to pass is not among them yet, because the gate runs after
+   the push rather than before it.
 7. **Write into `[Unreleased]` as work lands.** The `0.12.0` section should be assembled from the
    `[Unreleased]` section at cut time, not reconstructed from 554 commit subjects. The section is
    created by its first entry rather than opened empty, because the gate refuses a version section
    with no bullet in it, and it is right to: an empty heading is a version that says nothing.
 
-Status on 10/12: **items 1, 2, 3, 4 and 7 are done**; items 5 and 6 are open, each with its reason
-below.
+Status on 10/12: **items 1, 2, 3, 4, 6 and 7 are done**; item 5 is open, with its reason below.
 
 - **Item 1 is done in the workflow and proven by this release.** `release.yml` collects the six
   archives into `dist/`, writes `SHA256SUMS.txt` with bare file names, fails unless it names six
   archives, attests them, uploads all seven assets, reads the asset count back from the API, and
   downloads the checksum file again to confirm it names six archives.
+- **Item 6 is done.** A fine-grained token with `Administration: write` created two rulesets, both
+  `active`: id `29186107` refuses deletions and non-fast-forward pushes on the default branch, and id
+  `29186109` refuses deletion of `refs/tags/v*`. The default branch is named by `~DEFAULT_BRANCH`
+  rather than by the string `main`, so renaming the branch does not quietly leave it unprotected. Both
+  carry no bypass actors, which also means a mistaken tag cannot be deleted without editing the
+  ruleset first.
 - **Item 5 is open and needs the maintainer.** Setting up SSH signing means choosing the key that
   represents this project, and a tag signed by a key nobody registered verifies for nobody. The
-  commands are in `docs/operations.md` once the key exists; the mechanism is not the hard part.
-- **Item 6 is blocked by permission.** The token that pushes has `admin: false`, so
-  `POST /repos/7enlabs/gesta/rulesets` answers 404. A ruleset needs someone with admin on the
-  organisation.
+  commands are in `docs/operations.md` once the key exists; the mechanism is not the hard part. A key
+  generated inside this container would exist only here, could not be backed up by whoever owns the
+  project, and would put a private key through a chat log, so the key is the one thing that has to be
+  made where it will live.
 
 ## Checklist for a release
 
