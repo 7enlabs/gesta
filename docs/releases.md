@@ -18,7 +18,7 @@ Measured on 10/12/2026 against `main` at `ebe4d23`.
 | Signatures | none | release assets are unsigned |
 | Provenance | 0.12.0 carries one attestation per archive | `GET /repos/7enlabs/gesta/attestations/sha256:<digest>` answers 1, payload `application/vnd.in-toto+json` |
 | Installer verification | `install.sh` ran against the published 0.12.0 | downloaded, matched `SHA256SUMS.txt`, installed, `gesta --version` printed 0.12.0 |
-| Actions pinning | by commit SHA since 10/12 | 14 uses across six workflows |
+| Actions pinning | by commit SHA, on current majors: checkout v7.0.1, upload-artifact v7.0.2, download-artifact v8.0.2, attest v4.2.2 | 14 uses across six workflows |
 | Tag signing | annotated only | `git tag -v` finds no signature |
 | Branch protection | none | blocked: the token has `admin: false`, and the ruleset API answers 404 |
 

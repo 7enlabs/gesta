@@ -14,6 +14,16 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [Unreleased]
+
+### Changed
+
+- Every GitHub Action moved to the current major and stayed pinned by commit SHA: `checkout` v7.0.1,
+  `upload-artifact` v7.0.2, `download-artifact` v8.0.2, and the attestation step from
+  `attest-build-provenance@v2` to `actions/attest@v4.2.2`, which is the action the platform's own
+  documentation now shows. The older pins predated the `pull_request_target` checkout fix that v5.1.0
+  backported as breaking, and the artifact actions were two and four majors behind.
+
 ## [0.12.0] - 2026-12-10
 
 554 commits after 0.11.2: 71 features, 225 fixes, 36 performance changes, 60 documentation commits
