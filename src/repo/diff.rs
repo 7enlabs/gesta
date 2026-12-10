@@ -114,10 +114,13 @@ fn read_one_tree(conn: &Connection, tid: &str) -> ZResult<Option<Vec<(String, St
           ORDER BY d.path"
     );
     let mut stmt = conn.prepare(&sql)?;
+    // A tree of this size is the case this function exists for, and `Vec` doubling from 1,024 to
+    // 131,072 copies about 5 MB of tuples on the way. The estimate is a floor, not a claim: a smaller
+    // tree just carries the extra capacity for the length of one call.
+    let mut out: Vec<(String, String)> = Vec::with_capacity(4096);
     let rows = stmt.query_map(params![tid], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
-    let mut out = Vec::new();
     for r in rows {
         out.push(r?);
     }

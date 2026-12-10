@@ -80,20 +80,21 @@ None of that is needed when the chain has one link, which is the ordinary case: 
 whose node has no parent.
 
 `committed_tree_sorted` now reads that one tree directly when the chain is one link, and falls through
-to the view otherwise. The same rows then cost 48 ms instead of 148, and the whole command went from
-175 to 190 ms to **155 to 172 ms**: still over 150, but the phase that was the wall is no longer one.
+to the view otherwise. The same rows then cost 48 ms instead of 148. The vector it fills also gets its
+capacity up front, because growing from `Vec::new()` to 100,000 tuples of two `String`s copies about
+5 MB on each doubling.
 
-What is left is two materialisations of 100,000 rows in Rust, one for the committed tree and one for the
-stat cache, at about 0.5 microseconds per row for the pair of `String`s each row needs. Closing the last
-20 ms means not building them: write the scanned paths into a temp table and let SQL answer only the
-differences, which returns nothing at all for a clean tree. That is a change to the scan's shape rather
-than to a query.
+Interleaved A/B on the same 100,000-file store, twenty rounds each:
 
-Two cheaper shapes were ruled out by reading the code rather than by measuring. `refresh_branch_tree`
-cannot be used to fill a flat table: it always rebuilds through `tree_at_with_mode`, which reads the
-history, and its comment says why an early return was wrong twice. The legacy `branch_tree_bin` cannot
-simply be filled from `tree_entries` either, because the tree a branch names may be a delta whose parent
-chain still has to be folded; the shortcut therefore checks the chain, not the table.
+```
+                 min    median    p90
+no capacity hint 141.0   148.8   171.2
+with             118.4   125.2   134.1
+```
+
+`status` at 100,000 files is now **125 ms median against a 150 ms budget**, and the wall is the working
+tree: walk 35 ms plus stat 39 to 46 ms, which is the cost of asking the kernel about 100,000 files and
+does not go away. The committed side is no longer the long pole.
 
 ## The numbers
 

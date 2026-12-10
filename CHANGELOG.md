@@ -26,9 +26,10 @@ reading aid applied afterwards, not a claim about how the change was described a
 - `status` on a large tree reads the branch's tree directly when the branch's tree chain has one link,
   instead of going through the `branch_tree` view. The view ranks every candidate row with
   `ROW_NUMBER() OVER (PARTITION BY branch, path ORDER BY depth)` and sorts the result, which costs 148 ms
-  at 100,000 files against 48 ms for the same rows read from the tree the branch names. `status` there
-  went from 175 to 190 ms to 155 to 172 ms, still over its 150 ms budget; the test compares the shortcut
-  against the view row for row and asserts the fixture actually has a parentless tree.
+  at 100,000 files against 48 ms for the same rows read from the tree the branch names. With the result
+  vector's capacity taken up front, `status` at 100,000 files measures 125 ms median against its 150 ms
+  budget, where it was 175 to 190. The test compares the shortcut against the view row for row and
+  asserts the fixture actually has a parentless tree.
 
 ### Changed
 

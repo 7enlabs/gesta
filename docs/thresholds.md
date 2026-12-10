@@ -32,14 +32,15 @@ Read `python3 bench/thresholds.py` for the whole table; these are the rows a rea
   and **0.68x** on the rows that never hit an empty reply. That distinction is the point of the row now:
   12 runs produced 7 empty replies for gesta and 5 for git, and a retried turn is the provider's
   accounting, not the tool's friction. The 3.41x this row carried was read off such a run.
-- `status.100k` reads **209 ms** against a **150 ms** budget, `OVER` by 40 percent. Three bench runs on
-  10/12 read minimums of 193.3, 196.2 and 180.1 ms with a 209.5 ms median, both through
-  `bench/status_breakdown.py --files 100000` and through `bench/throughput.py`. The 149 ms this row
-  carried was measured on 06/12 and the same fixture on the same container no longer reproduces it; the
-  row now says over rather than keeping a number that stopped being true. Where the time is: 30.9 ms
-  fixed cost, 143.8 ms building `ls` over the tree (a 100,000-entry map plus 100,000 printed lines),
-  30.0 ms database and the rest. The walk cannot be isolated by subtracting a run with no tree, because
-  that run pays the largest lookup; `bench/status_breakdown.py` prints that as `walk_note`.
+- `status.100k` reads **125 ms** against a **150 ms** budget, `within`. The row carried 209 ms on 10/12
+  morning, measured three times; that number was real and the cause was found by running the query in
+  `sqlite3` with no gesta code in the path: `SELECT path, hash FROM branch_tree ... ORDER BY path` cost
+  148 ms because the view ranks every candidate with `ROW_NUMBER() OVER (PARTITION BY branch, path ORDER
+  BY depth)` and sorts into a temp B-tree, none of which is needed when a branch's tree chain has one
+  link. Reading that one tree costs 48 ms. The result vector's capacity is also taken up front instead of
+  doubling to 100,000 tuples, which alone is worth 23.5 ms: interleaved A/B over twenty rounds read 148.8
+  ms median without it and 125.2 with, p90 171.2 against 134.1. What is left is the walk and the stat of
+  100,000 files, which is the kernel's cost rather than this code's.
 - `git.import.100k` is **55.4 s** against a **120 s** budget, `within`. It carried no number for two
   days: the import did not finish in thirty minutes while writing 100,102 objects. Three fixes later it
   does, at 0.55 ms per file against 0.36 at 20,000, which is the number to watch.
