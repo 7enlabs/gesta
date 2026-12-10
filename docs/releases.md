@@ -8,10 +8,10 @@ Measured on 10/12/2026 against `main` at `ebe4d23`.
 
 | Fact | Value | What it means |
 |---|---|---|
-| Tags | 12, latest `v0.12.2` | 0.12.2 carries the connection ceiling and the 100k status read path |
-| Last release | 2026-12-10, `v0.12.2`, seven assets | the release run is the test of `upload-artifact@v7`, `download-artifact@v8` and `actions/attest@v4.2.2` |
+| Tags | 13, latest `v0.12.3` | 0.12.3 makes the status fix apply to branches with history, not just a fresh tree |
+| Last release | 2026-12-10, `v0.12.3`, seven assets | the release run is the test of `upload-artifact@v7`, `download-artifact@v8` and `actions/attest@v4.2.2` |
 | Commits in `v0.12.0` | **554** since `v0.11.2` (71 feat, 225 fix, 36 perf, 60 docs, 34 bench) | released, not carried |
-| Version in `Cargo.toml` | `0.12.2` | matches the tag, which is the check the checklist names |
+| Version in `Cargo.toml` | `0.12.3` | matches the tag, which is the check the checklist names |
 | Assets per release | 7: six archives plus `SHA256SUMS.txt` | linux gnu, linux musl, linux arm64, macOS Intel, macOS arm64, windows |
 | `CHANGELOG.md` | no `[Unreleased]` section | entries are written per version, after the fact |
 | Checksums | 0.12.0 carries `SHA256SUMS.txt` with six lines | verified by downloading one archive and running `sha256sum -c`: OK, and FAILED after a byte was appended |
