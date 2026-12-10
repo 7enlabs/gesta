@@ -8,16 +8,16 @@ Measured on 10/12/2026 against `main` at `ebe4d23`.
 
 | Fact | Value | What it means |
 |---|---|---|
-| Tags | 9, latest `v0.11.2` | |
-| Last release | 2026-11-22, 18 days before this page | |
-| Commits on `main` since `v0.11.2` | **554** (71 feat, 225 fix, 36 perf, 60 docs, 34 bench) | three minor versions of work is unreleased |
-| Version in `Cargo.toml` | `0.11.2` | the same number has covered 554 commits |
-| Assets per release | 6, one per target, 6 targets | linux gnu, linux musl, linux arm64, macOS Intel, macOS arm64, windows |
+| Tags | 10, latest `v0.12.0` | |
+| Last release | 2026-12-10, `v0.12.0`, seven assets | |
+| Commits in `v0.12.0` | **554** since `v0.11.2` (71 feat, 225 fix, 36 perf, 60 docs, 34 bench) | released, not carried |
+| Version in `Cargo.toml` | `0.12.0` | matches the tag, which is the check the checklist names |
+| Assets per release | 7: six archives plus `SHA256SUMS.txt` | linux gnu, linux musl, linux arm64, macOS Intel, macOS arm64, windows |
 | `CHANGELOG.md` | no `[Unreleased]` section | entries are written per version, after the fact |
-| Checksums | in the workflow since 10/12; the published 0.11.2 still has none | 0.12.0 is the first release that carries `SHA256SUMS.txt` |
+| Checksums | 0.12.0 carries `SHA256SUMS.txt` with six lines | verified by downloading one archive and running `sha256sum -c`: OK, and FAILED after a byte was appended |
 | Signatures | none | release assets are unsigned |
-| Provenance | in the workflow since 10/12 | 0.12.0 is the first release with an attestation |
-| Installer verification | implemented 10/12 | both installers refuse a mismatch and do not fall back to source |
+| Provenance | 0.12.0 carries one attestation per archive | `GET /repos/7enlabs/gesta/attestations/sha256:<digest>` answers 1, payload `application/vnd.in-toto+json` |
+| Installer verification | `install.sh` ran against the published 0.12.0 | downloaded, matched `SHA256SUMS.txt`, installed, `gesta --version` printed 0.12.0 |
 | Actions pinning | by commit SHA since 10/12 | 14 uses across six workflows |
 | Tag signing | annotated only | `git tag -v` finds no signature |
 | Branch protection | none | blocked: the token has `admin: false`, and the ruleset API answers 404 |
@@ -69,7 +69,18 @@ planned.
 
 **Bump: minor, `0.11.2` to `0.12.0`.** 71 new features and a schema change are not a patch.
 
-Scope is the current `main`. The named risks it carries:
+Cut on 10/12 from `a3a0ee1`. What the release run and the checks after it produced:
+
+```
+release workflow        success (build 6 targets, publish)
+assets                 7: six archives plus SHA256SUMS.txt
+sha256sum -c            OK on a downloaded archive, FAILED after a byte was appended
+attestation             1 for the linux archive, in-toto payload
+install.sh against it   downloaded, matched the checksum, installed, --version printed 0.12.0
+smoke on that binary    init, create, commit, status, log, fsck all exit 0
+```
+
+The named risks it carried:
 
 - **Schema 8.** The tree is now named by `tree_id` with an overlay, and `paths_in_tree` answers the
   status question through `changeset_files`. Migration from older stores runs automatically on open.
@@ -159,7 +170,7 @@ The store is the part rollback cannot undo. A downgrade from 0.12.0 to 0.11.2 af
 
 ## What this page does not claim
 
-No target dates. `0.12.0` is cut from the tree this page measures, and the pipeline changes are
-marked where each stands: six implemented, two open with the reason named. The measurements above are
+No target dates. `0.12.0` is cut, and the pipeline changes are marked where each stands: five done
+and proven against the published artifacts, two open with the reason named. The measurements above are
 from this container on 10/12 and will drift, which is why they carry a date. The measurements above are from this
 container on 10/12 and will drift, which is why they carry a date.
