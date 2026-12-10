@@ -227,3 +227,38 @@ the yanked version survived until something looked at the audit output rather th
 6. Run the restore drill into a fresh directory and read a file back.
 7. Point the liveness probe at `/v1/health` and the traffic probe at `/v1/ready`; point the
    dashboard at `/v1/metrics` with a read token.
+
+## 10. Signing a release tag, once the key exists
+
+`docs/releases.md` lists tag signing as open because it needs a key that represents this project.
+This section is the procedure for the day that key exists, so the decision is the only thing left.
+
+SSH signing rather than GPG: the same key GitHub already accepts for authentication can sign, and
+`git verify-tag` needs no keyring daemon.
+
+```bash
+# once, on the machine that cuts releases
+ssh-keygen -t ed25519 -C "release signing" -f ~/.ssh/gesta_release
+git config --local gpg.format ssh
+git config --local user.signingkey ~/.ssh/gesta_release.pub
+
+# a file of who may sign, so verification is a decision and not a default
+mkdir -p .git/allowed_signers
+printf '%s %s\n' "7enlabs <7enlab@gmail.com>" "$(cat ~/.ssh/gesta_release.pub)" \
+  > .git/allowed_signers/gesta
+git config --local gpg.ssh.allowedSignersFile .git/allowed_signers/gesta
+```
+
+Then every tag is created with `-s`, and the check is part of the release, not an afterthought:
+
+```bash
+git tag -s v0.12.1 -m "gesta 0.12.1"
+git tag -v v0.12.1                       # exits 0 only when the signature matches allowed signers
+```
+
+Two things this does not do. It does not make the signature mean anything to someone who has not seen
+the public key, so publish it wherever the install instructions are. And it does not stop a tag being
+deleted and recreated; that is the ruleset's job, and the ruleset needs an admin token.
+
+The assertion a reader should make: `git tag -v` on the newest tag exits 0, and the key it names is
+the one on the project page. Anything less is a signature that says a file was signed.

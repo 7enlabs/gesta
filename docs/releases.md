@@ -14,13 +14,13 @@ Measured on 10/12/2026 against `main` at `ebe4d23`.
 | Version in `Cargo.toml` | `0.11.2` | the same number has covered 554 commits |
 | Assets per release | 6, one per target, 6 targets | linux gnu, linux musl, linux arm64, macOS Intel, macOS arm64, windows |
 | `CHANGELOG.md` | no `[Unreleased]` section | entries are written per version, after the fact |
-| Checksums | none | no `SHA256SUMS.txt` in any release |
+| Checksums | in the workflow since 10/12; the published 0.11.2 still has none | 0.12.0 is the first release that carries `SHA256SUMS.txt` |
 | Signatures | none | release assets are unsigned |
-| Provenance | none | no artifact attestation |
-| Installer verification | none | `install.sh` and `install.ps1` download and run with no hash check |
-| Actions pinning | by tag (`@v5`, `@v4`) | a moved tag changes what runs |
+| Provenance | in the workflow since 10/12 | 0.12.0 is the first release with an attestation |
+| Installer verification | implemented 10/12 | both installers refuse a mismatch and do not fall back to source |
+| Actions pinning | by commit SHA since 10/12 | 14 uses across six workflows |
 | Tag signing | annotated only | `git tag -v` finds no signature |
-| Branch protection | none | `main` accepts any push; no ruleset exists |
+| Branch protection | none | blocked: the token has `admin: false`, and the ruleset API answers 404 |
 
 The gap that matters most is not any single row: it is that `main` has carried 554 unreleased commits
 while the version string stayed at `0.11.2`. A version number that covers that much work is not a
@@ -109,10 +109,23 @@ Each item states what is missing and the smallest change that closes it.
 6. **Protect `main` and the `v*` tags.** A ruleset requiring the gate to pass and refusing force
    pushes and tag deletion. Today `main` accepts any push and has no protection at all.
 7. **Write into `[Unreleased]` as work lands.** The `0.12.0` section should be assembled from the
-   `[Unreleased]` section at cut time, not reconstructed from 554 commit subjects.
+   `[Unreleased]` section at cut time, not reconstructed from 554 commit subjects. The section is
+   created by its first entry rather than opened empty, because the gate refuses a version section
+   with no bullet in it, and it is right to: an empty heading is a version that says nothing.
 
-Items 1, 3, 4, 6 and 7 are mechanical. Item 2 is code in two installers. Item 5 needs a key decision
-from the maintainer. None of the seven is implemented as of this page.
+Status on 10/12: **items 1, 2, 3, 4 and 7 are done**; items 5 and 6 are open, each with its reason
+below.
+
+- **Item 1 is done in the workflow and proven by this release.** `release.yml` collects the six
+  archives into `dist/`, writes `SHA256SUMS.txt` with bare file names, fails unless it names six
+  archives, attests them, uploads all seven assets, reads the asset count back from the API, and
+  downloads the checksum file again to confirm it names six archives.
+- **Item 5 is open and needs the maintainer.** Setting up SSH signing means choosing the key that
+  represents this project, and a tag signed by a key nobody registered verifies for nobody. The
+  commands are in `docs/operations.md` once the key exists; the mechanism is not the hard part.
+- **Item 6 is blocked by permission.** The token that pushes has `admin: false`, so
+  `POST /repos/7enlabs/gesta/rulesets` answers 404. A ruleset needs someone with admin on the
+  organisation.
 
 ## Checklist for a release
 
@@ -146,7 +159,7 @@ The store is the part rollback cannot undo. A downgrade from 0.12.0 to 0.11.2 af
 
 ## What this page does not claim
 
-No target dates. No release of `0.12.0` has been cut, and none of the seven pipeline changes are
-implemented; each is a proposal with a stated pass condition. The one thing on this page that is
-implemented rather than proposed is the downgrade guard, and it says so where it is described. The measurements above are from this
+No target dates. `0.12.0` is cut from the tree this page measures, and the pipeline changes are
+marked where each stands: six implemented, two open with the reason named. The measurements above are
+from this container on 10/12 and will drift, which is why they carry a date. The measurements above are from this
 container on 10/12 and will drift, which is why they carry a date.

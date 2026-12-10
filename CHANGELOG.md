@@ -14,28 +14,85 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
-## [Unreleased]
+## [0.12.0] - 2026-12-10
+
+554 commits after 0.11.2: 71 features, 225 fixes, 36 performance changes, 60 documentation commits
+and 34 bench commits. The entries below are the ones a user can feel; the rest are in
+`git log v0.11.2..v0.12.0`.
 
 ### Added
 
-- `SHA256SUMS.txt` attached to every release, and both installers verify it before unpacking.
-- `actions/attest-build-provenance` in the release workflow, producing SLSA Build Level 2 provenance.
-- All GitHub Actions pinned by commit SHA rather than by tag.
+- A branch names a tree instead of copying one. Committing after a long history used to copy the whole
+  parent tree; a branch now records a tree id plus an overlay, so the cost of a commit follows the size
+  of the change and not the size of the branch. Store schema 8.
+- `remote replicate <remote> --branch <name>` follows an origin and serves a drop-in clone, publishing
+  under the origin's own branch name.
+- The MCP surface went from 12 tools to 21, so a whole session can be driven over the protocol: branch
+  create, switch and list, stash save, list and pop, undo, redo and the operation log. Every top-level
+  command is mapped in `docs/mcp-coverage.md` to a tool or a written reason it stays CLI-only; 16 of
+  the 66 commands travel through MCP.
+- Forge REST support for pull requests, CI and branch protection on GitLab, Gitea and Gitee, with a
+  live write against GitLab and Gitee.
+- Revsets, so a branch can say what it adds: `date:`, `branch:`, `author:` and set operators over
+  changesets.
+- The verbs a git user reaches for: `gesta archive`, `gesta describe`, `gesta format-patch`,
+  `gesta name-rev`, `gesta shortlog`, `gesta reflog` and `gesta clean`. A patch from `format-patch`
+  is accepted by `git apply`, and `describe` prints the shape `git describe` prints.
+- `git import --pulls N`, so a pull request can be read without push access to the fork.
+- macOS mounts a branch over loopback NFS, in CI, on both Apple targets.
+- A tag's name and target can be signed with Ed25519 and verified without a service.
+- `changeset create` and `status` record changes natively on Windows and macOS, using the platform's
+  own event source rather than polling.
+- A global `--quiet`.
+- `SHA256SUMS.txt` is attached to the release, and both installers verify it before unpacking. This is
+  the first release that carries one, so `install.sh` and `install.ps1` on 0.12.0 and later refuse an
+  archive whose checksum does not match, and neither falls back to building from source on a mismatch.
+- Every archive carries SLSA Build Level 2 provenance from `actions/attest-build-provenance`, checkable
+  with `gh attestation verify`.
 
 ### Changed
 
-- The release workflow now uploads `SHA256SUMS.txt` alongside the six archives and confirms the file
-  names every archive.
-- Installers refuse a download whose checksum does not match `SHA256SUMS.txt` and do not fall back to
-  building from source.
-- Both installers accept `GESTA_RELEASE_BASE` so the checksum path can be tested against a local
-  server.
-- All GitHub Actions in the repository are pinned by commit SHA (14 occurrences).
+- `status` no longer builds the checked-out tree to answer a question about a few paths. It asks the
+  checkout table about the paths that are missing, which is 0.8 ms for three paths against 244 ms for
+  the whole tree on a 97,399 path store.
+- On 100,000 files, `status` measures **191 to 210 ms**, which is **over** the 150 ms budget the
+  previous release claimed: the 149 ms figure was measured on 06/12 and does not reproduce on this
+  container. `bench/thresholds.py` records the row as `OVER`.
+- Every GitHub Action in this repository is pinned by commit SHA rather than by tag, so a retargeted
+  tag cannot change what runs in a job that holds `contents: write`.
+- The release workflow writes and uploads `SHA256SUMS.txt`, confirms the archive count, and reads the
+  assets back from the API instead of trusting its own upload.
+- Documentation figures are re-measured rather than carried forward: `docs/speed.md`, `docs/limits.md`,
+  `docs/thresholds.md` and `README.md` now state numbers taken on 10/12, and where an older figure
+  could not be reproduced the page says so instead of keeping it.
+- `git export` writes packfiles with `OFS_DELTA` entries instead of one loose object per object:
+  6,789,346 bytes for a 100,000 file tree against git's 6.5 to 6.6 MB, and a 40 revision history of
+  one file packs to 25,779 bytes against git's 14,724 where the same export without deltas was 447,087.
+- `fsck` on 20,000 objects went from 8,214 ms to 91 ms by answering one question instead of two.
+- `git import` of 20,000 files went from 252 s to 29 s.
 
 ### Fixed
 
-- `migrate` refused a database written by a newer binary with `Code::TooNew` (`store-too-new` in JSON,
-  exit 1, HTTP 409) rather than silently reading a newer schema as if it were its own.
+- A repository written by a newer gesta is refused instead of opened. `migrate` compared `user_version`
+  to `SCHEMA_VERSION` in one direction only, so an older binary read a newer store's tables as if they
+  were its own shape. It now answers `store-too-new`, exit 1, HTTP 409, with a message naming both
+  numbers.
+- The orphan sweep asks in id terms, where its indexes apply, instead of by hash.
+- A directory the walker skips is named rather than silently dropped, and a `changeset create` with
+  nothing to snapshot says which convention directories were skipped.
+- Every checkout writes through `write_safe`, so a symlinked parent is refused instead of followed.
+- A refusal is a document: four commands printed prose before refusing, and an agent reading the exit
+  code saw a success.
+- The audit log says `refused` when the reply was 403, and the parity step runs the script it names
+  rather than a neighbour.
+- `--json` on a command without a JSON form is refused before the command runs.
+- `--once` on replication compares the head before the fetch, so a round with nothing new says
+  unchanged instead of replaying the bundle.
+- Clap's debug assertions are no longer able to hide a broken positional order: `remote token add`
+  declared `role` at index 1 under a required positional, which panicked every debug build and no
+  release build.
+- One scratch directory per process, removed at exit: the test harness had left 41 GB and 47,000
+  directories behind across runs.
 
 ## [0.11.2] - 2026-11-22
 

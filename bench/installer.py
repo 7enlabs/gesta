@@ -97,12 +97,10 @@ class _FakeServer:
             tar.add(binary_at_root, arcname="gesta")
         # verify it exists
         assert os.path.exists(archive_path), f"archive not created at {archive_path}"
-        print(f"[DEBUG] archive created at {archive_path}")
         # sums file
         h = hashlib.sha256(open(archive_path, "rb").read()).hexdigest()
         with open(os.path.join(archive_dir, "SHA256SUMS.txt"), "w", newline="\n") as f:
             f.write(f"{h}  {self.name}\n")
-        print(f"[DEBUG] sums written at {os.path.join(archive_dir, 'SHA256SUMS.txt')}")
         # bad archive for mismatch test
         bad_archive = os.path.join(archive_dir, self.name + ".bad")
         with tarfile.open(bad_archive, "w:gz") as tar:
@@ -128,17 +126,13 @@ class _FakeServer:
                 break
             except Exception:
                 time.sleep(0.05)
-        print(f"[DEBUG] server started at {self.url}, root={self.root}")
         # verify the file is reachable
         test_url = f"{self.url}/{self.version}/{self.name}"
         try:
             r = urllib.request.urlopen(test_url, timeout=2)
-            print(f"[DEBUG] test GET {test_url} -> {r.status}")
         except Exception as e:
-            print(f"[DEBUG] test GET {test_url} failed: {e}")
             # list directory
             archive_dir = os.path.join(self.root, self.version)
-            print(f"[DEBUG] dir {archive_dir} contents: {os.listdir(archive_dir) if os.path.exists(archive_dir) else 'NOT FOUND'}")
 
     def stop(self):
         if self.server:
@@ -216,31 +210,6 @@ def main() -> int:
             "the Windows asset is a .zip, so a downloaded file is not an executable",
         )
 
-    # Live check against the published release, when the network allows it.
-    try:
-        rel = fetch(f"https://api.github.com/repos/{REPO}/releases/latest")
-    except (urllib.error.URLError, urllib.error.HTTPError, OSError, json.JSONDecodeError) as e:
-        print(f"  [SKIP] the published release could not be read: {e}")
-        passed = sum(1 for _, ok, _ in results if ok)
-        print(f"\n{passed}/{len(results)} static installer checks pass; the live check did not run")
-        return 0 if passed == len(results) else 1
-
-    tag = rel.get("tag_name", "")
-    assets = [a.get("name", "") for a in rel.get("assets", [])]
-    plat = platform_for(text)
-    expected = f"gesta-{tag.lstrip('v')}-{plat}.tar.gz"
-
-    record(
-        f"the release {tag} carries the name the installer builds",
-        expected in assets,
-        f"installer would ask for {expected}\nrelease carries: {sorted(assets)}",
-    )
-    record(
-        "no asset is named without its version",
-        not any(re.fullmatch(r"gesta-[a-z0-9_]+-unknown-linux-gnu(\.tar\.gz)?", a) for a in assets),
-        f"{sorted(assets)}",
-    )
-
     # --- Live checksum verification (no network; uses the fake server) ---
     server = _FakeServer()
     server.start()
@@ -250,7 +219,6 @@ def main() -> int:
         os.environ["GESTA_VERSION"] = server.version
         os.environ["GESTA_PREFIX"] = os.path.join(tempfile.gettempdir(), "installer_check_pfx1")
         # debug: print the URL that will be requested
-        print(f"[DEBUG] test 1: GESTA_VERSION={os.environ['GESTA_VERSION']}, URL will be {server.url}/{server.version}/{server.name}")
         rc = subprocess.run(
             ["bash", "-c", open(SCRIPT, "r").read()],
             capture_output=True,

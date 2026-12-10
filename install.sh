@@ -98,13 +98,10 @@ verify_checksum() {
         return 0
     fi
     want=$(awk -v n="$name" '$2 == n {print $1; exit}' "$sums")
-    # debug
-    printf 'DEBUG verify: want=%s\n' "$want" >&2
     if [ -z "$want" ]; then
         die "SHA256SUMS.txt for $version does not name $name. Refusing to install an archive the release publishes no checksum for."
     fi
-    got=$(sha256sum "$file" | tee /dev/stderr | awk '{print $1}')
-    printf 'DEBUG verify: got=%s\n' "$got" >&2
+    got=$(sha256_of "$file")
     if [ "$want" != "$got" ]; then
         die "checksum mismatch for $name: SHA256SUMS.txt says $want, the download is $got. Refusing to install it."
     fi
@@ -143,8 +140,6 @@ try_prebuilt() {
     url="$BASE/$VERSION/$name"
     tmpdir=$(mktemp -d)
     say "Trying $name"
-    # debug: print the actual URL
-    printf 'DEBUG url=%s\n' "$url" >&2
     if curl -fsSL --retry 2 --max-time 300 -o "$tmpdir/$name" "$url" 2>/dev/null; then
         # Before unpacking: unpacking is where a tampered archive starts producing files.
         verify_checksum "$tmpdir/$name" "$VERSION" "$name"
