@@ -8,7 +8,7 @@
 //! A pack is the header `PACK`, a version of 2, an object count, then each object as a type-and-size
 //! varint and its zlib stream. The file ends with a SHA-1 of everything before it. Beside it sits a
 //! `.idx` v2: a magic, a fanout table of 256 counts, the sorted names, a CRC32 per name, the offset
-//! per name, then the two checksums.
+//! per name, the 64 bit table a pack past 2 GiB points into, then the two checksums.
 //!
 //! This writes non-delta entries only. A delta would make the file smaller and is what git produces
 //! by default, but it is a second thing that can be wrong - a base distance off by one, a delta whose
@@ -199,6 +199,26 @@ pub fn write(objects: &[Packed]) -> ZResult<Written> {
     let mut order: Vec<usize> = (0..objects.len()).collect();
     order.sort_unstable_by(|a, b| objects[*a].hash.cmp(&objects[*b].hash));
 
+    let index = encode_index(&order, objects, &crcs, &offsets, &checksum)?;
+
+    Ok(Written {
+        pack,
+        index,
+        checksum,
+    })
+}
+
+/// Build the `.idx` v2 for a finished pack.
+///
+/// Split out from `write` so the large-offset table can be tested without a pack past 2 GiB: the
+/// offsets are an argument, not a measurement.
+fn encode_index(
+    order: &[usize],
+    objects: &[Packed],
+    crcs: &[u32],
+    offsets: &[u64],
+    checksum: &[u8; 20],
+) -> ZResult<Vec<u8>> {
     let mut index: Vec<u8> = Vec::with_capacity(objects.len() * 28 + 1024);
     index.extend_from_slice(b"\xfftOc");
     index.extend_from_slice(&2u32.to_be_bytes());
@@ -206,7 +226,7 @@ pub fn write(objects: &[Packed]) -> ZResult<Written> {
     // Fanout: for each first byte, how many names are at or below it. Counted, then summed, which
     // is the shape git reads.
     let mut fanout = [0u32; 256];
-    for i in &order {
+    for i in order {
         let name = &objects[*i].hash;
         if name.len() != 40 {
             return Err(bad(format!(
@@ -227,43 +247,40 @@ pub fn write(objects: &[Packed]) -> ZResult<Written> {
     }
 
     // Names, in order.
-    for i in &order {
+    for i in order {
         let bytes = hex::decode(&objects[*i].hash)
             .map_err(|_| bad(format!("object name {} is not hex", objects[*i].hash)))?;
         index.extend_from_slice(&bytes);
     }
 
     // CRC32 per name.
-    for i in &order {
+    for i in order {
         index.extend_from_slice(&crcs[*i].to_be_bytes());
     }
 
     // Offsets per name. A pack above 2 GiB uses a side table: the entry holds the high bit set and
-    // the index of a 64-bit offset in the trailer. A fixture export is far below that, so the large
-    // form is refused rather than written wrong - a wrong offset is a pack whose objects read as
-    // something else.
-    for i in &order {
+    // the index of a 64-bit offset in the trailer. The table is written after the 32 bit entries,
+    // before the pack checksum, and only the entries past 2 GiB name it.
+    let mut large_offsets: Vec<u64> = Vec::new();
+    for i in order {
         let offset = offsets[*i];
         if offset > 0x7fff_ffff {
-            return Err(bad(format!(
-                "object {} starts at byte {} of the pack, and a v2 index writes a 31 bit offset. \
-                 Writing a large-offset table is not implemented, so this export is refused rather \
-                 than written with an offset that points somewhere else",
-                objects[*i].hash, offset
-            )));
+            let slot = large_offsets.len() as u32;
+            large_offsets.push(offset);
+            index.extend_from_slice(&(0x8000_0000 | slot).to_be_bytes());
+        } else {
+            index.extend_from_slice(&(offset as u32).to_be_bytes());
         }
-        index.extend_from_slice(&(offset as u32).to_be_bytes());
+    }
+    for offset in &large_offsets {
+        index.extend_from_slice(&offset.to_be_bytes());
     }
 
-    index.extend_from_slice(&checksum);
+    index.extend_from_slice(checksum);
     let index_checksum = crate::store::gitobj::sha1_raw(&index);
     index.extend_from_slice(&index_checksum);
 
-    Ok(Written {
-        pack,
-        index,
-        checksum,
-    })
+    Ok(index)
 }
 
 /// Write the pack and index into `objects/pack` under `git_dir`, named the way git names them.
@@ -425,5 +442,49 @@ mod tests {
             w.index[last + 3],
         ]);
         assert_eq!(count, 7);
+    }
+
+    #[test]
+    fn an_offset_past_two_gib_is_named_through_the_64_bit_table() {
+        // The export used to refuse this shape because a v2 entry writes 31 bits and the trailer
+        // table was not implemented. Offsets are an argument here, so the table is exercised
+        // without writing a 2 GiB pack.
+        let objects = vec![blob(b"a"), blob(b"b")];
+        let order = vec![0usize, 1];
+        let offsets = vec![0x8000_0000u64 + 9, 12u64];
+        let crcs = vec![1u32, 2u32];
+        let checksum = [7u8; 20];
+        let idx = encode_index(&order, &objects, &crcs, &offsets, &checksum).unwrap();
+
+        // magic+version 8, fanout 1024, two names 40, two CRCs 8, two entries 8, one 64 bit
+        // offset 8, pack checksum 20, index checksum 20.
+        assert_eq!(idx.len(), 8 + 1024 + 40 + 8 + 8 + 8 + 20 + 20);
+
+        let entries = 8 + 1024 + 40 + 8;
+        let first = u32::from_be_bytes(idx[entries..entries + 4].try_into().unwrap());
+        let second = u32::from_be_bytes(idx[entries + 4..entries + 8].try_into().unwrap());
+        let large = if first & 0x8000_0000 != 0 {
+            first
+        } else {
+            second
+        };
+        let small = if first & 0x8000_0000 != 0 {
+            second
+        } else {
+            first
+        };
+        assert_eq!(large, 0x8000_0000, "the first large offset is slot zero");
+        assert_eq!(small, 12, "an offset under 2 GiB stays a plain entry");
+
+        let table = entries + 8;
+        assert_eq!(
+            u64::from_be_bytes(idx[table..table + 8].try_into().unwrap()),
+            0x8000_0000u64 + 9
+        );
+        assert_eq!(&idx[idx.len() - 40..idx.len() - 20], &checksum);
+        assert_eq!(
+            &crate::store::gitobj::sha1_raw(&idx[..idx.len() - 20])[..],
+            &idx[idx.len() - 20..]
+        );
     }
 }
