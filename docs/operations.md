@@ -143,8 +143,11 @@ commands read, so a dashboard cannot drift from `gesta status` or `gesta remote 
   write at once queue on the write lock; the measured 100-writer run takes about 1.2 s end to end.
   Split work with `--path`, a separate `worktree`, or separate branches when throughput matters.
 - **A bundle is built once per branch, head, depth and `have` set.** The result is cached under
-  `.gesta/bundles/`; a repeat request is a file read rather than a second compression pass. Measured
-  on a 3,000-file tree: first request 345 ms, repeat 4 ms, byte-identical.
+  `.gesta/bundles/`; a repeat request is a file read rather than a second compression pass. A
+  concurrent request for the same key waits on that bundle's file lock and then reads the same bytes,
+  so four cold clones cost one compression pass. Measured on a 3,000-file tree: first request 345 ms,
+  repeat 4 ms, byte-identical; four concurrent cold requests 320 ms against 1,200 ms for four
+  sequential builds.
 - **Bundles over 2 GiB on apply.** The HTTP clone path streams in 8 MiB parts, but applying a bundle
   is capped by the inflate guard (1 GiB per object, 2 GiB total). A repository past that needs
   `GESTA_MAX_INFLATED_BYTES` and `GESTA_MAX_INFLATED_TOTAL_BYTES` raised, plus the memory to match.
