@@ -1719,10 +1719,17 @@ pub fn cmd_watch() -> ZResult<()> {
 pub fn cmd_serve(
     bind: &str,
     port: u16,
+    stdio: bool,
     tls: Option<&str>,
     #[allow(unused_variables)] key: Option<&str>,
 ) -> ZResult<()> {
     let (root, _conn) = open_repo()?;
+
+    // An sshd forced command runs one process for one connection. The protocol is on stdin and
+    // stdout; binding a port here would open a second server the operator did not ask for.
+    if stdio {
+        return crate::transport::stdio::serve_stdio(&root);
+    }
     let auth = auth::Auth::from_entries(&read_auth_file(&root)?);
 
     // The audit collector is configured by two entries in `.gesta/audit-url` and
