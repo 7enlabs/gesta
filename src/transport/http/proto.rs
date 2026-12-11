@@ -397,14 +397,12 @@ pub fn parse_http_url(url: &str) -> ZResult<HttpUrl> {
     } else if let Some(r) = url.strip_prefix("http://") {
         (r, false, 80u16)
     } else if url.starts_with("ssh://") || looks_like_scp(url) {
-        // A caller who wrote an ssh url asked for a transport that exists for `forge pull` and not
-        // for the commands that speak the protocol themselves. The old message answered "expected a
-        // scheme" for `ssh://git@host/x/y.git`, which is wrong twice: it has a scheme, and it sends a
-        // reader looking for a typo instead of for the limitation. Name the limitation and the
-        // alternative.
+        // A caller who wrote an ssh url asked for a transport this command does not speak. The old
+        // message answered "expected a scheme" for `ssh://git@host/x/y.git`, which is wrong twice: it
+        // has a scheme, and it sends a reader looking for a typo instead of at the alternative.
         return Err(bad(format!(
-            "{} is an ssh remote, and ssh transport is not available here yet. `forge pull` speaks \
-             ssh; `forge push` and `serve` do not. Use an https url and a token, or run `git push`",
+            "{} is an ssh remote, and this command speaks http. `forge pull` and `forge push` accept \
+             ssh; use one of those for an ssh remote, or an https url and a token here",
             url
         )));
     } else {

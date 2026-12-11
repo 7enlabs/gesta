@@ -261,15 +261,19 @@ pub fn cmd_forge_push(
     repo::hooks::run(&push_root, "pre-push", &[url, branch])?;
     let (root, conn) = open_repo()?;
 
-    // The url is checked before the token, because a caller who wrote an ssh remote cannot get past
-    // this point however good their token is. Asking for a credential first sends them to fetch one
-    // for a command that will refuse it.
-    crate::transport::http::proto::parse_http_url(url)?;
+    // The url is checked before the token, because a caller who wrote a malformed url cannot get past
+    // this point however good their token is. An ssh remote is a valid url for a push now: it needs
+    // no token, because ssh does its own authentication, and the transport runs `git-receive-pack`
+    // over the same child `forge pull` uses.
+    let ssh = crate::transport::ssh::SshRemote::parse(url);
+    if ssh.is_none() {
+        crate::transport::http::proto::parse_http_url(url)?;
+    }
 
     let tok = token
         .map(|t| t.to_string())
         .or_else(|| std::env::var("GESTA_FORGE_TOKEN").ok());
-    if tok.is_none() {
+    if ssh.is_none() && tok.is_none() {
         return Err(Box::new(crate::support::error::Error::new(
             crate::support::error::Code::Usage,
             "no token: pass --token or set GESTA_FORGE_TOKEN. A public repository still needs one to \
@@ -625,7 +629,9 @@ pub fn cmd_forge_push_all(url: &str, token: Option<&str>, user: &str, json: bool
     let tok = token
         .map(|t| t.to_string())
         .or_else(|| std::env::var("GESTA_FORGE_TOKEN").ok());
-    if tok.is_none() {
+    // An ssh remote authenticates through ssh and needs no token; an http one still does.
+    let ssh = crate::transport::ssh::SshRemote::parse(url);
+    if ssh.is_none() && tok.is_none() {
         return Err(Box::new(crate::support::error::Error::new(
             crate::support::error::Code::Usage,
             "no token: pass --token or set GESTA_FORGE_TOKEN. A public repository still needs one to \

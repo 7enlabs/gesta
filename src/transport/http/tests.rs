@@ -950,15 +950,10 @@ fn an_ssh_remote_is_refused_by_naming_the_limitation_not_a_typo() {
         "git@github.com:7enlabs/gesta.git",
     ] {
         let err = parse_http_url(url).unwrap_err().to_string();
+        assert!(err.contains("ssh remote"), "{} -> got: {}", url, err);
         assert!(
-            err.contains("ssh transport is not available"),
-            "{} -> got: {}",
-            url,
-            err
-        );
-        assert!(
-            err.contains("forge pull"),
-            "{} -> the message must say which command does speak ssh, got: {}",
+            err.contains("forge"),
+            "{} -> the message must say which commands speak ssh, got: {}",
             url,
             err
         );

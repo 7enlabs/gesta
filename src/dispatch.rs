@@ -467,16 +467,25 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
                 // argument only because a non-interactive caller has no terminal, and taking it that
                 // way is warned about: the flag's own documentation says "a token in an argument is a
                 // token in the shell history and in `ps`".
-                // Check the url before asking for a credential. A caller who wrote an ssh remote
-                // cannot get past this point however good their token is, and asking for one first
-                // sends them to fetch a credential for a command that will refuse it.
-                crate::transport::http::proto::parse_http_url(&url).map_err(|e| e.to_string())?;
-                let token = cli::secret_not_in_argv(token, "GESTA_FORGE_TOKEN", "token: ", true)
-                    .map_err(|e| e.to_string())?;
-                if all {
-                    cli::cmd_forge_push_all(&url, Some(&token), &user, json)
+                // Check the url before asking for a credential. An ssh remote authenticates through
+                // ssh and needs no token; anything else has to be an http url and does.
+                let ssh = crate::transport::ssh::SshRemote::parse(&url);
+                if ssh.is_none() {
+                    crate::transport::http::proto::parse_http_url(&url)
+                        .map_err(|e| e.to_string())?;
+                }
+                let token = if ssh.is_some() {
+                    None
                 } else {
-                    cli::cmd_forge_push(&url, &branch, &remote_ref, Some(&token), &user, json)
+                    Some(
+                        cli::secret_not_in_argv(token, "GESTA_FORGE_TOKEN", "token: ", true)
+                            .map_err(|e| e.to_string())?,
+                    )
+                };
+                if all {
+                    cli::cmd_forge_push_all(&url, token.as_deref(), &user, json)
+                } else {
+                    cli::cmd_forge_push(&url, &branch, &remote_ref, token.as_deref(), &user, json)
                 }
             }
             ForgeCmd::Pull {

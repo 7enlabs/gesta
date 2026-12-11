@@ -152,6 +152,15 @@ impl SshRemote {
     pub fn remote_command(&self) -> String {
         format!("git-upload-pack {}", shell_quote(&self.path))
     }
+
+    /// The remote command for a push: the same path, the receiving end of the protocol.
+    ///
+    /// A push is the same pkt-line dialogue in the other direction, so the transport is the same
+    /// child process with one word changed. Reading a push advertisement is still reading an
+    /// advertisement; the caller is what differs.
+    pub fn push_command(&self) -> String {
+        format!("git-receive-pack {}", shell_quote(&self.path))
+    }
 }
 
 /// Split `host:port` or `host`, honouring `[v6]:port`.
@@ -212,6 +221,15 @@ impl SshSession {
     /// caller gives up. With it, ssh prints why and exits, and the caller gets a message that names
     /// the host key instead of a hang.
     pub fn open(remote: &SshRemote) -> Result<SshSession, Error> {
+        Self::open_with(remote, remote.remote_command())
+    }
+
+    /// Open a session that runs `git-receive-pack` on the remote.
+    pub fn open_push(remote: &SshRemote) -> Result<SshSession, Error> {
+        Self::open_with(remote, remote.push_command())
+    }
+
+    fn open_with(remote: &SshRemote, command: String) -> Result<SshSession, Error> {
         if let Some(problem) = refuse_host(&remote.host) {
             return Err(problem);
         }
@@ -228,7 +246,7 @@ impl SshSession {
         cmd.arg(&destination);
         // A separate argument, which ssh joins with spaces. It is already quoted, so the remote
         // shell sees one word.
-        cmd.arg(remote.remote_command());
+        cmd.arg(command);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -689,6 +707,11 @@ mod tests {
         assert_eq!(
             r.remote_command(),
             "git-upload-pack 'srv/repo.git; rm -rf ~'"
+        );
+        assert_eq!(
+            r.push_command(),
+            "git-receive-pack 'srv/repo.git; rm -rf ~'",
+            "a push is the same transport with the receiving end named"
         );
 
         // The one character single quotes cannot hold.
