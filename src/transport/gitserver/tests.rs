@@ -634,3 +634,165 @@ fn the_last_branch_cannot_be_deleted() {
 
     let _ = std::fs::remove_dir_all(&d);
 }
+
+fn shallow_oid(n: u8) -> String {
+    format!("{:040x}", n)
+}
+
+fn shallow_tree(blob: &str) -> Vec<u8> {
+    let mut body = b"100644 f\0".to_vec();
+    body.extend_from_slice(&hex::decode(blob).unwrap());
+    body
+}
+
+fn shallow_commit(tree: &str, parent: Option<&str>) -> Vec<u8> {
+    let mut body = format!("tree {tree}\n");
+    if let Some(parent) = parent {
+        body.push_str(&format!("parent {parent}\n"));
+    }
+    body.push_str("author a <a@b> 0 +0000\ncommitter a <a@b> 0 +0000\n\nmsg\n");
+    body.into_bytes()
+}
+
+/// Three commits, each with its own tree and blob, so an object count names what was sent.
+fn shallow_fixture() -> Vec<Entry> {
+    let (c1, c2, c3) = (shallow_oid(0x11), shallow_oid(0x12), shallow_oid(0x13));
+    let (t1, t2, t3) = (shallow_oid(0x21), shallow_oid(0x22), shallow_oid(0x23));
+    let (b1, b2, b3) = (shallow_oid(0x31), shallow_oid(0x32), shallow_oid(0x33));
+    vec![
+        Entry {
+            sha: c1.clone(),
+            kind: 1,
+            body: shallow_commit(&t1, None),
+        },
+        Entry {
+            sha: c2.clone(),
+            kind: 1,
+            body: shallow_commit(&t2, Some(&c1)),
+        },
+        Entry {
+            sha: c3.clone(),
+            kind: 1,
+            body: shallow_commit(&t3, Some(&c2)),
+        },
+        Entry {
+            sha: t1.clone(),
+            kind: 2,
+            body: shallow_tree(&b1),
+        },
+        Entry {
+            sha: t2.clone(),
+            kind: 2,
+            body: shallow_tree(&b2),
+        },
+        Entry {
+            sha: t3.clone(),
+            kind: 2,
+            body: shallow_tree(&b3),
+        },
+        Entry {
+            sha: b1,
+            kind: 3,
+            body: b"one\n".to_vec(),
+        },
+        Entry {
+            sha: b2,
+            kind: 3,
+            body: b"two\n".to_vec(),
+        },
+        Entry {
+            sha: b3,
+            kind: 3,
+            body: b"three\n".to_vec(),
+        },
+    ]
+}
+
+fn pack_object_count(pack: &[u8]) -> u32 {
+    u32::from_be_bytes([pack[8], pack[9], pack[10], pack[11]])
+}
+
+#[test]
+fn a_depth_one_pack_ends_at_the_tip_and_names_it_shallow() {
+    let tip = shallow_oid(0x13);
+    let plan = shallow_pack(shallow_fixture(), std::slice::from_ref(&tip), &[], 1, &[]).unwrap();
+    assert_eq!(
+        plan.shallow,
+        vec![tip],
+        "the tip is the boundary at depth one"
+    );
+    assert!(plan.unshallow.is_empty());
+    // The tip commit, its tree and its blob. The parent commit is what shallow means to leave out.
+    assert_eq!(pack_object_count(&plan.pack), 3);
+}
+
+#[test]
+fn a_depth_two_pack_keeps_one_parent_and_cuts_the_second() {
+    let plan = shallow_pack(shallow_fixture(), &[shallow_oid(0x13)], &[], 2, &[]).unwrap();
+    assert_eq!(plan.shallow, vec![shallow_oid(0x12)]);
+    assert_eq!(
+        pack_object_count(&plan.pack),
+        6,
+        "two commits, two trees, two blobs"
+    );
+}
+
+#[test]
+fn a_depth_past_the_history_has_no_boundary() {
+    let plan = shallow_pack(shallow_fixture(), &[shallow_oid(0x13)], &[], 9, &[]).unwrap();
+    assert!(plan.shallow.is_empty(), "a full history has nothing to cut");
+    assert_eq!(pack_object_count(&plan.pack), 9);
+}
+
+#[test]
+fn deepening_unshallows_a_boundary_the_client_already_has() {
+    let old = shallow_oid(0x12);
+    let plan = shallow_pack(
+        shallow_fixture(),
+        &[shallow_oid(0x13)],
+        &[],
+        9,
+        std::slice::from_ref(&old),
+    )
+    .unwrap();
+    assert!(plan.shallow.is_empty());
+    assert_eq!(plan.unshallow, vec![old]);
+}
+
+#[test]
+fn a_have_is_not_sent_back_in_a_shallow_pack() {
+    // The client holds the middle commit and asks for depth one; only the tip's objects travel.
+    let plan = shallow_pack(
+        shallow_fixture(),
+        &[shallow_oid(0x13)],
+        &[shallow_oid(0x12)],
+        1,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(plan.shallow, vec![shallow_oid(0x13)]);
+    assert_eq!(pack_object_count(&plan.pack), 3);
+}
+
+#[test]
+fn a_shallow_have_does_not_hide_the_parent_it_was_asked_for() {
+    // The client's only commit is its shallow boundary. Walking through that boundary while
+    // subtracting haves would remove the parent the deepening was asked to bring, and the pack
+    // would be empty while the shallow lines said otherwise.
+    let tip = shallow_oid(0x13);
+    let plan = shallow_pack(
+        shallow_fixture(),
+        std::slice::from_ref(&tip),
+        std::slice::from_ref(&tip),
+        2,
+        std::slice::from_ref(&tip),
+    )
+    .unwrap();
+    assert_eq!(plan.unshallow, vec![tip]);
+    assert_eq!(plan.shallow, vec![shallow_oid(0x12)]);
+    assert_eq!(
+        pack_object_count(&plan.pack),
+        3,
+        "the parent commit, its tree and its blob are the deepening"
+    );
+}

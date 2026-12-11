@@ -16,9 +16,9 @@
 //! the server's own history is exported into the scratch repository first. That one detail is the
 //! difference between a push that works and a push that reports a missing object.
 //!
-//! What is served: protocol v2 (`ls-refs`, `fetch` with `acknowledgments`), `multi_ack_detailed`
-//! negotiation, `ofs-delta` in the packs, and ref deletion. What is deliberately absent: multipack
-//! indexes, shallow beyond announcing it, partial-clone filters, and `wait-for-done`. A repository
+//! What is served: protocol v2 (`ls-refs`, `fetch` with `acknowledgments` and `deepen`),
+//! `multi_ack_detailed` negotiation, `ofs-delta` in the packs, and ref deletion. What is
+//! deliberately absent: multipack indexes, partial-clone filters, and `wait-for-done`. A repository
 //! that advertises a capability it does not implement is worse than one that advertises less: the
 //! client takes the offer and then hangs.
 //!
@@ -58,6 +58,14 @@ pub fn pkt_line(payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(format!("{:04x}", payload.len() + 4).as_bytes());
     out.extend_from_slice(payload);
     out
+}
+
+/// The delimiter packet, which separates sections of one v2 response.
+///
+/// Distinct from `flush`: a flush ends the response, a delimiter says another section follows. A
+/// reader that sends a flush after `acknowledgments` makes the client stop before the pack.
+pub fn delimiter() -> Vec<u8> {
+    b"0001".to_vec()
 }
 
 /// The flush packet, which ends a section of the conversation.
@@ -217,6 +225,200 @@ pub(crate) fn reachable_from(
                 }
             }
             // A tree names blobs and subtrees.
+            2 => {
+                if let Ok(parsed) = crate::store::gitobj::parse_tree(&e.body) {
+                    for ent in parsed {
+                        stack.push(ent.hash);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    seen
+}
+
+/// The pack and the boundary lines a `deepen` request needs.
+pub struct ShallowPack {
+    /// The objects within the requested depth, in a pack git can read.
+    pub pack: Vec<u8>,
+    /// Commits whose parents are not in the pack, for the `shallow-info` section.
+    pub shallow: Vec<String>,
+    /// Client boundaries that are now inside the cut, for the same section.
+    pub unshallow: Vec<String>,
+}
+
+/// Build the pack a `deepen` request needs.
+///
+/// Git counts depth from the tip along the ancestry: `--depth 1` is the tip alone, and the commit
+/// it would have walked to becomes a shallow boundary. The boundary has to be named in the
+/// `shallow-info` section, or the client stores a commit whose parent it does not have and every
+/// later walk fails.
+///
+/// Objects come from the same export the ordinary fetch uses, so the pack is built by the one
+/// writer that also handles deltas. Parent edges are followed only while the parent is within
+/// `depth`; a tree is always followed whole, because a shallow commit still carries its full tree.
+pub fn shallow_pack(
+    entries: Vec<Entry>,
+    wants: &[String],
+    haves: &[String],
+    depth: usize,
+    client_shallow: &[String],
+) -> ZResult<ShallowPack> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let depth = depth.max(1);
+    // What the client already holds, read before the entries are moved into the map.
+    let held = if haves.is_empty() {
+        HashSet::new()
+    } else {
+        reachable_from_respecting_shallow(&entries, haves, client_shallow)
+    };
+
+    let mut by_sha: HashMap<String, Entry> =
+        entries.into_iter().map(|e| (e.sha.clone(), e)).collect();
+
+    // The commit graph, read from the bodies: the export holds no history index.
+    let mut parents: HashMap<String, Vec<String>> = HashMap::new();
+    for (sha, e) in &by_sha {
+        if e.kind == 1 {
+            if let Ok(c) = crate::store::gitobj::parse_commit(&e.body) {
+                parents.insert(sha.clone(), c.parents);
+            }
+        }
+    }
+
+    // Level is the shortest distance from a want along parent edges. Parents at `depth` are cut,
+    // which makes the commit at `depth - 1` the boundary.
+    let mut level: HashMap<String, usize> = HashMap::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    for w in wants {
+        if by_sha.contains_key(w) && !level.contains_key(w) {
+            level.insert(w.clone(), 0);
+            queue.push_back(w.clone());
+        }
+    }
+    while let Some(sha) = queue.pop_front() {
+        let d = level[&sha];
+        if d + 1 >= depth {
+            continue;
+        }
+        if let Some(ps) = parents.get(&sha) {
+            for p in ps {
+                if !level.contains_key(p) && by_sha.contains_key(p) {
+                    level.insert(p.clone(), d + 1);
+                    queue.push_back(p.clone());
+                }
+            }
+        }
+    }
+
+    let kept: HashSet<String> = level.keys().cloned().collect();
+    let mut shallow: Vec<String> = Vec::new();
+    for sha in &kept {
+        if let Some(ps) = parents.get(sha) {
+            if ps.iter().any(|p| !kept.contains(p)) {
+                shallow.push(sha.clone());
+            }
+        }
+    }
+    shallow.sort();
+
+    let mut unshallow: Vec<String> = Vec::new();
+    for s in client_shallow {
+        if kept.contains(s) {
+            if let Some(ps) = parents.get(s) {
+                if ps.iter().all(|p| kept.contains(p)) {
+                    unshallow.push(s.clone());
+                }
+            }
+        }
+    }
+    unshallow.sort();
+
+    // Every kept commit and its whole tree. Parent commits are not followed: that is the cut the
+    // shallow lines announce.
+    let mut needed: HashSet<String> = HashSet::new();
+    let mut stack: Vec<String> = kept.iter().cloned().collect();
+    while let Some(sha) = stack.pop() {
+        if !needed.insert(sha.clone()) {
+            continue;
+        }
+        let Some(e) = by_sha.get(&sha) else { continue };
+        match e.kind {
+            1 => {
+                if let Ok(c) = crate::store::gitobj::parse_commit(&e.body) {
+                    if !c.tree.is_empty() {
+                        stack.push(c.tree);
+                    }
+                }
+            }
+            2 => {
+                if let Ok(ents) = crate::store::gitobj::parse_tree(&e.body) {
+                    for ent in ents {
+                        stack.push(ent.hash);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    needed.retain(|s| !held.contains(s));
+
+    let mut pack_entries: Vec<Entry> = Vec::with_capacity(needed.len());
+    for sha in &needed {
+        if let Some(e) = by_sha.remove(sha) {
+            pack_entries.push(e);
+        }
+    }
+    let pack = write_pack(&pack_entries)?;
+    Ok(ShallowPack {
+        pack,
+        shallow,
+        unshallow,
+    })
+}
+
+/// Every object the named commits reach, stopping at the commits the client reports as shallow.
+///
+/// A shallow client holds the boundary commit and its tree, not that commit's parents. Walking
+/// through the boundary would subtract objects the client does not have, and the deepening fetch
+/// would then send a pack that omits the very commits it was asked for.
+fn reachable_from_respecting_shallow(
+    entries: &[Entry],
+    have: &[String],
+    shallow: &[String],
+) -> std::collections::HashSet<String> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut by_sha: HashMap<&str, &Entry> = HashMap::with_capacity(entries.len());
+    for e in entries {
+        by_sha.insert(e.sha.as_str(), e);
+    }
+    let boundary: HashSet<&str> = shallow.iter().map(|s| s.as_str()).collect();
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut stack: Vec<String> = have.to_vec();
+    while let Some(sha) = stack.pop() {
+        if !seen.insert(sha.clone()) {
+            continue;
+        }
+        let Some(e) = by_sha.get(sha.as_str()) else {
+            continue;
+        };
+        match e.kind {
+            1 => {
+                if let Ok(c) = crate::store::gitobj::parse_commit(&e.body) {
+                    if !c.tree.is_empty() {
+                        stack.push(c.tree);
+                    }
+                    if !boundary.contains(sha.as_str()) {
+                        for p in c.parents {
+                            stack.push(p);
+                        }
+                    }
+                }
+            }
             2 => {
                 if let Ok(parsed) = crate::store::gitobj::parse_tree(&e.body) {
                     for ent in parsed {

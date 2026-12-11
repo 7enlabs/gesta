@@ -31,9 +31,10 @@
 //! The command's own arguments follow a second flush. Getting that structure wrong produces a client
 //! that hangs waiting for a section that never ends, so each piece is separated explicitly here.
 //!
-//! What is not implemented: `shallow`, `filter` (partial clone) and `wait-for-done`. They are not
-//! advertised either. A capability a server declares and cannot honour is worse than one it omits,
-//! because the client has no way to fall back.
+//! `shallow` is implemented: a fetch that names `deepen` is served a pack cut at that depth, with
+//! the boundary commits in a `shallow-info` section. `filter` (partial clone) and `wait-for-done`
+//! are not, and are not advertised: a capability a server declares and cannot honour is worse than
+//! one it omits, because the client has no way to fall back.
 
 use std::collections::HashSet;
 
@@ -76,18 +77,10 @@ pub fn capability_advertisement(version: &str) -> Vec<u8> {
     out.extend_from_slice(&pkt_line(b"ls-refs=unborn\n"));
     // `ref-in-want` is deliberately absent: it would need a way to send objects for a ref name
     // rather than a sha, and the v0 path already covers that case.
-    // `shallow` is deliberately absent (#175). The module docs already said shallow fetch is not
-    // implemented and "not advertised either", and the code advertised it anyway. A v2 client that
-    // sees `fetch=shallow` sends `deepen` arguments and believes it received a shallow history; this
-    // server answers with the whole pack and no error, so the client's own record of what it holds
-    // is wrong from then on. A capability a server declares and cannot honour is worse than one it
-    // omits, because the client has no way to fall back - which is what the module docs say and what
-    // this line now follows.
-    //
-    // The bundle path does support depth (`build_bundle_with_depth`, used by the native `clone
-    // --depth`), so a native shallow clone still works; it is only the git protocol surface that
-    // cannot honour the request.
-    out.extend_from_slice(&pkt_line(b"fetch=\n"));
+    // `shallow` is advertised because the fetch handler honours `deepen`: it cuts the pack at the
+    // requested depth and names the boundary commits in `shallow-info`. `filter` and
+    // `wait-for-done` stay out, for the reason the module docs give.
+    out.extend_from_slice(&pkt_line(b"fetch=shallow\n"));
     out.extend_from_slice(&pkt_line(b"object-format=sha1\n"));
     out.extend_from_slice(&crate::transport::gitserver::flush());
     out
@@ -233,6 +226,38 @@ pub fn parse_fetch(body: &[u8]) -> (Vec<String>, Vec<String>, bool) {
     (wants, haves, done)
 }
 
+/// Read the shallow arguments out of a v2 `fetch` request.
+///
+/// `deepen N` asks for N commits from the tip; `shallow <oid>` names a boundary the client already
+/// holds, which is how a second fetch asks to be deepened or to have its boundary confirmed. The
+/// other deepen forms (`deepen-since`, `deepen-not`, `deepen-relative`) are not advertised, so they
+/// are reported rather than silently ignored: a client that sends one is asking for a cut this
+/// server cannot make.
+pub fn parse_shallow_request(body: &[u8]) -> (Option<usize>, Vec<String>, Option<String>) {
+    let mut deepen = None;
+    let mut shallow = Vec::new();
+    let mut unsupported = None;
+    for line in read_pkt_lines(body) {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("deepen ") {
+            if let Ok(n) = rest.trim().parse::<usize>() {
+                deepen = Some(n);
+            }
+        } else if let Some(rest) = line.strip_prefix("shallow ") {
+            let sha = rest.trim();
+            if sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                shallow.push(sha.to_string());
+            }
+        } else if let Some(name) = ["deepen-since", "deepen-not", "deepen-relative"]
+            .iter()
+            .find(|name| line.starts_with(&format!("{name} ")) || line == **name)
+        {
+            unsupported = Some((*name).to_string());
+        }
+    }
+    (deepen, shallow, unsupported)
+}
+
 /// Build the v0 request body that the existing reader understands.
 ///
 /// The two protocols ask the same question and spell it differently: v0 sends bare `want <sha>` and
@@ -273,6 +298,20 @@ pub fn fetch_response(pack: &[u8]) -> Vec<u8> {
 /// makes it report `expected 'acknowledgments', received 'packfile'`. The section holds one line per
 /// sha the server recognizes, and `ready` when it has everything it needs.
 pub fn acknowledgments(haves: &[String], recognized: &[String]) -> Vec<u8> {
+    let mut out = acknowledgments_body(haves, recognized);
+    out.extend_from_slice(&crate::transport::gitserver::flush());
+    out
+}
+
+/// The same section when `shallow-info` and the pack follow it: a delimiter, not a flush.
+pub fn acknowledgments_followed(haves: &[String], recognized: &[String]) -> Vec<u8> {
+    let mut out = acknowledgments_body(haves, recognized);
+    out.extend_from_slice(&crate::transport::gitserver::delimiter());
+    out
+}
+
+/// The acknowledgments section proper, without the packet that ends it.
+fn acknowledgments_body(haves: &[String], recognized: &[String]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&pkt_line(b"acknowledgments\n"));
 
@@ -294,7 +333,28 @@ pub fn acknowledgments(haves: &[String], recognized: &[String]) -> Vec<u8> {
     if !recognized.is_empty() {
         out.extend_from_slice(&pkt_line(b"ready\n"));
     }
-    out.extend_from_slice(&crate::transport::gitserver::flush());
+    out
+}
+
+/// The `shallow-info` section a fetch sends before the pack.
+///
+/// Each `shallow <oid>` names a commit whose parents the client does not have; each `unshallow`
+/// names one it used to hold as a boundary and now has the parents for. An empty section is not
+/// written at all: a client reads the header to know a section follows, and an empty one only
+/// makes it look for lines that are not there.
+pub fn shallow_info(shallow: &[String], unshallow: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if shallow.is_empty() && unshallow.is_empty() {
+        return out;
+    }
+    out.extend_from_slice(&pkt_line(b"shallow-info\n"));
+    for sha in shallow {
+        out.extend_from_slice(&pkt_line(format!("shallow {}\n", sha).as_bytes()));
+    }
+    for sha in unshallow {
+        out.extend_from_slice(&pkt_line(format!("unshallow {}\n", sha).as_bytes()));
+    }
+    out.extend_from_slice(&crate::transport::gitserver::delimiter());
     out
 }
 
@@ -341,20 +401,10 @@ mod tests {
     }
 
     #[test]
-    fn the_advertisement_does_not_claim_shallow() {
-        // #175. This assertion was missing: the old test asked only whether the text contained
-        // "fetch", which stays true whether or not the value is honest, so `fetch=shallow` shipped
-        // for as long as the module docs said shallow was not implemented - and those docs also
-        // said it was "not advertised either". A client that negotiates shallow then receives a full
-        // pack and no error, so it believes it holds a shallow history and is wrong.
-        //
-        // A capability the server cannot honour must not be listed, which is the rule the module
-        // docs already state. Checked as a whole value rather than a substring, so a future
-        // `shallow-since` or `shallow-exclude` also has to be a deliberate decision.
-        // Checked through the pkt-line framing, not `lines()`: each line arrives with a four-byte
-        // hex length prefix, so a raw text search for a line that starts with `fetch=` finds nothing
-        // and a naive assertion would fail for the wrong reason - which is what the first version of
-        // this test did.
+    fn the_advertisement_claims_only_the_shallow_it_honours() {
+        // The fetch handler cuts a pack at `deepen` and names the boundary in `shallow-info`, so
+        // `fetch=shallow` is honest now. `filter` and `wait-for-done` are still absent, and a test
+        // that only asks whether the text contains "fetch" would not notice either way.
         let caps: Vec<String> = read_pkt_lines(&capability_advertisement("0.9.0"))
             .into_iter()
             .map(|l| l.trim().to_string())
@@ -368,13 +418,13 @@ mod tests {
                 )
             });
         assert_eq!(
-            fetch_line, "fetch=",
-            "shallow fetch is not implemented, so it must not be advertised"
+            fetch_line, "fetch=shallow",
+            "deepen is served, so shallow is the one fetch feature to advertise"
         );
         let joined = caps.join("\n");
-        // `filter` and `wait-for-done` are in the same position, and the module docs list them
-        // together with shallow as not implemented.
-        for absent in ["shallow", "filter", "wait-for-done", "ref-in-want"] {
+        // The values are checked against the whole line so a future `shallow-since` still has to be
+        // a deliberate decision.
+        for absent in ["filter", "wait-for-done", "ref-in-want"] {
             assert!(
                 !joined.contains(absent),
                 "unimplemented capability {absent:?} must stay off the list: {joined}"
@@ -482,6 +532,55 @@ mod tests {
         assert_eq!(
             naks, 1,
             "one NAK for the whole section, not one per have; got {naks} in {text:?}"
+        );
+    }
+
+    #[test]
+    fn a_deepen_request_is_read_with_its_client_boundary() {
+        let body = [
+            pkt_line(b"command=fetch\n"),
+            crate::transport::gitserver::flush(),
+            pkt_line(format!("want {}\n", "a".repeat(40)).as_bytes()),
+            pkt_line(b"deepen 2\n"),
+            pkt_line(format!("shallow {}\n", "b".repeat(40)).as_bytes()),
+            pkt_line(b"done\n"),
+            crate::transport::gitserver::flush(),
+        ]
+        .concat();
+        let (deepen, shallow, unsupported) = parse_shallow_request(&body);
+        assert_eq!(deepen, Some(2));
+        assert_eq!(shallow, vec!["b".repeat(40)]);
+        assert!(unsupported.is_none());
+    }
+
+    #[test]
+    fn an_unadvertised_deepen_form_is_reported_not_ignored() {
+        let body = [
+            pkt_line(b"deepen-since 1700000000\n"),
+            crate::transport::gitserver::flush(),
+        ]
+        .concat();
+        let (deepen, _, unsupported) = parse_shallow_request(&body);
+        assert_eq!(deepen, None);
+        assert_eq!(unsupported.as_deref(), Some("deepen-since"));
+    }
+
+    #[test]
+    fn a_shallow_info_section_names_both_sides_of_a_deepening() {
+        assert!(
+            shallow_info(&[], &[]).is_empty(),
+            "a section with no lines must not be written"
+        );
+        let out = shallow_info(&["c".repeat(40)], &["d".repeat(40)]);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("shallow-info"), "{text}");
+        assert!(
+            text.contains(&format!("shallow {}", "c".repeat(40))),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("unshallow {}", "d".repeat(40))),
+            "{text}"
         );
     }
 }
