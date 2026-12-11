@@ -16,5 +16,6 @@ pub mod sign;
 pub mod signal;
 pub mod sigv4;
 pub mod ssh;
+pub mod stdio;
 #[cfg(feature = "tls")]
 pub mod tls;

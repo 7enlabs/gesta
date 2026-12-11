@@ -1095,7 +1095,7 @@ pub struct ServedRepository {
 /// v0 sends `NAK` then side-band chunks. A v2 fetch needs the same bytes under a different header, so
 /// the framing is removed and the pack returned whole. Doing it this way keeps one implementation of
 /// what objects to send, which is the part with the reasoning in it.
-fn strip_v0_framing(raw: &[u8]) -> Vec<u8> {
+pub(crate) fn strip_v0_framing(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut i = 0;
     while i + 4 <= raw.len() {

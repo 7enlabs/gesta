@@ -635,6 +635,13 @@ pub enum Cmd {
         bind: String,
         #[arg(long, default_value_t = 8787)]
         port: u16,
+        /// Serve the git protocol on stdin and stdout, for an sshd forced command
+        ///
+        /// The client's `git-upload-pack '<path>'` arrives in SSH_ORIGINAL_COMMAND, the same way
+        /// `git-shell` reads it. The path must resolve to the repository this command was started
+        /// in; anything else is refused. `--bind`, `--port` and `--tls` do not apply.
+        #[arg(long)]
+        stdio: bool,
         /// Serve over TLS. Give `self-signed` to generate a certificate, or the
         /// path to a PEM certificate.
         #[arg(long)]
