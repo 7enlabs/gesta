@@ -86,6 +86,12 @@ fn serve_upload(root: &Path) -> ZResult<()> {
 /// request ends. HTTP gives a Content-Length, and an ssh channel gives the client closing its write
 /// half after the pack, so the body is read to end of input and handed to the same receive path.
 fn serve_receive(root: &Path) -> ZResult<()> {
+    if crate::transport::http::read_only() {
+        return Err(Box::new(Error::new(
+            Code::Usage,
+            "this server is a read-only replica: send the push to the primary".to_string(),
+        )));
+    }
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let stdout = std::io::stdout();

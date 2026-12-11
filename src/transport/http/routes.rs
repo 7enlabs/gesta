@@ -97,6 +97,18 @@ fn metrics(root: &Path) -> Result<String, String> {
     .render())
 }
 
+/// Whether a request only reads, for `--read-only`.
+///
+/// A clone and a fetch are POSTs (`git-upload-pack`), so the route decides, not the method: every
+/// POST is a write except the one that asks for objects.
+pub(crate) fn is_read_only_request(method: &str, path: &str) -> bool {
+    match method {
+        "GET" | "HEAD" | "OPTIONS" => true,
+        "POST" => path.ends_with("/git-upload-pack"),
+        _ => false,
+    }
+}
+
 pub fn route(
     root: &Path,
     req: &Request,
@@ -104,6 +116,16 @@ pub fn route(
     forward: Option<&crate::support::audit_forward::Forwarder>,
 ) -> Response {
     let path = req.path.trim_end_matches('/');
+
+    // A replica answers reads and refuses writes. There is no merge protocol behind two primaries,
+    // so accepting a change here would diverge the store with nothing to reconcile it later.
+    if crate::transport::http::read_only() && !is_read_only_request(&req.method, path) {
+        return Response::error(
+            403,
+            "Forbidden",
+            "this server is a read-only replica: send the write to the primary",
+        );
+    }
 
     // Health is open so a monitor can tell the process is alive without a
     // credential. Every other route needs one when the server has tokens.

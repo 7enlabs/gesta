@@ -1455,6 +1455,18 @@ fn a_second_bundle_request_is_served_from_the_file_the_first_one_built() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A clone and a fetch are POSTs; a push is a POST too. A replica must tell them apart by route,
+/// because refusing every POST stops clones and allowing every POST accepts writes.
+#[test]
+fn a_read_only_replica_allows_a_fetch_and_refuses_a_push() {
+    assert!(is_read_only_request("GET", "/repo.git/info/refs"));
+    assert!(is_read_only_request("HEAD", "/v1/health"));
+    assert!(is_read_only_request("POST", "/repo.git/git-upload-pack"));
+    assert!(!is_read_only_request("POST", "/repo.git/git-receive-pack"));
+    assert!(!is_read_only_request("POST", "/v1/changeset"));
+    assert!(!is_read_only_request("PUT", "/v1/locks/x"));
+}
+
 /// Liveness and readiness are two questions, and answering one for the other is how a probe lies.
 ///
 /// `/v1/health` returns a constant on purpose: a probe that fails while the repository is briefly

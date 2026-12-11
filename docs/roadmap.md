@@ -153,11 +153,13 @@ cosmetic. Each one is now either fixed or written down with the number that boun
 - **Capacity was undefined.** `docs/operations.md` now names the 128-connection ceiling, the single
   writer, the bundle cache and the 2 GiB bundle-apply cap, with the measured numbers beside each.
 
-What stays open, by name: high availability and active-active **writers** need a different storage
-model, because two hosts accepting writes into their own SQLite files need a conflict protocol to
-decide whose history wins; the SQLite single-writer is the design, not a bug, and parallel agents split
-by `--path`, `worktree` or branch; a repository past 2 GiB of inflated bundle needs
-`GESTA_MAX_INFLATED_BYTES` raised.
+What stays open, by name: active-active **writers** are deliberately not supported. Two hosts accepting
+writes into their own SQLite files need a conflict protocol to decide whose history wins, and that
+protocol is a different storage model; the stable topology is one primary and any number of read
+replicas (`gesta serve --read-only`), with failover by promoting a replica after `remote replicate`
+catches up. The SQLite single-writer is the design, not a bug, and parallel agents split by `--path`,
+`worktree` or branch; a repository past 2 GiB of inflated bundle needs `GESTA_MAX_INFLATED_BYTES`
+raised.
 
 Cross-host **read** replication is not open. `gesta remote replicate <remote> --branch <name>` follows
 a branch and publishes it under the origin's name, so a client clones the replica with no `--branch`;
