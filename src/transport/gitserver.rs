@@ -49,6 +49,65 @@ pub struct Entry {
     pub body: Vec<u8>,
 }
 
+/// A partial-clone filter, as a v2 `filter` argument names one.
+///
+/// Only the forms this server can apply to a pack are represented. A spec outside them is reported
+/// rather than ignored: a client that asked for a filter and received the whole pack would believe
+/// the missing objects are absent, not filtered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectFilter {
+    /// No blobs: the client fetches each one when it needs it.
+    BlobNone,
+    /// Blobs at or below this many bytes.
+    BlobLimit(u64),
+    /// No trees and no blobs: commits only.
+    TreeDepthZero,
+}
+
+impl ObjectFilter {
+    /// Whether the pack keeps this object.
+    pub fn keeps(&self, e: &Entry) -> bool {
+        match self {
+            ObjectFilter::BlobNone => e.kind != 3,
+            ObjectFilter::BlobLimit(limit) => e.kind != 3 || e.body.len() as u64 <= *limit,
+            ObjectFilter::TreeDepthZero => e.kind == 1 || e.kind == 4,
+        }
+    }
+}
+
+/// Parse the value of a `filter` line. `None` means the spec is not one this server honours.
+pub fn parse_filter_value(spec: &str) -> Option<ObjectFilter> {
+    match spec.trim() {
+        "blob:none" => Some(ObjectFilter::BlobNone),
+        "tree:0" => Some(ObjectFilter::TreeDepthZero),
+        other => other
+            .strip_prefix("blob:limit=")
+            .and_then(parse_size)
+            .map(ObjectFilter::BlobLimit),
+    }
+}
+
+/// A size in a filter spec, which git lets carry a k, m or g suffix.
+fn parse_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (digits, multiplier) = match s.chars().last()? {
+        'k' | 'K' => (&s[..s.len() - 1], 1024u64),
+        'm' | 'M' => (&s[..s.len() - 1], 1024 * 1024),
+        'g' | 'G' => (&s[..s.len() - 1], 1024 * 1024 * 1024),
+        _ => (s, 1),
+    };
+    digits.parse::<u64>().ok()?.checked_mul(multiplier)
+}
+
+/// Whether a filtered pack keeps this object.
+///
+/// A directly wanted object always survives. A partial clone's lazy fetch names the blob it is
+/// missing while the request still carries the filter that omitted it the first time; dropping it
+/// again would answer "did not send all necessary objects" to a client asking for exactly that.
+pub fn filter_keeps(e: &Entry, filter: Option<&ObjectFilter>, wanted: &[String]) -> bool {
+    wanted.iter().any(|w| w == &e.sha) || filter.is_none_or(|f| f.keeps(e))
+}
+
 /// Frame one pkt-line: a four byte hex length that counts itself, then the payload.
 ///
 /// The length includes the header, which is the detail that makes a hand-built pkt-line fail with
@@ -258,12 +317,25 @@ pub struct ShallowPack {
 /// Objects come from the same export the ordinary fetch uses, so the pack is built by the one
 /// writer that also handles deltas. Parent edges are followed only while the parent is within
 /// `depth`; a tree is always followed whole, because a shallow commit still carries its full tree.
+#[cfg(test)]
 pub fn shallow_pack(
     entries: Vec<Entry>,
     wants: &[String],
     haves: &[String],
     depth: usize,
     client_shallow: &[String],
+) -> ZResult<ShallowPack> {
+    shallow_pack_with_filter(entries, wants, haves, depth, client_shallow, None)
+}
+
+/// The same cut, with the objects a partial-clone filter leaves out.
+pub fn shallow_pack_with_filter(
+    entries: Vec<Entry>,
+    wants: &[String],
+    haves: &[String],
+    depth: usize,
+    client_shallow: &[String],
+    filter: Option<&ObjectFilter>,
 ) -> ZResult<ShallowPack> {
     use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -368,7 +440,9 @@ pub fn shallow_pack(
     let mut pack_entries: Vec<Entry> = Vec::with_capacity(needed.len());
     for sha in &needed {
         if let Some(e) = by_sha.remove(sha) {
-            pack_entries.push(e);
+            if filter_keeps(&e, filter, wants) {
+                pack_entries.push(e);
+            }
         }
     }
     let pack = write_pack(&pack_entries)?;
@@ -635,6 +709,15 @@ pub fn advertise(root: &std::path::Path) -> ZResult<Vec<u8>> {
 /// side. Writing the pack straight into the response without the side-band wrapper makes a client
 /// that negotiated `side-band-64k` read the pack bytes as channel headers and fail.
 pub fn upload_pack(root: &std::path::Path, body: &[u8]) -> ZResult<Vec<u8>> {
+    upload_pack_with_filter(root, body, None)
+}
+
+/// Answer `git-upload-pack`, leaving out the objects a partial-clone filter names.
+pub fn upload_pack_with_filter(
+    root: &std::path::Path,
+    body: &[u8],
+    filter: Option<&ObjectFilter>,
+) -> ZResult<Vec<u8>> {
     let lines = read_pkt_lines(body);
     let wanted: Vec<String> = lines
         .iter()
@@ -660,6 +743,14 @@ pub fn upload_pack(root: &std::path::Path, body: &[u8]) -> ZResult<Vec<u8>> {
     // One export gives both the refs and every object they reach, so nothing is walked twice.
     let served = crate::transport::http::open_repo_for_serve(root)?;
     let entries = served.objects;
+
+    // Only what the wants reach. This is also the whole answer for a partial-clone client that asks
+    // for one blob by name: sending every object in the repository would make the filter pointless.
+    let reachable = reachable_from(&entries, &wanted);
+    let entries: Vec<Entry> = entries
+        .into_iter()
+        .filter(|e| reachable.contains(&e.sha))
+        .collect();
 
     if wanted.is_empty() || entries.is_empty() {
         return Ok(flush());
@@ -719,6 +810,10 @@ pub fn upload_pack(root: &std::path::Path, body: &[u8]) -> ZResult<Vec<u8>> {
         kept
     };
 
+    let entries: Vec<Entry> = entries
+        .into_iter()
+        .filter(|e| filter_keeps(e, filter, &wanted))
+        .collect();
     let pack = write_pack(&entries)?;
 
     // Side-band 1 carries the pack. Each chunk is a pkt-line whose first byte is the band number,

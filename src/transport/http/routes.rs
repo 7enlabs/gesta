@@ -965,6 +965,15 @@ pub fn route(
                             format!("{name} is not supported by this server"),
                         );
                     }
+                    let (filter, bad_filter) =
+                        crate::transport::protocol_v2::parse_filter(&req.body);
+                    if let Some(spec) = bad_filter {
+                        return Response::error(
+                            400,
+                            "Bad Request",
+                            format!("filter {spec} is not supported by this server"),
+                        );
+                    }
 
                     // A fetch that named haves and did not say `done` is a negotiation round: the
                     // client asks whether anything is shared and expects `acknowledgments`. When the
@@ -988,6 +997,26 @@ pub fn route(
                                 }
                                 Err(_) => Vec::new(),
                             };
+                        if crate::transport::protocol_v2::parse_wait_for_done(&req.body) {
+                            let bytes = crate::transport::protocol_v2::acknowledgments_waiting(
+                                &haves, &known,
+                            );
+                            log_access(
+                                root,
+                                &who,
+                                "git-v2-ack",
+                                p,
+                                &format!(
+                                    "{} have(s), {} shared, waiting for done",
+                                    haves.len(),
+                                    known.len()
+                                ),
+                            );
+                            return Response::ok_with_type(
+                                bytes,
+                                "application/x-git-upload-pack-result",
+                            );
+                        }
                         let mut bytes = if deepen.is_some() && !known.is_empty() {
                             crate::transport::protocol_v2::acknowledgments_followed(&haves, &known)
                         } else {
@@ -996,34 +1025,37 @@ pub fn route(
                         if let Some(depth) = deepen {
                             if !known.is_empty() {
                                 match crate::transport::http::open_repo_for_serve(root) {
-                                    Ok(served) => match crate::transport::gitserver::shallow_pack(
-                                        served.objects,
-                                        &wants,
-                                        &haves,
-                                        depth,
-                                        &client_shallow,
-                                    ) {
-                                        Ok(plan) => {
-                                            bytes.extend(
-                                                crate::transport::protocol_v2::shallow_info(
-                                                    &plan.shallow,
-                                                    &plan.unshallow,
-                                                ),
-                                            );
-                                            bytes.extend(
-                                                crate::transport::protocol_v2::fetch_response(
-                                                    &plan.pack,
-                                                ),
-                                            );
+                                    Ok(served) => {
+                                        match crate::transport::gitserver::shallow_pack_with_filter(
+                                            served.objects,
+                                            &wants,
+                                            &haves,
+                                            depth,
+                                            &client_shallow,
+                                            filter.as_ref(),
+                                        ) {
+                                            Ok(plan) => {
+                                                bytes.extend(
+                                                    crate::transport::protocol_v2::shallow_info(
+                                                        &plan.shallow,
+                                                        &plan.unshallow,
+                                                    ),
+                                                );
+                                                bytes.extend(
+                                                    crate::transport::protocol_v2::fetch_response(
+                                                        &plan.pack,
+                                                    ),
+                                                );
+                                            }
+                                            Err(e) => {
+                                                return Response::error(
+                                                    status_of(e.as_ref()).0,
+                                                    status_of(e.as_ref()).1,
+                                                    e.to_string(),
+                                                )
+                                            }
                                         }
-                                        Err(e) => {
-                                            return Response::error(
-                                                status_of(e.as_ref()).0,
-                                                status_of(e.as_ref()).1,
-                                                e.to_string(),
-                                            )
-                                        }
-                                    },
+                                    }
                                     Err(e) => {
                                         return Response::error(
                                             status_of(e.as_ref()).0,
@@ -1048,44 +1080,49 @@ pub fn route(
                     }
                     if let Some(depth) = deepen {
                         return match crate::transport::http::open_repo_for_serve(root) {
-                            Ok(served) => match crate::transport::gitserver::shallow_pack(
-                                served.objects,
-                                &wants,
-                                &haves,
-                                depth,
-                                &client_shallow,
-                            ) {
-                                Ok(plan) => {
-                                    let mut bytes = crate::transport::protocol_v2::shallow_info(
-                                        &plan.shallow,
-                                        &plan.unshallow,
-                                    );
-                                    bytes.extend(crate::transport::protocol_v2::fetch_response(
-                                        &plan.pack,
-                                    ));
-                                    log_access(
-                                        root,
-                                        &who,
-                                        "git-v2-fetch-shallow",
-                                        p,
-                                        &format!(
-                                            "{} object bytes, {} shallow, {} unshallow",
-                                            plan.pack.len(),
-                                            plan.shallow.len(),
-                                            plan.unshallow.len()
-                                        ),
-                                    );
-                                    Response::ok_with_type(
-                                        bytes,
-                                        "application/x-git-upload-pack-result",
-                                    )
+                            Ok(served) => {
+                                match crate::transport::gitserver::shallow_pack_with_filter(
+                                    served.objects,
+                                    &wants,
+                                    &haves,
+                                    depth,
+                                    &client_shallow,
+                                    filter.as_ref(),
+                                ) {
+                                    Ok(plan) => {
+                                        let mut bytes = crate::transport::protocol_v2::shallow_info(
+                                            &plan.shallow,
+                                            &plan.unshallow,
+                                        );
+                                        bytes.extend(
+                                            crate::transport::protocol_v2::fetch_response(
+                                                &plan.pack,
+                                            ),
+                                        );
+                                        log_access(
+                                            root,
+                                            &who,
+                                            "git-v2-fetch-shallow",
+                                            p,
+                                            &format!(
+                                                "{} object bytes, {} shallow, {} unshallow",
+                                                plan.pack.len(),
+                                                plan.shallow.len(),
+                                                plan.unshallow.len()
+                                            ),
+                                        );
+                                        Response::ok_with_type(
+                                            bytes,
+                                            "application/x-git-upload-pack-result",
+                                        )
+                                    }
+                                    Err(e) => Response::error(
+                                        status_of(e.as_ref()).0,
+                                        status_of(e.as_ref()).1,
+                                        e.to_string(),
+                                    ),
                                 }
-                                Err(e) => Response::error(
-                                    status_of(e.as_ref()).0,
-                                    status_of(e.as_ref()).1,
-                                    e.to_string(),
-                                ),
-                            },
+                            }
                             Err(e) => Response::error(
                                 status_of(e.as_ref()).0,
                                 status_of(e.as_ref()).1,
@@ -1096,7 +1133,11 @@ pub fn route(
 
                     let v0_body =
                         crate::transport::protocol_v2::v0_fetch_body(&wants, &haves, done);
-                    match crate::transport::gitserver::upload_pack(root, &v0_body) {
+                    match crate::transport::gitserver::upload_pack_with_filter(
+                        root,
+                        &v0_body,
+                        filter.as_ref(),
+                    ) {
                         Ok(raw) => {
                             // `upload_pack` answers in v0 framing. The bytes it names are the answer;
                             // the header around them is the protocol.

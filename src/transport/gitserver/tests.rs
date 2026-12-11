@@ -796,3 +796,48 @@ fn a_shallow_have_does_not_hide_the_parent_it_was_asked_for() {
         "the parent commit, its tree and its blob are the deepening"
     );
 }
+
+#[test]
+fn a_wanted_blob_survives_the_filter_that_omitted_it() {
+    // A partial clone's lazy fetch names the blob it is missing and still carries `filter blob:none`.
+    // Applying the filter to an explicit want would answer the exact request with nothing.
+    let wanted = Entry {
+        sha: "a".repeat(40),
+        kind: 3,
+        body: b"alpha".to_vec(),
+    };
+    let other = Entry {
+        sha: "b".repeat(40),
+        kind: 3,
+        body: b"beta".to_vec(),
+    };
+    let filter = ObjectFilter::BlobNone;
+    assert!(!filter_keeps(&wanted, Some(&filter), &[]));
+    assert!(filter_keeps(
+        &wanted,
+        Some(&filter),
+        std::slice::from_ref(&wanted.sha)
+    ));
+    assert!(!filter_keeps(
+        &other,
+        Some(&filter),
+        std::slice::from_ref(&wanted.sha)
+    ));
+}
+
+#[test]
+fn a_blob_limit_keeps_small_blobs_and_drops_large_ones() {
+    let small = Entry {
+        sha: "c".repeat(40),
+        kind: 3,
+        body: vec![0; 10],
+    };
+    let large = Entry {
+        sha: "d".repeat(40),
+        kind: 3,
+        body: vec![0; 2048],
+    };
+    let filter = ObjectFilter::BlobLimit(1024);
+    assert!(filter_keeps(&small, Some(&filter), &[]));
+    assert!(!filter_keeps(&large, Some(&filter), &[]));
+}

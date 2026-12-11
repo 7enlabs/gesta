@@ -31,10 +31,12 @@
 //! The command's own arguments follow a second flush. Getting that structure wrong produces a client
 //! that hangs waiting for a section that never ends, so each piece is separated explicitly here.
 //!
-//! `shallow` is implemented: a fetch that names `deepen` is served a pack cut at that depth, with
-//! the boundary commits in a `shallow-info` section. `filter` (partial clone) and `wait-for-done`
-//! are not, and are not advertised: a capability a server declares and cannot honour is worse than
-//! one it omits, because the client has no way to fall back.
+//! `shallow`, `filter` and `wait-for-done` are implemented: a fetch that names `deepen` is served a
+//! pack cut at that depth with the boundary in `shallow-info`, a fetch that names a filter is served
+//! the objects the filter keeps, and a negotiation that names `wait-for-done` is answered with
+//! acknowledgments until a request carries `done`. A capability is advertised only when the handler
+//! honours it: a capability a server declares and cannot honour is worse than one it omits, because
+//! the client has no way to fall back.
 
 use std::collections::HashSet;
 
@@ -77,10 +79,11 @@ pub fn capability_advertisement(version: &str) -> Vec<u8> {
     out.extend_from_slice(&pkt_line(b"ls-refs=unborn\n"));
     // `ref-in-want` is deliberately absent: it would need a way to send objects for a ref name
     // rather than a sha, and the v0 path already covers that case.
-    // `shallow` is advertised because the fetch handler honours `deepen`: it cuts the pack at the
-    // requested depth and names the boundary commits in `shallow-info`. `filter` and
-    // `wait-for-done` stay out, for the reason the module docs give.
-    out.extend_from_slice(&pkt_line(b"fetch=shallow\n"));
+    // `shallow` is advertised because the fetch handler honours `deepen`; `filter` because it drops
+    // the objects a filter names; `wait-for-done` because it holds `ready` until a request carries
+    // `done`. A client told otherwise would wait for a pack that never comes, or look for objects the
+    // server silently kept.
+    out.extend_from_slice(&pkt_line(b"fetch=shallow filter wait-for-done\n"));
     out.extend_from_slice(&pkt_line(b"object-format=sha1\n"));
     out.extend_from_slice(&crate::transport::gitserver::flush());
     out
@@ -258,6 +261,41 @@ pub fn parse_shallow_request(body: &[u8]) -> (Option<usize>, Vec<String>, Option
     (deepen, shallow, unsupported)
 }
 
+/// Whether the client asked the server to hold `ready` until a later request says `done`.
+///
+/// v2 lets a client send haves in rounds without ending the negotiation. A stateless server cannot
+/// block on a connection, so it answers each round with acknowledgments only, and sends the pack on
+/// the request that carries `done`. Advertising `wait-for-done` without this would leave a client
+/// waiting for a pack that never comes.
+pub fn parse_wait_for_done(body: &[u8]) -> bool {
+    read_pkt_lines(body)
+        .iter()
+        .any(|line| line.trim() == "wait-for-done")
+}
+
+/// Read the partial-clone filter out of a v2 `fetch` request.
+///
+/// Returns the filter and, when the spec is one this server does not apply, the spec itself so the
+/// handler can name it in a refusal instead of silently sending the whole pack.
+pub fn parse_filter(
+    body: &[u8],
+) -> (
+    Option<crate::transport::gitserver::ObjectFilter>,
+    Option<String>,
+) {
+    for line in read_pkt_lines(body) {
+        let line = line.trim();
+        if let Some(spec) = line.strip_prefix("filter ") {
+            let spec = spec.trim();
+            return match crate::transport::gitserver::parse_filter_value(spec) {
+                Some(f) => (Some(f), None),
+                None => (None, Some(spec.to_string())),
+            };
+        }
+    }
+    (None, None)
+}
+
 /// Build the v0 request body that the existing reader understands.
 ///
 /// The two protocols ask the same question and spell it differently: v0 sends bare `want <sha>` and
@@ -298,20 +336,30 @@ pub fn fetch_response(pack: &[u8]) -> Vec<u8> {
 /// makes it report `expected 'acknowledgments', received 'packfile'`. The section holds one line per
 /// sha the server recognizes, and `ready` when it has everything it needs.
 pub fn acknowledgments(haves: &[String], recognized: &[String]) -> Vec<u8> {
-    let mut out = acknowledgments_body(haves, recognized);
+    let mut out = acknowledgments_body(haves, recognized, true);
     out.extend_from_slice(&crate::transport::gitserver::flush());
     out
 }
 
 /// The same section when `shallow-info` and the pack follow it: a delimiter, not a flush.
 pub fn acknowledgments_followed(haves: &[String], recognized: &[String]) -> Vec<u8> {
-    let mut out = acknowledgments_body(haves, recognized);
+    let mut out = acknowledgments_body(haves, recognized, true);
     out.extend_from_slice(&crate::transport::gitserver::delimiter());
     out
 }
 
+/// Acknowledgments for a `wait-for-done` round: it says what is shared and never says `ready`.
+///
+/// A `ready` here would promise a pack in this same response, which is exactly what the client
+/// asked the server not to send until it says `done`.
+pub fn acknowledgments_waiting(haves: &[String], recognized: &[String]) -> Vec<u8> {
+    let mut out = acknowledgments_body(haves, recognized, false);
+    out.extend_from_slice(&crate::transport::gitserver::flush());
+    out
+}
+
 /// The acknowledgments section proper, without the packet that ends it.
-fn acknowledgments_body(haves: &[String], recognized: &[String]) -> Vec<u8> {
+fn acknowledgments_body(haves: &[String], recognized: &[String], ready: bool) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&pkt_line(b"acknowledgments\n"));
 
@@ -330,7 +378,7 @@ fn acknowledgments_body(haves: &[String], recognized: &[String]) -> Vec<u8> {
             sent_nak = true;
         }
     }
-    if !recognized.is_empty() {
+    if ready && !recognized.is_empty() {
         out.extend_from_slice(&pkt_line(b"ready\n"));
     }
     out
@@ -401,10 +449,10 @@ mod tests {
     }
 
     #[test]
-    fn the_advertisement_claims_only_the_shallow_it_honours() {
-        // The fetch handler cuts a pack at `deepen` and names the boundary in `shallow-info`, so
-        // `fetch=shallow` is honest now. `filter` and `wait-for-done` are still absent, and a test
-        // that only asks whether the text contains "fetch" would not notice either way.
+    fn the_advertisement_claims_only_what_the_fetch_handler_honours() {
+        // The fetch handler cuts a pack at `deepen` and holds `ready` for a `wait-for-done` round, so
+        // both are honest now. `filter` is still absent, and a test that only asks whether the text
+        // contains "fetch" would not notice either way.
         let caps: Vec<String> = read_pkt_lines(&capability_advertisement("0.9.0"))
             .into_iter()
             .map(|l| l.trim().to_string())
@@ -418,18 +466,16 @@ mod tests {
                 )
             });
         assert_eq!(
-            fetch_line, "fetch=shallow",
-            "deepen is served, so shallow is the one fetch feature to advertise"
+            fetch_line, "fetch=shallow filter wait-for-done",
+            "deepen, a filter and a held pack are all served"
         );
         let joined = caps.join("\n");
         // The values are checked against the whole line so a future `shallow-since` still has to be
         // a deliberate decision.
-        for absent in ["filter", "wait-for-done", "ref-in-want"] {
-            assert!(
-                !joined.contains(absent),
-                "unimplemented capability {absent:?} must stay off the list: {joined}"
-            );
-        }
+        assert!(
+            !joined.contains("ref-in-want"),
+            "unimplemented capability must stay off the list: {joined}"
+        );
     }
 
     #[test]
@@ -532,6 +578,72 @@ mod tests {
         assert_eq!(
             naks, 1,
             "one NAK for the whole section, not one per have; got {naks} in {text:?}"
+        );
+    }
+
+    #[test]
+    fn a_wait_for_done_round_never_says_ready() {
+        // `ready` promises a pack in this response. A client that asked the server to wait for
+        // `done` would then look for a pack the server deliberately did not send.
+        let have = "a".repeat(40);
+        let out = acknowledgments_waiting(std::slice::from_ref(&have), std::slice::from_ref(&have));
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("acknowledgments"), "{text}");
+        assert!(text.contains("ACK"), "{text}");
+        assert!(
+            !text.contains("ready"),
+            "a waiting round must not promise a pack: {text}"
+        );
+        assert!(out.ends_with(b"0000"), "the section is the whole response");
+    }
+
+    #[test]
+    fn the_wait_for_done_argument_is_read_from_the_request() {
+        let body = [
+            pkt_line(b"command=fetch\n"),
+            crate::transport::gitserver::flush(),
+            pkt_line(b"wait-for-done\n"),
+            crate::transport::gitserver::flush(),
+        ]
+        .concat();
+        assert!(parse_wait_for_done(&body));
+        let plain = [
+            pkt_line(b"command=fetch\n"),
+            crate::transport::gitserver::flush(),
+            pkt_line(b"done\n"),
+            crate::transport::gitserver::flush(),
+        ]
+        .concat();
+        assert!(!parse_wait_for_done(&plain));
+    }
+
+    #[test]
+    fn a_filter_argument_is_read_and_an_unknown_one_is_named() {
+        use crate::transport::gitserver::ObjectFilter;
+        let body = |spec: &str| {
+            [
+                pkt_line(b"command=fetch\n"),
+                crate::transport::gitserver::flush(),
+                pkt_line(format!("filter {spec}\n").as_bytes()),
+                crate::transport::gitserver::flush(),
+            ]
+            .concat()
+        };
+        assert_eq!(
+            parse_filter(&body("blob:none")),
+            (Some(ObjectFilter::BlobNone), None)
+        );
+        assert_eq!(
+            parse_filter(&body("blob:limit=1k")),
+            (Some(ObjectFilter::BlobLimit(1024)), None)
+        );
+        assert_eq!(
+            parse_filter(&body("tree:0")),
+            (Some(ObjectFilter::TreeDepthZero), None)
+        );
+        assert_eq!(
+            parse_filter(&body("sparse:oid=abc")),
+            (None, Some("sparse:oid=abc".to_string()))
         );
     }
 
