@@ -252,13 +252,15 @@ Verified for push against a local `git-receive-pack` through a stand-in `ssh`: a
 reports every branch already at the commit the remote holds.
 
 `serve` is not an SSH server. What it speaks is the protocol an sshd runs: `gesta serve --stdio`
-answers `git-upload-pack` from `SSH_ORIGINAL_COMMAND` on stdin and stdout, so an existing sshd serves
-an ssh remote with a forced command and its own keys. Verified over a stand-in ssh: v2 clone, fetch and
-`--unshallow`, v0 clone and pull, and `blob:none`, `tree:0` and `blob:limit=1` partial clones with lazy
-fetch. A requested path that is not the repository the command started in is refused. Push over this
-pipe is not implemented yet. Reading a git repository over any of these transports needs `git` on the
-client regardless, because the pack is unpacked by `git unpack-objects`. That is checked up front and
-reported as the requirement it is, rather than as a missing file.
+answers `git-upload-pack` and `git-receive-pack` from `SSH_ORIGINAL_COMMAND` on stdin and stdout, so an
+existing sshd serves an ssh remote with a forced command and its own keys. Verified over a stand-in
+ssh: v2 clone, fetch and `--unshallow`, v0 clone and pull, `blob:none`, `tree:0` and `blob:limit=1`
+partial clones with lazy fetch, `git push` moving a branch, and `git push origin :dev` deleting one. A
+requested path that is not the repository the command started in is refused. A push ends where the
+client closes its write half after the pack; a deletion carries no pack, so the command list itself
+decides, and neither side waits for the other. Reading a git repository over any of these transports
+needs `git` on the client regardless, because the pack is unpacked by `git unpack-objects`. That is
+checked up front and reported as the requirement it is, rather than as a missing file.
 
 ### 6. The write is flat; the scan is not
 

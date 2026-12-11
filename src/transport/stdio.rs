@@ -18,8 +18,10 @@
 //! advertisement and carries one request per command until the client closes it. Without it, the
 //! connection starts with the v0 ref advertisement and carries one upload-pack request.
 //!
-//! Push (`git-receive-pack`) is not served here yet; the error says so rather than leaving a client
-//! waiting for an advertisement that never comes.
+//! Both services are answered: `git-upload-pack` for clone and fetch, and `git-receive-pack` for a
+//! push. The client closes its write half after the pack, which is what ends the request on a pipe.
+//! v2 is used for upload-pack when `GIT_PROTOCOL=version=2`; receive-pack is v0, which is what git
+//! speaks for a push.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -32,16 +34,22 @@ use crate::ZResult;
 /// Answer the command sshd was asked to run, reading and writing the git protocol on stdio.
 pub fn serve_stdio(root: &Path) -> ZResult<()> {
     let (service, requested) = original_command();
-    if service == "git-receive-pack" {
-        return Err(Box::new(Error::new(
-            Code::Usage,
-            "push over a stdio connection is not implemented yet: serve over http for a push, or \
-             run `git push` against the forge"
-                .to_string(),
-        )));
-    }
     check_requested_path(root, requested.as_deref())?;
+    match service.as_str() {
+        "git-upload-pack" => serve_upload(root),
+        "git-receive-pack" => serve_receive(root),
+        other => Err(Box::new(Error::new(
+            Code::Usage,
+            format!(
+                "sshd asked for {other}, which is not a service this server speaks: use \
+                 git-upload-pack or git-receive-pack"
+            ),
+        ))),
+    }
+}
 
+/// Serve a clone or fetch.
+fn serve_upload(root: &Path) -> ZResult<()> {
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let stdout = std::io::stdout();
@@ -63,11 +71,33 @@ pub fn serve_stdio(root: &Path) -> ZResult<()> {
         return Ok(());
     }
 
-    out.write_all(&ssh_advertisement(root)?)?;
+    out.write_all(&strip_service_banner(gitserver::advertise(root)?))?;
     out.flush()?;
     let body = read_v0_request(&mut input)?;
     let response = gitserver::upload_pack(root, &body)?;
     out.write_all(&response)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Serve a push.
+///
+/// The advertisement and the report are the same frames smart HTTP uses; the difference is where the
+/// request ends. HTTP gives a Content-Length, and an ssh channel gives the client closing its write
+/// half after the pack, so the body is read to end of input and handed to the same receive path.
+fn serve_receive(root: &Path) -> ZResult<()> {
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+
+    out.write_all(&strip_service_banner(gitserver::advertise_receive(root)?))?;
+    out.flush()?;
+
+    let body = read_receive_request(&mut input)?;
+    let pusher = std::env::var("USER").unwrap_or_else(|_| "ssh".to_string());
+    let report = gitserver::receive_pack_scoped(root, &body, None, None, &pusher)?;
+    out.write_all(&report)?;
     out.flush()?;
     Ok(())
 }
@@ -163,26 +193,27 @@ fn wants_v2() -> bool {
         .unwrap_or(false)
 }
 
-/// The ref advertisement an ssh client expects: the same lines as smart HTTP, without the
-/// `# service=` banner, which belongs to HTTP and would be read as a ref by ssh.
-fn ssh_advertisement(root: &Path) -> ZResult<Vec<u8>> {
-    let full = gitserver::advertise(root)?;
-    // The first pkt-line is `# service=git-upload-pack`, followed by a flush.
+/// Strip the `# service=` banner smart HTTP needs and ssh does not.
+///
+/// Both advertisements (upload-pack and receive-pack) start the same way; an ssh client would read
+/// that line as a ref, so it is removed with the flush that follows it.
+fn strip_service_banner(full: Vec<u8>) -> Vec<u8> {
+    // The first pkt-line is `# service=git-upload-pack` or `# service=git-receive-pack`.
     let Some(len) = full
         .get(..4)
         .and_then(|h| std::str::from_utf8(h).ok())
         .and_then(|h| usize::from_str_radix(h, 16).ok())
     else {
-        return Ok(full);
+        return full;
     };
     if len < 4 || len > full.len() {
-        return Ok(full);
+        return full;
     }
     let mut rest = &full[len..];
     if rest.starts_with(b"0000") {
         rest = &rest[4..];
     }
-    Ok(rest.to_vec())
+    rest.to_vec()
 }
 
 /// Handle one complete v2 request.
@@ -340,6 +371,47 @@ fn read_v0_request<R: Read>(input: &mut R) -> std::io::Result<Vec<u8>> {
     Ok(body)
 }
 
+/// Read one receive-pack request: the command pkt-lines, a flush, then the pack to end of input.
+///
+/// The pack has no length prefix in this protocol. Over HTTP the request body ends where the server
+/// stops reading; over a pipe the client shuts down its write half after the pack, so reading to end
+/// of input is what the protocol means. A push that carries no objects closes at the flush and the
+/// body is the commands alone.
+fn read_receive_request<R: Read>(input: &mut R) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(raw) = read_pkt(input)? {
+        let flush = raw == b"0000";
+        body.extend_from_slice(&raw);
+        if flush {
+            break;
+        }
+    }
+    // A deletion, or a command that sets a ref to the id it already has, carries no pack and the
+    // client keeps its write half open while it waits for the report. Reading to end of input there
+    // is a deadlock, so the commands decide whether a pack follows.
+    if !push_carries_objects(&body) {
+        return Ok(body);
+    }
+    let mut pack = Vec::new();
+    input.read_to_end(&mut pack)?;
+    body.extend_from_slice(&pack);
+    Ok(body)
+}
+
+/// Whether any command in a receive-pack request can carry objects.
+///
+/// A deletion names the zero id and a no-op names the id the ref already has; neither sends a pack.
+fn push_carries_objects(commands: &[u8]) -> bool {
+    let zero = "0".repeat(40);
+    gitserver::read_pkt_lines(commands).iter().any(|line| {
+        let mut parts = line.split_whitespace();
+        let (Some(old), Some(new)) = (parts.next(), parts.next()) else {
+            return false;
+        };
+        new != zero && new != old
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,5 +440,22 @@ mod tests {
         );
         assert!(check_requested_path(&root, Some(".")).is_ok());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_deletion_or_a_noop_carries_no_pack_and_a_push_does() {
+        let old = "a".repeat(40);
+        let new = "b".repeat(40);
+        let zero = "0".repeat(40);
+        let request = |old: &str, new: &str| {
+            [
+                pkt_line(format!("{old} {new} refs/heads/main\0report-status\n").as_bytes()),
+                crate::transport::gitserver::flush(),
+            ]
+            .concat()
+        };
+        assert!(!push_carries_objects(&request(&old, &zero)));
+        assert!(!push_carries_objects(&request(&old, &old)));
+        assert!(push_carries_objects(&request(&old, &new)));
     }
 }
