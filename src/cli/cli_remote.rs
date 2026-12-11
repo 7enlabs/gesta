@@ -503,6 +503,12 @@ pub fn cmd_gc() -> ZResult<()> {
     let bundles = crate::repo_dir(&root).join("bundles");
     if let Ok(entries) = std::fs::read_dir(&bundles) {
         for entry in entries.flatten() {
+            // A `.lock` belongs to the single-flight build, not to the cache. Removing one while
+            // another process holds it lets the next request create a second lock and build beside
+            // the first, which is the duplicate this mechanism exists to stop.
+            if entry.path().extension().is_some_and(|ext| ext == "lock") {
+                continue;
+            }
             let _ = std::fs::remove_file(entry.path());
         }
     }

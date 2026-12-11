@@ -298,6 +298,10 @@ fn ensure_bundle_file(
         return Ok(None);
     };
     let path = bundle_cache_path(root, branch, Some(&head), have, depth)?;
+    // One build per cache key, not one per caller. Four concurrent clones of one branch used to
+    // build and compress the same history four times; on a small runner that is a queue with extra
+    // steps. The lock is per file, so different branches still build in parallel.
+    let _lock = lock_bundle(&path)?;
     if path.exists() {
         return Ok(Some(path));
     }
@@ -334,6 +338,33 @@ fn ensure_bundle_file(
         }
     }
     Ok(Some(path))
+}
+
+/// Take the per-bundle build lock, so concurrent callers wait for one build instead of doing it
+/// themselves.
+///
+/// The lock is advisory and per file: a second server on the same store waits too, and a process
+/// that dies releases it with the descriptor. Windows has no `flock` here, so the build proceeds
+/// unlocked and the rename below still keeps the cache consistent.
+fn lock_bundle(path: &Path) -> ZResult<std::fs::File> {
+    use std::fs::OpenOptions;
+    let lock = path.with_extension("lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // Blocking: the holder is building the same bundle this caller needs, so waiting is the
+        // work-saving answer. A panic unwinds and drops the file, which releases the lock.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(file)
 }
 
 pub(super) fn fetch_bundle_stream<W: std::io::Write + ?Sized>(

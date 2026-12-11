@@ -1441,7 +1441,11 @@ fn a_second_bundle_request_is_served_from_the_file_the_first_one_built() {
         .expect("a bundle")
         .expect("a branch");
     let cache = std::fs::read_dir(dir.join(".gesta/bundles"))
-        .map(|d| d.count())
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().is_some_and(|x| x == "bundle"))
+                .count()
+        })
         .unwrap_or(0);
     assert_eq!(cache, 1, "the first request must leave one cached bundle");
     let second = fetch_bundle_cached(&dir, "main", &have, None)

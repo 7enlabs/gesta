@@ -132,8 +132,9 @@ walk cannot be isolated by subtraction: deleting the worktree makes every path m
 the largest lookup, which is why the "walk and compare" line prints a negative number.
 Import no longer rebuilds all blame: `bench/import_lazy_blame.py` imports 2,000
 files x 12
-commits in 4.0 s, and the first `blame` of one file takes 0.04 s. `serve` handles bundles on one
-connection at a time.
+commits in 4.0 s, and the first `blame` of one file takes 0.04 s. `serve` serves bundle requests
+concurrently, and concurrent requests for the same bundle share one build through that bundle's file
+lock.
 
 **Tokens.** Driving gesta costs about 1.14x the tokens of driving git for the same three tasks, 6 attempts
 each, every one solved; on the attempts that never hit an empty reply it is 0.68x. The row used to read

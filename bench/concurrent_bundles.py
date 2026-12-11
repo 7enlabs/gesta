@@ -18,7 +18,8 @@ whose denominator is a page-cache hit measures the page cache.
 What is asserted now:
 
   - eight warm clients cost less than one cold build (8 ms against 325 ms),
-  - four cold clients do not cost four sequential builds (2.9x against a 3.75x bound).
+  - four cold clients do not cost four sequential builds (best of three rounds against the four
+    sequential builds measured on the same machine, not a multiple of the first request).
 
 What this still does not show: whether the store read inside one bundle decode is serialised. One
 request per connection is parallel; one request's own work is not measured here.
@@ -117,6 +118,17 @@ def main():
         note(code == 200 and size > 100_000, "one cold bundle is served",
              f"{code}, {size / 1024:.0f} KB, {cold:.0f} ms")
 
+        # The serialised cost measured on this machine: four cold builds one after another, cache
+        # cleared before each. The first request also pays the server's warm-up, so `4 * cold` can
+        # exceed the real serial cost and fail a server that was building in parallel on a busy
+        # runner. That is the 3.79x-against-3.75x failure the old bound produced.
+        sequential = 0.0
+        for _ in range(4):
+            shutil.rmtree(cache_dir, ignore_errors=True)
+            started = time.perf_counter()
+            fetch(port, token)
+            sequential += (time.perf_counter() - started) * 1000
+
         warm_rows = []
         for n in (1, 2, 4, 8):
             out = []
@@ -147,28 +159,48 @@ def main():
              f"{eight:.0f} ms for 8 versus {cold:.0f} ms for one build")
 
         # And the server still does real work when the cache is cold: concurrent builds must not
-        # sit in a queue. Four, not eight, because a cold build is CPU bound: on a 2-vCPU runner
-        # eight of them contend for two cores, so the ratio measures the runner's core count and
-        # not whether the server serialises. Four against a 3.75x bound (the serialised case is
-        # 4x) still rejects a queue and leaves room for contention.
-        shutil.rmtree(cache_dir, ignore_errors=True)
-        out = []
-        started = time.perf_counter()
-        threads = [threading.Thread(target=lambda: out.append(fetch(port, token))) for _ in range(4)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        cold_four = (time.perf_counter() - started) * 1000
-        codes = {}
-        for c, _ in out:
-            codes[c] = codes.get(c, 0) + 1
-        note(codes == {200: 4}, "four cold bundles at once all succeeded", str(codes))
-        note(cold_four < cold * 3.75,
-             "four cold bundles at once are not four sequential builds",
-             f"{cold_four / cold:.1f}x one cold build")
-        print(f"  4 concurrent, cache cleared: {cold_four:7.1f} ms wall, "
-              f"{cold_four / cold:5.2f}x one cold build")
+        # sit in a queue. The bound is the serialised cost measured above, not a multiple of the
+        # first request. A serialised server lands at 1.0 every time; a parallel one lands well
+        # under it. One noisy round on a shared runner must not fail the check, so the best of
+        # three rounds is the number. Best-of-three still rejects a queue: serialisation produces
+        # no fast round to pick.
+        best = None
+        all_ok = True
+        for attempt in range(3):
+            shutil.rmtree(cache_dir, ignore_errors=True)
+            out = []
+            started = time.perf_counter()
+            threads = [
+                threading.Thread(target=lambda: out.append(fetch(port, token)))
+                for _ in range(4)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            wall = (time.perf_counter() - started) * 1000
+            codes = {}
+            for c, _ in out:
+                codes[c] = codes.get(c, 0) + 1
+            if codes != {200: 4}:
+                all_ok = False
+                note(False, "four cold bundles at once all succeeded", str(codes))
+                break
+            ratio = wall / sequential
+            print(
+                f"  round {attempt + 1}: 4 concurrent, cache cleared: {wall:7.1f} ms wall, "
+                f"{ratio:5.2f}x four sequential builds"
+            )
+            best = ratio if best is None else min(best, ratio)
+            if ratio < 0.9:
+                break
+        note(
+            all_ok and best is not None and best < 0.9,
+            "four cold bundles at once are not four sequential builds",
+            f"best {best:.2f}x of four sequential builds"
+            if best is not None
+            else "no round answered all four",
+        )
     finally:
         if srv:
             srv.terminate()
