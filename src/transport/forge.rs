@@ -191,6 +191,13 @@ pub fn parse_advertisement(raw: &[u8]) -> ZResult<Advertisement> {
 /// also the request that fails first when a token is wrong, so a push that cannot authenticate stops
 /// here rather than after sending a pack.
 pub fn advertise(endpoint: &Endpoint) -> ZResult<Advertisement> {
+    // An ssh remote advertises down the same pipe the exchange will use. Reading it here and then
+    // opening a second session for the push is one extra round trip; keeping one session alive
+    // across two functions would make the caller responsible for closing it on every error path.
+    if let Some(remote) = crate::transport::ssh::SshRemote::parse(&endpoint.base) {
+        let mut session = crate::transport::ssh::SshSession::open_push(&remote)?;
+        return parse_advertisement(&session.read_advertisement()?);
+    }
     let url = endpoint.url("/info/refs?service=git-receive-pack");
     let auth = endpoint
         .token
@@ -550,36 +557,45 @@ fn push_refs(
     }
     let body = push_body(&updates, &entries, &caps)?;
 
-    let url = endpoint.url("/git-receive-pack");
-    let auth = endpoint
-        .token
-        .as_ref()
-        .map(|t| format!("{}:{}", endpoint.user, t));
-    let (status, resp) = crate::transport::http::request_with_auth(
-        "POST",
-        &url,
-        Some(&body),
-        auth.as_deref(),
-        Some("application/x-git-receive-pack-request"),
-    )?;
+    let plain = if let Some(remote) = crate::transport::ssh::SshRemote::parse(&endpoint.base) {
+        let mut session = crate::transport::ssh::SshSession::open_push(&remote)?;
+        // receive-pack speaks first. A request written before its advertisement has been read is not
+        // the start of a conversation, and the advertisement read here is fresh enough to be the one
+        // this push answers; `old` in every command is what catches a ref that moved since.
+        let _ = session.read_advertisement()?;
+        session.exchange(&body)?
+    } else {
+        let url = endpoint.url("/git-receive-pack");
+        let auth = endpoint
+            .token
+            .as_ref()
+            .map(|t| format!("{}:{}", endpoint.user, t));
+        let (status, resp) = crate::transport::http::request_with_auth(
+            "POST",
+            &url,
+            Some(&body),
+            auth.as_deref(),
+            Some("application/x-git-receive-pack-request"),
+        )?;
 
-    if !(200..300).contains(&status) {
-        let preview: String = String::from_utf8_lossy(&resp).chars().take(300).collect();
-        return Err(Box::new(Error::new(
-            Code::Remote,
-            format!(
-                "the forge refused the push with HTTP {}: {}",
-                status, preview
-            ),
-        )));
-    }
+        if !(200..300).contains(&status) {
+            let preview: String = String::from_utf8_lossy(&resp).chars().take(300).collect();
+            return Err(Box::new(Error::new(
+                Code::Remote,
+                format!(
+                    "the forge refused the push with HTTP {}: {}",
+                    status, preview
+                ),
+            )));
+        }
 
-    // A smart server wraps the report in side-band frames when it negotiated side-band, which this
-    // client does not ask for, so the report is the body. Strip the v0 framing if one arrived anyway.
-    // GitHub chunks the answer. De-chunk first, then strip any side-band framing, then read the
-    // report - the order matters, because a chunked body whose payload is side-band frames has two
-    // layers and `strip_side_band` alone sees the chunk header as a bad frame and gives up.
-    let plain = crate::transport::http::dechunk(&resp);
+        // A smart server wraps the report in side-band frames when it negotiated side-band, which this
+        // client does not ask for, so the report is the body. Strip the v0 framing if one arrived anyway.
+        // GitHub chunks the answer. De-chunk first, then strip any side-band framing, then read the
+        // report - the order matters, because a chunked body whose payload is side-band frames has two
+        // layers and `strip_side_band` alone sees the chunk header as a bad frame and gives up.
+        crate::transport::http::dechunk(&resp)
+    };
     let report = parse_report(&crate::transport::http::strip_side_band(&plain));
 
     // Every command has to be acknowledged. A push of three refs where one was refused is a failed

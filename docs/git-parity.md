@@ -229,15 +229,17 @@ works.
 
 Ref deletion works and is tested (`bench/gate.py git-push`).
 
-### 5. SSH transport exists for `forge pull`; `forge push` and `serve` do not have one
+### 5. SSH transport exists for `forge pull` and `forge push`; `serve` does not have one
 
 `forge pull` speaks SSH itself - `src/transport/ssh.rs`, which runs `git-upload-pack` over a channel, so
-an `ssh://` or `git@host:path` remote works without the `git` binary on the client. Two bounds were
-added after a host that accepted the connection and then stayed silent held a job forever:
-`ConnectTimeout` for the handshake and a watchdog for the transfer, with the child in its own process
-group so a killed ssh cannot leave a helper holding the pipe.
+an `ssh://` or `git@host:path` remote works without the `git` binary on the client. `forge push` uses
+the same child with `git-receive-pack` on the other end: it reads the advertisement down the pipe, sends
+the command list and pack, and parses the report. An ssh push needs no token, because ssh does its own
+authentication. Two bounds were added after a host that accepted the connection and then stayed silent
+held a job forever: `ConnectTimeout` for the handshake and a watchdog for the transfer, with the child
+in its own process group so a killed ssh cannot leave a helper holding the pipe.
 
-Verified in this container, which has no `ssh` binary:
+Verified in this container, which has no `ssh` binary, for pull:
 
 ```
 $ gesta forge pull git@nowhere.invalid:x/y.git master
@@ -245,12 +247,13 @@ gesta: could not run ssh to reach git@nowhere.invalid: No such file or directory
 This transport needs an `ssh` client on PATH.
 ```
 
-`forge push` still has no SSH transport: its remote is a filesystem path, an HTTP server, or S3. `git
-push` covers that by shelling out, which depends on the git binary being present.
+Verified for push against a local `git-receive-pack` through a stand-in `ssh`: a push creates
+`refs/heads/main` with the file, `--all` moves two branches in one request, and a second `--all`
+reports every branch already at the commit the remote holds.
 
-Reading a git repository over any of these transports needs `git` on the client regardless, because the
-pack is unpacked by `git unpack-objects`. That is checked up front and reported as the requirement it
-is, rather than as a missing file.
+`serve` still has no SSH server. Reading a git repository over any of these transports needs `git` on
+the client regardless, because the pack is unpacked by `git unpack-objects`. That is checked up front
+and reported as the requirement it is, rather than as a missing file.
 
 ### 6. The write is flat; the scan is not
 
