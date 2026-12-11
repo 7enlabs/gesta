@@ -148,6 +148,11 @@ commands read, so a dashboard cannot drift from `gesta status` or `gesta remote 
   so four cold clones cost one compression pass. Measured on a 3,000-file tree: first request 345 ms,
   repeat 4 ms, byte-identical; four concurrent cold requests 320 ms against 1,200 ms for four
   sequential builds.
+- **One primary, any number of read replicas.** A replica runs `gesta serve --read-only` and answers
+  reads only: every POST, including `git-receive-pack` over http or stdio, gets 403. A write accepted
+  by a replica would diverge with no merge protocol behind it, so the refusal is in the route table.
+  Replication stays explicit (`gesta remote replicate <remote> --branch <name>`); failover is
+  promoting a replica after that command has caught up, not automatic leader election.
 - **Bundles over 2 GiB on apply.** The HTTP clone path streams in 8 MiB parts, but applying a bundle
   is capped by the inflate guard (1 GiB per object, 2 GiB total). A repository past that needs
   `GESTA_MAX_INFLATED_BYTES` and `GESTA_MAX_INFLATED_TOTAL_BYTES` raised, plus the memory to match.

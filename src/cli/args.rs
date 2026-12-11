@@ -642,6 +642,12 @@ pub enum Cmd {
         /// in; anything else is refused. `--bind`, `--port` and `--tls` do not apply.
         #[arg(long)]
         stdio: bool,
+        /// Serve reads only, refusing every write
+        ///
+        /// For a replica of a primary. A replica that accepted a write would diverge with no merge
+        /// protocol behind it, so the refusal is in the route table, not in a document.
+        #[arg(long)]
+        read_only: bool,
         /// Serve over TLS. Give `self-signed` to generate a certificate, or the
         /// path to a PEM certificate.
         #[arg(long)]

@@ -155,6 +155,23 @@ fn parse_connections(value: Option<String>) -> usize {
         .unwrap_or(MAX_CONNECTIONS)
 }
 
+/// Whether this process serves reads only.
+///
+/// A replica that accepts a write diverges from the primary and there is no merge protocol behind
+/// it, so the mode is enforced at the route table rather than left to the operator's curl. The flag
+/// is process-wide because one `gesta serve` process serves one repository in one mode.
+static READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Put this process into read-only replica mode before it starts accepting connections.
+pub fn set_read_only(on: bool) {
+    READ_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this process is a read-only replica.
+pub fn read_only() -> bool {
+    READ_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// How many bytes of request bodies may be held at once, across every connection.
 ///
 /// `MAX_BODY` caps one body and `MAX_CONNECTIONS` caps how many are in flight, and nothing capped

@@ -1726,10 +1726,12 @@ pub fn cmd_serve(
     bind: &str,
     port: u16,
     stdio: bool,
+    read_only: bool,
     tls: Option<&str>,
     #[allow(unused_variables)] key: Option<&str>,
 ) -> ZResult<()> {
     let (root, _conn) = open_repo()?;
+    crate::transport::http::set_read_only(read_only);
 
     // An sshd forced command runs one process for one connection. The protocol is on stdin and
     // stdout; binding a port here would open a second server the operator did not ask for.

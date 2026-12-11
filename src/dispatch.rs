@@ -764,9 +764,17 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             bind,
             port,
             stdio,
+            read_only,
             tls,
             key,
-        } => cli_remote::cmd_serve(&bind, port, stdio, tls.as_deref(), key.as_deref()),
+        } => cli_remote::cmd_serve(
+            &bind,
+            port,
+            stdio,
+            read_only,
+            tls.as_deref(),
+            key.as_deref(),
+        ),
         Cmd::Watch => cli_remote::cmd_watch(),
         Cmd::Fsck {
             prune,
