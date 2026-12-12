@@ -2,36 +2,37 @@
 
 This page is the release decision written down once, so the next release does not re-decide it.
 
-Measured on 10/12/2026 against `main` at `ebe4d23`.
+Measured on 10/12/2026 against `main` at `ebe4d23`, and re-measured on 12/12/2026 against `main` at `02bc2f0`.
 
 ## Where the project stands
 
 | Fact | Value | What it means |
 |---|---|---|
-| Tags | 13, latest `v0.12.3` | 0.12.3 makes the status fix apply to branches with history, not just a fresh tree |
-| Last release | 2026-12-10, `v0.12.3`, seven assets | the release run is the test of `upload-artifact@v7`, `download-artifact@v8` and `actions/attest@v4.2.2` |
+| Tags | 18, latest `v0.14.0` | 0.14.0 adds `attach` and writes checkpoints as manifests of the tree, not changesets |
+| Last release | 2026-12-12, `v0.14.0`, seven assets | the release run is the test of `upload-artifact@v7`, `download-artifact@v8` and `actions/attest@v4.2.2` |
 | Commits in `v0.12.0` | **554** since `v0.11.2` (71 feat, 225 fix, 36 perf, 60 docs, 34 bench) | released, not carried |
-| Version in `Cargo.toml` | `0.12.3` | matches the tag, which is the check the checklist names |
+| Version in `Cargo.toml` | `0.14.0` | matches the tag, which is the check the checklist names |
 | Assets per release | 7: six archives plus `SHA256SUMS.txt` | linux gnu, linux musl, linux arm64, macOS Intel, macOS arm64, windows |
 | `CHANGELOG.md` | no `[Unreleased]` section | entries are written per version, after the fact |
-| Checksums | 0.12.0 carries `SHA256SUMS.txt` with six lines | verified by downloading one archive and running `sha256sum -c`: OK, and FAILED after a byte was appended |
+| Checksums | 0.14.0 carries `SHA256SUMS.txt` with six lines | verified by downloading the Linux archive and running `sha256sum -c`: OK. The negative case was measured on 0.12.0: FAILED after a byte was appended |
 | Signatures | none | release assets are unsigned |
-| Provenance | 0.12.0 carries one attestation per archive | `GET /repos/7enlabs/gesta/attestations/sha256:<digest>` answers 1, payload `application/vnd.in-toto+json` |
-| Installer verification | `install.sh` ran against the published 0.12.3, three ways: `GESTA_VERSION=0.12.3`, `GESTA_VERSION=v0.12.3` and no version at all | each downloaded the prebuilt archive, matched `SHA256SUMS.txt`, installed, and `gesta --version` printed 0.12.3. The first of those is the case that used to fail: the URL was built from `0.12.3` while the tag is `v0.12.3` |
+| Provenance | 0.14.0 carries one attestation per archive | `gh attestation verify` on the Linux archive exits 0; on 0.12.0, `GET /repos/7enlabs/gesta/attestations/sha256:<digest>` answered 1, payload `application/vnd.in-toto+json` |
+| Installer verification | `install.sh` ran against the published 0.14.0, three ways: `GESTA_VERSION=0.14.0`, `GESTA_VERSION=v0.14.0` and no version at all | each downloaded the prebuilt archive, matched `SHA256SUMS.txt`, installed, and `gesta --version` printed 0.14.0. The first of those is the case that used to fail: the URL was built from `0.14.0` while the tag is `v0.14.0` |
 | Actions pinning | by commit SHA, on current majors: checkout v7.0.1, upload-artifact v7.0.2, download-artifact v8.0.2, attest v4.2.2 | 14 uses across six workflows |
-| Tag signing | all three tags signed: SSH, `ed25519`, fingerprint `SHA256:HExRUM8Gsc5sJTr6qlenUGF2jgqQ4lTsoir+oVyddBM` | `git tag -v` says Good signature for each; GitHub reports `verified: true` with `reason: valid`; the signing key is registered on the `7enlab` account, and the tagger email is `7enlab@gmail.com` |
-| Branch protection | two rulesets, both `active`: `main is protected` (deletions, non-fast-forward) and `release tags are not deleted` (`refs/tags/v*`, deletions) | verified live: a force-push that rewinds `main` was refused with `push declined due to repository rule violations`, and `main` did not move |
+| Tag signing | every tag from `v0.12.0` on is signed, 9 of 18: SSH, `ed25519`, fingerprint `SHA256:HExRUM8Gsc5sJTr6qlenUGF2jgqQ4lTsoir+oVyddBM` | `git tag -v` says Good signature for each; GitHub reports `verified: true` with `reason: valid`; the signing key is registered on the `7enlab` account, and the tagger email is `7enlab@gmail.com`. The nine unsigned tags are `v0.7.0` to `v0.11.2`, which predate the policy |
+| Branch protection | two rulesets, both `active`: `main is protected` (deletions, non-fast-forward) and `release tags are not deleted` (`refs/tags/v*`, deletions) | verified live: a force-push that rewinds `main` was refused with `push declined due to repository rule violations`, and `main` did not move. The tag ruleset blocks deletion only, so re-signing a published tag is a force update and is accepted: `git push --force origin v0.14.0` moved it from `75054c5` to the signed object |
 
-The gap that matters most is not any single row: it is that `main` has carried 554 unreleased commits
-while the version string stayed at `0.11.2`. A version number that covers that much work is not a
-version, it is a bookmark.
+The gap that used to matter most was not any single row: `main` carried 554 unreleased commits while
+the version string stayed at `0.11.2`. That gap is now closed. `main` is at the release commit, so
+`git rev-list --count v0.14.0..main` is 0, and the 616 commits since `v0.11.2` are released across
+0.12.x, 0.13.x and 0.14.0 rather than waiting behind the number.
 
 ## Version policy
 
 Versioning is Semantic Versioning 2.0.0. For this project the public surface, and therefore what counts
 as breaking, is exactly five things:
 
-1. **The store format.** `SCHEMA_VERSION` in `src/store/mod.rs`, currently 9. A migration upgrades
+1. **The store format.** `SCHEMA_VERSION` in `src/store/mod.rs`, currently 10. A migration upgrades
    older stores on open; see the downgrade gap below.
 2. **The JSON contract.** Every document carries `"schema": "gesta@1"`. Changing a field name, or
    removing one, is breaking.
@@ -146,6 +147,14 @@ Each item states what is missing and the smallest change that closes it.
 Status on 10/12: **items 1 to 7 are done.** Item 5 closed when the project key was created on
 `7en-server`, registered as a Signing Key on the `7enlab` account, and all three tags were signed and
 verified.
+
+Status on 12/12: **the signing backlog is closed.** Nine of eighteen tags carry signatures, and the
+nine unsigned ones are `v0.7.0` to `v0.11.2`, every one of them older than the policy. `v0.14.0` was
+signed after it had already been published, and `v0.13.3` was signed for the first time; both were
+force-updated into place, and each release workflow re-ran and re-uploaded seven assets under the new
+tag object. Checked after each push: `git tag -v` prints Good signature, `git rev-parse <tag>^{}` names
+the commit the release was built from, `git ls-remote` and the API agree on the tag object, and the
+API reports `verified: true` with `reason: valid`.
 
 - **Item 5 is done, and the first attempt at it was wrong in a way worth recording.** Re-signing an
   existing tag with `git tag -f -s -m "<message>" <tag>` names the tag and tags `HEAD`: all three tags
