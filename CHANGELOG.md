@@ -14,6 +14,30 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [0.13.2] - 2026-12-12
+
+### Added
+
+- Shallow fetches over protocol v2: a client that asks for `--depth` gets `fetch=shallow` advertised, the pack cut at the requested depth and the boundary commits named in `shallow-info`.
+- Partial clone filters and `wait-for-done`: `blob:none`, `blob:limit=<n>` and `tree:0` drop the objects they name before the pack is written, while a directly wanted object survives the filter that omitted it.
+- `forge push` over ssh: the same dialogue `forge pull` already ran, with `git-receive-pack` on the other end.
+- `serve --stdio` answers git's protocol on stdin and stdout for an sshd forced command, and receives a push on that same pipe.
+- `serve --read-only` refuses every write route with 403, including `git-receive-pack` over http and stdio, while clone and fetch stay open.
+
+### Fixed
+
+- A pack export whose offsets pass 2 GiB writes the 64 bit table a v2 index needs instead of refusing the object.
+- A cold bundle is built once for concurrent `serve` callers rather than once per caller.
+- `serve --stdio` bounds a request at 64 MiB and a pack at 512 MiB instead of reading to end of input.
+- A chunked request body whose bytes arrived with the headers no longer loses them.
+
+### Changed
+
+- `bench/gate.py` runs `bench/docs_policy.py`: a tracked plan, study or page unreachable from `AGENTS.md` fails the gate, and eleven pages were removed rather than described.
+- `docs/status.md` carries one measured 100,000-changeset number, 200.5 ms median over interleaved rounds against a 250 ms budget, instead of three.
+- The README claims the new transports invalidated are corrected.
+- The gate checks that a read-only replica refuses writes.
+
 ## [0.13.1] - 2026-12-11
 
 ### Fixed
