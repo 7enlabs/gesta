@@ -24,6 +24,7 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Fixed
 
+- The `checkpoints` table was added to the migration body while the store schema stayed at 8, so a repository written by any 0.13.x build skipped the body and `gesta checkpoint save` there answered `no such table: checkpoints`. The schema is 9, and a 0.13.3 store is upgraded and checkpoints in place.
 - A checkpoint taken over paths the previous one already listed was reported as "nothing to checkpoint" and dropped, so appending to a file the session had already recorded lost the state the checkpoint exists to keep. The record is now compared by the hash of each changed file, not by its path.
 - The README claimed a commit costs 13x git's at 500 files and 7x at 2,000. Measured again with seven commits per side: 1.16x at 100 files, 1.35x at 500, 2.13x at 2,000. The old figure timed a different command.
 
