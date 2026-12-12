@@ -43,9 +43,13 @@ thirty sections later the same measurement is `214.5 ms` in a run recorded twice
 of the two is wrong. The second is the one with the reasoning attached: it names what the first run
 measured by hand and why the hand-assembled figures disagreed with each other.
 
-Which of them is right has not been established here. Rebuilding the 100,000-file fixture and
-running `bench/status_vs_git.py` against it is the way to settle it, and that has not been done. The
-honest state is that the document contradicts itself and the contradiction is known.
+The conflict was settled on 12/12 by doing what this paragraph used to say had not been done: the
+100,000-file fixture was rebuilt (100,000 two-line files of 30 bytes each in 500 directories of 200) and
+`bench/status_vs_git.py --rounds 21` was run against `2cdba5c`. `status` read **200.5 ms** median (p10
+181.8, p90 207.3) against `git status` at **69.6 ms**, **2.88x**, recorded in `docs/git-parity.md` and
+carried by `docs/limits.md`. Neither 454.7 nor 779.5 is the current number: both were taken before the
+ignore-rule index, the pending-changeset cache and a checked-out tree that is only read when something
+is missing.
 
 ## What the review got right that this project had not written down
 

@@ -175,8 +175,10 @@ promise. The writer side is the part that needs the different model, and it is t
 - **Rebase, cherry-pick, bisect, hooks, submodules, LFS routes and notes.** They exist. The remaining
   work is fidelity and edge behaviour, which is why P5 and P7 are about conformance rather than the
   feature names.
-- **More speed on `status`.** The 100,000-file run is at the 150 ms budget. A phase that only shaves
-  a few milliseconds would hide the storage and compatibility work that changes what a team can do.
+- **More speed on `status`.** The 100,000-file run measured **200.5 ms** against a **150 ms** budget on
+  12/12, with `git status` at 69.6 ms (**2.88x**), so it is over budget rather than at it. A phase that
+  only shaves a few milliseconds would hide the storage and compatibility work that changes what a team
+  can do.
 
 ## Sources
 

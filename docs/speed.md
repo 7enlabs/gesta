@@ -118,6 +118,13 @@ store approaches: 120 commits on a small repository measured a chain of 22 links
 The wall is the working tree: walk 35 ms plus stat 39 to 46 ms, which is the cost of asking the kernel
 about 100,000 files and does not go away.
 
+That pair is the read path, not the command. Measured end to end on 12/12 against `2cdba5c`, a
+100,000-file tree of two-line files read **200.5 ms** median (p10 181.8, p90 207.3) against `git status`
+at **69.6 ms** (66.8 / 74.1): **2.88x**, and over the 150 ms budget. `bench/scale.py --sizes 100000`
+built the tree, which is 100,000 files of 30 bytes each in 500 directories of 200, and
+`bench/status_vs_git.py --rounds 21` timed the pair. The 125 and 131 ms above measure the merge path in
+isolation and did not survive as an end-to-end number; `docs/limits.md` carries the command's figure.
+
 Beyond 32 links the merge falls back to the view. That is a guard rather than a boundary anything
 reaches, and the view's cost is the safer of the two when a store does.
 
