@@ -1,63 +1,83 @@
 # Working in this repository
 
-## Commits carry the maintainer's identity, never an agent's
+Read this file once. It names the check that enforces each rule, or the page that explains why the
+rule exists. Load one reference when a task needs it; do not read `docs/` front to back.
 
-Every commit here is authored by the person who owns the change, not by the tool that typed it. The
-rule is mechanical, and breaking it is not cosmetic: a contribution to an outside project with an agent
-identity in the author field gets asked to change it, which is what happened on
-`SnowflakePowered/winfsp-rs#62`:
+## Build, test, gate
 
-> Also please take credit for the commit under your email and not your agent's.
-
-Use the repository's configured identity. Do not pass `-c user.name=... -c user.email=...` on the
-command line, because that is how a tool's own name gets into a commit that a human then has to fix
-after it is public.
-
-```sh
-git config user.name     # 7enlabs
-git config user.email    # 7enlab@gmail.com
-git commit               # no -c overrides
+```bash
+cargo build --release
+cargo test --release
+cargo clippy --release --all-targets -- -D warnings
+python3 bench/gate.py            # every step; `python3 bench/gate.py git-push` runs one
 ```
 
-The address is `7enlab@gmail.com`, not `7enltd@gmail.com`. Both appeared in this repository's history,
-which is how the wrong one kept being copied: 636 commits carry `zencli <7enltd@gmail.com>` and the
-configured identity was `zencli` until this was corrected. `7enlabs <7enlab@gmail.com>` is the identity
-the contributions are supposed to carry.
+Gate exit codes are not two-way: `0` pass, `1` fail, `2` a step name that does not exist, `3` the
+steps that ran passed and at least one did not run. **A `3` is not a pass.**
 
-**A squash merge overrides it, and this repository cannot fix that from inside.** `7enlabs` is a separate
-GitHub account from `zencli`, and the token used here belongs to `zencli`. A merge made through the API is
-created by that account, so it carries `zencli <7enltd@gmail.com>` no matter what the branch commit says.
-Measured on #776: the branch commit was `7enlabs <7enlab@gmail.com>`, and the squash that landed on `main`
-was `zencli <7enltd@gmail.com>`.
+## Commits
 
-The correct attribution only survives a merge this repository makes itself. `main` has no branch
-protection and no ruleset, so that is available - merge locally with the right identity and push the
-result, rather than pressing the button in the web UI.
+- Author and committer are the maintainer, `7enlabs <7enlab@gmail.com>`. Do not pass
+  `-c user.name/-c user.email`: that is how an agent identity reached a public commit once.
+- A squash merge through the GitHub API rewrites the author to the token's account (`zencli`), so
+  attribution survives only a local merge. That is an external limit, not a rule you can fix.
+- One change per commit, and stage paths: `git add src/store/tree.rs src/store/tests.rs`. `git add
+  -A` has put a helper script into a commit here twice; a dot-prefixed Python file at the root is a
+  script written in a hurry, never source.
 
-For a commit that has already gone out, amend with `--author` **and** committer variables, then verify -
-`--amend` alone keeps the old author:
+## What a change needs
 
-```sh
-GIT_COMMITTER_NAME="<name>" GIT_COMMITTER_EMAIL="<email>" \
-  git commit --amend --author="<name> <email>" -F message.txt
-git log -1 --format='%an <%ae> / %cn <%ce>'   # both must be the person
-```
+- **A check that fails without it.** For anything a user or a client observes, prove it on the real
+  artifact: a real `git clone`, a real push, not a re-read of our own response.
+- **A measurement when the change is about cost**, on both sides at their best. Budgets live in
+  `bench/thresholds.py`; a budget is raised only by a measurement showing the old one was wrong.
+- **English** for code, comments, commits, issues and documentation.
+- **No plans, roadmaps or studies in the tree.** The issue tracker is where work in progress lives;
+  `python3 bench/docs_policy.py` refuses a tracked plan, an unchecked checkbox, a doc the router does
+  not link, and a page over 32 KB.
+- **No per-change summary in the docs.** The commit message and the PR body are the record; a doc
+  that restates a feature is deleted by the same policy the next time someone touches it.
 
-## One commit in this repository's history has an agent identity, and it stays
+## Reference map
 
-`7e59d77 fix(build): take the value embed-resource 3 returns` is authored by `Z Dev
-<zdev@7enlabs.dev>`. It is 16 commits behind `main` and has no tag on it, so correcting it means
-rewriting and force-pushing 16 commits to a branch other work is based on. The rule above exists so the
-next commit does not need this paragraph; rewriting published history to fix its attribution is a worse
-trade than recording it. Every commit from here on carries the maintainer's identity.
+Load a page when its trigger fires, not before. `bench/docs_policy.py` fails if a page here is not
+linked, so a new page is added to this table in the same commit.
 
-## One change per commit, and never `git add -A`
+| Trigger | Page |
+|---|---|
+| "What does it deliberately not do, and what does it cost?" | `docs/limits.md` |
+| "Why is it shaped this way?" (a decision, a trap already paid for) | `docs/decisions.md` |
+| Backup, restore, retention, health and metrics on one host | `docs/operations.md`, `docs/backup.md` |
+| Remote backup to a bucket, and what it leaves behind | `docs/backup-remote.md` |
+| Tokens, roles, scopes, the sealed store, what must never reach a commit | `docs/credentials.md`, `docs/secrets.md` |
+| Hosting a server, an S3/R2 remote, TLS and pins | `docs/hosting.md`, `docs/s3-decision.md` |
+| Git LFS: pointers, batch API, locks, the `/repo.git` URL rule | `docs/lfs.md` |
+| Forge push, pull, pull requests, and what a forge does not give you | `docs/forge.md` |
+| The command surface and which handler file each command lives in (generated) | `docs/commands.md` |
+| Which command has an MCP tool, and the reason for each that does not (generated) | `docs/mcp-coverage.md` |
+| Which budget is over, with the number behind it (checked) | `docs/thresholds.md` |
+| What each bench proves (generated from `bench/` docstrings) | `docs/bench-index.md` |
+| Installing a released binary, and what the installer verifies | `docs/install.md` |
+| Cutting a release: version, assets, checksums, attestation | `docs/releases.md` |
+| Moving a repository from git, and what changes in the workflow | `docs/migrating-from-git.md` |
+| Concurrency: what one process guarantees, what a second writer may do | `docs/concurrency.md` |
+| Landing a series: the queue, a moved target, a refused conflict | `docs/queue.md` |
+| The JSON contract and its `schema` field | `docs/json-contract.md` |
+| Revsets: syntax, precedence, what a prefix means | `docs/revsets.md` |
+| Store layout, object identity, what a row costs | `docs/store.md`, `docs/objects.md`, `docs/model.md` |
+| Where a change came from: provenance and attestation of history | `docs/provenance.md` |
+| The automated reviewer's configuration and what it may comment on | `docs/pr-agent.md` |
 
-`git add -A` has put a helper script into a commit here twice. Stage the paths the change is about:
+## Traps that cost a day
 
-```sh
-git add src/store/tree.rs src/store/tests.rs
-```
-
-A dot-prefixed Python file at the root is a script written in a hurry, never source; `.gitignore`
-refuses that shape.
+- **A chunked request body carries bytes that arrived with the headers.** `read_chunked_body` takes
+  any `Read`; the buffered path chains the header remainder in front of the socket. Building the
+  reader on the socket alone made every push over 1 MB answer 400 (#789).
+- **Bytes read with a header belong to whatever follows it.** The same shape appears in stdio and
+  streamed upload paths; search for the chain before writing a second reader.
+- **`git add -A`** puts helper scripts into commits, which then disappear from `git status`.
+- **A squash merge rewrites the author** (see Commits above).
+- **Verify a push by hash, not exit code**: `git rev-parse HEAD` == `git ls-remote origin
+  refs/heads/<branch>`.
+- **Do not edit the tree while the gate is running**, and do not run a second gate: it exits `2`
+  with `another gate is running` and checks nothing.

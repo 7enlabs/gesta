@@ -11,7 +11,7 @@ treats as a finding.
 
 ## Why one file
 
-The numbers here were scattered across `docs/speed.md`, `docs/storage.md` and the roadmap. Each one was
+The numbers here used to live in pages that stated them once and were never re-checked. Each one was
 true when written and none was re-checked, so a reader could not tell a measured ceiling from an
 intention. Putting them together makes the difference visible in one column: `measured`, and beside it
 whether the gate re-measures the row or only records the date it was taken.

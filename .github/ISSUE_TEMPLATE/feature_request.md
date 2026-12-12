@@ -22,7 +22,7 @@ day is worth more than one of ten minutes a year.
 
 ## Is it absent on purpose
 
-Read `docs/git-parity.md` first. Some commands are missing because they are deliberately out of scope,
+Read `docs/limits.md` first. Some commands are missing because they are deliberately out of scope,
 and the file says why. If your request is one of those, say why the reason does not hold for your case.
 
 ## Would you write the check

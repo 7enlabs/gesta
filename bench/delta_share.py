@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Would delta-ing a new file against a neighbour of the same shape pay?
 
-`docs/storage.md` records that packing small objects into segments made the repository larger, and
+`docs/decisions.md` records (N6) that packing small objects into segments made the repository larger, and
 that the remaining gap to git is spread across six per-path tables rather than concentrated in one
 place. It also names the thing git does that this does not: a file with the same prologue as the file
 next to it is stored as a delta against it, while this store has no base for a path it has never seen.

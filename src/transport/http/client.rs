@@ -750,7 +750,7 @@ pub(crate) fn complete_body(head_text: &str, payload: Vec<u8>) -> ZResult<Vec<u8
 /// Fetch one object by id from a remote that serves `/v1/object`.
 ///
 /// The alternative is a bundle: a repository with a 1 GB of binaries hands over 2 GB for a reader
-/// that wanted one file (docs/speed.md measures the clone). Objects are content addressed and
+/// that wanted one file (the clone bench measures it). Objects are content addressed and
 /// immutable, so one of them is a safe thing to ask for on its own and a safe thing to cache forever.
 pub fn fetch_object(base: &str, id: &str, token: Option<&str>) -> ZResult<Vec<u8>> {
     let url = format!("{}/v1/object?id={}", base.trim_end_matches('/'), id);

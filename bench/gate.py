@@ -396,7 +396,7 @@ def main():
         )
 
     if want("markers"):
-        # Two conflict markers sat in docs/harness.md through a merge and a release because nothing
+        # Two conflict markers sat in a page through a merge and a release because nothing
         # looked at the file they were resolved into.
         r = sh(
             f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'conflict_markers.py')}"
@@ -416,6 +416,17 @@ def main():
         record(
             "the thresholds page and its table agree about what fails"
 ,          r[0] == 0 and "PASS:" in r[1], (r[1] or "")[-300:],
+        )
+
+    if want("docs-policy"):
+        # A plan shipped as markdown goes stale, and a page nothing links costs context in every
+        # listing and teaches nothing. The policy is a step so it cannot be forgotten, and so a new
+        # plan or an unlinked page fails before review rather than after a release.
+        r = sh("python3 bench/docs_policy.py", cwd=ZF_DIR)
+        record(
+            "no plan is tracked, every doc is reachable from AGENTS.md, and no page is over budget",
+            r[0] == 0 and "PASS:" in r[1],
+            (r[1] or "")[-300:],
         )
 
     if want("conventions"):
@@ -459,7 +470,7 @@ def main():
         )
 
     if want("one-object"):
-        # A clone is 2x the content (docs/speed.md); one object should cost one object, and the
+        # A clone is 2x the content (the clone bench); one object should cost one object, and the
         # second ask should cost nothing.
         r = sh(
             f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'one_object.py')}"
@@ -645,7 +656,7 @@ def main():
     if want("docs"):
         # `bench/docs.py` existed and answered a real question - does every command the docs name
         # still parse and run - but nothing ran it, so the docs drifted: a pack reader shipped while
-        # `docs/decisions.md` still listed "Reading packfiles" as not done, and `docs/git-parity.md`
+        # `docs/decisions.md` still listed "Reading packfiles" as not done, and a page
         # still said `forge pull` had no SSH transport after one landed.
         #
         # The step also keeps the reverse honest. A "this is not supported" sentence is a claim the
@@ -4995,7 +5006,7 @@ def main():
                out[-400:] if rc != 0 else "4 checks")
 
     if want("parity"):
-        # `docs/git-parity.md` had never been checked against the command table. This asks both
+        # a page had never been checked against the command table. This asks both
         # binaries and fails if the counts the document quotes have drifted from the truth.
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/command_table.py --check'")
         record("the parity document quotes the counts that are true now", rc == 0,
@@ -5856,7 +5867,7 @@ def main():
         # depends on it. Two checks of one property means the flaky one still fails the gate.
         # The companion measurement. `long_history` holds the file at twenty lines so that only the
         # history varies, which is what its name claims to test. This one holds the history at one
-        # commit and varies the file, which is the other property `docs/speed.md` records. Keeping
+        # commit and varies the file, which is the other property the commit bench records. Keeping
         # them apart is the point: appending a line per commit, as the history bench used to, moved
         # both at once and a slope could not be attributed to either.
         r = sh(
@@ -6172,7 +6183,7 @@ def main():
         )
 
     if want("storage-cost"):
-        # docs/storage.md claims a range, and this keeps the claim and the build in step. The old step
+        # docs/decisions.md records the range, and this keeps the record and the build in step. The old step
         # read tiny_files.py, which writes 1000 copies of the same seven-byte body: git deduplicates
         # that to almost nothing, so the ratio measured how well each tool collapses one repeated blob
         # and said nothing about a repository. storage_real.py measures three shapes whose files differ.

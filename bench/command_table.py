@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Compare the command table `gesta` offers with the one `git` offers, by asking both.
 
-`docs/git-parity.md` is 755 lines of prose and had never been checked against the commands that exist:
-a reader could not tell which of its claims still held. `bench/parity.py` already answers a different
+The command counts on the limits page were prose nobody re-checked: a reader could not tell which
+of its claims still held. `bench/parity.py` already answers a different
 question (does a daily user's workflow work end to end, 87 checks); this one counts the table.
 
     python3 bench/command_table.py            # the counts and what has no git namesake
     python3 bench/command_table.py --check    # fail if the document quotes stale counts
 
-The document carries
+The page carries
 
     <!-- parity: 59 gesta commands -->
 
@@ -24,7 +24,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZF = os.environ.get("ZF_BIN", os.path.join(ROOT, "target", "release", "gesta"))
-DOC = os.path.join(ROOT, "docs", "git-parity.md")
+DOC = os.path.join(ROOT, "docs", "limits.md")
 MARK = re.compile(r"<!-- parity: (\d+) gesta commands")
 
 

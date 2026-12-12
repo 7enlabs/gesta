@@ -2,7 +2,7 @@
 
 A clone is the unit git and gesta both start from, and it is the wrong unit for a reader. Measured on
 this repository's own benchmark: 1 GB of binaries cost **2,097,451,008 bytes** on disk to clone
-(`docs/speed.md`). A reader that wants one file pays for the repository.
+(`docs/limits.md`). A reader that wants one file pays for the repository.
 
 An object is immutable and addressed by the hash of its bytes. That makes one of them safe to ask for
 alone and safe to cache without ever revalidating.
@@ -16,7 +16,7 @@ Measured by `bench/one_object.py` on a 4 MiB file:
 
 ```
 one object      4,194,304 bytes over the wire
-a clone         8,388,608 bytes (the 2x in docs/speed.md, same ratio)
+a clone         8,388,608 bytes (the same 2x a clone costs)
 second ask      0 bytes: answered from .gesta/cache/objects
 ```
 

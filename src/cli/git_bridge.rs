@@ -889,7 +889,7 @@ fn export_into(conn: &Connection, repo: &Repo, branch: Option<&str>) -> ZResult<
             // Both parents, in order (#178). Reading only `parent` wrote every merge as a
             // single-parent commit: the tree was right so the content survived, but `git log
             // --graph`, `git merge-base` and `git branch --merged` all answered differently from the
-            // history this repository holds. `docs/git-parity.md` names merge parents as a shape the
+            // history this repository holds. the differential bench names merge parents as a shape the
             // round-trip claim does not cover, which is a note about a gap, not permission to keep
             // it.
             let mut parents: Vec<String> = Vec::new();

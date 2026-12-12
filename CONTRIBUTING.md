@@ -3,7 +3,7 @@
 ## Before you start
 
 This project is used daily by its author before it is offered to anyone else, so the bar is
-"does it survive a working day", not "does it compile". Read `docs/git-parity.md` for what works
+"does it survive a working day", not "does it compile". Read `docs/limits.md` for what works
 and what is deliberately absent; a pull request that adds a feature listed as absent is welcome,
 and a pull request that claims a feature works without a check behind it is not.
 

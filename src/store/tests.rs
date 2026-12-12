@@ -1860,7 +1860,7 @@ fn a_new_file_with_a_shared_prologue_is_stored_against_a_neighbour() {
     );
 
     // A body that shares no prefix with the candidate must stay whole: a pointer costs more than the
-    // seven-byte body it would replace, which is the failure `docs/storage.md` records.
+    // seven-byte body it would replace, which is the failure `docs/decisions.md` records.
     let h_distinct = put_object_against(&conn, &distinct, None).unwrap();
     let distinct_base: Option<i64> = conn
         .query_row(

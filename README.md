@@ -735,7 +735,7 @@ that could not tell its result from its starting state. See `docs/harness.md`.
   10/12, so the tree size is not what pays. It does grow with the size of the changed file
   (145-170 ms for a 2,000-line file against 134-151 ms for a one-line file, five rounds each).
   `status`, `log` and `blame` are level with git or faster. The figures are
-  in `docs/speed.md`, measured on 10/12; the pair this line carried before was 4x, and 4x is not what the
+  measured on 10/12; the pair this line carried before was 4x, and 4x is not what the
   bench reads on this container. `blame` is the one that is level or faster; `status` is about 3.6x, so
   the claim is narrowed to what the bench shows.
 - **Blame is line-sequence based.** A line moved and edited in the same commit loses its original author. A line that only moved keeps its author, and a file renamed with no edit keeps its whole history, including across a merge.
@@ -749,7 +749,7 @@ that could not tell its result from its starting state. See `docs/harness.md`.
 - **Secret scanning refuses a commit rather than warning.** Rules, entropy floors and an allowlist; no network validation, because a tool that makes a key authenticate has sent the key somewhere.
 - **`.gitattributes` covers line endings and the LFS filter.** `text`, `-text`/`binary`, `eol=lf`, `eol=crlf` and `filter=lfs` are honoured; other filter programs, diff drivers and merge drivers are recorded, not executed, because a cloned rule is attacker-controlled. See `docs/git-parity.md`.
 - **Conflicts are resolved by editing files**, then committing the result. There is no interactive resolver.
-- **Large histories are measured to 100,000 files, not past it.** Behaviour up to 100,000 files is measured (`docs/git-parity.md`): a one file commit costs 1.03x more in a repository 100x larger, against 14.34x for git. A commit of 100,000 new files in one changeset took 5,754 ms. What is still lightly measured is history *depth*: 200 changesets is the deepest tree measured, and a repository with a year of daily commits is not.
+- **Large histories are measured to 100,000 files, not past it.** Behaviour up to 100,000 files is measured (`docs/limits.md`): a one file commit costs 1.03x more in a repository 100x larger, against 14.34x for git. A commit of 100,000 new files in one changeset took 5,754 ms. What is still lightly measured is history *depth*: 200 changesets is the deepest tree measured, and a repository with a year of daily commits is not.
 
 ## Layout
 
@@ -804,7 +804,7 @@ Each of these is pinned by a test, and each one exists because the first impleme
 
 Usable for one developer or a set of agents, on one machine, on a private network over TLS, or by agents that never check out the tree. A markdown vault of 10,669 files costs 1.36x git in disk, down from 10.16x after blame storage moved from one row per line to ranges; 1000 tiny files cost 2.28x to 2.75x, measured by `bench/storage_real.py`. A plain `git clone` and a plain `git push` work against `gesta serve`, over v0 and v2 with delta packs, and `serve --stdio` serves the same protocol under sshd. Still not a full git replacement: active-active writers are not supported (one primary, read replicas), `forge push` has no force push, and a mount outside Windows uses `fuser` on Linux and NFS on macOS (measured on Linux: 58 ms to attach a 206 file tree, `diff -r` byte-identical, writes refused). The LFS lock API and submodules do exist - list, create and release pass 12 of 12 checks on a real socket, and a submodule survives an import and an export as a gitlink - so a sentence that says they do not is the kind of claim this file is supposed to be the last place to find. The version number lives in `Cargo.toml`; one written here goes stale on the next release.
 
-`CHANGELOG.md` says what changed at each version. `docs/upgrade-plan.md` holds the measurements behind each decision; `docs/roadmap.md` assigns the remaining product gaps to P4 to P10.
+`CHANGELOG.md` says what changed at each version; `docs/limits.md` says what it deliberately does not do; `docs/decisions.md` says why each design choice was made.
 
 ## Contributing
 
