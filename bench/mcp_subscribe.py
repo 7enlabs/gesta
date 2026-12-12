@@ -4,11 +4,15 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
-GESTA = "/data/workspace/gesta/target/release/gesta"
-ROOT = "/data/home/.hermes/cache/scratch/watchlive"
+GESTA = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                     "target/release/gesta")
+ROOT = os.path.join(tempfile.gettempdir(), f"gesta_mcp_subscribe_{os.getpid()}")
+if not os.path.exists(GESTA):
+    sys.exit(f"build it first: {GESTA} is missing")
 shutil.rmtree(ROOT, ignore_errors=True)
 os.makedirs(ROOT)
 
@@ -104,4 +108,5 @@ assert n == 1, f"{n} updates after unsubscribe"
 
 proc.stdin.close()
 proc.wait(timeout=5)
+shutil.rmtree(ROOT, ignore_errors=True)
 print("4/4 subscribe checks pass: capabilities, refusal, one update per change, quiet after unsubscribe")
