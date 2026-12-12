@@ -92,7 +92,11 @@ pub use merge_apply::*;
 // `repo::review_stack` and `repo::score_change` keep working.
 mod diff;
 pub use diff::*;
-use diff::{record_checkout, target_inside};
+use diff::target_inside;
+
+/// Record that `branch`'s head is the tree now on disk. `attach` needs this for the same reason
+/// `checkout` does: files git already wrote are checked out, not new.
+pub(crate) use diff::record_checkout;
 
 /// The first control character in `s`, if any, as a printable stand-in.
 ///

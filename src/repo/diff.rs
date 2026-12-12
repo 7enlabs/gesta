@@ -477,7 +477,7 @@ pub(super) fn write_worktree_file(
 /// in the branch and missing from the drive, and only the tree the disk was written from says which
 /// (#342). Every path that puts files on disk calls this once the writes are done, so a crash partway
 /// leaves the previous value rather than claiming a tree that is half written.
-pub(super) fn record_checkout(conn: &Connection, branch: &str) -> ZResult<()> {
+pub(crate) fn record_checkout(conn: &Connection, branch: &str) -> ZResult<()> {
     let head = branch_head(conn, branch)?.unwrap_or_default();
     crate::store::set_state(conn, &format!("checkout_head:{branch}"), &head)
 }

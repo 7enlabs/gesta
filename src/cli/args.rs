@@ -189,6 +189,12 @@ pub enum Cmd {
         #[arg(long)]
         bare: bool,
     },
+    /// Take over a git repository where it stands, and write commits back to it
+    Attach {
+        /// Directory holding the git repository (default: the current directory)
+        #[arg(default_value = ".")]
+        path: String,
+    },
     /// Replace the author on existing changesets, for a push that already disclosed one
     Anonymise {
         /// Author string to replace. Repeat for several. With none, every changeset on the branch.

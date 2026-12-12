@@ -209,6 +209,25 @@ pub(crate) fn commit_checked(
         // machine did with them.
         let branch = current_branch(conn)?;
         crate::support::audit::local::commit(root, &branch, id, "local", n);
+        // An attached repository keeps git in step: this commit becomes a commit in `.git`, so
+        // `git log`, `git diff` and every tool that reads refs see the work without a separate
+        // `git export`. Only objects git has never held are written, which is why one commit costs
+        // one commit rather than a full-history export. On stderr: MCP speaks JSON on stdout.
+        //
+        // The commit above is already durable, so a failure here is reported as what it is - git is
+        // behind, the store is not - instead of pretending the commit did not happen.
+        if let Some(git_root) = crate::cli::attach::attached_root(root)? {
+            let out = crate::cli::git_bridge::write_back(conn, &git_root).map_err(|e| {
+                bad(format!(
+                    "committed {}, but writing it back to {} failed: {}",
+                    id,
+                    git_root.display(),
+                    e
+                ))
+            })?;
+            let short: String = out.root.chars().take(12).collect();
+            eprintln!("git: {} ({} commit(s) written back)", short, out.commits);
+        }
     }
     Ok(n)
 }
