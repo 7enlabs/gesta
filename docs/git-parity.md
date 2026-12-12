@@ -299,6 +299,9 @@ tool this replaces flips in one column and not the other.
 The write is flat: 13.4 to 13.2 ms while the tree grew 12x, against git going 15.6 to 100.2. Above
 roughly 10,000 files a commit is several times cheaper here.
 
+The numbers in this subsection are the history of the measurement, not the current one: the fixture was
+rebuilt further down this file and the ratio fell to 2.9x.
+
 The scan figure was re-measured on a tree of 100,000 files with each file holding two lines, after a
 `gc` and with the commit finished, nine runs each: gesta 791.4 ms median against git 54.9 ms, and
 three repeat runs of five gave 787.5, 791.0 and 796.1, so the number is stable rather than a cache
@@ -498,9 +501,24 @@ same tree in the same session:
 | `git status` | 54.9 ms | 52.9 | 66.9 |
 
 **3.52x, not 14x.** A second run of eleven rounds on the same fixture: 201.3 ms against 53.7, 3.75x.
+
 The gap between 779.5 and 193.0 is the work done since that number was taken, not drift: an index for
 the ignore rules (name, suffix, anchored prefix, basename), a cache answer for the pending-changeset
 check instead of re-hashing 1.6 GB, and a checked-out tree that is only read when something is missing.
+
+Re-measured once more on 12/12 against `2cdba5c`, on a fixture built for the run rather than inherited:
+100,000 two-line files of 30 bytes each in 500 directories of 200, `bench/scale.py --sizes 100000` for
+the tree and `bench/status_vs_git.py --rounds 21` for the pair.
+
+| | median | p10 | p90 |
+|---|---:|---:|---:|
+| gesta | 200.5 ms | 181.8 | 207.3 |
+| `git status` | 69.6 ms | 66.8 | 74.1 |
+
+**2.88x.** The directory fanout differs from the 3.52x fixture (500 directories of 200 rather than 100 of
+1,000), which is the shape dependence this section exists to record. The write stayed flat on the same
+tree: `changeset create` 526.7 ms and `commit` 28.6 ms against `git add -A && git commit` 140.4 ms, so
+the commit is **0.20x** git's.
 
 Where the 193 ms goes, `GESTA_PROFILE=1` on this fixture - not on the kernel tree, whose rule set is
 fourteen times larger and whose numbers belong to `docs/speed.md`:

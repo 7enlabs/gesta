@@ -120,12 +120,15 @@ The changesets no branch, tag, remote ref, pending snapshot, bisect or rebase ca
 before the object sweep. The one cost: `undo` cannot restore that branch afterwards, and it says so
 instead of writing a head with no changeset behind it.
 
-**Speed at 100,000 files.** `status` measured a **209.5 ms median** (three bench runs: minimums 193.3,
-196.2 and 180.1 ms) against a 150 ms budget on 10/12. That is **over budget**, and the row in
-`bench/thresholds.py` records it as over rather than keeping the 149.0 ms this sentence carried before:
-the 149 ms was measured on 06/12, and the same fixture on the same container now reads 200-210 ms, with
-`bench/status_breakdown.py --files 100000` printing the same figure. The worktree-cache read and the
-committed-tree read still run on separate SQLite connections while the walk stats the tree.
+**Speed at 100,000 files.** `status` measured a **200.5 ms median** (p10 181.8, p90 207.3 over 21
+interleaved rounds) against `git status` at **69.6 ms** (66.8 / 74.1), **2.88x**, on 12/12 against
+`2cdba5c`. The tree was 100,000 two-line files of 30 bytes each in 500 directories of 200, built by
+`bench/scale.py --sizes 100000` and timed by `bench/status_vs_git.py --rounds 21`, so the shape travels
+with the number. That is **over the 150 ms budget**, and the row in `bench/thresholds.py` records it as
+over. The figure this sentence carried before was 209.5 ms on 10/12, so the change is drift rather than
+work, and before that 149.0 ms on 06/12, which the same fixture and container did not reproduce. The
+worktree-cache read and the committed-tree read still run on separate SQLite connections while the walk
+stats the tree.
 `GESTA_PROFILE=1` reports the individual pieces: 30.9 ms fixed cost, 143.8 ms building `ls` over the tree
 (the 100,000-entry map plus 100,000 printed lines), 30.0 ms database and the rest, and 6 ms sorting. The
 walk cannot be isolated by subtraction: deleting the worktree makes every path missing, so that run pays
