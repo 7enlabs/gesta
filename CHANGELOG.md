@@ -14,6 +14,19 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [0.14.0] - 2026-12-12
+
+### Added
+
+- `gesta attach <dir>`: imports the `.git` beside a checkout the way `git import` does, but in place and without rewriting a single file. It records the imported head as the checkout's, so no diff is reported against a tree nobody changed, adds `.gesta/` to `.git/info/exclude` rather than the tracked ignore file, and writes every later commit back into `.git` as it lands. Re-running it imports whatever `git` gained since; on a 5,001-file checkout the first run took 527 ms median over three repositories, and `git status --porcelain` and `git fsck --strict` were both silent afterwards.
+- `gesta checkpoint save|list|restore`: records the working tree where it stands without touching it, and writes it back without moving the branch head. `--session` (or `GESTA_SESSION`) tags a run; `--note` says why. 4.5 ms with one changed file and 2.9 ms when nothing moved and the save is refused.
+- MCP: `gesta_checkpoint`, `gesta_checkpoint_list` and `gesta_checkpoint_restore`, and a checkpoint taken before every write tool (`gesta_fix`, `gesta_commit`, `gesta_branch_switch`, `gesta_stash_save`, `gesta_stash_pop`, `gesta_undo`, `gesta_redo`) whether or not that tool then succeeds. The catalog is 25 tools.
+
+### Fixed
+
+- A checkpoint taken over paths the previous one already listed was reported as "nothing to checkpoint" and dropped, so appending to a file the session had already recorded lost the state the checkpoint exists to keep. The record is now compared by the hash of each changed file, not by its path.
+- The README claimed a commit costs 13x git's at 500 files and 7x at 2,000. Measured again with seven commits per side: 1.16x at 100 files, 1.35x at 500, 2.13x at 2,000. The old figure timed a different command.
+
 ## [0.13.3] - 2026-12-12
 
 ### Added

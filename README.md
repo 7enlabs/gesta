@@ -367,6 +367,7 @@ hooks all behave the way they already do. `gesta forge push` and `gesta forge pu
 protocol themselves and need no git binary.
 
 ```sh
+gesta attach .                             # in place: import this checkout, write nothing to it
 gesta git import ../existing-project        # every branch, every commit
 gesta git import ../existing-project --path-prefix src/
 gesta git export ../git-export             # a repository git reads
@@ -479,9 +480,42 @@ A token may carry a third field with a comma separated list of path globs. A wri
 
 An empty scope means every path. A pattern without a slash matches the file name at any depth, so `*.md` covers `docs/a.md` as well as `a.md`.
 
+## Checkpoints
+
+An agent that dies mid-run leaves a working tree nobody chose: half an edit, a deleted file, no
+record of where it was. `checkpoint` records the tree where it stands without touching it, and
+`restore` puts it back.
+
+```sh
+$ gesta change a.txt                 # some tool does, anyway
+$ gesta checkpoint save --note "before the rewrite"
+checkpoint 1: 1 file(s) on main, session -
+
+$ ...                            # the session crashes here
+$ gesta checkpoint restore 1
+restored checkpoint 1: 1 file(s) written, branch main unchanged
+```
+
+A checkpoint is not a commit: it moves no branch, writes no history, and restoring one leaves the
+head where it was. `--session` (or `GESTA_SESSION`) tags the run, so `checkpoint list --session`
+answers "what did this run do to the tree".
+
+The MCP server takes one before every write tool (`gesta_fix`, `gesta_commit`,
+`gesta_branch_switch`, `gesta_stash_save`, `gesta_stash_pop`, `gesta_undo`, `gesta_redo`) whether
+or not the tool then succeeds, because the failure case is the one worth having a record for. It
+costs 4.5 ms with one file changed and 2.9 ms when nothing moved and the save is refused, which is
+cheaper than the walk a commit does next.
+
+Two things the first version got wrong, kept here because both are easy to reintroduce. The record
+was compared to the last one by the set of changed paths, so appending to a file the previous
+checkpoint already listed was answered "nothing to checkpoint" - the state was dropped silently.
+Hashing the changed files fixed it, and only the changed files are read. The other was a restore
+that reported the files it wrote without saying the head had not moved, which reads like a branch
+operation; the line now says the branch is unchanged.
+
 ## MCP server
 
-`gesta mcp` speaks JSON-RPC 2.0 on stdin and stdout, one message per line, which is the stdio transport of the Model Context Protocol. A client discovers twenty-two tools:
+`gesta mcp` speaks JSON-RPC 2.0 on stdin and stdout, one message per line, which is the stdio transport of the Model Context Protocol. A client discovers twenty-five tools:
 
 | Tool | Returns |
 |---|---|
@@ -500,6 +534,9 @@ An empty scope means every path. A pattern without a slash matches the file name
 | `gesta_branch_list` | every branch with its head, and which one is current |
 | `gesta_branch_create` | a branch at another branch's head, without switching |
 | `gesta_branch_switch` | moves the working tree to another branch |
+| `gesta_checkpoint` | records the tree where it stands, without touching it; null when nothing moved |
+| `gesta_checkpoint_list` | checkpoints newest first, filtered by session |
+| `gesta_checkpoint_restore` | writes a checkpoint's tree back to disk, leaving the head alone |
 | `gesta_stash_save` | sets the working tree aside, optionally only some paths |
 | `gesta_stash_list` | saved stashes, newest first |
 | `gesta_stash_pop` | writes a stash back, refusing a path that moved since |
@@ -734,16 +771,14 @@ that could not tell its result from its starting state. See `docs/harness.md`.
   shape. The shared case is the worst because git stores one delta per file against the previous one and
   this tool stores each body whole. Earlier versions of this line said 5.6x, 14.91x, and then 4.0x to
   8.1x; all three are stale, and the 14.91x did not follow from the numbers printed beside it. On a real tree the ratio is far better: a markdown vault of 10,669 files costs 1.36x, down from 10.16x, because blame held one row per line and ranges replaced it. Packing several objects into one row was built and measured and made the file larger, because a pointer into a segment is a hash, two integers and a row header.
-- **A commit costs about 13x what git costs at 500 files, and 7x at 2,000 files.**
-  The commit gap is the design paying for blame at write time instead of read time: every commit reads the
-  previous version and runs a line diff so `blame` answers without walking history. It does not grow with
-  the repository: 134-151 ms on a one-file tree and 136-182 ms on a 500-file tree, five rounds each on
-  10/12, so the tree size is not what pays. It does grow with the size of the changed file
-  (145-170 ms for a 2,000-line file against 134-151 ms for a one-line file, five rounds each).
-  `status`, `log` and `blame` are level with git or faster. The figures are
-  measured on 10/12; the pair this line carried before was 4x, and 4x is not what the
-  bench reads on this container. `blame` is the one that is level or faster; `status` is about 3.6x, so
-  the claim is narrowed to what the bench shows.
+- **A commit costs 1.16x what git costs at 100 files, 1.35x at 500 and 2.13x at 2,000.** Seven commits
+  per side, one file changed per commit, median: 7.8 vs 6.7 ms, 9.1 vs 6.7 ms, 21.3 vs 10.0 ms, measured
+  on 12/12. The gap is the design paying for blame at write time instead of read time: a commit reads the
+  previous version and runs a line diff so `blame` answers without walking history, and the scan that finds
+  what changed is what grows with the tree. This line said 13x at 500 files and 7x at 2,000; that was a
+  broken measurement, not an earlier version, and the numbers beside it were not comparable to git's.
+  `log` and `blame` are level with git or faster. `status` is 2.6x on 5,000 files (9.0 vs 3.4 ms) and 2.9x
+  on 100,000 (200.5 vs 69.6 ms), because the stat cache misses and every file is re-hashed.
 - **Blame is line-sequence based.** A line moved and edited in the same commit loses its original author. A line that only moved keeps its author, and a file renamed with no edit keeps its whole history, including across a merge.
 - **Binary files are stored but not diffed.** They are kept raw and restored byte for byte, and `blame` has nothing to attribute for them. A binary at or above 4 MB, or any path a `.gitattributes` rule marks `large`, lives beside the database in `.gesta/objects/aa/rest` rather than inside a table, so a backup or a `VACUUM` stops paying for it. A tree that holds one exports to git as a three-line LFS pointer, and `gesta serve` answers the batch API and the object route a client uses to resolve it. The lock API is present: list, create and release are served, and `bench/lfs_locks.py` passes 12 of 12 checks. What is still absent is any transfer adapter other than `basic`. See `docs/lfs.md`.
 - **Submodules survive an import and an export.** A git submodule is recorded as a pointer (mode 160000) and restored as one. The parent never records the child's files, and the child clones at its pin. The limitation is the same as git: the child is a separate repository, and `gesta serve` does not yet proxy the child's objects; a client that needs the child must fetch it from its own remote. See `docs/git-parity.md`.
