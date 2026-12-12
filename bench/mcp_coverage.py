@@ -27,6 +27,7 @@ MCP = {
     "redo": "gesta_redo",
     "ops": "gesta_ops",
     "history": "gesta_history",
+    "checkpoint": "gesta_checkpoint, gesta_checkpoint_list, gesta_checkpoint_restore",
 }
 CLI = {
     "resolve": "interactive stdin; a person chooses each region",
@@ -67,6 +68,7 @@ CLI = {
     "landed": "landing report",
     "review": "review queue",
     "mcp": "the server itself",
+    "attach": "imports a git repository; a one-time migration an operator runs",
     "serve": "long-running server",
     "watch": "long-running watcher",
     "mount": "filesystem mount",
