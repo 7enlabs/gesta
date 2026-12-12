@@ -169,9 +169,7 @@ fn snapshot(conn: &Connection, root: &Path, branch: &str) -> ZResult<(String, us
             crate::store::put_object_bytes_for(conn, &bytes, Some(path.as_str()), Some(&attrs))?;
         let kind = match std::fs::symlink_metadata(&abs) {
             Ok(md) if md.file_type().is_symlink() => 'l',
-            Ok(md) if std::os::unix::fs::PermissionsExt::mode(&md.permissions()) & 0o111 != 0 => {
-                'x'
-            }
+            Ok(md) if has_execute_bit(&md) => 'x',
             _ => 'f',
         };
         tree.insert(path.clone(), (kind, hash));
@@ -191,6 +189,32 @@ fn snapshot(conn: &Connection, root: &Path, branch: &str) -> ZResult<(String, us
         out.push('\n');
     }
     Ok((out, changed))
+}
+
+/// Whether the file carried an execute bit when the snapshot was taken. Windows has none: a file
+/// runs by its extension, so every regular file is `f` there and a restore writes no mode.
+#[cfg(unix)]
+fn has_execute_bit(md: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    md.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn has_execute_bit(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Give a restored file back its execute bit. A no-op on Windows, where the manifest never carries
+/// `x`, so this half is never reached there; it exists so the crate compiles for that target.
+#[cfg(unix)]
+fn set_executable(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+}
+
+#[cfg(not(unix))]
+fn set_executable(_: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Put a manifest's tree on disk. Mirrors `repo::restore_at_changeset`, which this used to call:
@@ -239,7 +263,7 @@ fn apply(conn: &Connection, root: &Path, manifest: &str) -> ZResult<usize> {
         let content = plan.checked_out(&content);
         crate::support::safe_write::write_safe(root, &path, &content)?;
         if kind == "x" {
-            std::fs::set_permissions(&target, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+            set_executable(&target)?;
         }
         written += 1;
     }
