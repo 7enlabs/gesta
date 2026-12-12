@@ -3647,6 +3647,13 @@ def main():
             (nb.stderr or nb.stdout)[-400:],
         )
 
+    if want("read-only-replica"):
+        # The replica mode is the architecture: one primary, many read replicas. A clone must work
+        # and every write must be refused; a guard that blocks both is not a replica.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/read_only_replica.py'")
+        record("a read-only replica refuses writes and serves a clone", rc == 0,
+               out[-500:] if rc != 0 else "403 on write, clone ok")
+
     if want("git-push"):
         # A push is a real git client sending a thin pack to our server. Only a real client can
         # produce one, and a thin pack is the part that goes wrong: it leaves out the objects the
