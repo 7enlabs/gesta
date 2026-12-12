@@ -12,7 +12,8 @@ if ! python3 bench/index.py --check >/dev/null 2>&1; then
     echo "pre-push: docs/bench-index.md is stale. Run 'python3 bench/index.py' and commit it." >&2
     exit 1
 fi
-# Plans and studies live in issues.
-bash bench/check-docs.sh || exit 1
+# Plans and studies live in issues. Skipped when the hook is run outside the repository, which
+# is what the gate's own test of this hook does with a scratch clone.
+if [ -f bench/check-docs.sh ]; then bash bench/check-docs.sh || exit 1; fi
 
 exit 0
