@@ -1598,6 +1598,29 @@ Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
 }
 
 #[test]
+fn a_chunked_body_that_arrives_with_the_headers_is_not_dropped() {
+    // git sends a push body chunked once it passes `http.postBuffer` (1 MB by default), and the
+    // first read can return the headers together with the start of the first chunk. A chunked
+    // reader built on the socket alone loses those bytes, reads pack data as a chunk size and
+    // answers 400. A Cursor hands everything back in one read, which is that case with no socket.
+    let payload = b"PK\x03\x04the-pack-starts-here";
+    let raw = format!(
+        "POST /git/repo/git-receive-pack HTTP/1.1\r\nHost: x\r\n\
+         Transfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+        payload.len()
+    );
+    let mut bytes = raw.into_bytes();
+    bytes.extend_from_slice(payload);
+    bytes.extend_from_slice(b"\r\n0\r\n\r\n");
+    let mut input = std::io::Cursor::new(bytes);
+    let req = read_request_generic(&mut input).expect("the request must parse");
+    assert_eq!(
+        req.body, payload,
+        "bytes that arrived with the headers are part of the body"
+    );
+}
+
+#[test]
 fn a_streamed_upload_with_content_length_is_written_to_a_file() {
     let body = b"abc".repeat(1000);
     let head = format!(
