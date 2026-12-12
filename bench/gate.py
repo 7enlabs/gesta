@@ -662,6 +662,19 @@ def main():
             tail,
         )
 
+        # The shape of docs/ is a policy the gate can hold: plans and studies belong in the
+        # tracker, and a link that points at a deleted page is worse than no link. Kept in
+        # check-docs.sh so the pre-push hook and this step run the same code.
+        r2 = sh(
+            f"bash {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'check-docs.sh')}",
+            cwd=ZF_DIR,
+        )
+        record(
+            "no plan file in docs/, and every markdown link resolves",
+            r2[0] == 0,
+            (r2[1] or "")[-300:],
+        )
+
     if want("walk-memory"):
         # `status` read every tracked file whole to decide whether it was text, then read the
         # binary ones again to hash and store them. A repository with one large asset therefore
