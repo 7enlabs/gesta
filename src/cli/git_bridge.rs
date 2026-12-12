@@ -679,7 +679,7 @@ pub fn export(conn: &Connection, git_root: &Path, branch: Option<&str>) -> ZResu
     std::fs::create_dir_all(root.join(".git").join("objects"))?;
     std::fs::create_dir_all(root.join(".git").join("refs").join("heads"))?;
     let repo = Repo::open(&root)?;
-    let out = export_into(conn, &repo, branch)?;
+    let out = export_into(conn, &repo, branch, false)?;
     // HEAD is written after the refs, from the branch that was actually written, and in the git
     // directory the repository really has. Writing it before the export meant a repository whose
     // default branch was `trunk` got `refs/heads/main` and cloned empty, and writing it to
@@ -829,7 +829,12 @@ impl<'a> ObjectSink<'a> {
     }
 }
 
-fn export_into(conn: &Connection, repo: &Repo, branch: Option<&str>) -> ZResult<Exported> {
+fn export_into(
+    conn: &Connection,
+    repo: &Repo,
+    branch: Option<&str>,
+    only_missing: bool,
+) -> ZResult<Exported> {
     let branches: Vec<String> = match branch {
         Some(b) => vec![b.to_string()],
         None => {
@@ -872,6 +877,28 @@ fn export_into(conn: &Connection, repo: &Repo, branch: Option<&str>) -> ZResult<
 
         let mut mapped: HashMap<String, String> = HashMap::new();
         for id in ids {
+            // Written back one commit at a time: every changeset that came from git already
+            // carries the commit name git gave it, so writing those objects again would turn a
+            // one-file commit into a full-history export. Only what git has never seen is new.
+            if only_missing {
+                // `git_commit` is NULL for a changeset made here, which is exactly the row this
+                // walk wants to write, so the column is read as nullable rather than as text.
+                let known: Option<String> = conn
+                    .query_row(
+                        "SELECT git_commit FROM changesets WHERE id = ?1",
+                        rusqlite::params![id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten();
+                if let Some(git) = known {
+                    mapped.insert(id.clone(), git);
+                    if let Some(last) = mapped.get(&head) {
+                        out.root = last.clone();
+                    }
+                    continue;
+                }
+            }
             let (parent, parent2, message, author, ts): (
                 Option<String>,
                 Option<String>,
@@ -1814,12 +1841,53 @@ fn adjust_remote_head(remote: &str, branches: &[String]) -> ZResult<()> {
     Ok(())
 }
 
+/// Write back the changesets git does not already name, for a repository `attach` adopted.
+///
+/// A full export is the wrong tool here: it walks and rewrites the whole history, which on a
+/// 100,000 file history is seconds per commit. An attached repository already holds every imported
+/// object in `.git`, so the only new objects are the ones made since, and a commit that writes one
+/// blob writes one blob.
+pub fn write_back(conn: &Connection, root: &Path) -> ZResult<Exported> {
+    let repo = Repo::open(root)?;
+    let out = export_into(conn, &repo, None, true)?;
+    if out.commits > 0 {
+        sync_index(root);
+    }
+    Ok(out)
+}
+
+/// Point git's index at the ref a write-back just moved.
+///
+/// Objects and refs are not enough: the index still describes the previous commit, so `git status`
+/// reports every file in the fresh commit as staged-and-modified on a worktree nobody touched. That
+/// was measurable on the first attached repository - `git status --porcelain` answered `MM a.txt`
+/// after a clean commit. `git read-tree` is plumbing: it runs no hooks and rewrites no file. When
+/// git is not on PATH the write-back still stands, and the note says what is stale rather than
+/// failing a commit that is already durable.
+fn sync_index(root: &Path) {
+    match std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["read-tree", "HEAD"])
+        .output()
+    {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => eprintln!(
+            "note: git index left alone: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(_) => {
+            eprintln!("note: git is not on PATH; `git status` still shows this commit as staged")
+        }
+    }
+}
+
 /// Write this repository into a git directory that is already a bare repository.
 fn export_bare(conn: &Connection, git_dir: &Path, branch: Option<&str>) -> ZResult<Exported> {
     // The caller already made the directory, so the format is read from what is on disk rather
     // than assumed: exporting into a SHA-256 bare repository has to write 64 character names.
     let repo = Repo::open(git_dir)?;
-    export_into(conn, &repo, branch)
+    export_into(conn, &repo, branch, false)
 }
 
 #[cfg(test)]

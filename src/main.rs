@@ -363,6 +363,7 @@ fn example_for(argv: &[String]) -> Option<&'static str> {
         ),
         ("changeset approvals", "gesta changeset approvals cs1234"),
         ("changeset find", "gesta changeset find --commit 3f2a1c9"),
+        ("checkpoint restore", "gesta checkpoint restore 1"),
         ("branch create", "gesta branch create feature"),
         ("branch switch", "gesta branch switch feature"),
         ("branch delete", "gesta branch delete feature"),

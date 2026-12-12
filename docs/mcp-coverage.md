@@ -12,11 +12,13 @@ no longer appears in `src/transport/mcp.rs`.
 | `resolve` | CLI | interactive stdin; a person chooses each region |
 | `switch` | CLI | changes the working directory of a shell session |
 | `init` | CLI | creates the repository the server is started in |
+| `attach` | CLI | imports a git repository; a one-time migration an operator runs |
 | `anonymise` | CLI | rewrites author identity; an explicit operator action |
 | `status` | `gesta_status` | daily agent path |
 | `diff` | `gesta_diff` | daily agent path |
 | `log` | `gesta_log` | daily agent path |
 | `changeset` | `gesta_create_changeset` | daily agent path |
+| `checkpoint` | `gesta_checkpoint, gesta_checkpoint_list, gesta_checkpoint_restore` | daily agent path |
 | `blame` | `gesta_blame` | daily agent path |
 | `history` | `gesta_history` | daily agent path |
 | `show` | `gesta_read_file` | daily agent path |

@@ -21,6 +21,30 @@ fn schema_present(conn: &Connection) -> ZResult<bool> {
     Ok(has_schema > 0)
 }
 
+/// Create the store in `root` with an empty `main` branch, and answer its `.gesta` path.
+///
+/// Shared with `attach`, which builds the same store beside a git repository it did not create.
+/// Keeping the two on one function is what stops `attach` from growing a store shape that `init`
+/// would never write.
+pub fn create_store(root: &std::path::Path, bare: bool) -> ZResult<std::path::PathBuf> {
+    let zf = repo_dir(root);
+    fs::create_dir_all(&zf)?;
+    let conn = open_db(root)?;
+    init_schema(&conn)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, ?1, NULL)",
+        rusqlite::params![now()],
+    )?;
+    set_state(&conn, "current_branch", "main")?;
+    set_state(&conn, "created_at", &now().to_string())?;
+    if bare {
+        // A bare repository keeps the database in the current directory and no
+        // working tree: the scanner refuses to track anything.
+        set_state(&conn, "bare", "1")?;
+    }
+    Ok(zf)
+}
+
 pub fn cmd_init(bare: bool) -> ZResult<()> {
     let root = std::env::current_dir()?;
     let zf = repo_dir(&root);
@@ -44,20 +68,7 @@ pub fn cmd_init(bare: bool) -> ZResult<()> {
         println!("repaired an empty repository: {}", zf.display());
         return Ok(());
     }
-    fs::create_dir_all(&zf)?;
-    let conn = open_db(&root)?;
-    init_schema(&conn)?;
-    conn.execute(
-        "INSERT OR IGNORE INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, ?1, NULL)",
-        rusqlite::params![now()],
-    )?;
-    set_state(&conn, "current_branch", "main")?;
-    set_state(&conn, "created_at", &now().to_string())?;
-    if bare {
-        // A bare repository keeps the database in the current directory and no
-        // working tree: the scanner refuses to track anything.
-        set_state(&conn, "bare", "1")?;
-    }
+    let zf = create_store(&root, bare)?;
     println!("initialized repository at {}", zf.display());
     println!("branch: main (no changesets yet)");
     Ok(())

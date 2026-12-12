@@ -5709,6 +5709,11 @@ def main():
         # The server promises updates now, and a promise nobody exercises is the one that breaks
         # first: this drives a real stdio process, commits from outside it, and counts the lines.
         ("mcp-subscribe", "mcp_subscribe.py", "subscribe checks pass"),
+        # attach is the path a team with an existing git repository takes, and the only path where a
+        # mistake corrupts someone else's history. These two drive it on 5,000 files and drive the
+        # checkpoint a crashed session comes back to.
+        ("attach", "attach.py", "attach checks pass"),
+        ("mcp-checkpoint", "mcp_checkpoint.py", "checkpoint checks pass"),
         ("object-format", "object_format.py", "object-format checks pass"),
         ("concurrency", "concurrency.py", "concurrency checks pass"),
         ("history-size", "history_size.py", "delta checks pass"),

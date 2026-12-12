@@ -38,6 +38,7 @@ pub fn has_json_form(cmd: &Cmd) -> bool {
         other => !matches!(
             other,
             Cmd::Init { .. }
+                | Cmd::Attach { .. }
                 | Cmd::Anonymise { .. }
                 | Cmd::Checkout { .. }
                 | Cmd::Undo { .. }
@@ -211,7 +212,9 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             cli::cmd_stash(sub, json)
         }
         Cmd::Hook { sub } => cli::cmd_hook(sub, json),
+        Cmd::Checkpoint { sub } => cli::cmd_checkpoint(sub, json),
         Cmd::Init { bare } => cli::cmd_init(bare),
+        Cmd::Attach { path } => cli::cmd_attach(&path),
         Cmd::Anonymise {
             authors,
             to,

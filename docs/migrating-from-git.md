@@ -74,6 +74,38 @@ Once `fsck`, `log` and `tag --list` agree with git, and a clone from the new rem
 copy is a backup rather than a tool. Keep it read-only for a release cycle; delete it after that, or
 archive it.
 
+## Attaching without moving anything
+
+Step 1 makes a new directory. A checkout that is already in use does not want a new directory, and
+does not want its files touched: `attach` imports the `.git` beside it and leaves the tree alone.
+
+```bash
+cd /path/to/working/checkout
+gesta attach .
+```
+
+```text
+attached /path/to/working/checkout to /path/to/working/checkout/.gesta
+1 commit(s), 1 branch(es), 5001 file(s), 0 already present
+branch: master
+commits made here are written back to .git
+```
+
+What the next command proves:
+
+- `git status --porcelain` prints nothing, so no file was rewritten. The 5,001 files were read, not
+  written. On 12/12 that import took 527 ms median over three repositories of 5,000 files.
+- `git log` still shows the history it showed before.
+- `gesta status` sees the same tree, and `gesta commit` writes the new commit into `.git` as it
+  lands, so `git log` shows it too, with the imported commit as its parent. `git fsck --strict` is
+  silent afterwards.
+
+Running it again is safe and is how new git commits arrive: the second run on the same checkout
+printed `0 commit(s), 1 branch(es), 0 file(s), 1 already present`, because it compares the head it
+imported with the one `.git` has now. A store holds one working tree, so `.gesta` beside `.git` is
+one repository and not a way to attach several. Detach by deleting `.gesta/` and the `.gesta/` line
+`attach` added to `.git/info/exclude`.
+
 ## What does not migrate
 
 - **`refs/pull/*`.** The majority of refs on a hosted repository: 370 of 510 on `7enlabs/gesta` and 5,286

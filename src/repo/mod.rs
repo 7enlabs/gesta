@@ -72,6 +72,9 @@ pub type FileDiff = (String, Vec<String>, Vec<String>);
 mod wt_delta;
 pub use wt_delta::*;
 
+// Checkpoints: a snapshot an agent can return to, taken before its next write.
+pub mod checkpoint;
+
 // Creating and committing a changeset: moved to `repo/commit.rs` (#379). Re-exported so
 // `repo::create_changeset`, `repo::commit_one` and `repo::NewChangeset` keep working.
 mod commit;
@@ -91,8 +94,12 @@ pub use merge_apply::*;
 // Diff and review: moved to `repo/diff.rs` (#379). Re-exported so `repo::diff_revs`,
 // `repo::review_stack` and `repo::score_change` keep working.
 mod diff;
+use diff::target_inside;
 pub use diff::*;
-use diff::{record_checkout, target_inside};
+
+/// Record that `branch`'s head is the tree now on disk. `attach` needs this for the same reason
+/// `checkout` does: files git already wrote are checked out, not new.
+pub(crate) use diff::record_checkout;
 
 /// The first control character in `s`, if any, as a printable stand-in.
 ///

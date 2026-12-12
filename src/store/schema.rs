@@ -866,6 +866,16 @@ fn migrate_body(conn: &Connection) -> ZResult<bool> {
         conn.execute_batch("ALTER TABLE branches ADD COLUMN tree_id TEXT")?;
     }
 
+    // `checkpoints` reached schema 9 holding a changeset id and a digest, before 0.14.0 shipped and
+    // before anyone depended on it. A checkpoint is a record of a working tree, not a change to it,
+    // and the table that said otherwise is dropped rather than migrated: a row naming a changeset
+    // cannot be turned into a manifest, and the rows to lose are snapshots of a tree that was never
+    // committed.
+    let ckpt_cols = table_columns(conn, "checkpoints")?;
+    if !ckpt_cols.is_empty() && !ckpt_cols.iter().any(|c| c == "manifest") {
+        conn.execute_batch("DROP TABLE checkpoints")?;
+    }
+
     // Tables added after a database was created. Each is created once and then
     // filled from history, so an existing repository upgrades on first open
     // instead of failing with "no such table".
@@ -879,6 +889,26 @@ fn migrate_body(conn: &Connection) -> ZResult<bool> {
                 hash   TEXT NOT NULL,
                 PRIMARY KEY (branch, path)
             )",
+        ),
+        (
+            // A place an agent can return to. The changeset holds the tree; this row holds why it
+            // was taken and which session it belongs to, so a session that died mid-edit can be
+            // resumed by the session id it was given rather than by guessing at timestamps.
+            "checkpoints",
+            "CREATE TABLE IF NOT EXISTS checkpoints (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                session    TEXT,
+                branch     TEXT NOT NULL,
+                head       TEXT,
+                manifest   TEXT NOT NULL,
+                note       TEXT NOT NULL,
+                files      INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            )",
+        ),
+        (
+            "checkpoints_by_session",
+            "CREATE INDEX IF NOT EXISTS checkpoints_by_session ON checkpoints(session, id)",
         ),
         (
             "stashes",

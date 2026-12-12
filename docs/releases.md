@@ -31,11 +31,11 @@ version, it is a bookmark.
 Versioning is Semantic Versioning 2.0.0. For this project the public surface, and therefore what counts
 as breaking, is exactly five things:
 
-1. **The store format.** `SCHEMA_VERSION` in `src/store/mod.rs`, currently 8. A migration upgrades
+1. **The store format.** `SCHEMA_VERSION` in `src/store/mod.rs`, currently 9. A migration upgrades
    older stores on open; see the downgrade gap below.
 2. **The JSON contract.** Every document carries `"schema": "gesta@1"`. Changing a field name, or
    removing one, is breaking.
-3. **MCP tool names and their input shapes.** 22 tools today, protocol `2026-07-28`.
+3. **MCP tool names and their input shapes.** 25 tools today, protocol `2026-07-28`.
 4. **CLI flags and exit codes.** An exit code that changes meaning is breaking even when the output
    looks the same.
 5. **The git-facing behaviour.** Export, import, bundle and LFS routes that a real `git` client calls.

@@ -2859,3 +2859,64 @@ fn the_nfs_server_serves_a_branch_to_a_real_client() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A checkpoint records the tree; it must not be a change to it.
+///
+/// The first design wrote a changeset, so every snapshot an agent took before a write showed up
+/// in `gesta changeset list` and had to be skipped by `gesta_fix`. This test pins the property
+/// that matters instead: the history is exactly as long after `save` as before it, a second save
+/// of an unchanged tree adds nothing, and `restore` puts the bytes back.
+#[test]
+fn a_checkpoint_records_the_tree_without_a_changeset() {
+    use crate::repo::checkpoint;
+
+    let conn = mem_db();
+    // `init_schema` builds the base shape; the migrate body is what adds the tables it does not
+    // carry, and `checkpoints` is one of them. A repository opened by the binary runs both, so the
+    // fixture runs both.
+    crate::store::migrate(&conn).unwrap();
+    let root = std::env::temp_dir().join(format!("gesta-ckpt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/a.txt"), "one\n").unwrap();
+    std::fs::write(root.join("b.txt"), "two\n").unwrap();
+
+    let before: i64 = conn
+        .query_row("SELECT count(*) FROM changesets", [], |r| r.get(0))
+        .unwrap();
+    let cp = checkpoint::save(&conn, &root, Some("s1"), "before an edit")
+        .unwrap()
+        .expect("a non-empty tree yields a checkpoint");
+    // Both paths are new against an empty branch head, so the count is two.
+    assert_eq!(cp.files, 2);
+
+    let after: i64 = conn
+        .query_row("SELECT count(*) FROM changesets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(before, after, "a checkpoint must not add a changeset");
+
+    let again = checkpoint::save(&conn, &root, Some("s1"), "no writes yet").unwrap();
+    assert!(again.is_none(), "an unchanged tree adds no second row");
+    assert_eq!(checkpoint::list(&conn, Some("s1")).unwrap().len(), 1);
+
+    std::fs::write(root.join("src/a.txt"), "one\nmore\n").unwrap();
+    let changed = checkpoint::save(&conn, &root, Some("s1"), "after an edit")
+        .unwrap()
+        .expect("a changed tree yields a checkpoint");
+    assert!(changed.id > cp.id);
+
+    // Back to the first snapshot: the appended line goes, the untouched file stays.
+    // `restore` counts the files it wrote, and `b.txt` already held the right bytes.
+    let (_, written) = checkpoint::restore(&conn, &root, cp.id).unwrap();
+    assert_eq!(written, 1);
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/a.txt")).unwrap(),
+        "one\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("b.txt")).unwrap(),
+        "two\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
