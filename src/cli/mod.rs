@@ -13,6 +13,7 @@
 pub mod archive;
 pub mod args;
 pub mod attach;
+pub mod checkpoint;
 pub mod backup;
 pub mod branch;
 pub mod brief;
@@ -41,6 +42,7 @@ pub mod tree;
 // The handlers, re-exported so `cli::cmd_status` keeps working wherever it is named. A reader who
 // wants the body follows the module; a caller does not have to know which module it landed in.
 pub use attach::*;
+pub use checkpoint::*;
 pub use backup::*;
 pub use branch::*;
 pub use changeset::*;

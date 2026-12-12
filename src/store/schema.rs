@@ -881,6 +881,27 @@ fn migrate_body(conn: &Connection) -> ZResult<bool> {
             )",
         ),
         (
+            // A place an agent can return to. The changeset holds the tree; this row holds why it
+            // was taken and which session it belongs to, so a session that died mid-edit can be
+            // resumed by the session id it was given rather than by guessing at timestamps.
+            "checkpoints",
+            "CREATE TABLE IF NOT EXISTS checkpoints (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                session    TEXT,
+                branch     TEXT NOT NULL,
+                head       TEXT,
+                changeset  TEXT NOT NULL,
+                note       TEXT NOT NULL,
+                digest     TEXT NOT NULL,
+                files      INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            )",
+        ),
+        (
+            "checkpoints_by_session",
+            "CREATE INDEX IF NOT EXISTS checkpoints_by_session ON checkpoints(session, id)",
+        ),
+        (
             "stashes",
             "CREATE TABLE IF NOT EXISTS stashes (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,

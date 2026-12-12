@@ -280,6 +280,44 @@ pub fn tool_definitions() -> Json {
             ]),
         ),
         tool(
+            "gesta_checkpoint",
+            "Record the working tree where it stands, without touching it, so a session that dies can resume. Returns null when nothing changed since the last checkpoint.",
+            Json::obj(vec![
+                ("type", Json::str("object")),
+                (
+                    "properties",
+                    Json::obj(vec![
+                        ("note", Json::obj(vec![("type", Json::str("string")), ("description", Json::str("Why this checkpoint was taken."))])),
+                        ("session", Json::obj(vec![("type", Json::str("string")), ("description", Json::str("Agent session id. Defaults to GESTA_SESSION."))])),
+                    ]),
+                ),
+            ]),
+        ),
+        tool(
+            "gesta_checkpoint_list",
+            "List checkpoints, newest first. Filter by session to see one agent run.",
+            Json::obj(vec![
+                ("type", Json::str("object")),
+                (
+                    "properties",
+                    Json::obj(vec![
+                        ("session", Json::obj(vec![("type", Json::str("string")), ("description", Json::str("Only this session's checkpoints."))])),
+                    ]),
+                ),
+            ]),
+        ),
+        tool(
+            "gesta_checkpoint_restore",
+            "Write a checkpoint's tree back to disk. Leaves the branch head and every commit alone.",
+            Json::obj(vec![
+                ("type", Json::str("object")),
+                ("properties", Json::obj(vec![
+                    ("id", Json::obj(vec![("type", Json::str("integer")), ("description", Json::str("Checkpoint id from gesta_checkpoint_list."))])),
+                ])),
+                ("required", Json::arr(vec![Json::str("id")])),
+            ]),
+        ),
+        tool(
             "gesta_history",
             "Every version of one path, newest first, following renames: what changed it, when, and by whom.",
             Json::obj(vec![
@@ -315,6 +353,7 @@ fn annotations(name: &str) -> Json {
             | "gesta_branch_list"
             | "gesta_stash_list"
             | "gesta_ops"
+            | "gesta_checkpoint_list"
     );
     Json::obj(vec![
         ("readOnlyHint", Json::Bool(read_only)),
@@ -1077,6 +1116,21 @@ fn call_tool(root: &Path, params: &Json) -> Result<Json, ToolError> {
         .unwrap_or(name.to_string());
     let name = name.as_str();
 
+    // A write tool is where a session dies mid-run: the store is durable, the worktree is not.
+    // Recording the tree before the write costs one changed-file hash and gives the next process a
+    // place to return to. It never fails the tool: a checkpoint that cannot be taken is not a reason
+    // to refuse the edit the caller asked for.
+    if WRITE_TOOLS.contains(&name) {
+        let session = std::env::var("GESTA_SESSION").ok();
+        let _ = repo::checkpoint::save(
+            &conn,
+            root,
+            session.as_deref(),
+            &format!("before {name}"),
+            "agent",
+        );
+    }
+
     let value = match name {
         "gesta_brief" => tool_brief(&conn, root),
         "gesta_fix" => tool_fix(&conn, root, &args),
@@ -1100,6 +1154,9 @@ fn call_tool(root: &Path, params: &Json) -> Result<Json, ToolError> {
         "gesta_redo" => tool_redo(&conn, root),
         "gesta_ops" => tool_ops(&conn, &args),
         "gesta_history" => tool_history(&conn, &args),
+        "gesta_checkpoint" => tool_checkpoint(&conn, root, &args),
+        "gesta_checkpoint_list" => tool_checkpoint_list(&conn, &args),
+        "gesta_checkpoint_restore" => tool_checkpoint_restore(&conn, root, &args),
         other => return Err((-32602, format!("unknown tool: {}", other))),
     }
     .map_err(|e| {
@@ -1665,6 +1722,65 @@ fn tool_ops(conn: &Connection, args: &Json) -> Result<Json, String> {
                 .collect(),
         ),
     )]))
+}
+
+/// The tools that write the worktree or move the head. A checkpoint is taken before each of them.
+const WRITE_TOOLS: &[&str] = &[
+    "gesta_fix",
+    "gesta_commit",
+    "gesta_branch_switch",
+    "gesta_stash_save",
+    "gesta_stash_pop",
+    "gesta_undo",
+    "gesta_redo",
+];
+
+fn tool_checkpoint(conn: &Connection, root: &Path, args: &Json) -> Result<Json, String> {
+    let note = arg_str(args, "note").unwrap_or_default();
+    let session = arg_str(args, "session").or_else(|| std::env::var("GESTA_SESSION").ok());
+    let made = repo::checkpoint::save(conn, root, session.as_deref(), &note, "agent")
+        .map_err(|e| e.to_string())?;
+    Ok(match made {
+        Some(cp) => Json::obj(vec![("checkpoint", checkpoint_json(&cp))]),
+        None => Json::obj(vec![
+            ("checkpoint", Json::Null),
+            ("reason", Json::str("nothing to record")),
+        ]),
+    })
+}
+
+fn tool_checkpoint_list(conn: &Connection, args: &Json) -> Result<Json, String> {
+    let session = arg_str(args, "session");
+    let rows = repo::checkpoint::list(conn, session.as_deref()).map_err(|e| e.to_string())?;
+    let all: Vec<Json> = rows.iter().map(checkpoint_json).collect();
+    Ok(Json::obj(vec![("checkpoints", Json::arr(all))]))
+}
+
+fn tool_checkpoint_restore(conn: &Connection, root: &Path, args: &Json) -> Result<Json, String> {
+    let id = field(args, "id")
+        .and_then(json::as_i64)
+        .ok_or("params: checkpoint restore needs an id")?;
+    let (cp, written) = repo::checkpoint::restore(conn, root, id).map_err(|e| e.to_string())?;
+    Ok(Json::obj(vec![
+        ("restored", checkpoint_json(&cp)),
+        ("files", Json::int(written as i64)),
+    ]))
+}
+
+fn checkpoint_json(cp: &repo::checkpoint::Checkpoint) -> Json {
+    Json::obj(vec![
+        ("id", Json::int(cp.id)),
+        (
+            "session",
+            cp.session.clone().map(Json::str).unwrap_or(Json::Null),
+        ),
+        ("branch", Json::str(&cp.branch)),
+        ("head", cp.head.clone().map(Json::str).unwrap_or(Json::Null)),
+        ("changeset", Json::str(&cp.changeset)),
+        ("note", Json::str(&cp.note)),
+        ("files", Json::int(cp.files as i64)),
+        ("created_at", Json::int(cp.created_at)),
+    ])
 }
 
 fn tool_commit(conn: &Connection, args: &Json) -> Result<Json, String> {

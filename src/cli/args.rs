@@ -252,6 +252,11 @@ pub enum Cmd {
         #[command(subcommand)]
         sub: ChangesetCmd,
     },
+    /// Take, list and restore checkpoints: trees an agent can return to after its process dies
+    Checkpoint {
+        #[command(subcommand)]
+        sub: CheckpointCmd,
+    },
     /// Show which changeset introduced each line of a file
     Blame {
         file: Option<String>,
@@ -740,6 +745,26 @@ pub enum Cmd {
         #[command(subcommand)]
         sub: IgnoreCmd,
     },
+}
+
+#[derive(Subcommand)]
+pub enum CheckpointCmd {
+    /// Record the working tree where it stands, without touching it
+    Save {
+        /// Why this checkpoint was taken
+        #[arg(short, long, default_value = "")]
+        note: String,
+        /// Which agent session it belongs to. Defaults to GESTA_SESSION when that is set.
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// List checkpoints, newest first
+    List {
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Write a checkpoint's tree back to disk, without moving the branch
+    Restore { id: i64 },
 }
 
 #[derive(Subcommand)]

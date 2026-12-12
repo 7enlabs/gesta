@@ -72,6 +72,9 @@ pub type FileDiff = (String, Vec<String>, Vec<String>);
 mod wt_delta;
 pub use wt_delta::*;
 
+// Checkpoints: a snapshot an agent can return to, taken before its next write.
+pub mod checkpoint;
+
 // Creating and committing a changeset: moved to `repo/commit.rs` (#379). Re-exported so
 // `repo::create_changeset`, `repo::commit_one` and `repo::NewChangeset` keep working.
 mod commit;
