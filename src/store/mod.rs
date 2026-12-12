@@ -48,9 +48,11 @@ pub fn db_path(root: &Path) -> PathBuf {
 ///
 /// Bump this whenever a table, column or index is added to `init_schema` or `migrate`. A database
 /// stamped with an older value runs the migration body once; one stamped with this value skips it.
-/// Forgetting to bump it does not corrupt anything, but a repository created by an older build keeps
-/// paying the migration cost on every open.
-const SCHEMA_VERSION: i64 = 8;
+/// Forgetting to bump does not corrupt anything, but a repository created by an older build keeps
+/// paying the migration cost on every open - and, worse, a table added without the bump is never
+/// created on those repositories at all, so the first query against it answers `no such table`.
+/// That is what happened to `checkpoints` when it landed under a stale `8`.
+const SCHEMA_VERSION: i64 = 9;
 
 pub fn open_db(root: &Path) -> ZResult<Connection> {
     let conn = Connection::open(db_path(root))?;

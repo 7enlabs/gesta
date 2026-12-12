@@ -2585,3 +2585,42 @@ fn a_store_from_a_newer_binary_is_refused_and_a_current_one_is_not_re_migrated()
         .unwrap();
     assert!(migrate(&conn).unwrap(), "an older store must still migrate");
 }
+
+/// A table added to the migration body must come with a `SCHEMA_VERSION` bump, or no repository that
+/// has already stamped the old number ever runs the body again and the table never exists.
+///
+/// This is how `checkpoints` shipped broken once: 0.13.3 stamped 8, 0.14.0 added the table under the
+/// same 8, and `gesta checkpoint save` against a 0.13.3 repository answered `no such table:
+/// checkpoints`. The fixture is that repository - a full 0.13.3 shape, the table dropped, and the
+/// version 0.13.3 itself wrote.
+#[test]
+fn a_repository_stamped_by_0_13_3_gains_the_checkpoints_table() {
+    let conn = mem_db();
+    init_schema(&conn).unwrap();
+    // The first migrate writes the tables `init_schema` does not carry, across the whole shape.
+    migrate(&conn).unwrap();
+    conn.execute_batch("DROP TABLE IF EXISTS checkpoints")
+        .unwrap();
+    conn.pragma_update(None, "user_version", 8i64).unwrap();
+
+    assert!(
+        migrate(&conn).unwrap(),
+        "a repository one version behind must migrate"
+    );
+    let tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='checkpoints'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        tables, 1,
+        "a table added in this release must reach a repository that stamped the previous one"
+    );
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        SCHEMA_VERSION
+    );
+}
