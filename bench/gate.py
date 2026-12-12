@@ -5706,6 +5706,9 @@ def main():
         ("tls", "tls.py", "TLS checks pass"),
         ("api-changeset", "api_changeset.py", "API checks pass"),
         ("mcp-json", "mcp_json.py", "MCP and JSON checks pass"),
+        # The server promises updates now, and a promise nobody exercises is the one that breaks
+        # first: this drives a real stdio process, commits from outside it, and counts the lines.
+        ("mcp-subscribe", "mcp_subscribe.py", "subscribe checks pass"),
         ("object-format", "object_format.py", "object-format checks pass"),
         ("concurrency", "concurrency.py", "concurrency checks pass"),
         ("history-size", "history_size.py", "delta checks pass"),

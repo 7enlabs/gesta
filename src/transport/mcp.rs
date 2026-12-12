@@ -6,7 +6,8 @@
 //! touching both in one place.
 
 use std::io::{BufRead, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 
@@ -405,6 +406,10 @@ pub fn serve_stdio(root: &Path) -> ZResult<()> {
     let mut stdout = std::io::stdout();
     let mut reader = std::io::BufReader::new(stdin.lock());
     let mut buf: Vec<u8> = Vec::new();
+    // Subscriptions outlive a single message, so the list lives here and the watcher thread reads
+    // it. The thread writes its own line to stdout, one write per notification.
+    let watch = Arc::new(Mutex::new(WatchList::default()));
+    spawn_watcher(root.to_path_buf(), Arc::clone(&watch));
 
     loop {
         buf.clear();
@@ -458,7 +463,13 @@ pub fn serve_stdio(root: &Path) -> ZResult<()> {
         if text.is_empty() {
             continue;
         }
-        if let Some(r) = handle_line(root, text) {
+        // The lock is held for the request only, never across the write, so a slow client cannot
+        // stall the watcher and the watcher cannot stall a response.
+        let response = {
+            let mut guard = watch.lock().unwrap_or_else(|e| e.into_inner());
+            handle_line_with(root, text, &mut guard)
+        };
+        if let Some(r) = response {
             writeln!(stdout, "{}", r.render())?;
             stdout.flush()?;
         }
@@ -466,8 +477,18 @@ pub fn serve_stdio(root: &Path) -> ZResult<()> {
     Ok(())
 }
 
-/// Handle one JSON-RPC message. `None` means "no response" (a notification).
+/// Handle one JSON-RPC message with no subscription state behind it. `None` means "no response".
+///
+/// The server proper calls [`handle_line_with`]; this wrapper is for tests that handle one message
+/// at a time, where a subscription would be answered and then dropped with the state.
+#[cfg(test)]
 pub fn handle_line(root: &Path, line: &str) -> Option<Json> {
+    let mut watch = WatchList::default();
+    handle_line_with(root, line, &mut watch)
+}
+
+/// Handle one JSON-RPC message, keeping subscription state in `watch`.
+pub fn handle_line_with(root: &Path, line: &str, watch: &mut WatchList) -> Option<Json> {
     let req = match json::parse(line) {
         Ok(v) => v,
         Err(e) => {
@@ -522,7 +543,7 @@ pub fn handle_line(root: &Path, line: &str) -> Option<Json> {
                     (
                         "resources",
                         Json::obj(vec![
-                            ("subscribe", Json::Bool(false)),
+                            ("subscribe", Json::Bool(true)),
                             ("listChanged", Json::Bool(false)),
                         ]),
                     ),
@@ -546,6 +567,14 @@ pub fn handle_line(root: &Path, line: &str) -> Option<Json> {
         "resources/read" => {
             let params = field(&req, "params").cloned().unwrap_or(Json::Null);
             resources_read(root, &params)
+        }
+        "resources/subscribe" => {
+            let params = field(&req, "params").cloned().unwrap_or(Json::Null);
+            subscribe(root, watch, &params)
+        }
+        "resources/unsubscribe" => {
+            let params = field(&req, "params").cloned().unwrap_or(Json::Null);
+            unsubscribe(watch, &params)
         }
         "tools/call" => {
             let params = field(&req, "params").cloned().unwrap_or(Json::Null);
@@ -606,7 +635,7 @@ fn initialize_result() -> Json {
                 (
                     "resources",
                     Json::obj(vec![
-                        ("subscribe", Json::Bool(false)),
+                        ("subscribe", Json::Bool(true)),
                         ("listChanged", Json::Bool(false)),
                     ]),
                 ),
@@ -753,22 +782,179 @@ fn resources_read(root: &Path, params: &Json) -> Result<Json, ToolError> {
         .ok_or((-32602, format!("{} does not exist at {}", path, rev)))?;
     let bytes =
         crate::store::get_object_bytes(&conn, &hash).map_err(|e| (-32603, e.to_string()))?;
-    let item = match String::from_utf8(bytes.clone()) {
-        Ok(text) => Json::obj(vec![
+    let immutable = uri.starts_with("gesta://changeset/");
+    let mut pairs: Vec<(&str, Json)> = match String::from_utf8(bytes.clone()) {
+        Ok(text) => vec![
             ("uri", Json::str(uri.clone())),
             ("mimeType", Json::str("text/plain")),
             ("text", Json::str(text)),
-        ]),
-        Err(_) => Json::obj(vec![
+        ],
+        Err(_) => vec![
             ("uri", Json::str(uri.clone())),
             ("mimeType", Json::str("application/octet-stream")),
             (
                 "blob",
                 Json::str(crate::transport::remote::enc_base64(&bytes)),
             ),
-        ]),
+        ],
     };
-    Ok(Json::obj(vec![("contents", Json::arr(vec![item]))]))
+    // The uri alone cannot tell a client whether the answer changed: `gesta://head/a.txt` names the
+    // same resource before and after a commit. The object hash is the content, so it is the one key
+    // that moves exactly when the bytes do, and a client that keeps it can skip re-rendering an
+    // unchanged file. The changeset id next to it says which snapshot the key belongs to.
+    pairs.push((
+        "_meta",
+        Json::obj(vec![
+            ("gesta/blob", Json::str(hash.clone())),
+            ("gesta/changeset", Json::str(cs.clone())),
+        ]),
+    ));
+    // A changeset is immutable, so its bytes may be held for an hour. Head and branch names move,
+    // so they are revalidated on every read: the key makes that revalidation cheap on the client.
+    let ttl = if immutable { 3_600_000 } else { 0 };
+    Ok(Json::obj(vec![
+        ("contents", Json::arr(vec![Json::obj(pairs)])),
+        ("ttlMs", Json::int(ttl)),
+        ("cacheScope", Json::str("private")),
+    ]))
+}
+
+/// A resource a client asked to be told about, with the key it last saw.
+///
+/// The key is the object hash, not the changeset: a new commit that leaves the bytes alone is not
+/// an update a client needs to act on, and firing one trains it to ignore the signal.
+pub struct Watched {
+    uri: String,
+    key: String,
+}
+
+#[derive(Default)]
+pub struct WatchList {
+    entries: Vec<Watched>,
+}
+
+impl WatchList {
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// The content key of a resource, or why it cannot be read right now.
+///
+/// A missing file is not an error the watcher reports: it is a change. The sentinel below is
+/// outside any hash this store produces, so a file that comes back also counts as a change, and a
+/// file that stays gone is announced exactly once.
+const GONE: &str = "-";
+
+fn resource_key(root: &Path, uri: &str) -> Result<String, ToolError> {
+    let (rev, path) = parse_resource_uri(uri).map_err(|e| (-32602, e))?;
+    let conn = store::open_db(root).map_err(|e| (-32603, e.to_string()))?;
+    store::init_schema(&conn).map_err(|e| (-32603, e.to_string()))?;
+    let rev = if rev == "head" {
+        current_branch(&conn).map_err(|e| (-32603, e.to_string()))?
+    } else {
+        rev
+    };
+    let cs = crate::store::resolve_rev(&conn, &rev)
+        .map_err(|e| (-32603, e.to_string()))?
+        .ok_or((-32602, format!("no such branch, tag or changeset: {}", rev)))?;
+    match hash_at_point(&conn, &path, &cs) {
+        Ok(Some(hash)) => Ok(hash),
+        Ok(None) => Ok(GONE.to_string()),
+        Err(e) => Err((-32603, e.to_string())),
+    }
+}
+
+fn subscribe(root: &Path, watch: &mut WatchList, params: &Json) -> Result<Json, ToolError> {
+    let uri =
+        arg_str(params, "uri").ok_or((-32602, "resources/subscribe needs a uri".to_string()))?;
+    // Resolve before recording, so a typo is refused at the call and does not sit in the list
+    // looking successful for the rest of the session.
+    let key = resource_key(root, &uri)?;
+    if key == GONE {
+        // The watcher treats a file that disappears as a change, but a subscription may only be
+        // made to something that is there now.
+        return Err((-32602, format!("nothing at {}", uri)));
+    }
+    match watch.entries.iter_mut().find(|e| e.uri == uri) {
+        // Subscribing twice is idempotent, and refreshes the key so the next change still fires.
+        Some(entry) => entry.key = key,
+        None => watch.entries.push(Watched { uri, key }),
+    }
+    Ok(Json::obj(vec![]))
+}
+
+fn unsubscribe(watch: &mut WatchList, params: &Json) -> Result<Json, ToolError> {
+    let uri =
+        arg_str(params, "uri").ok_or((-32602, "resources/unsubscribe needs a uri".to_string()))?;
+    watch.entries.retain(|e| e.uri != uri);
+    Ok(Json::obj(vec![]))
+}
+
+/// Compare every watched resource with the key it had, and report the ones that moved.
+///
+/// This is a pure step over the list plus the store, so the thread that calls it and the test that
+/// calls it exercise the same code.
+pub fn updates(root: &Path, watch: &mut WatchList) -> Vec<Json> {
+    let mut out = Vec::new();
+    for entry in watch.entries.iter_mut() {
+        let now = match resource_key(root, &entry.uri) {
+            Ok(k) => k,
+            // A store that vanished or a database that will not open is not a reason to end the
+            // watcher; the next tick tries again and the client hears nothing false.
+            Err(_) => continue,
+        };
+        if now == entry.key {
+            continue;
+        }
+        entry.key = now.clone();
+        out.push(Json::obj(vec![
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("notifications/resources/updated")),
+            (
+                "params",
+                Json::obj(vec![
+                    ("uri", Json::str(entry.uri.clone())),
+                    ("_meta", Json::obj(vec![("gesta/blob", Json::str(now))])),
+                ]),
+            ),
+        ]));
+    }
+    out
+}
+
+/// Watch the subscribed resources in the background and write an update when one moves.
+///
+/// 250 ms is the cost of one statement against a local SQLite file, and it is below the time a
+/// person takes to read the result of their own edit. Stdout writes are a single `writeln!` per
+/// notification, so a notification cannot land inside a response line.
+pub fn spawn_watcher(root: PathBuf, watch: Arc<Mutex<WatchList>>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let notes = {
+            let mut guard = match watch.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            if guard.is_empty() {
+                continue;
+            }
+            updates(&root, &mut guard)
+        };
+        if notes.is_empty() {
+            continue;
+        }
+        let mut out = std::io::stdout();
+        for note in notes {
+            let _ = writeln!(out, "{}", note.render());
+        }
+        let _ = out.flush();
+    });
 }
 
 fn encode_path(path: &str) -> String {
@@ -1777,6 +1963,154 @@ mod tests {
             json::as_i64(field(field(&bad, "error").unwrap(), "code").unwrap()),
             Some(-32602)
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_resource_read_carries_a_key_that_moves_only_when_the_bytes_do() {
+        let d = tmp_repo("cachekey");
+        let commit = |text: &str| {
+            std::fs::write(d.join("a.txt"), text).unwrap();
+            let conn = store::open_db(&d).unwrap();
+            repo::create_changeset(&conn, &d, "edit", "t").unwrap();
+            let pending: String = conn
+                .query_row(
+                    "SELECT id FROM changesets WHERE status='pending'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            repo::commit_one(&conn, &pending).unwrap();
+            pending
+        };
+        let key_at = |uri: &str| {
+            let msg = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{{"uri":"{}"}}}}"#,
+                uri
+            );
+            let r = rpc(&d, &msg);
+            let result = field(&r, "result").unwrap();
+            let item = match field(result, "contents").unwrap() {
+                Json::Arr(items) => items[0].clone(),
+                _ => panic!("contents"),
+            };
+            let meta = field(&item, "_meta").unwrap();
+            (
+                json::as_str(field(meta, "gesta/blob").unwrap())
+                    .unwrap()
+                    .to_string(),
+                json::as_str(field(meta, "gesta/changeset").unwrap())
+                    .unwrap()
+                    .to_string(),
+                json::as_i64(field(result, "ttlMs").unwrap()).unwrap(),
+            )
+        };
+        let first = commit("one\n");
+        let one = key_at("gesta://head/a.txt");
+        // The same head, read twice, is the same key: a client can keep the file and move on.
+        assert_eq!(one, key_at("gesta://head/a.txt"));
+        assert_eq!(one.1, first);
+        assert_eq!(one.2, 0, "head moves, so it is revalidated on every read");
+
+        let second = commit("two\n");
+        let two = key_at("gesta://head/a.txt");
+        assert_ne!(one.0, two.0, "the bytes changed, so the key changed");
+        assert_eq!(two.1, second);
+
+        // A changeset is immutable: the old key still answers for the old changeset, and the
+        // answer may be held for an hour.
+        let old = key_at(&format!("gesta://changeset/{}/a.txt", first));
+        assert_eq!(old.0, one.0);
+        assert_eq!(old.1, first);
+        assert_eq!(old.2, 3_600_000);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_subscription_reports_a_file_once_when_it_changes() {
+        let d = tmp_repo("watch");
+        let commit = |name: &str, text: &str| {
+            std::fs::write(d.join(name), text).unwrap();
+            let conn = store::open_db(&d).unwrap();
+            repo::create_changeset(&conn, &d, "edit", "t").unwrap();
+            let pending: String = conn
+                .query_row(
+                    "SELECT id FROM changesets WHERE status='pending'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            repo::commit_one(&conn, &pending).unwrap();
+        };
+        commit("a.txt", "one\n");
+
+        let mut watch = WatchList::default();
+        let answer = handle_line_with(
+            &d,
+            r#"{"jsonrpc":"2.0","id":1,"method":"resources/subscribe","params":{"uri":"gesta://head/a.txt"}}"#,
+            &mut watch,
+        )
+        .unwrap();
+        assert!(field(&answer, "result").is_some(), "subscribe answers");
+        assert_eq!(watch.len(), 1);
+        assert!(updates(&d, &mut watch).is_empty(), "nothing moved yet");
+
+        // A commit that rewrites the file is one update. A second pass over the same store is not.
+        commit("a.txt", "two\n");
+        let notes = updates(&d, &mut watch);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            json::as_str(field(&notes[0], "method").unwrap()).unwrap(),
+            "notifications/resources/updated"
+        );
+        let params = field(&notes[0], "params").unwrap();
+        assert_eq!(
+            json::as_str(field(params, "uri").unwrap()).unwrap(),
+            "gesta://head/a.txt"
+        );
+        assert!(updates(&d, &mut watch).is_empty(), "one update per change");
+
+        // A commit that leaves the watched bytes alone is not an update: the client would learn
+        // nothing, so the signal stays quiet.
+        commit("b.txt", "unrelated\n");
+        assert!(updates(&d, &mut watch).is_empty());
+
+        handle_line_with(
+            &d,
+            r#"{"jsonrpc":"2.0","id":2,"method":"resources/unsubscribe","params":{"uri":"gesta://head/a.txt"}}"#,
+            &mut watch,
+        )
+        .unwrap();
+        assert_eq!(watch.len(), 0);
+        commit("a.txt", "three\n");
+        assert!(updates(&d, &mut watch).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_subscription_to_a_path_that_is_not_there_is_refused_at_the_call() {
+        let d = tmp_repo("watchmiss");
+        std::fs::write(d.join("a.txt"), "one\n").unwrap();
+        let conn = store::open_db(&d).unwrap();
+        repo::create_changeset(&conn, &d, "init", "t").unwrap();
+        let pending: String = conn
+            .query_row(
+                "SELECT id FROM changesets WHERE status='pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        repo::commit_one(&conn, &pending).unwrap();
+        drop(conn);
+        let mut watch = WatchList::default();
+        let answer = handle_line_with(
+            &d,
+            r#"{"jsonrpc":"2.0","id":1,"method":"resources/subscribe","params":{"uri":"gesta://head/nope.txt"}}"#,
+            &mut watch,
+        )
+        .unwrap();
+        assert!(field(&answer, "error").is_some());
+        assert_eq!(watch.len(), 0, "a refused subscription is not remembered");
         let _ = std::fs::remove_dir_all(&d);
     }
 

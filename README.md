@@ -513,10 +513,16 @@ move the working tree or the head (commit, fix, branch switch, stash save and po
 `destructiveHint: true`. All set `openWorldHint: false`. A client can let a
 read tool run without asking a person, and must ask before a tool that moves the head.
 
-The server also answers `resources/list`, `resources/templates/list` and `resources/read`. The
-templates are `gesta://head/{path}`, `gesta://changeset/{id}/{path}` and
-`gesta://branch/{name}/{path}`. A read is UTF-8 text when the object decodes, otherwise a base64
-`blob`. Paths that escape the repository, including `..`, are refused with `-32602`.
+The server also answers `resources/list`, `resources/templates/list`, `resources/read`,
+`resources/subscribe` and `resources/unsubscribe`. The templates are `gesta://head/{path}`,
+`gesta://changeset/{id}/{path}` and `gesta://branch/{name}/{path}`. A read is UTF-8 text when the
+object decodes, otherwise a base64 `blob`. Every `contents[]` entry carries `_meta` with `gesta/blob`
+(the object hash) and `gesta/changeset` (the snapshot it came from): the URI names the same resource
+before and after a commit, so the hash is what tells a client the bytes moved. A `gesta://changeset/`
+read also answers `ttlMs: 3600000`, because a changeset never changes; head and branch reads answer
+`ttlMs: 0` and are revalidated by that hash. A subscription gets one
+`notifications/resources/updated` when the watched bytes change, and nothing when a commit leaves them
+alone. Paths that escape the repository, including `..`, are refused with `-32602`.
 
 ```bash
 gesta mcp call --list
