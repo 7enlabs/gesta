@@ -21,7 +21,10 @@ _PROJECT = os.path.dirname(_HERE)
 ZF = os.environ.get("ZF_BIN", os.path.join(_PROJECT, "target", "release", "gesta"))
 ROOT = bench_root("zf_attach")
 FILES = 5000
-BUDGET_MS = 1000.0
+# The ceiling this bench enforces, kept in step with bench/thresholds.py row `attach.5000`; it read
+# 1000 ms until a 2 vCPU GitHub runner, slower at 5,001 small writes than the box it was measured on,
+# crossed it. A broken attach is dozens of seconds, so 2000 still refuses one.
+BUDGET_MS = 2000.0
 results = []
 
 
