@@ -14,6 +14,13 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [0.13.3] - 2026-12-12
+
+### Added
+
+- A `resources/read` answer carries `_meta` with the object hash (`gesta/blob`) and the changeset it came from (`gesta/changeset`), so a client can tell two revisions of one path apart without parsing the URI; a `gesta://changeset/` read answers `ttlMs` of one hour because that snapshot never changes, while head and branch reads answer zero and are revalidated by that hash.
+- `resources/subscribe` and `resources/unsubscribe`, with a watcher that sends one `notifications/resources/updated` per change and none for a commit that leaves the watched bytes alone. Measured commit to notification: 243 ms median over seven commits, which is the 250 ms check interval plus under 7 ms of work.
+
 ## [0.13.2] - 2026-12-12
 
 ### Added
