@@ -663,8 +663,8 @@ fn read_request(stream: &mut TcpStream) -> ZResult<Request> {
 /// Returns the body bytes decoded from chunks. Unlike read_capped, this does
 /// not enforce MAX_BODY on the raw wire bytes; the decoded size is what
 /// matters for memory. Callers should still enforce their own limits.
-fn read_chunked_body(stream: &mut dyn std::io::Read) -> ZResult<Vec<u8>> {
-    let mut reader = ChunkedReader::new(stream);
+fn read_chunked_body(source: impl std::io::Read) -> ZResult<Vec<u8>> {
+    let mut reader = ChunkedReader::new(source);
     reader
         .read_all()
         .map_err(|e| bad(format!("chunked request body: {}", e)))
@@ -819,7 +819,11 @@ fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
 
     let mut body = buf[head_end..].to_vec();
     if is_chunked {
-        body = read_chunked_body(stream)?;
+        // Bytes read with the headers belong to the body: git sends a push chunked once it passes
+        // `http.postBuffer`, and the first chunk can arrive in the same read as the headers.
+        // Feeding the socket alone drops them, and the reader then takes pack data for a chunk
+        // size and answers 400. The streamed upload route 70 lines up already does this.
+        body = read_chunked_body(std::io::Cursor::new(body).chain(stream))?;
     } else {
         while body.len() < want {
             let n = stream.read(&mut chunk)?;
