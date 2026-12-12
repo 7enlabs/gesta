@@ -1876,7 +1876,9 @@ fn sync_index(root: &Path) {
             "note: git index left alone: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ),
-        Err(_) => eprintln!("note: git is not on PATH; `git status` still shows this commit as staged"),
+        Err(_) => {
+            eprintln!("note: git is not on PATH; `git status` still shows this commit as staged")
+        }
     }
 }
 

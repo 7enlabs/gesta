@@ -866,6 +866,16 @@ fn migrate_body(conn: &Connection) -> ZResult<bool> {
         conn.execute_batch("ALTER TABLE branches ADD COLUMN tree_id TEXT")?;
     }
 
+    // `checkpoints` reached schema 9 holding a changeset id and a digest, before 0.14.0 shipped and
+    // before anyone depended on it. A checkpoint is a record of a working tree, not a change to it,
+    // and the table that said otherwise is dropped rather than migrated: a row naming a changeset
+    // cannot be turned into a manifest, and the rows to lose are snapshots of a tree that was never
+    // committed.
+    let ckpt_cols = table_columns(conn, "checkpoints")?;
+    if !ckpt_cols.is_empty() && !ckpt_cols.iter().any(|c| c == "manifest") {
+        conn.execute_batch("DROP TABLE checkpoints")?;
+    }
+
     // Tables added after a database was created. Each is created once and then
     // filled from history, so an existing repository upgrades on first open
     // instead of failing with "no such table".
@@ -890,9 +900,8 @@ fn migrate_body(conn: &Connection) -> ZResult<bool> {
                 session    TEXT,
                 branch     TEXT NOT NULL,
                 head       TEXT,
-                changeset  TEXT NOT NULL,
+                manifest   TEXT NOT NULL,
                 note       TEXT NOT NULL,
-                digest     TEXT NOT NULL,
                 files      INTEGER NOT NULL,
                 created_at INTEGER NOT NULL
             )",

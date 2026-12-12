@@ -67,8 +67,8 @@ fn keep_store_out_of_git(root: &std::path::Path) -> ZResult<()> {
 /// Running it twice is not an error: a second run picks up commits git made since the first, which
 /// is what a person does after pulling with git instead of gesta.
 pub fn cmd_attach(path: &str) -> ZResult<()> {
-    let dir = fs::canonicalize(path)
-        .map_err(|e| bad(format!("no such directory: {path} ({e})")))?;
+    let dir =
+        fs::canonicalize(path).map_err(|e| bad(format!("no such directory: {path} ({e})")))?;
     let zf = repo_dir(&dir);
     let fresh = !zf.join("gesta.db").is_file();
     if fresh {

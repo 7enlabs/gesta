@@ -1122,13 +1122,7 @@ fn call_tool(root: &Path, params: &Json) -> Result<Json, ToolError> {
     // to refuse the edit the caller asked for.
     if WRITE_TOOLS.contains(&name) {
         let session = std::env::var("GESTA_SESSION").ok();
-        let _ = repo::checkpoint::save(
-            &conn,
-            root,
-            session.as_deref(),
-            &format!("before {name}"),
-            "agent",
-        );
+        let _ = repo::checkpoint::save(&conn, root, session.as_deref(), &format!("before {name}"));
     }
 
     let value = match name {
@@ -1738,8 +1732,8 @@ const WRITE_TOOLS: &[&str] = &[
 fn tool_checkpoint(conn: &Connection, root: &Path, args: &Json) -> Result<Json, String> {
     let note = arg_str(args, "note").unwrap_or_default();
     let session = arg_str(args, "session").or_else(|| std::env::var("GESTA_SESSION").ok());
-    let made = repo::checkpoint::save(conn, root, session.as_deref(), &note, "agent")
-        .map_err(|e| e.to_string())?;
+    let made =
+        repo::checkpoint::save(conn, root, session.as_deref(), &note).map_err(|e| e.to_string())?;
     Ok(match made {
         Some(cp) => Json::obj(vec![("checkpoint", checkpoint_json(&cp))]),
         None => Json::obj(vec![
@@ -1776,7 +1770,6 @@ fn checkpoint_json(cp: &repo::checkpoint::Checkpoint) -> Json {
         ),
         ("branch", Json::str(&cp.branch)),
         ("head", cp.head.clone().map(Json::str).unwrap_or(Json::Null)),
-        ("changeset", Json::str(&cp.changeset)),
         ("note", Json::str(&cp.note)),
         ("files", Json::int(cp.files as i64)),
         ("created_at", Json::int(cp.created_at)),

@@ -8,7 +8,7 @@ pub fn cmd_checkpoint(sub: crate::CheckpointCmd, json: bool) -> ZResult<()> {
     match sub {
         CheckpointCmd::Save { note, session } => {
             let session = session.or_else(|| std::env::var("GESTA_SESSION").ok());
-            let made = repo::checkpoint::save(&conn, &root, session.as_deref(), &note, "agent")?;
+            let made = repo::checkpoint::save(&conn, &root, session.as_deref(), &note)?;
             if json {
                 return match made {
                     Some(cp) => {
@@ -90,7 +90,6 @@ fn view(cp: &repo::checkpoint::Checkpoint) -> Json {
         ),
         ("branch", Json::str(&cp.branch)),
         ("head", cp.head.clone().map(Json::str).unwrap_or(Json::Null)),
-        ("changeset", Json::str(&cp.changeset)),
         ("note", Json::str(&cp.note)),
         ("files", Json::int(cp.files as i64)),
         ("created_at", Json::int(cp.created_at)),

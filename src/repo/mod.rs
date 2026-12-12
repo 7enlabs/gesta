@@ -94,8 +94,8 @@ pub use merge_apply::*;
 // Diff and review: moved to `repo/diff.rs` (#379). Re-exported so `repo::diff_revs`,
 // `repo::review_stack` and `repo::score_change` keep working.
 mod diff;
-pub use diff::*;
 use diff::target_inside;
+pub use diff::*;
 
 /// Record that `branch`'s head is the tree now on disk. `attach` needs this for the same reason
 /// `checkout` does: files git already wrote are checked out, not new.
