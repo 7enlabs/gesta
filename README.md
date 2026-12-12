@@ -361,9 +361,10 @@ A git repository can be read into this one and written back out, without calling
 binary. A round trip keeps the commit ids: they are the hash of the tree, the parents, the
 author line and the message, so equal ids prove all four survived.
 
-Talking to a remote is the one thing that needs the git binary, and it is deliberate: the
-objects are exported first and then `git push` sends them, so a token, an ssh key, a credential
-helper and a forge's hooks all behave the way they already do.
+`gesta git push` and `gesta git pull` shell out to the git binary, deliberately: the objects are
+exported first and then git sends them, so a token, an ssh key, a credential helper and a forge's
+hooks all behave the way they already do. `gesta forge push` and `gesta forge pull` speak the
+protocol themselves and need no git binary.
 
 ```sh
 gesta git import ../existing-project        # every branch, every commit
@@ -720,7 +721,7 @@ that could not tell its result from its starting state. See `docs/harness.md`.
 
 - **TLS needs a certificate you supply or pin.** `serve --tls self-signed` works on a private network once a client pins the fingerprint; a public deployment needs a real certificate from a CA.
 - **A token is revoked by name and the running server honours it on the next request.** `remote token remove <name|last-four>` and `remote token rotate <name>` both write `.gesta/auth`, and `gesta serve` reads that file on every request rather than caching it at start, so neither needs a restart. Measured on a real socket: a `GET /v1/branches` with a valid token answered 200, `token remove` ran, and the same token answered 401 with no server restart and no other change.
-- **`forge pull` and `serve` have no SSH transport of their own; `git pull` and `git push` do.** The commands that speak the protocol themselves talk HTTP. The two that shell out to `git` inherit whatever `git` can do, so an `ssh://` or `git@host:path` remote works there and not in `forge pull`. The distinction matters because the limitation was written as if the whole tool could not use SSH, which sent readers to HTTPS on networks that only allow keys.
+- **SSH works through the system `ssh`; `serve` is not an SSH server.** `forge pull` and `forge push` run `git-upload-pack` / `git-receive-pack` over the user's own `ssh`, so `ssh://` and `git@host:path` remotes work and inherit keys, config and agent. `serve --stdio` speaks the protocol an sshd runs as a forced command, taking `git-upload-pack` or `git-receive-pack` from `SSH_ORIGINAL_COMMAND`; `serve` itself does not accept an SSH connection. See `docs/git-parity.md`.
 - **Small files cost more than git, and how much depends on what they share.** Between 2.28x and 2.75x
   for 1000 files, both stores compacted, measured on 10/12 by `bench/storage_real.py`: 2.28x when nothing
   is shared, 2.75x when every file carries the same 200-line prologue, 2.48x for small JSON of the same
@@ -743,10 +744,10 @@ that could not tell its result from its starting state. See `docs/harness.md`.
 - **Both git object formats.** A repository made with `git init --object-format=sha256` imports and exports, and a round trip keeps the commit name: 64-character oids are carried through the tree parser, the tree writer and the name a commit is given. The protocol still advertises `object-format=sha1`, and that is the honest answer rather than an oversight: this server puts its own changeset names on the wire (`cs` plus twelve hex characters), not git object ids, so a client told `sha256` parses those names as 64-character ids and rejects the response with `invalid ls-refs response`. Measured, on a real client. `gesta stats` reports the format a store's names are in.
 - **`gesta backup` / `gesta restore-repo` copy the whole store, not one branch.** Every branch, tag and blame range, verified before it replaces anything. See `docs/backup.md`.
 - **`gesta serve` answers the git protocol well enough to clone and push.** `git clone` and `git push` against `http://host/git/repo` with a plain git client, over v0 or v2, with `multi_ack_detailed` negotiation and delta compression in the packs.
-- **`gesta forge push` pushes to GitHub, GitLab or Gitea with no git binary.** Three HTTP requests, the same ones git makes: read the advertisement, send the commands and a pack, read the report-status. Verified by pushing to this tool's own server and cloning the result with real git. One ref per push, no force push, and there is no fetch from a forge. See `docs/forge.md`.
+- **`gesta forge push` pushes to GitHub, GitLab or Gitea with no git binary.** Three HTTP requests, the same ones git makes: read the advertisement, send the commands and a pack, read the report-status. Verified by pushing to this tool's own server and cloning the result with real git. One branch by default, every branch with `--all` in one request and one pack, no force push; `gesta forge pull` fetches a branch from a forge. See `docs/forge.md`.
 - **`gc` groups objects into shared compressed streams.** 50 to a group, sorted by size, because that gets 1.36x of the 1.50x available. Each object keeps its own row and hash.
 - **Secret scanning refuses a commit rather than warning.** Rules, entropy floors and an allowlist; no network validation, because a tool that makes a key authenticate has sent the key somewhere.
-- **`.gitattributes` covers line endings only.** `text`, `binary`, `eol=lf` and `eol=crlf`; no filters, diff drivers or merge drivers.
+- **`.gitattributes` covers line endings and the LFS filter.** `text`, `-text`/`binary`, `eol=lf`, `eol=crlf` and `filter=lfs` are honoured; other filter programs, diff drivers and merge drivers are recorded, not executed, because a cloned rule is attacker-controlled. See `docs/git-parity.md`.
 - **Conflicts are resolved by editing files**, then committing the result. There is no interactive resolver.
 - **Large histories are measured to 100,000 files, not past it.** Behaviour up to 100,000 files is measured (`docs/git-parity.md`): a one file commit costs 1.03x more in a repository 100x larger, against 14.34x for git. A commit of 100,000 new files in one changeset took 5,754 ms. What is still lightly measured is history *depth*: 200 changesets is the deepest tree measured, and a repository with a year of daily commits is not.
 
@@ -801,7 +802,7 @@ Each of these is pinned by a test, and each one exists because the first impleme
 
 ## Status
 
-Usable for one developer or a set of agents, on one machine, on a private network over TLS, or by agents that never check out the tree. A markdown vault of 10,669 files costs 1.36x git in disk, down from 10.16x after blame storage moved from one row per line to ranges; a tree of tiny files costs 14.91x, which is the honest other half of that sentence. A plain `git clone` and a plain `git push` work against `gesta serve`, over v0 and v2 with delta packs. Still not a full git replacement: a removed token stops working when the server next reloads the auth file, `forge push` pushes one ref, and a mount outside Windows is Linux only (`fuser`, measured: 58 ms to attach a 206 file tree, `diff -r` byte-identical, writes refused) with no macOS run yet. The LFS lock API and submodules do exist - list, create and release pass 12 of 12 checks on a real socket, and a submodule survives an import and an export as a gitlink - so a sentence that says they do not is the kind of claim this file is supposed to be the last place to find. The version number lives in `Cargo.toml`; one written here goes stale on the next release.
+Usable for one developer or a set of agents, on one machine, on a private network over TLS, or by agents that never check out the tree. A markdown vault of 10,669 files costs 1.36x git in disk, down from 10.16x after blame storage moved from one row per line to ranges; 1000 tiny files cost 2.28x to 2.75x, measured by `bench/storage_real.py`. A plain `git clone` and a plain `git push` work against `gesta serve`, over v0 and v2 with delta packs, and `serve --stdio` serves the same protocol under sshd. Still not a full git replacement: active-active writers are not supported (one primary, read replicas), `forge push` has no force push, and a mount outside Windows uses `fuser` on Linux and NFS on macOS (measured on Linux: 58 ms to attach a 206 file tree, `diff -r` byte-identical, writes refused). The LFS lock API and submodules do exist - list, create and release pass 12 of 12 checks on a real socket, and a submodule survives an import and an export as a gitlink - so a sentence that says they do not is the kind of claim this file is supposed to be the last place to find. The version number lives in `Cargo.toml`; one written here goes stale on the next release.
 
 `CHANGELOG.md` says what changed at each version. `docs/upgrade-plan.md` holds the measurements behind each decision; `docs/roadmap.md` assigns the remaining product gaps to P4 to P10.
 
