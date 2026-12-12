@@ -12,4 +12,7 @@ if ! python3 bench/index.py --check >/dev/null 2>&1; then
     echo "pre-push: docs/bench-index.md is stale. Run 'python3 bench/index.py' and commit it." >&2
     exit 1
 fi
+# Plans and studies live in issues.
+bash bench/check-docs.sh || exit 1
+
 exit 0
