@@ -31,6 +31,27 @@ use crate::transport::gitserver::{self, pkt_line};
 use crate::transport::protocol_v2;
 use crate::ZResult;
 
+/// The largest protocol request accepted on the pipe.
+///
+/// The request is pkt-lines naming wants, haves and shallow boundaries; a real one is kilobytes.
+/// Without a ceiling a client that never sends the terminating flush grows this process until the
+/// kernel kills it, which is the same defence the HTTP body cap provides.
+const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+
+/// The largest push pack accepted on the pipe.
+///
+/// The pack has no length prefix and the client closes its write half to end it, so the reader has
+/// to stop somewhere. This matches the 512 MB non-streaming HTTP body cap in `docs/limits.md`.
+const MAX_PACK_BYTES: usize = 512 * 1024 * 1024;
+
+/// Refuse a body that grew past its ceiling, naming the limit rather than dying on an allocation.
+fn too_large(what: &str, limit: usize) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("{what} is larger than the {limit} byte limit this server accepts"),
+    )
+}
+
 /// Answer the command sshd was asked to run, reading and writing the git protocol on stdio.
 pub fn serve_stdio(root: &Path) -> ZResult<()> {
     let (service, requested) = original_command();
@@ -344,8 +365,16 @@ fn read_pkt<R: Read>(input: &mut R) -> std::io::Result<Option<Vec<u8>>> {
 
 /// Read one v2 request: every pkt-line up to and including the terminating flush.
 fn read_request<R: Read>(input: &mut R) -> std::io::Result<Option<Vec<u8>>> {
+    read_request_capped(input, MAX_REQUEST_BYTES)
+}
+
+/// `read_request` with an explicit ceiling, so the refusal can be tested without 64 MiB.
+fn read_request_capped<R: Read>(input: &mut R, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
     let mut body = Vec::new();
     while let Some(raw) = read_pkt(input)? {
+        if body.len().saturating_add(raw.len()) > limit {
+            return Err(too_large("a protocol request", limit));
+        }
         let flush = raw == b"0000";
         body.extend_from_slice(&raw);
         if flush {
@@ -368,6 +397,9 @@ fn read_request<R: Read>(input: &mut R) -> std::io::Result<Option<Vec<u8>>> {
 fn read_v0_request<R: Read>(input: &mut R) -> std::io::Result<Vec<u8>> {
     let mut body = Vec::new();
     while let Some(raw) = read_pkt(input)? {
+        if body.len().saturating_add(raw.len()) > MAX_REQUEST_BYTES {
+            return Err(too_large("a protocol request", MAX_REQUEST_BYTES));
+        }
         let done = raw.len() > 4 && &raw[4..] == b"done\n";
         body.extend_from_slice(&raw);
         if done {
@@ -398,10 +430,23 @@ fn read_receive_request<R: Read>(input: &mut R) -> std::io::Result<Vec<u8>> {
     if !push_carries_objects(&body) {
         return Ok(body);
     }
-    let mut pack = Vec::new();
-    input.read_to_end(&mut pack)?;
+    let pack = read_pack_capped(input, MAX_PACK_BYTES)?;
     body.extend_from_slice(&pack);
     Ok(body)
+}
+
+/// Read the pack to end of input, but stop one byte past the ceiling so the refusal can name it.
+///
+/// The client closes its write half to end the pack, so EOF is the only terminator the protocol
+/// provides. `take` bounds the allocation instead of trusting the peer to stop.
+fn read_pack_capped<R: Read>(input: &mut R, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut pack = Vec::new();
+    let mut bounded = input.take(limit as u64 + 1);
+    bounded.read_to_end(&mut pack)?;
+    if pack.len() > limit {
+        return Err(too_large("a push pack", limit));
+    }
+    Ok(pack)
 }
 
 /// Whether any command in a receive-pack request can carry objects.
@@ -463,5 +508,33 @@ mod tests {
         assert!(!push_carries_objects(&request(&old, &zero)));
         assert!(!push_carries_objects(&request(&old, &old)));
         assert!(push_carries_objects(&request(&old, &new)));
+    }
+
+    #[test]
+    fn a_request_past_its_ceiling_is_refused() {
+        // Each pkt-line is 64 bytes of payload plus a 4 byte header. A ceiling of 100 bytes fits
+        // one and refuses the second, which is the shape a client that never flushes would grow.
+        let one = pkt_line(&[b'x'; 64]);
+        let input = [one.clone(), one].concat();
+        let mut cursor = std::io::Cursor::new(input);
+        let err = read_request_capped(&mut cursor, 100)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("larger than the 100 byte limit"),
+            "the refusal must name the ceiling: {err}"
+        );
+    }
+
+    #[test]
+    fn a_pack_past_its_ceiling_is_refused() {
+        let mut exactly = std::io::Cursor::new(vec![0u8; 1024]);
+        assert_eq!(read_pack_capped(&mut exactly, 1024).unwrap().len(), 1024);
+        let mut over = std::io::Cursor::new(vec![0u8; 1025]);
+        let err = read_pack_capped(&mut over, 1024).unwrap_err().to_string();
+        assert!(
+            err.contains("larger than the 1024 byte limit"),
+            "the refusal must name the ceiling: {err}"
+        );
     }
 }

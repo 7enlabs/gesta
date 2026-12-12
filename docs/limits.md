@@ -161,6 +161,11 @@ objects at or above 4 MB live in `.gesta/objects` and are read through the same 
 body, and a git client that expects an LFS pointer for large content still needs the LFS routes in
 `docs/lfs.md`.
 
+**The stdio pipe has ceilings too.** `serve --stdio` reads a push pack to end of input because the
+protocol gives it no length prefix, so it stops at 512 MB, matching the non-streaming HTTP body cap.
+A protocol request (wants, haves, shallow boundaries) stops at 64 MB. Both refusals name the limit
+instead of growing the process until the kernel kills it.
+
 ## The rule this page follows
 
 If a limitation stops being true, the number beside it gets re-measured and the sentence goes. A limits
