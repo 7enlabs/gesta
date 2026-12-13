@@ -361,11 +361,19 @@ pub fn cmd_diff(changeset: Option<&str>, name_only: bool) -> ZResult<()> {
 
 pub fn cmd_revert(id: &str, reason: Option<&str>, author: &str) -> ZResult<()> {
     let (root, conn) = open_repo()?;
+    // A revision is whatever `show` accepts: HEAD, a branch, a tag, a changeset id or its prefix.
+    // `revert` looked the argument up as a raw id, so `gesta revert HEAD` answered "no such
+    // changeset: HEAD" while `gesta show HEAD:file` worked, and the refusal in `show` itself says a
+    // revision may be HEAD. Resolving here keeps `revert_changeset` on real ids and the CLI on the
+    // spelling the other commands read.
+    let target = store::resolve_rev(&conn, id)?.ok_or_else(|| {
+        crate::support::error::Error::not_found(format!("no such changeset: {}", id))
+    })?;
     let outcome =
-        store::with_retry(|| history::revert_changeset(&conn, &root, id, author, reason))?;
+        store::with_retry(|| history::revert_changeset(&conn, &root, &target, author, reason))?;
     let revert_id = outcome.id;
-    ops::record(&conn, "revert", Some(&revert_id), Some(id))?;
-    println!("reverted {} as {}", id, revert_id);
+    ops::record(&conn, "revert", Some(&revert_id), Some(&target))?;
+    println!("reverted {} as {}", target, revert_id);
     println!("\nThe revert is a normal changeset: `gesta log` shows both, and");
     println!("reverting the revert restores the change.");
     // Said after the good news, and without the word "failed": the revert is in the history and the
