@@ -14,6 +14,31 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [0.16.0] - 2026-12-13
+
+### Added
+
+- A push states the head it was prepared against, and the server applies it only if the branch still
+  holds that head. `remote push` sends `Expect-Head: <changeset>`, or `-` for a branch with no head
+  yet, on the same request as the bundle; `POST /v1/bundle` and `POST /v1/bundle/stream` compare it
+  against the branch before reading the body and answer 409 naming both heads when it moved. One row
+  read and no writes, against the old path, which decoded the whole body, stored every object, moved
+  the ref, rolled it back and then explained itself in terms of ancestry. Measured 13/12/2026 with
+  two clones on one store: both read `csb6db2f8f641a`, the first push landed `csc95109f0eb6e`, and the
+  second, held at a proxy to make the order deterministic, was refused with `remote branch main is at
+  csc95109f0eb6e but this push was prepared against csb6db2f8f641a`, leaving the remote on
+  `csc95109f0eb6e` over `csb6db2f8f641a` and nothing else. A tee proxy recorded
+  `Expect-Head: cs44fdbbdc33dd` on an ordinary push, so the header is sent by the client and not only
+  read by a test. No flag: a push has no use for a lease that differs from the base its bundle was
+  built on, and a caller who needs one has `remote pull` followed by the same command.
+
+### Changed
+
+- A refused push exits 6 with error code `Conflict` instead of 2. Exit 2 says the command is wrong,
+  and the command was not: the same one succeeds after a pull. `Conflict` is a status of its own with
+  the advice that applies, so a script can tell a lost race from a mistyped argument, and from a
+  network or token failure, without reading the sentence.
+
 ## [0.15.0] - 2026-12-13
 
 ### Changed
