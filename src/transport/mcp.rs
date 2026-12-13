@@ -1366,7 +1366,11 @@ fn tool_log(conn: &Connection, args: &Json) -> Result<Json, String> {
             break;
         }
     }
-    Ok(Json::arr(out))
+    // An object, not a bare list: the JSON contract says every MCP tool result names its schema,
+    // and a list cannot hold a key. The CLI keeps the bare array because `jq '.[0]'` is the pipe
+    // people write; a protocol caller has no such pipe and an MCP client that validates
+    // `structuredContent` rejects anything that is not an object.
+    Ok(crate::cli::envelope("changesets", out))
 }
 
 fn tool_ls(conn: &Connection, args: &Json) -> Result<Json, String> {
@@ -2503,16 +2507,20 @@ mod tests {
         let ids_for = |b: &str| -> Vec<String> {
             let args = Json::obj(vec![("branch", Json::str(b))]);
             let out = tool_log(&conn, &args).expect("the log must answer");
-            match out {
-                Json::Arr(items) => items
-                    .into_iter()
-                    .filter_map(|i| match field(&i, "id") {
-                        Some(Json::Str(s)) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .collect(),
-                other => panic!("expected an array, got {:?}", other),
-            }
+            // `tool_log` answers the envelope every MCP tool answers (`docs/json-contract.md`), so
+            // the rows sit under `changesets`. This test is about which rows the branch filter
+            // keeps, so it reads the rows and nothing else.
+            let items: Vec<Json> = match field(&out, "changesets") {
+                Some(Json::Arr(items)) => items.to_vec(),
+                other => panic!("expected a changesets array, got {:?}", other),
+            };
+            items
+                .into_iter()
+                .filter_map(|i| match field(&i, "id") {
+                    Some(Json::Str(s)) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect()
         };
 
         assert_eq!(
@@ -2538,16 +2546,22 @@ mod tests {
         // main's newest, not whichever row happened to be newest across both branches.
         let args = Json::obj(vec![("branch", Json::str("main")), ("limit", Json::int(1))]);
         let out = tool_log(&conn, &args).expect("the log must answer");
-        let first = match out {
-            Json::Arr(items) => items
-                .into_iter()
-                .find_map(|i| match field(&i, "id") {
-                    Some(Json::Str(s)) => Some(s.clone()),
-                    _ => None,
-                })
-                .expect("one row"),
-            other => panic!("expected an array, got {:?}", other),
+        let items: Vec<Json> = match field(&out, "changesets") {
+            Some(Json::Arr(items)) => items.to_vec(),
+            other => panic!("expected a changesets array, got {:?}", other),
         };
+        assert_eq!(
+            field(&out, "count"),
+            Some(&Json::Int(1)),
+            "the envelope must count the rows the limit left"
+        );
+        let first = items
+            .into_iter()
+            .find_map(|i| match field(&i, "id") {
+                Some(Json::Str(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .expect("one row");
         assert_eq!(
             first, "m2",
             "a limit of one must return main's newest, not the newest across the repository"
