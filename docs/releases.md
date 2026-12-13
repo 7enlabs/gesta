@@ -3,32 +3,33 @@
 This page is the release decision written down once, so the next release does not re-decide it.
 
 Measured on 10/12/2026 against `main` at `ebe4d23`, and re-measured on 12/12/2026 against `main` at `02bc2f0`,
-and again on 13/12/2026 against `main` at `36559d5`.
+and again on 13/12/2026 against `main` at `36559d5`, and once more on 13/12/2026 against `main` at `a5af2fc`, the `0.16.0` release commit.
 
 ## Where the project stands
 
 | Fact | Value | What it means |
 |---|---|---|
-| Tags | 19, latest `v0.14.1` | 0.14.1 is the first release cut from bugs found by testing the published 0.14.0 binary: a `.gesta` directory counted as a repository on the strength of the directory alone, `gesta_log` answered a bare array where the contract says an object, and `revert` did not resolve `HEAD`, a branch or a prefix |
-| Last release | 2026-12-13, `v0.14.1`, seven assets | the release run is the test of `upload-artifact@v7`, `download-artifact@v8` and `actions/attest@v4.2.2` |
+| Tags | 21, latest `v0.16.0` | 0.16.0 is a protocol change: every push names the head it was prepared against, and the server refuses a stale push with 409 before it reads the body. The client exits 6 and says to pull first |
+| Last release | 2026-12-13, `v0.16.0`, seven assets | published 14:22Z from `a5af2fc`; the release run stayed on `upload-artifact@v7`, `download-artifact@v8` and `actions/attest@v4.2.2` |
 | Commits in `v0.12.0` | **554** since `v0.11.2` (71 feat, 225 fix, 36 perf, 60 docs, 34 bench) | released, not carried |
-| Version in `Cargo.toml` | `0.14.1` | matches the tag, which is the check the checklist names |
+| Version in `Cargo.toml` | `0.16.0` | matches the tag, which is the check the checklist names |
 | Assets per release | 7: six archives plus `SHA256SUMS.txt` | linux gnu, linux musl, linux arm64, macOS Intel, macOS arm64, windows |
 | `CHANGELOG.md` | no `[Unreleased]` section | entries are written per version, after the fact |
-| Checksums | 0.14.1 carries `SHA256SUMS.txt` with six lines | all six downloaded archives pass `sha256sum -c`: six OK. The negative case was measured on 0.12.0: FAILED after a byte was appended |
+| Checksums | 0.16.0 carries `SHA256SUMS.txt` with six lines | all six downloaded on 13/12/2026 pass `sha256sum -c`: six OK. The negative case was measured on 0.12.0: FAILED after a byte was appended |
 | Signatures | none | release assets are unsigned |
-| Provenance | 0.14.1 carries one attestation per archive | `gh attestation verify` on the Linux archive exits 0; `GET /repos/7enlabs/gesta/attestations/sha256:<digest>` answers 1 for 0.14.1 and 1 for 0.12.0, payload `application/vnd.in-toto+json` |
-| Installer verification | `install.sh` ran against the published 0.14.1, three ways: `GESTA_VERSION=0.14.1`, `GESTA_VERSION=v0.14.1` and no version at all | each downloaded the prebuilt archive, matched `SHA256SUMS.txt`, installed, and `gesta --version` printed 0.14.1. The first of those is the case that used to fail before 0.14.0: the URL was built from `0.14.1` while the tag is `v0.14.1` |
+| Provenance | 0.16.0 carries one attestation per archive | `gh attestation verify --format json` on the Linux archive exits 0 and prints a sigstore bundle with a certificate; `GET /repos/7enlabs/gesta/attestations/sha256:<digest>` answers 1 for 0.16.0 and 1 for 0.12.0, payload `application/vnd.in-toto+json` |
+| Installer verification | `install.sh` ran against the published 0.16.0 on 13/12/2026, three ways: `GESTA_VERSION=0.16.0`, `GESTA_VERSION=v0.16.0` and no version at all | each downloaded the prebuilt archive, matched `SHA256SUMS.txt`, installed, and `gesta --version` printed 0.16.0. The first of those is the case that used to fail before 0.14.0: the URL was built from `0.14.1` while the tag is `v0.14.1` |
 | Actions pinning | by commit SHA, on current majors: checkout v7.0.1, upload-artifact v7.0.2, download-artifact v8.0.2, attest v4.2.2 | 14 uses across six workflows |
-| Tag signing | every tag from `v0.12.0` on is signed, 10 of 19: SSH, `ed25519`, fingerprint `SHA256:HExRUM8Gsc5sJTr6qlenUGF2jgqQ4lTsoir+oVyddBM` | `git tag -v` says Good signature for each; GitHub reports `verified: true` with `reason: valid`; the signing key is registered on the `7enlab` account, and the tagger email is `7enlab@gmail.com`. `v0.14.1` was signed before it was pushed, so its tag object `2cf6649d` reached the remote already signed and no force update was needed. The nine unsigned tags are `v0.7.0` to `v0.11.2`, which predate the policy |
+| Tag signing | every tag from `v0.12.0` on is signed, 12 of 21: SSH, `ed25519`, fingerprint `SHA256:HExRUM8Gsc5sJTr6qlenUGF2jgqQ4lTsoir+oVyddBM` | `git tag -v` says Good signature for all twelve, re-checked on 13/12/2026; GitHub reports `verified: true` with `reason: valid`; the signing key is registered on the `7enlab` account, and the tagger email is `7enlab@gmail.com`. `v0.16.0` was signed on `a5af2fc` before the tag moved, so tag object `064b5249` reached the remote already signed. The nine unsigned tags are `v0.7.0` to `v0.11.2`, which predate the policy |
 | Branch protection | two rulesets, both `active`: `main is protected` (deletions, non-fast-forward) and `release tags are not deleted` (`refs/tags/v*`, deletions) | verified live: a force-push that rewinds `main` was refused with `push declined due to repository rule violations`, and `main` did not move. The tag ruleset blocks deletion only, so re-signing a published tag is a force update and is accepted: `git push --force origin v0.14.0` moved it from `75054c5` to the signed object |
 
 The gap that used to matter most was not any single row: `main` carried 554 unreleased commits while
-the version string stayed at `0.11.2`. That gap is now closed. `main` is at the release commit, so
-`git rev-list --count v0.14.1..main` is 0, and the 622 commits since `v0.11.2` are released across
-0.12.x, 0.13.x, 0.14.0 and 0.14.1 rather than waiting behind the number. 0.14.1 carries six commits
-over 0.14.0: two documentation commits and four from a day of testing the published binary, which
-found the three defects named in the first row.
+the version string stayed at `0.11.2`. That gap is now closed. `main` was at the release commit when
+`v0.16.0` was cut, so `git rev-list --count v0.16.0..main` was 0 at that moment, and the 630 commits
+since `v0.11.2` are released across
+0.12.x, 0.13.x, 0.14.x, 0.15.0 and 0.16.0 rather than waiting behind the number. 0.16.0 carries four
+commits over 0.15.0: the push precondition in the client and the server, the bench that holds a push
+to its base, and the documentation for both.
 
 ## Version policy
 
