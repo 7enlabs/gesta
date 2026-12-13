@@ -1081,3 +1081,142 @@ fn applying_a_bundle_without_moving_the_head_keeps_a_local_commit_reachable() {
         "orphaned, not deleted: the row stays, which is why the bug is silent"
     );
 }
+
+/// A source store holding a linear history of `ids`, head on the last one.
+fn source_with(ids: &[&str]) -> Connection {
+    let conn = mem_db();
+    let mut parent: Option<String> = None;
+    for id in ids {
+        let h = put_object(&conn, &format!("{id}\n")).unwrap();
+        conn.execute(
+            "INSERT INTO changesets(id,message,author,created_at,status,parent,branch)
+                 VALUES(?1,?1,'a',1,'committed',?2,'main')",
+            params![id, parent],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash)
+                 VALUES(?1,?2,NULL,?3)",
+            params![id, format!("{id}.txt"), h],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO file_versions(path,version,hash,changeset_id,created_at)
+                 VALUES(?1,1,?2,?3,1)",
+            params![format!("{id}.txt"), h, id],
+        )
+        .unwrap();
+        parent = Some((*id).to_string());
+    }
+    conn.execute(
+        "UPDATE branches SET head = ?1 WHERE name = 'main'",
+        params![parent],
+    )
+    .unwrap();
+    conn
+}
+
+fn bundle_of(src: &Connection) -> Bundle {
+    let b = build_bundle(src, "main", &HashSet::new()).unwrap();
+    let bytes = b.encode().unwrap();
+    Bundle::decode(&bytes).unwrap()
+}
+
+#[test]
+fn a_push_prepared_against_a_head_the_branch_left_writes_nothing() {
+    // Two pushers read head a1. The first lands and moves the branch to b1. The second still says
+    // "prepared against a1" and must be refused, with its changeset absent: the check happens
+    // inside the writing transaction, so there is nothing to roll back afterwards.
+    let dest = mem_db();
+    apply_bundle_checked(&dest, &bundle_of(&source_with(&["a1"])), HeadExpect::Empty).unwrap();
+    assert_eq!(
+        crate::store::branch_head(&dest, "main").unwrap().as_deref(),
+        Some("a1")
+    );
+
+    let b = bundle_of(&source_with(&["a1", "b1"]));
+    apply_bundle_checked(&dest, &b, HeadExpect::At("a1")).unwrap();
+    assert_eq!(
+        crate::store::branch_head(&dest, "main").unwrap().as_deref(),
+        Some("b1")
+    );
+
+    let stale = bundle_of(&source_with(&["a1", "c1"]));
+    let err = apply_bundle_checked(&dest, &stale, HeadExpect::At("a1"))
+        .expect_err("a push prepared against a1 must not land once the branch is at b1");
+    assert!(
+        err.downcast_ref::<HeadMoved>().is_some(),
+        "the refusal must be typed so the handler can answer 409, got: {err}"
+    );
+    assert!(
+        format!("{err}").contains("prepared against a1; pull first"),
+        "the client has to learn which head it was prepared against, got: {err}"
+    );
+    assert_eq!(
+        crate::store::branch_head(&dest, "main").unwrap().as_deref(),
+        Some("b1"),
+        "the branch must still be where the push that won left it"
+    );
+    let landed: i64 = dest
+        .query_row("SELECT COUNT(*) FROM changesets WHERE id = 'c1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(landed, 0, "a refused push leaves no changeset behind");
+}
+
+#[test]
+fn a_push_that_does_not_contain_the_branch_head_writes_nothing() {
+    // The client claims the head is b1 and ships a history that does not contain b1: a force push
+    // in costume. The expectation matches, so only the fast-forward rule stands in the way, and it
+    // has to refuse before the head moves rather than put it back afterwards.
+    let dest = mem_db();
+    apply_bundle_checked(&dest, &bundle_of(&source_with(&["a1"])), HeadExpect::Empty).unwrap();
+    apply_bundle_checked(
+        &dest,
+        &bundle_of(&source_with(&["a1", "b1"])),
+        HeadExpect::At("a1"),
+    )
+    .unwrap();
+
+    let divergent = bundle_of(&source_with(&["a1", "d1"]));
+    let err = apply_bundle_checked(&dest, &divergent, HeadExpect::At("b1"))
+        .expect_err("a head that does not contain b1 must not become the branch");
+    assert!(
+        format!("{err}").contains("which this push does not contain"),
+        "got: {err}"
+    );
+    assert_eq!(
+        crate::store::branch_head(&dest, "main").unwrap().as_deref(),
+        Some("b1"),
+        "the branch must not move at all"
+    );
+    let landed: i64 = dest
+        .query_row("SELECT COUNT(*) FROM changesets WHERE id = 'd1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(landed, 0, "the refused changeset must not be stored");
+}
+
+#[test]
+fn a_push_onto_a_branch_that_already_has_a_head_needs_that_head() {
+    // Empty expectation is a real expectation, not "no opinion": a client that read an empty
+    // branch must not silently overwrite a branch that gained a head in the meantime.
+    let dest = mem_db();
+    apply_bundle_checked(&dest, &bundle_of(&source_with(&["a1"])), HeadExpect::Empty).unwrap();
+    let err = apply_bundle_checked(
+        &dest,
+        &bundle_of(&source_with(&["a1", "b1"])),
+        HeadExpect::Empty,
+    )
+    .expect_err("an empty expectation must not be treated as no expectation");
+    assert!(
+        format!("{err}").contains("prepared against -; pull first"),
+        "got: {err}"
+    );
+    assert_eq!(
+        crate::store::branch_head(&dest, "main").unwrap().as_deref(),
+        Some("a1")
+    );
+}

@@ -405,10 +405,10 @@ pub(super) fn fetch_bundle_stream<W: std::io::Write + ?Sized>(
 /// Scion principle 5, at the push endpoint: a push says which head it was prepared against, and
 /// the server applies it only if that is still the head.
 ///
-/// The ancestry check inside `receive_bundle` refuses the same race, but it can only run after the
-/// bundle has been decoded and every object in it written, and it explains itself in terms of
-/// ancestry. Comparing the head the client read against the head the store holds is one read with
-/// no writes, and it is the shape the race actually has.
+/// The ancestry check inside `receive_bundle` refuses the same race, and that one is authoritative:
+/// it runs inside the transaction that moves the branch. This comparison exists so the answer
+/// arrives before the body is decoded, with the two heads, instead of after every object has been
+/// stored and the refusal has to explain itself in terms of ancestry.
 ///
 /// `-` is the head of a branch that does not exist yet, the same spelling `/v1/branches` uses, so a
 /// push that expects to create a branch also refuses if someone else created it first.
@@ -507,7 +507,19 @@ pub(super) fn receive_bundle_stream<R: std::io::Read + Send>(
         }
     }
 
-    let applied = remote::apply_bundle(&conn, &bundle)?;
+    let applied = match remote::apply_bundle_checked(
+        &conn,
+        &bundle,
+        remote::HeadExpect::of(previous.as_deref()),
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            if let Some(moved) = e.downcast_ref::<remote::HeadMoved>() {
+                return Err(ApplyError::Rejected(moved.message.clone()));
+            }
+            return Err(ApplyError::Other(e));
+        }
+    };
     let head = branch_head(&conn, branch)?;
     let head_str = head.as_deref().unwrap_or("-");
 
@@ -579,10 +591,10 @@ pub(super) fn receive_bundle(
         }
     }
     // The head the client read, compared before the body is decoded and before anything at all is
-    // written. The ancestry check further down refuses the same race, but it can only run after the
-    // whole body has arrived, every object has been stored and the ref has been moved and rolled
-    // back - and a body from a client that has moved on is no bundle at all, so the decoder answers
-    // first with a parse error. One read here answers with the two heads instead.
+    // written. The same comparison runs again inside the writing transaction, together with the
+    // fast-forward rule (apply_bundle_checked): that one is what makes the push a compare-and-swap,
+    // because between this read and the write another push can land. This one is here to answer
+    // early, with the two heads, without reading a body that may not decode.
     {
         let conn = open_db(root)?;
         init_schema(&conn)?;
@@ -595,12 +607,12 @@ pub(super) fn receive_bundle(
     // The branch the caller asked for and the branch the bundle claims to be must be the same.
     //
     // Everything above this line is checked against `branch`, the URL parameter: the grant's branch
-    // scope, and later the fast-forward check and its rollback. `apply_bundle` writes to
-    // `bundle.branch`, the branch named inside the body. With `?branch=main` and a bundle claiming
-    // `branch=release`, the scope check examined main while the write landed on release, so a token
-    // scoped to one branch could push to another; and because the fast-forward check compared
-    // against main's head, a non-fast-forward move of release was never caught and the 409's
-    // rollback reset main - a no-op - leaving release moved anyway.
+    // scope, and later the head expectation. `apply_bundle` writes to `bundle.branch`, the branch
+    // named inside the body. With `?branch=main` and a bundle claiming `branch=release`, the scope
+    // check examined main while the write landed on release, so a token scoped to one branch could
+    // push to another; and because the head comparison looked at main, a non-fast-forward move of
+    // release was never caught, and the rollback the code then had reset main - a no-op - leaving
+    // release moved anyway.
     //
     // Rerouting the check to `bundle.branch` would fix the head comparison and leave the scope hole
     // open, since the grant was already consulted for the URL branch. Rerouting the scope check as
@@ -629,8 +641,8 @@ pub(super) fn receive_bundle(
     // Every path in the bundle, not just the ones that differ from what the server holds: the cost
     // is a glob per version row and the alternative is deciding which rows "count", which is the
     // question this is here to answer. Checked before `apply_bundle` so a refused push writes
-    // nothing rather than being rolled back - the branch roll-back below exists for a fast-forward
-    // violation, which cannot be known any earlier.
+    // nothing; the fast-forward rule is enforced inside the same transaction as the write, which is
+    // why a scope refusal can now be a plain error return rather than a rollback.
     if let Some(g) = grant {
         let mut offending: Option<String> = None;
         for (path, ..) in &bundle.versions {
@@ -663,24 +675,23 @@ pub(super) fn receive_bundle(
 
     let previous = branch_head(&conn, branch)?;
 
-    // Apply first, check afterwards. A bundle normally carries only the
-    // changesets the server lacks, so the incoming head's ancestry cannot be
-    // resolved until those rows exist.
-    let applied = remote::apply_bundle(&conn, &bundle)?;
-
-    // A push must never move a branch to a head that does not contain where the
-    // branch already was: that silently deletes other people's work.
-    if let (Some(incoming), Some(prev)) = (&bundle.head, &previous) {
-        let reachable = ancestors(&conn, incoming)?;
-        if incoming != prev && !reachable.iter().any(|a| a == prev) {
-            // Roll the ref back; the objects stay but the branch is untouched.
-            crate::store::set_branch_head(&conn, branch, prev)?;
-            return Err(ApplyError::Rejected(format!(
-                "remote branch {} is at {} which the push does not contain; pull first",
-                branch, prev
-            )));
+    // Apply and check in one writing transaction. The expectation is the head this request read
+    // above: if another push moved the branch in between, this push is refused instead of
+    // overwriting it, and the fast-forward rule is enforced before the head moves rather than by
+    // rolling it back afterwards (a rollback could undo a push that landed in the meantime).
+    let applied = match remote::apply_bundle_checked(
+        &conn,
+        &bundle,
+        remote::HeadExpect::of(previous.as_deref()),
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            if let Some(moved) = e.downcast_ref::<remote::HeadMoved>() {
+                return Err(ApplyError::Rejected(moved.message.clone()));
+            }
+            return Err(ApplyError::Other(e));
         }
-    }
+    };
 
     // The served repository must show the pushed files on disk, otherwise
     // `status` inside the origin directory reports them as deleted.

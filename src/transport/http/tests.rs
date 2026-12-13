@@ -1730,3 +1730,65 @@ fn the_connection_ceiling_can_be_named_and_keeps_a_sane_default() {
     assert_eq!(parse_connections(Some("-4".to_string())), MAX_CONNECTIONS);
     assert_eq!(parse_connections(Some("many".to_string())), MAX_CONNECTIONS);
 }
+
+#[test]
+fn a_chunked_push_that_does_not_contain_the_branch_head_writes_nothing() {
+    // The streaming route (`Transfer-Encoding: chunked`, which is what git uses past 1 MB) has its
+    // own copy of the receive logic. It checked the expectation at the top and then applied the
+    // bundle with no ancestry check at all, so the fast-forward rule held on the plain route and
+    // was missing here: a push could take a branch back to a head that did not contain it.
+    let pid = std::process::id();
+    let dst = std::env::temp_dir().join(format!("gesta-stream-ff-dst-{pid}"));
+    let src = std::env::temp_dir().join(format!("gesta-stream-ff-src-{pid}"));
+    for d in [&dst, &src] {
+        let _ = std::fs::remove_dir_all(d);
+        std::fs::create_dir_all(d.join(".gesta")).unwrap();
+    }
+    let mut heads = Vec::new();
+    for (d, msg) in [(&dst, "dst"), (&src, "src")] {
+        let conn = crate::store::open_db(d).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        crate::store::migrate(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join(format!("src/{msg}.rs")), msg).unwrap();
+        let cs = crate::repo::create_changeset(&conn, d, msg, "t")
+            .unwrap()
+            .expect("one file is a changeset");
+        crate::repo::commit_one(&conn, &cs.id).unwrap();
+        heads.push(crate::store::branch_head(&conn, "main").unwrap().unwrap());
+    }
+    let (dst_head, _src_head) = (heads[0].clone(), heads[1].clone());
+
+    let body = {
+        let conn = crate::store::open_db(&src).unwrap();
+        crate::transport::remote::build_bundle(&conn, "main", &std::collections::HashSet::new())
+            .unwrap()
+            .encode()
+            .unwrap()
+    };
+
+    let g = grant_to(&[]);
+    let out = receive_bundle_stream(
+        &dst,
+        "main",
+        std::io::Cursor::new(body),
+        "t",
+        Some(&g),
+        Some(dst_head.as_str()),
+    );
+    let err = out.expect_err("an unrelated head must not replace the branch head over the stream");
+    assert!(err.to_string().contains("does not contain"), "got: {err}");
+    let conn = crate::store::open_db(&dst).unwrap();
+    assert_eq!(
+        crate::store::branch_head(&conn, "main").unwrap().as_deref(),
+        Some(dst_head.as_str()),
+        "the branch must not move"
+    );
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&dst);
+}

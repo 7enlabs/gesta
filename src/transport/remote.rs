@@ -1078,7 +1078,81 @@ pub fn build_bundle_with_depth(
 /// the fetched history into the local branch, not replace it. Overwriting the
 /// head here silently drops the local changesets from the branch.
 pub fn apply_bundle_opts(conn: &Connection, b: &Bundle, move_branch: bool) -> ZResult<usize> {
-    let tx = conn.unchecked_transaction()?;
+    apply_bundle_guarded(conn, b, move_branch, HeadExpect::Any)
+}
+
+/// What a caller insists the branch head still is when the bundle lands.
+///
+/// A push is prepared against one head. Checking that head before the bundle is decoded (in the
+/// handler) catches most races, but the gap between that check and the write is real: two pushes
+/// prepared at the same head both pass it, and whichever writes second moves the branch onto its
+/// own head, leaving the first push's changeset unreachable. The window is small but the loss is
+/// silent, so the check is repeated here, inside the same transaction as the write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadExpect<'a> {
+    /// No check: the caller creates the branch or has nothing to race against.
+    Any,
+    /// The branch must still have no head.
+    Empty,
+    /// The branch must still be at this changeset.
+    At(&'a str),
+}
+
+impl<'a> HeadExpect<'a> {
+    /// The expectation that a reader of `head` would have formed.
+    pub fn of(head: Option<&'a str>) -> Self {
+        match head {
+            Some(h) => HeadExpect::At(h),
+            None => HeadExpect::Empty,
+        }
+    }
+
+    fn matches(self, actual: Option<&str>) -> bool {
+        match self {
+            HeadExpect::Any => true,
+            HeadExpect::Empty => actual.is_none(),
+            HeadExpect::At(h) => actual == Some(h),
+        }
+    }
+
+    fn describe(self) -> &'a str {
+        match self {
+            HeadExpect::Any => "(any)",
+            HeadExpect::Empty => "-",
+            HeadExpect::At(h) => h,
+        }
+    }
+}
+
+/// A bundle that arrived against a head the branch no longer has, or that would move a branch to a
+/// head not descended from it. Carries the sentence the client should read; the handler turns it
+/// into 409 so the CLI exits 6.
+#[derive(Debug)]
+pub struct HeadMoved {
+    pub message: String,
+}
+
+impl std::fmt::Display for HeadMoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for HeadMoved {}
+
+fn apply_bundle_guarded(
+    conn: &Connection,
+    b: &Bundle,
+    move_branch: bool,
+    expect: HeadExpect<'_>,
+) -> ZResult<usize> {
+    // IMMEDIATE, not the default DEFERRED. Under WAL a deferred transaction reads first and then
+    // upgrades to a writer; if another writer committed in between, the upgrade fails with
+    // SQLITE_BUSY straight away and `busy_timeout` does not cover it, so a push racing another
+    // push surfaced as "database is locked" (400) instead of waiting its turn. Taking the write
+    // lock up front makes the wait part of the normal timeout, and makes the head check below
+    // hold until commit.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let mut applied = 0usize;
 
     for (hash, content) in &b.objects {
@@ -1225,6 +1299,35 @@ pub fn apply_bundle_opts(conn: &Connection, b: &Bundle, move_branch: bool) -> ZR
     )?;
     if move_branch {
         if let Some(head) = &b.head {
+            let actual = branch_head(&tx, &b.branch)?;
+            if !expect.matches(actual.as_deref()) {
+                return Err(Box::new(HeadMoved {
+                    message: format!(
+                        "remote branch {} is at {} but this push was prepared against {}; pull first",
+                        b.branch,
+                        actual.as_deref().unwrap_or("-"),
+                        expect.describe()
+                    ),
+                }));
+            }
+            // A push may only move a branch forward: the head it brings must contain the head the
+            // branch has. When the caller stated no expectation it is not a push (clone, a local
+            // apply), so the check stays out of its way and its behaviour is unchanged.
+            if expect != HeadExpect::Any {
+                if let Some(prev) = actual.as_deref() {
+                    if head.as_str() != prev {
+                        let reachable = crate::store::ancestors(&tx, head)?;
+                        if !reachable.iter().any(|a| a == prev) {
+                            return Err(Box::new(HeadMoved {
+                                message: format!(
+                                    "remote branch {} is at {} which this push does not contain; pull first",
+                                    b.branch, prev
+                                ),
+                            }));
+                        }
+                    }
+                }
+            }
             crate::store::set_branch_head(&tx, &b.branch, head)?;
         }
     }
@@ -1236,6 +1339,17 @@ pub fn apply_bundle_opts(conn: &Connection, b: &Bundle, move_branch: bool) -> ZR
 /// Apply a bundle and move the branch head to it (clone and server receive).
 pub fn apply_bundle(conn: &Connection, b: &Bundle) -> ZResult<usize> {
     apply_bundle_opts(conn, b, true)
+}
+
+/// Apply a bundle that arrived as a push. The branch head must still be what the pusher saw, and
+/// the head it brings must contain it; both are checked in the writing transaction, so a failure
+/// here left nothing behind. A refusal is a [HeadMoved] so the caller can answer 409.
+pub fn apply_bundle_checked(
+    conn: &Connection,
+    b: &Bundle,
+    expect: HeadExpect<'_>,
+) -> ZResult<usize> {
+    apply_bundle_guarded(conn, b, true, expect)
 }
 
 /// Normalise a user supplied remote into a filesystem path.

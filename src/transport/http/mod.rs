@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::store::{ancestors, branch_head, init_schema, open_db};
+use crate::store::{branch_head, init_schema, open_db};
 use crate::transport::auth::{is_loopback, Auth, Role};
 use crate::transport::http::proto::{ChunkedReader, ChunkedWriter};
 use crate::transport::remote::{self, Bundle};
