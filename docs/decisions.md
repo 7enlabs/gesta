@@ -475,3 +475,89 @@ write to either. Five things had to be true first, and four of them were only vi
 4. a portmapper on 111, because `mount_nfs` asks it before anything else;
 5. and both the portmapper and the mount protocol answered over **UDP**, which is what this entry
    exists to record.
+
+## Scion: what this repository takes from it, and what it declines
+
+Anthropic published "Redesigning source control at Anthropic" on 13/10/2026. It describes Scion, the
+in-house system the company built to replace git for its monorepo, and Antique, the review surface on
+top of it. Scion is internal, is not released, and its author says it is not a general git
+replacement. The figures below are the author's own and are not independently benchmarked; they are
+here for the shape of the problem, not their size.
+
+- merged changes per day: about 2,500 in May 2026, over 30,000 by September
+- main-branch history: almost 100 GB; a compressed working copy: over 25 GB
+- CI checkouts: about 25 million per day, over 600 PB per day at naive fetch sizes
+- at peak, several hundred internal git mirrors, which no longer scaled
+- after migration: 200x smaller infrastructure footprint, checkouts in seconds not minutes
+
+The pressure is what matters: once nearly every client is an agent or a CI job, git pays for an
+offline-first design almost nobody uses, and the price of that unused property grows with the
+repository. The six principles are compared below with what this repository does today, the gap named
+where one exists rather than rounded off.
+
+**Clients are always online.** Scion fetches on demand and assumes a reachable server. gesta is
+local-first: the store is one SQLite file beside the checkout and every command works with no network.
+`gesta serve` exposes the same store over HTTP, and push/pull move changesets between stores with a
+pin that notices a changed peer. Local-first stays, because the offline case here is an agent in a box
+with no route out, and that agent still commits.
+
+**Client-server asymmetry.** Scion's server answers history and blame questions, creates commits and
+performs merges; the client keeps a bounded cache and lays out files. gesta's CLI opens the database
+itself, so the client is the server: fast on one machine, wrong for a fleet, since a CI job that needs
+one diff has to hold the whole store. The gap to close is a read path over `serve` for `diff`, `show`
+and merge base. `docs/hosting.md` describes the server; what is missing is a client mode that answers
+these questions from it.
+
+**Every query is also an API.** Scion's automated bisect and revert pipelines need it. gesta has 25
+MCP tools and the `/v1` HTTP routes, and the docs gate asserts that every surface the docs name still
+answers (95 of 95 on 13/12/2026). The parity is checked, not claimed. The answer shapes are the weaker
+part: MCP answers an object with a `schema` field since 0.14.1, while the CLI prints bare arrays on
+purpose, for `jq '.[0]'`.
+
+**Horizontally scalable, no packfiles.** gesta's native store has no packfile concept: content
+addressed blobs, tree rows and changeset rows live in SQLite, and a stored file never changes, which
+is what makes caching safe. Packfiles exist only at the git bridge, where the format demands them. One
+SQLite file means one writer and one disk, so the honest statement is that gesta scales to a
+repository, not to a fleet of servers.
+
+**Cheap, incremental, lock-free commits, with a ref move as a compare-and-swap.** A commit here
+appends rows and updates one branch row inside a transaction, the same separation Scion makes, and the
+worktree cache turns an unchanged file into a stat rather than a read. The gap is the second half: the
+push path reads the remote head, then checks fast-forward on arrival. Between those two moments
+another writer can land, and the push fails the fast-forward test rather than a stricter one it could
+have stated up front. That is git without `--force-with-lease`: correct, and weaker than a
+compare-and-swap.
+
+**The working copy is optional and sparse by design.** `--sparse` limits both the snapshot and the
+checkout, `gesta mount --driver fuse` materialises files on demand, `attach` keeps a git checkout in
+step, and `archive` writes a whole repository to one file. What is missing is the protocol: a client
+cannot ask for a subtree of a tree it does not have, because it would need the store to ask from.
+
+**Derived data.** This is the idea worth copying literally. Scion defines blame, path history,
+commit-graph skip lists and copy detection each as a recursion over a changeset's parents, computed
+eagerly or deferred per type, through one generic mechanism. gesta has the same shape at a smaller
+scale: `src/repo/blame.rs` rebuilds a blame chain per path, `mark_blame_pending` defers the work and
+`ensure_blame` fills it on demand; tree ids exist so a read does not walk history; `worktree_cache`
+holds one row per path with its stat and hash. What gesta does not have is the generic mechanism:
+each is written by hand, so a sixth kind of derived data means a sixth table. The community also noted
+that this recursion closely resembles Meta's Mononoke (2017, open source); that is a reason to read
+Mononoke as well, not a reason to discount the post.
+
+Adopted in order, each a change this repository owes:
+
+1. Refuse a stale commit. Done in 0.15.0: a changeset whose file moved on is refused rather than
+   recorded, with the paths named.
+2. A compare-and-swap on push. `--expect <changeset>` sends the head the client decided from, and the
+   server refuses with 409 when its branch has moved. Scion's "CAS on one row", expressed in the
+   protocol gesta already speaks.
+3. Read queries over `serve`, so a job without a store can ask for a diff, a file, or a merge base.
+4. Commit cost proportional to the change. The cache already avoids rehashing; the remaining cost is a
+   stat per tracked file, and `gesta watch` proves the dirty set can be tracked.
+
+Declined, with the reason:
+
+- online-only: an agent in a box with no route out still commits here;
+- few refs: branches are cheap rows and the model depends on them;
+- server-side commit as the only path: `serve` accepts a write, the CLI keeps its own;
+- dropping the merge queue: `docs/queue.md` has one, with a compare-and-swap of its own, and at this
+  scale it still pays for itself.

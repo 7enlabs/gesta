@@ -845,7 +845,7 @@ Each of these is pinned by a test, and each one exists because the first impleme
 
 Usable for one developer or a set of agents, on one machine, on a private network over TLS, or by agents that never check out the tree. A markdown vault of 10,669 files costs 1.36x git in disk, down from 10.16x after blame storage moved from one row per line to ranges; 1000 tiny files cost 2.28x to 2.75x, measured by `bench/storage_real.py`. A plain `git clone` and a plain `git push` work against `gesta serve`, over v0 and v2 with delta packs, and `serve --stdio` serves the same protocol under sshd. Still not a full git replacement: active-active writers are not supported (one primary, read replicas), `forge push` has no force push, and a mount outside Windows uses `fuser` on Linux and NFS on macOS (measured on Linux: 58 ms to attach a 206 file tree, `diff -r` byte-identical, writes refused). The LFS lock API and submodules do exist - list, create and release pass 12 of 12 checks on a real socket, and a submodule survives an import and an export as a gitlink - so a sentence that says they do not is the kind of claim this file is supposed to be the last place to find. The version number lives in `Cargo.toml`; one written here goes stale on the next release.
 
-`CHANGELOG.md` says what changed at each version; `docs/limits.md` says what it deliberately does not do; `docs/decisions.md` says why each design choice was made.
+`CHANGELOG.md` says what changed at each version; `docs/limits.md` says what it deliberately does not do; `docs/decisions.md` says why each design choice was made, and closes with a comparison against Anthropic's Scion that names what this repository takes from it and what it declines.
 
 ## Contributing
 
