@@ -522,11 +522,12 @@ repository, not to a fleet of servers.
 
 **Cheap, incremental, lock-free commits, with a ref move as a compare-and-swap.** A commit here
 appends rows and updates one branch row inside a transaction, the same separation Scion makes, and the
-worktree cache turns an unchanged file into a stat rather than a read. The gap is the second half: the
-push path reads the remote head, then checks fast-forward on arrival. Between those two moments
-another writer can land, and the push fails the fast-forward test rather than a stricter one it could
-have stated up front. That is git without `--force-with-lease`: correct, and weaker than a
-compare-and-swap.
+worktree cache turns an unchanged file into a stat rather than a read. The second half was the gap
+when this was written: the push path read the remote head, then checked fast-forward on arrival, so
+between those two moments another writer could land and the refusal arrived after the whole body had
+been decoded. Closed in 0.16.0 by an `Expect-Head` header that every push now sends, so the branch row
+is moved only if it still holds the head the bundle was built from; see "A push says which head it was
+prepared against" at the end of this file.
 
 **The working copy is optional and sparse by design.** `--sparse` limits both the snapshot and the
 checkout, `gesta mount --driver fuse` materialises files on demand, `attach` keeps a git checkout in
@@ -547,9 +548,10 @@ Adopted in order, each a change this repository owes:
 
 1. Refuse a stale commit. Done in 0.15.0: a changeset whose file moved on is refused rather than
    recorded, with the paths named.
-2. A compare-and-swap on push. `--expect <changeset>` sends the head the client decided from, and the
-   server refuses with 409 when its branch has moved. Scion's "CAS on one row", expressed in the
-   protocol gesta already speaks.
+2. A compare-and-swap on push. Done in 0.16.0: every push sends `Expect-Head`, the head its bundle was
+   built from, and the server refuses with 409 when the branch has moved. Scion's "CAS on one row",
+   expressed in the protocol gesta already speaks, and no flag: a push has no use for a lease that
+   differs from its own base.
 3. Read queries over `serve`, so a job without a store can ask for a diff, a file, or a merge base.
 4. Commit cost proportional to the change. The cache already avoids rehashing; the remaining cost is a
    stat per tracked file, and `gesta watch` proves the dirty set can be tracked.
@@ -561,3 +563,40 @@ Declined, with the reason:
 - server-side commit as the only path: `serve` accepts a write, the CLI keeps its own;
 - dropping the merge queue: `docs/queue.md` has one, with a compare-and-swap of its own, and at this
   scale it still pays for itself.
+
+## A push says which head it was prepared against
+
+A push used to be a claim about the future of a branch. The client read the remote head, built a
+bundle from it, and posted the bundle without saying which head it had read; the server applied the
+bundle and only then asked whether the branch had moved. Two writers who read the same head could both
+reach the server, and the loser's answer was a fast-forward refusal produced after the whole body had
+been decoded and every object in it stored, phrased in terms of ancestry rather than the two heads. The
+window is small and the outcome was correct, which is why it stayed: nothing was lost, but the sentence
+was about the wrong thing and the cost was paid by the caller who had already lost.
+
+`Expect-Head` closes it. The client sends the head it built the bundle from on the same request, as a
+header beside the body, and `POST /v1/bundle` and `POST /v1/bundle/stream` compare it against the
+branch before they touch the body: one row read, no writes, and a 409 that names both heads. The header
+is not a flag. git has `--force-with-lease` because a push there can state a lease separately from the
+objects it sends; here the two cannot usefully differ, so the honest design is that every push is a
+compare-and-swap and the user has nothing to remember. `-` means a branch with no head yet, the same
+spelling `/v1/branches` uses, so creating a branch is a compare-and-swap too.
+
+The refusal is its own exit code, 6, and its own error code, `Conflict`. It was exit 2, which means
+"your command is wrong": a script that retried on 2 would fix nothing, and one that followed the advice
+for `Remote` would check a URL that had answered correctly. Nothing is wrong with the request, the
+token or the network; the same command succeeds after a pull, which is what the message says.
+
+Evidence, 13/12/2026. A unit test posts a body that is not a bundle at all and asserts the refusal
+names both heads, which only passes if the check ran before the decoder; with the head the store
+actually holds, the same body dies in the decoder, so the assertion means something. End to end, two
+clones read head `csb6db2f8f641a`; the first push landed as `csc95109f0eb6e`, and the second, held at a
+proxy so the order was deterministic rather than hoped for, was refused with `remote branch main is at
+csc95109f0eb6e but this push was prepared against csb6db2f8f641a` and exit 6. The remote store then held
+`csc95109f0eb6e` over `csb6db2f8f641a` and no third changeset. A tee proxy beside the same server
+recorded `Expect-Head: cs44fdbbdc33dd` on the `POST /v1/bundle` of an ordinary push, which is the header
+being sent by the client and not only accepted by a test.
+
+The ancestry check stays where it was. A client from before this header sends nothing, and it must
+still be refused: later, vaguer, and correct. Removing it would trade one silent rejection for a
+compile-time assumption about every client in the world.
