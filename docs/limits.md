@@ -173,6 +173,15 @@ protocol gives it no length prefix, so it stops at 512 MB, matching the non-stre
 A protocol request (wants, haves, shallow boundaries) stops at 64 MB. Both refusals name the limit
 instead of growing the process until the kernel kills it.
 
+**A writer holding the store lock longer than 30 seconds turns a push into a 500.** The connection
+opens with `PRAGMA busy_timeout=30000`, so a push that arrives while another writer holds
+`BEGIN IMMEDIATE` waits its turn and then lands (`bench/lock_wait.py` holds the lock for three seconds
+and checks the push waited 2.7 s, did not surface SQLite, and left both sides on the same changeset).
+Past 30 seconds the server answers `500: database is locked` and the client exits 2. Measured by
+holding the lock past the timeout: the push waited 30.0 s and then reported the SQLite message. There
+is no queue and no `Retry-After`; the message is the one SQLite produced, not a status that says the
+store is busy.
+
 ## The rule this page follows
 
 If a limitation stops being true, the number beside it gets re-measured and the sentence goes. A limits

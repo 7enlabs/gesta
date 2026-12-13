@@ -4935,6 +4935,13 @@ def main():
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/lost_update.py target/release/gesta'")
         record("two pushes past the head check cannot both land", rc == 0,
                out[-500:] if rc != 0 else "3 checks")
+    if want("push-lock-wait"):
+        # The store opens with `PRAGMA busy_timeout=30000`: a push that arrives while another writer
+        # holds BEGIN IMMEDIATE waits its turn and lands. Without it the same push answers 500
+        # "database is locked", which reads as a broken store instead of a busy one.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/lock_wait.py target/release/gesta'")
+        record("a push behind a held write lock waits and lands", rc == 0,
+               out[-500:] if rc != 0 else "11 checks")
     if want("path-adversarial"):
         # Names and paths the filesystem accepts and a shell does not: a newline in a name has to
         # be quoted, a path that climbs out has to be refused, and no argument shape may panic.
