@@ -4921,6 +4921,13 @@ def main():
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/stale_push.py'")
         record("a stale push is refused and loses nothing", rc == 0,
                out[-500:] if rc != 0 else "10 checks")
+    if want("push-head"):
+        # The refusal has to arrive before the body is read, or a client that lost the race pays for
+        # a decode and learns the state of a branch it was never going to move. The unit test sees
+        # the order; this sees the socket, and the exit code a script would branch on.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/push_head.py target/release/gesta'")
+        record("a push names the head it was prepared against and is refused before its body", rc == 0,
+               out[-500:] if rc != 0 else "13 checks")
     if want("status-breakdown"):
         # Printed, not asserted against a budget: this box's spread is 4x (#530) and a threshold on a
         # 300 ms measurement would fail for the machine. What it records is the shape, by removing one

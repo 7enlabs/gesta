@@ -110,9 +110,10 @@ def main():
 
         stale = work(b, "b")
         out = (stale.stdout + stale.stderr).strip()
-        note(stale.returncode != 0, "a stale push is refused", out.splitlines()[-1][:80] if out else "")
-        # 409, not 500: the caller's state to resolve. A 500 would say the server broke.
-        note("409" in out, "the refusal is a conflict, not a server error", out[:100])
+        # 6, not 2: the command and the arguments are right, and the same one succeeds after a pull.
+        # 2 would tell a script to fix its own call, and 500 would tell it to try again later.
+        note(stale.returncode == 6, "a stale push is refused with exit 6",
+             out.splitlines()[-1][:80] if out else "")
         note("pull first" in out, "the refusal says what to do", out[:100])
 
         tree = zf(server, "ls")
