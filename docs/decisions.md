@@ -525,9 +525,11 @@ appends rows and updates one branch row inside a transaction, the same separatio
 worktree cache turns an unchanged file into a stat rather than a read. The second half was the gap
 when this was written: the push path read the remote head, then checked fast-forward on arrival, so
 between those two moments another writer could land and the refusal arrived after the whole body had
-been decoded. Closed in 0.16.0 by an `Expect-Head` header that every push now sends, so the branch row
-is moved only if it still holds the head the bundle was built from; see "A push says which head it was
-prepared against" at the end of this file.
+been decoded. Closed in 0.16.0 by an `Expect-Head` header that every push now sends, and closed
+properly in 0.16.1: the header check answers before the body is read, but the decision that moves the
+branch - the expected head and the fast-forward rule - now runs inside the transaction that writes, so
+there is no longer a moment between deciding and acting for another push to land; see "A push says
+which head it was prepared against" at the end of this file.
 
 **The working copy is optional and sparse by design.** `--sparse` limits both the snapshot and the
 checkout, `gesta mount --driver fuse` materialises files on demand, `attach` keeps a git checkout in
@@ -597,6 +599,31 @@ csc95109f0eb6e but this push was prepared against csb6db2f8f641a` and exit 6. Th
 recorded `Expect-Head: cs44fdbbdc33dd` on the `POST /v1/bundle` of an ordinary push, which is the header
 being sent by the client and not only accepted by a test.
 
-The ancestry check stays where it was. A client from before this header sends nothing, and it must
+The ancestry check stays, and it moved. A client from before this header sends nothing, and it must
 still be refused: later, vaguer, and correct. Removing it would trade one silent rejection for a
 compile-time assumption about every client in the world.
+
+What 0.16.0 shipped was a check, not a compare-and-swap. The header was compared in the handler, before
+the body; the bundle was then applied by a separate call that read the branch, wrote the objects and
+moved the ref. Between those two moments a second push could land, and the first push was accepted
+against a head that no longer existed: measured 13/12/2026 with two pushes prepared against the same
+head and one held behind a proxy, both answered 0 and the branch ended on the second push's head with
+the first push's changeset unreachable. The same shape explained the 409 that lost: the refusal was
+produced by rolling the ref back outside the transaction that had moved it.
+
+0.16.1 puts the decision where the write is. `apply_bundle_checked` opens an immediate transaction,
+compares the branch head against the expectation, and walks `ancestors` of the new head to require the
+old one, all before the commit; a refusal ends the transaction and leaves nothing behind. The same call
+serves both receive routes, because the streaming route had a copy of the logic that checked the header
+and nothing else - a chunked push, which is what a push over a megabyte becomes, could take a branch
+back to a head that did not contain it. Its test fails on the previous code and passes on this one.
+With one push held three seconds and a second push landing first, the loser now answers exit 6 with
+`remote branch main is at ... which this push does not contain; pull first` and the winner's changeset
+stays reachable.
+
+The DEFERRED transaction was the other half. Under WAL a deferred transaction reads, then upgrades to a
+writer, and if another writer committed in between the upgrade returns `SQLITE_BUSY` at once -
+`busy_timeout` does not cover that case - so the push that lost the race could answer 400 "database is
+locked" without ever reaching the comparison. An immediate transaction takes the write lock at the
+start, which turns the race into a wait and then into an ordinary head mismatch with a sentence to
+read.
