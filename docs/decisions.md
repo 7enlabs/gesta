@@ -663,3 +663,25 @@ seconds, and checks the push answers 503 in 0.8 s, that the text does not contai
 still names the lock, and that the same push lands once the lock is released. The unit tests cover the
 same classification at the response layer for both 503 and the unchanged 500 on a genuinely broken
 store.
+
+## A store that outgrew small pages is rewritten at 4096
+
+The database opens with 512-byte pages because an empty store is thirty tables of nothing, and at
+4096 it costs 120 KB where at 512 it costs 15 KB. That trade is right while a repository is young and
+wrong once it holds a tree: the 100,000-file fixture is 55 MiB at 512 and 44 MiB at 4096, and one scan
+reads 12 ms less on the smaller file because eight times fewer pages are fetched for the same rows.
+Both effects point the same way, which is the tell that the page size, not the data, was the cost.
+
+Nothing new is asked of the user: the change rides on the `VACUUM` that `gc` already performs, and
+`PAGE_SIZE_GROWN` with `GROWN_ABOVE_BYTES` decide it in `store::vacuum`. The threshold is 8 MiB,
+well past where 120 KB of page rounding matters and well before the difference is measurable.
+
+The one non-obvious step is WAL. SQLite reads a page-size pragma in WAL mode and then keeps the old
+size for the vacuum, so the first version of this test failed with the store still at 512. Leaving WAL
+for the length of the rewrite is what makes the setting take; the connection returns to WAL before the
+truncate checkpoint, so the file on disk ends in the log mode every later open expects. Both halves are
+held by tests: a filled store ends at 4096 with every row kept, and a small one stays at 512.
+
+Measured 13/12/2026 on the 100,000-file fixture at `/tmp/gesta_scale/g100000`: before `gc`, 512 pages,
+55 MiB, `gesta status` median 147.9 ms over 21 runs; after, 4096 pages, 44 MiB, median 134.2 ms.
+

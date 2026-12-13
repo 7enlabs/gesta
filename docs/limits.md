@@ -187,7 +187,9 @@ three seconds and checks the push waited 2.7 s, did not surface SQLite, and left
 changeset). Past the timeout the server answers `503: database is locked` with `Retry-After: 1`, and the
 client exits 2. Measured 13/12/2026 with `GESTA_BUSY_TIMEOUT_MS=800` and a writer holding the lock for
 three seconds: the push waited 0.8 s and answered 503, the second phase of `bench/lock_wait.py` checks
-that status and header, and the same push landed once the lock was released. The status says the store
+that status, the client never sees the header, so `Retry-After: 1` is held by the store test that reads
+the response bytes (`a_busy_store_is_answered_503_with_retry_after`), and the same push landed once the
+lock was released. The status says the store
 is busy and the header says when to come back; the body still carries SQLite's message, so the operator
 learns which lock. There is no queue: a client that wants the push to survive contention retries it.
 

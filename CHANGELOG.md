@@ -16,6 +16,15 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ## [Unreleased]
 
+### Changed
+
+- A store that `gc` vacuums while it holds more than 8 MiB is rewritten at 4096-byte pages instead of
+  512. On the 100,000-file fixture the same data is 44 MiB instead of 55 MiB, and `gesta status` reads
+  it in a median 134.2 ms instead of 147.9 ms over 21 runs, because eight times fewer pages are
+  fetched for the same rows. A page size cannot be changed while the log is in WAL, so the rewrite
+  leaves WAL for its duration and returns to it before the checkpoint. A store below the threshold
+  keeps the 512-byte pages that hold thirty mostly empty tables in 15 KB.
+
 ### Fixed
 
 - A push that met a store lock held past `busy_timeout` answered `500: database is locked`, which reads

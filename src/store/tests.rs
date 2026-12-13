@@ -343,6 +343,72 @@ fn the_storage_layer_does_not_call_up_into_the_repository_layer() {
     );
 }
 
+#[test]
+fn vacuum_grows_the_page_size_of_a_store_that_outgrew_the_small_page_trade() {
+    // 512-byte pages keep an empty store at 15 KB, which is the right trade until the store is
+    // large: at 100,000 files the same data is 55 MB at 512 and 46 MB at 4096, and a scan that
+    // reads a row per file fetches eight times fewer pages. The rewrite `gc` already asks for is
+    // where the change costs nothing extra, so this test holds `vacuum` to making it.
+    let (conn, root) = gc_disk_repo("pagesize-grow");
+    conn.execute_batch("CREATE TABLE filler (n INTEGER PRIMARY KEY, body BLOB NOT NULL);")
+        .unwrap();
+    let body = vec![7u8; 4096];
+    {
+        let mut st = conn
+            .prepare("INSERT INTO filler(n, body) VALUES(?1, ?2)")
+            .unwrap();
+        for n in 0..3000 {
+            st.execute(rusqlite::params![n, &body[..]]).unwrap();
+        }
+    }
+    let page_size: i64 = conn
+        .query_row("PRAGMA page_size", [], |r| r.get(0))
+        .unwrap();
+    let page_count: i64 = conn
+        .query_row("PRAGMA page_count", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(page_size, 512, "open_db still starts a store at 512");
+    assert!(
+        page_size * page_count > GROWN_ABOVE_BYTES,
+        "the fixture has to be past the threshold: {page_size} x {page_count}"
+    );
+
+    vacuum(&conn).unwrap();
+
+    let after: i64 = conn
+        .query_row("PRAGMA page_size", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        after, 4096,
+        "a store past the threshold is rewritten at 4096"
+    );
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM filler", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 3000, "the rewrite keeps every row");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn vacuum_leaves_a_small_store_at_the_small_page_size() {
+    // The threshold is there so an ordinary repository keeps paying 15 KB rather than 120 KB for
+    // thirty mostly empty tables. A vacuum on a small store must not quietly change that.
+    let (conn, root) = gc_disk_repo("pagesize-small");
+    conn.execute_batch(
+        "CREATE TABLE filler (n INTEGER PRIMARY KEY, body BLOB NOT NULL);
+         INSERT INTO filler(n, body) VALUES (1, x'0102');",
+    )
+    .unwrap();
+
+    vacuum(&conn).unwrap();
+
+    let after: i64 = conn
+        .query_row("PRAGMA page_size", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(after, 512, "a small store keeps its small pages");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn gc_disk_repo(label: &str) -> (Connection, PathBuf) {
     let root = std::env::temp_dir().join(format!("gesta-gc-{label}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
