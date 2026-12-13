@@ -56,11 +56,24 @@ pending:  cs25f2608a0b70, csc5029431fc07
 ```
 
 A changeset created before the most recent edit does not describe the file any more. `status` and
-`brief` show `stale_pending` for exactly that case, so a pending changeset that no longer matches the
-disk is visible rather than silently committed as if it did.
+`brief` show `stale_pending` for exactly that case, and `commit` refuses it:
 
-**A commit takes the changeset as recorded, not the disk as it is now.** Committing a stale pending
-changeset is a way to commit an older version of a file, on purpose or by accident.
+```
+$ gesta changeset commit cscd4f8cf21add
+changeset cscd4f8cf21add no longer matches the working tree: a.txt
+the snapshot holds the bytes from the moment it was made, so committing it now would record what
+that file used to say
+snapshot the tree as it is now: `gesta changeset create "<message>"`
+to record the old bytes on purpose, put them back on disk first
+```
+
+The refusal costs one stat per file the changeset names, not a read: the worktree cache answers for
+a file whose size and modification time have not moved. A file that did move is read and hashed
+through its attribute plan, so a `text eol=lf` rule is not mistaken for an edit: the CRLF bytes on
+disk and the LF bytes in the object have the same name. This is the one place where the model is
+stricter than git on purpose. `git commit` writes the index and says "changes not staged"; a
+changeset has no index, so a commit of a stale snapshot would have nothing to compare against and no
+way to mention it afterwards.
 
 ## What stays the same as git
 

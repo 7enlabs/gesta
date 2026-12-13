@@ -339,6 +339,7 @@ pub(crate) fn pending_out_of_date(
     // turns the staleness check from "read 1.6 GB per pending changeset" into "stat each file once",
     // which is what this function should always have cost: it runs on every `status`.
     let known: FxHashMap<String, (i64, i64, String)> = crate::store::cache::load_cache(conn)?;
+    let attrs = crate::support::attributes::Rules::load(root);
     let now_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
@@ -354,21 +355,98 @@ pub(crate) fn pending_out_of_date(
             )
             .optional()?
             .flatten();
-        let abs = root.join(&path);
-        let on_disk =
-            match crate::store::cache::cached_hash_if_unchanged(&known, &abs, &path, now_ns) {
-                Some(h) => Some(h),
-                // Unchanged stat is the common case; a file that did move is read and hashed, which is
-                // the only way to tell "edited back to the same bytes" from "edited".
-                None => std::fs::read(&abs)
-                    .ok()
-                    .map(|bytes| crate::store::hash_bytes(&bytes)),
-            };
-        if recorded != on_disk {
+        let on_disk = disk_hash(root, &known, &attrs, &path, now_ns);
+        let moved = match (recorded.as_deref(), on_disk.as_deref()) {
+            (Some(wanted), Some(on_disk)) => wanted != on_disk,
+            // A path added by an API write has no disk file and a path the changeset deletes has
+            // none either; `changeset_out_of_date` carries the same rule and the reason.
+            _ => false,
+        };
+        if moved {
             match stale.iter_mut().find(|(sid, _)| sid == &id) {
                 Some((_, paths)) => paths.push(path),
                 None => stale.push((id, vec![path])),
             }
+        }
+    }
+    Ok(stale)
+}
+
+/// The hash of a path as it is on disk now, or `None` when the file is gone.
+///
+/// The cache answers without reading for a file whose stat has not moved; a file that did move is
+/// read and hashed, which is the only way to tell "edited back to the same bytes" from "edited".
+fn disk_hash(
+    root: &std::path::Path,
+    known: &FxHashMap<String, (i64, i64, String)>,
+    attrs: &crate::support::attributes::Rules,
+    path: &str,
+    now_ns: i64,
+) -> Option<String> {
+    let abs = root.join(path);
+    if let Some(h) = crate::store::cache::cached_hash_if_unchanged(known, &abs, path, now_ns) {
+        return Some(h);
+    }
+    let link = std::fs::symlink_metadata(&abs)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if link {
+        return crate::store::walk::read_bytes(&abs)
+            .ok()
+            .map(|bytes| crate::store::hash_bytes(&bytes));
+    }
+    let bytes = std::fs::read(&abs).ok()?;
+    // Through the same plan the scan uses. A `text`/`eol` rule stores LF in the object, so hashing
+    // the raw CRLF bytes would call every Windows file stale and refuse a commit that is exactly
+    // what the rule exists to make possible (found by the CRLF step of the gate, not by reasoning).
+    let stored = crate::support::attributes::plan_for(attrs, path).stored(&bytes);
+    Some(crate::store::hash_bytes(&stored))
+}
+
+/// The paths in one changeset that no longer match the disk, in path order.
+///
+/// `status` warns about these; this is the same question asked about a single changeset, because
+/// committing is where the warning has to become a refusal. A changeset is a snapshot: committing
+/// one whose file has moved on records the bytes from the moment `create` ran, and nothing in the
+/// store or the history says so. Measured on 0.14.1: `create`, edit the file, `commit` printed
+/// `committed ... (1 file(s))` and `show HEAD:a.txt` answered the old line while `cat a.txt`
+/// answered the new one.
+pub(crate) fn changeset_out_of_date(
+    conn: &rusqlite::Connection,
+    root: &std::path::Path,
+    id: &str,
+) -> ZResult<Vec<String>> {
+    let recorded: Vec<(String, Option<String>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT path, new_hash FROM changeset_files WHERE changeset_id = ?1 ORDER BY path",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if recorded.is_empty() {
+        return Ok(Vec::new());
+    }
+    let known: FxHashMap<String, (i64, i64, String)> = crate::store::cache::load_cache(conn)?;
+    let attrs = crate::support::attributes::Rules::load(root);
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    let mut stale = Vec::new();
+    for (path, wanted) in recorded {
+        // Only a file that exists on both sides can disagree. A path the changeset adds and the disk
+        // never had is an API write (`POST /v1/changeset` carries its own content), and a path the
+        // changeset deletes is gone by design; neither is evidence that the disk moved. What is left
+        // is the case this exists for: the file was here when the snapshot ran and has changed since.
+        let (Some(wanted), Some(on_disk)) =
+            (wanted, disk_hash(root, &known, &attrs, &path, now_ns))
+        else {
+            continue;
+        };
+        if wanted != on_disk {
+            stale.push(path);
         }
     }
     Ok(stale)

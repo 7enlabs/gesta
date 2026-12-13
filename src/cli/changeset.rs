@@ -188,6 +188,40 @@ pub(crate) fn commit_checked(
     root: &std::path::Path,
     id: &str,
 ) -> ZResult<usize> {
+    // A changeset is a snapshot of the moment it was made. Committing one whose file has moved on
+    // records the bytes from that moment, and neither the store nor the history says the file
+    // disagreed: measured on 0.14.1, `create`, edit, `commit` answered exit 0 and `show HEAD:a.txt`
+    // returned the old line. `status` warned about exactly this and the commit ignored the warning,
+    // so the warning was decoration. Refusing is the only answer that keeps the history honest;
+    // nothing is written, and the changeset stays pending.
+    let stale = crate::cli::cmd_repo::changeset_out_of_date(conn, root, id)?;
+    if !stale.is_empty() {
+        let mut msg = format!(
+            "changeset {} no longer matches the working tree: {}\n\
+             the snapshot holds the bytes from the moment it was made, so committing it now would \
+             record what {} used to say",
+            id,
+            stale.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+            if stale.len() == 1 {
+                "that file"
+            } else {
+                "those files"
+            }
+        );
+        if stale.len() > 5 {
+            msg.push_str(&format!("\n  ... and {} more", stale.len() - 5));
+        }
+        msg.push_str(
+            "\nsnapshot the tree as it is now: `gesta changeset create \"<message>\"`\n\
+             to record the old bytes on purpose, put them back on disk first",
+        );
+        // Not a usage error: the command was typed correctly and the snapshot is intact. The same
+        // code `land` uses when a branch moved under it, which is the same situation one layer over.
+        return Err(Box::new(crate::support::error::Error::new(
+            crate::support::error::Code::DirtyWorktree,
+            msg,
+        )));
+    }
     // Before the hook and before anything is written: a refusal here leaves the repository exactly
     // as it was, which is the whole point of checking at this moment.
     refuse_secrets(conn, root, id)?;
@@ -726,6 +760,81 @@ mod commit_gate_tests {
             status, "pending",
             "a refused commit must leave the changeset pending"
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_changeset_the_tree_moved_past_is_refused() {
+        // 0.14.1 answered `committed ... (1 file(s))` here and recorded the bytes from `create`,
+        // while the file on disk said something else. The refusal has to leave the history alone.
+        let (d, conn, id) = repo_with_pending("stale");
+        std::fs::write(d.join("a.txt"), "hello, then goodbye\n").unwrap();
+
+        let err = commit_checked(&conn, &d, &id).unwrap_err().to_string();
+        assert!(
+            err.contains("a.txt"),
+            "the refusal must name the file, got {err}"
+        );
+        assert!(
+            err.contains("no longer matches the working tree"),
+            "the refusal must say what happened, got {err}"
+        );
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM changesets WHERE id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "pending", "a refused commit leaves it pending");
+        let committed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM changesets WHERE status = 'committed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(committed, 0, "nothing may reach the history");
+
+        // Snapshotting again is the documented way out, and it commits.
+        let fresh = crate::repo::create_changeset(&conn, &d, "second", "t")
+            .unwrap()
+            .expect("the edit is a new changeset");
+        assert_eq!(commit_checked(&conn, &d, &fresh.id).unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_file_deleted_after_the_snapshot_is_not_refused() {
+        // The boundary, deliberate: a path the changeset adds and the disk never had (a changeset
+        // written through `POST /v1/changeset`, which carries its own content) is indistinguishable
+        // from a file deleted after the snapshot, and refusing that would break every server-side
+        // write. So the check compares only files that exist on both sides. Two servers committing
+        // 24 changesets each naming a file no CLI ever wrote is the case that found this: the first
+        // version of the check refused 24 of 24.
+        let (d, conn, id) = repo_with_pending("stale-gone");
+        std::fs::remove_file(d.join("a.txt")).unwrap();
+        assert_eq!(commit_checked(&conn, &d, &id).unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_crlf_file_under_a_text_rule_is_not_refused() {
+        // The stale check hashes the file on disk, and the object holds LF because of the rule. A
+        // check that hashed the raw bytes called this a change and refused the commit - the very
+        // commit the rule exists to make possible. The gate found it (CRLF step) after this test
+        // suite had already gone green, so it is pinned here.
+        let d = std::env::temp_dir().join(format!("zf-gate-{}-crlf", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".gesta")).unwrap();
+        std::fs::write(d.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
+        std::fs::write(d.join("win.txt"), b"one\r\ntwo\r\n").unwrap();
+        let conn = crate::store::tests::mem_db();
+        let cs = crate::repo::create_changeset(&conn, &d, "crlf", "t")
+            .unwrap()
+            .expect("a fresh file is a new changeset");
+        // Two files: `win.txt` and the `.gitattributes` that made the rule, both new to the store.
+        assert_eq!(commit_checked(&conn, &d, &cs.id).unwrap(), 2);
         let _ = std::fs::remove_dir_all(&d);
     }
 

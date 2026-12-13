@@ -238,13 +238,19 @@ mod pending_tests {
         assert_eq!(stale[0].0, cs.id);
         assert_eq!(stale[0].1, vec!["f.txt".to_string()]);
 
-        // Deleting the file is also a mismatch.
+        // Deleting the file is not the same question. A path with a recorded hash and no file on
+        // disk is indistinguishable from a path a server-side write put in the changeset without
+        // ever being on this disk (`POST /v1/changeset` carries its own content); refusing one
+        // refuses the other, and an earlier version of this check refused 24 of 24 changesets in
+        // the two-servers gate step. So the check compares only files present on both sides. A
+        // deletion is still visible after the commit - the head holds the file and the disk does
+        // not, which `status` reports as deleted.
         std::fs::remove_file(dir.join("f.txt")).unwrap();
         let gone = crate::cli::pending_out_of_date(&conn, &dir, 0).unwrap();
-        assert_eq!(
-            gone.len(),
-            1,
-            "a file removed after the snapshot was not reported"
+        assert!(
+            gone.is_empty(),
+            "a file that vanished cannot be told apart from a server-side write: {:?}",
+            gone
         );
 
         let _ = std::fs::remove_dir_all(&dir);

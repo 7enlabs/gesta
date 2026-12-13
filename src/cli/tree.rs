@@ -183,7 +183,12 @@ pub fn cmd_status() -> ZResult<()> {
                     stale.len() - 5
                 );
             }
-            println!("Commit or discard them before snapshotting again.");
+            // `commit` refuses a stale changeset, so "commit them" would be an instruction that
+            // fails. The two things that do work are named instead.
+            println!(
+                "commit refuses these: snapshot the tree again with `gesta changeset create`, \
+                 or put the recorded bytes back on disk"
+            );
         }
     }
 
