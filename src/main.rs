@@ -142,10 +142,19 @@ pub fn repo_root() -> ZResult<PathBuf> {
         // it keeps every existing repository usable; `gesta init` and every write
         // path use the new name, so nothing new lands in the old directory.
         if probe.join(ZF_DIR).is_dir() || probe.join(LEGACY_DIR).is_dir() {
-            // The root of the working tree, not the directory the process started in: run from a
-            // subdirectory and the files still belong at the top. Where the STORE is, is a separate
-            // question that `store_dir` answers.
-            return Ok(probe);
+            // The directory alone is not the marker. `~/.gesta` is where the signing key lives, so a
+            // bare directory test made every path under $HOME "inside a repository": `status` opened
+            // `~/.gesta/gesta.db`, created it empty, and answered `no such table: repo_state`. An
+            // interrupted init leaves the same shape in a real repository. The mark that counts is a
+            // database with bytes in it, the rule `repo_db` already uses to pick the file.
+            let db = repo_db(&probe);
+            let has_bytes = std::fs::metadata(&db).map(|m| m.len() > 0).unwrap_or(false);
+            if has_bytes {
+                // The root of the working tree, not the directory the process started in: run from a
+                // subdirectory and the files still belong at the top. Where the STORE is, is a separate
+                // question that `store_dir` answers.
+                return Ok(probe);
+            }
         }
         // A linked worktree marks itself with a `.gesta` FILE naming the main store, the way git uses
         // a `.git` file. That is what makes a second tree cost a pointer instead of a copy of every
