@@ -14,6 +14,35 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [0.15.0] - 2026-12-13
+
+### Changed
+
+- Committing a pending changeset whose files no longer match the working tree is refused instead of
+  recorded. A changeset is a snapshot of the moment `changeset create` ran, and committing it after
+  an edit stored the older bytes while `commit` answered exit 0: measured on 0.14.1, `create`, edit
+  `a.txt`, `commit cscd4f8cf21add` printed `committed ... (1 file(s))` and `show HEAD:a.txt` returned
+  the line from before the edit. `status` warned about the drift and the commit ignored the warning.
+  The check is `changeset_out_of_date` in `src/cli/cmd_repo.rs`: one stat per file the changeset
+  names, a read and a hash only for a file whose size or modification time moved, so the cost is
+  proportional to the changeset, not the repository. A file whose stat moved is read and hashed
+  through its attribute plan, so a CRLF working tree under a `text eol=lf` rule hashes to the same
+  name as the LF object and is not refused. The refusal names up to five paths, says what
+  would be recorded, and offers the way out (`gesta changeset create` again). The changeset stays
+  pending and nothing is written. A path the changeset names that the disk no longer has is not
+  evidence of drift: it is indistinguishable from a server-side write (`POST /v1/changeset` carries
+  its own content and never touches the disk), so the check compares only files present on both
+  sides. A deletion is still visible afterwards, as a deletion. The message `status` printed for the
+  same case, `Commit or discard them`, was advice that now fails, so it names the two commands that
+  work.
+
+### Added
+
+- `docs/decisions.md` closes with the design compared against Anthropic's Scion, principle by
+  principle: what this repository already does, the gap measured rather than asserted (the push path
+  checks fast-forward but sends no expected head, so it is not yet a compare-and-swap), the four
+  changes taken from it in order, and the four it declines with the reason for each.
+
 ## [0.14.1] - 2026-12-13
 
 ### Fixed
