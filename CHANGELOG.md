@@ -14,6 +14,41 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [0.16.1] - 2026-12-13
+
+### Fixed
+
+- Two pushes prepared against the same head could both land, and the branch kept the second one. The
+  `Expect-Head` check added in 0.16.0 ran in the handler before the body was read; the bundle was then
+  applied by a separate call that read the branch, stored the objects and moved the ref. A second push
+  landing in that gap moved the branch to a head the first push had not contained, and the first
+  changeset became unreachable with every command answering exit 0. Measured 13/12/2026 with two
+  clones on one store and a proxy holding the first push three seconds: on 0.16.0 both answered exit 0
+  and the branch ended on the later head; now the push that arrives second is refused with exit 6 and
+  `remote branch main is at ... which this push does not contain; pull first`, and the first push's
+  changeset stays reachable. The decision moved into the transaction that writes: `apply_bundle_checked`
+  compares the expected head, requires the new head to descend from the old one through `ancestors`,
+  and only then commits, so a refusal leaves nothing behind. The old rollback is gone, and with it the
+  ability to undo a push that landed in the meantime.
+- The push bundle was applied in a `DEFERRED` transaction. Under WAL a deferred transaction reads
+  first and upgrades to a writer; if another writer committed between the read and the upgrade, the
+  upgrade returns `SQLITE_BUSY` immediately and `busy_timeout` does not apply. A push that lost that
+  race answered 400 `database is locked` instead of reaching the head comparison. The transaction is
+  `IMMEDIATE` now, so the race costs a wait and then an ordinary head mismatch.
+- `POST /v1/bundle/stream` - the chunked route, which is what a push over a megabyte becomes - had a
+  copy of the receive logic that checked the header and performed no ancestry check at all, so a
+  chunked push could take a branch back to a head that did not contain it. Both routes now call
+  `apply_bundle_checked`. The test walks the streaming path with a bundle whose head is unrelated to
+  the branch's head, requires the head to be unchanged, and fails on the 0.16.0 code (assertion at
+  `src/transport/http/tests.rs:1784`).
+- `status`, `changeset create`, a refused cherry-pick and a delete printed a path as the bytes it has.
+  A file named `line1\nline2.txt` printed as two lines, the second without a status letter, and
+  `evil\x1b[31m.txt` reached the terminal as colour; both are legal names, so a repository can hold
+  them and every reader that splits lines sees a different file list than the one that exists.
+  `support::quote::path` follows git's `core.quotePath`: a plain name is unchanged, a name with a
+  control character, `"` or `\` is wrapped in double quotes with C escapes. `--json` is unchanged,
+  because the encoder already escaped those characters.
+
 ## [0.16.0] - 2026-12-13
 
 ### Added
