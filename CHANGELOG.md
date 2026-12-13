@@ -14,6 +14,19 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [Unreleased]
+
+### Fixed
+
+- A signed commit exported from gesta came back unsigned and under a different name. `git import`
+  parsed the commit body and rebuilt it from the columns it stores, which had no place for `gpgsig`,
+  so the signature line was dropped and the hash changed: a source commit `9cc41f9...` exported as
+  `fc08cfe...`. The import now keeps every header git wrote and the columns do not hold in
+  `changesets.git_extra`, and the export splices them back where git wrote them, only when the
+  rebuilt body hashes to the commit they came from. A signed commit round trips byte for byte and
+  `git verify-commit` still verifies it; a changeset edited after import exports unsigned rather
+  than carrying a signature over different bytes.
+
 ## [0.16.1] - 2026-12-13
 
 ### Fixed

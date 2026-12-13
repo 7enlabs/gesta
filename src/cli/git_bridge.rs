@@ -185,6 +185,10 @@ fn import_with(
         }
         let commit = gitobj::parse_commit(&obj.body)?;
         let (name, mail) = gitobj::author_parts(&commit.author);
+        // `gpgsig` and any other header git wrote which the columns below do not hold. Kept so the
+        // export can write the same commit object back; without it a signed commit exported as an
+        // unsigned copy under a new name, and the signature was simply lost.
+        let extra_headers = gitobj::commit_extra_headers(&obj.body);
 
         let already: Option<String> = conn
             .query_row(
@@ -272,8 +276,8 @@ fn import_with(
         };
 
         conn.execute(
-            "INSERT INTO changesets(id,message,author,created_at,status,parent,parent2,branch,git_commit,tz)
-             VALUES(?1,?2,?3,?4,'committed',?5,?6,?7,?8,?9)",
+            "INSERT INTO changesets(id,message,author,created_at,status,parent,parent2,branch,git_commit,tz,git_extra)
+             VALUES(?1,?2,?3,?4,'committed',?5,?6,?7,?8,?9,?10)",
             rusqlite::params![
                 id,
                 commit.message.trim_end(),
@@ -286,7 +290,8 @@ fn import_with(
                 // git hashes the author line including its offset, so a round trip that writes
                 // +0000 where the original said +0700 produces a different commit name for
                 // identical content. Measured on this project: 0 of 97 ids survived the trip.
-                &commit.timezone
+                &commit.timezone,
+                extra_headers,
             ],
         )?;
 
@@ -946,7 +951,33 @@ fn export_into(
                     |r| r.get(0),
                 )
                 .unwrap_or_else(|_| "+0000".to_string());
-            let body = gitobj::build_commit(&tree_hash, &parents, &name, &mail, ts, &tz, &message);
+            let mut body =
+                gitobj::build_commit(&tree_hash, &parents, &name, &mail, ts, &tz, &message);
+            // Commit headers git wrote, `gpgsig` above all, kept at import so this export can write
+            // the same object back instead of an unsigned copy under a new name. Only when the
+            // rebuilt body hashes to the commit the headers came from: a signature over different
+            // bytes verifies nothing, so a changeset whose content moved on exports without them.
+            let extra: Option<String> = conn
+                .query_row(
+                    "SELECT git_extra FROM changesets WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .unwrap_or(None);
+            if let Some(extra) = extra.as_deref().filter(|e| !e.trim().is_empty()) {
+                let signed = gitobj::splice_commit_headers(&body, extra);
+                let signed_name = repo.object_hash(Kind::Commit, &signed);
+                let source: Option<String> = conn
+                    .query_row(
+                        "SELECT git_commit FROM changesets WHERE id = ?1",
+                        rusqlite::params![id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .unwrap_or(None);
+                if source.as_deref() == Some(signed_name.as_str()) {
+                    body = signed;
+                }
+            }
             let commit = sink.put(
                 Kind::Commit,
                 &body,

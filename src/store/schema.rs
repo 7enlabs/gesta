@@ -272,6 +272,10 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             -- The git commit this changeset was imported from, so a second import of the same
             -- repository recognises what is already here instead of duplicating it.
             git_commit TEXT,
+            -- Commit headers git wrote that the fields above do not carry, `gpgsig` above all.
+            -- Keeping them is what lets an export write the same commit object back, signature and
+            -- name intact, instead of a byte-different unsigned copy.
+            git_extra  TEXT,
             -- Longest distance to a root, so a changeset with no parent is 1 and every child is
             -- one more than its highest parent. Two changesets at the same generation cannot be
             -- ancestors of each other, which is what lets a reachability walk drop a whole level
@@ -1082,6 +1086,10 @@ fn migrate_body(conn: &Connection) -> ZResult<bool> {
     let _ = ensure_column(conn, "chunks", "compressed", "INTEGER NOT NULL DEFAULT 0")?;
     let _ = ensure_column(conn, "subrepos", "changeset_id", "TEXT")?;
     let _ = ensure_column(conn, "changeset_files", "mode", "TEXT")?;
+    // Commit headers git wrote that the columns above do not hold, `gpgsig` above all. NULL for
+    // every changeset made here and for every commit imported before this column existed, which is
+    // exactly the set whose export has nothing extra to write.
+    let _ = ensure_column(conn, "changesets", "git_extra", "TEXT")?;
     // Before init_schema: on an old store the tables are still tables, and init_schema's INSTEAD OF
     // triggers are only legal on the views the upgrade creates. Every column the conversion reads
     // (`mode`) is added above this line.

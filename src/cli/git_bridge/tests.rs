@@ -518,6 +518,98 @@ fn a_non_utc_offset_survives_the_round_trip() {
     let _ = std::fs::remove_dir_all(&out);
 }
 
+#[test]
+fn a_commit_signature_survives_the_round_trip() {
+    // Measured before this was fixed: a signed commit `9cc41f9...` exported as `fc08cfe...`
+    // with no `gpgsig` line at all. The signature was not merely unverified, it was gone, and
+    // the commit had a new name, so anything comparing ids saw different history. The fix keeps
+    // every header the columns do not hold and writes them back, which is what makes the bytes
+    // and the name identical again.
+    let dir = temp("sig-roundtrip");
+    let git_dir = dir.join("repo");
+    let git = git_dir.join(".git");
+    std::fs::create_dir_all(git.join("objects")).unwrap();
+    let repo = Repo::open(&git_dir).unwrap();
+
+    let blob = repo.write_object(Kind::Blob, b"signed\n").unwrap();
+    let tree = repo
+        .write_object(
+            Kind::Tree,
+            &gitobj::build_tree_with(
+                vec![Entry {
+                    mode: "100644".into(),
+                    name: "signed.txt".into(),
+                    hash: blob,
+                }],
+                HashKind::Sha1,
+            ),
+        )
+        .unwrap();
+    // A real ssh signature is four lines and a header; this is that shape without a key, which
+    // is enough to prove the bytes travel. `git verify-commit` against a real key is exercised by
+    // the release flow, not here.
+    let body = format!(
+        "tree {}\nauthor T <t@e.st> 300 +0000\ncommitter T <t@e.st> 300 +0000\n\
+         gpgsig -----BEGIN SSH SIGNATURE-----\n AAAAB3NzaC1lZDI1NTE5AAAAIExample\n AAAAExampleSecondLine\n \
+         -----END SSH SIGNATURE-----\n\nsigned\n",
+        tree
+    );
+    let c1 = repo.write_object(Kind::Commit, body.as_bytes()).unwrap();
+    repo.write_ref("refs/heads/main", &c1).unwrap();
+
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    let conn = store::open_db(&dir).unwrap();
+    store::init_schema(&conn).unwrap();
+    import(&conn, &git_dir, None).unwrap();
+
+    let kept: Option<String> = conn
+        .query_row("SELECT git_extra FROM changesets LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    let kept = kept.expect("the import dropped the commit headers");
+    assert!(
+        kept.contains("gpgsig -----BEGIN SSH SIGNATURE-----"),
+        "got: {kept}"
+    );
+
+    let out = temp("sig-out");
+    export(&conn, &out, None).unwrap();
+    let exported = head_of(&Repo::open(&out).unwrap(), "main");
+    assert_eq!(
+        exported, c1,
+        "the export gave the signed commit a different name"
+    );
+    let written = std::process::Command::new("git")
+        .args(["cat-file", "-p", &exported])
+        .env("GIT_DIR", out.join(".git"))
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&written.stdout).contains("AAAAB3NzaC1lZDI1NTE5AAAAIExample"),
+        "the exported commit lost the signature bytes: {}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    // A signature over bytes that no longer exist must not be written. Change the message, export
+    // again, and the export has to come out unsigned rather than carry a stale `gpgsig` that
+    // `git verify-commit` would reject against its own content.
+    conn.execute("UPDATE changesets SET message = 'rewritten'", [])
+        .unwrap();
+    let out2 = temp("sig-out2");
+    export(&conn, &out2, None).unwrap();
+    let changed = head_of(&Repo::open(&out2).unwrap(), "main");
+    let second = std::process::Command::new("git")
+        .args(["cat-file", "-p", &changed])
+        .env("GIT_DIR", out2.join(".git"))
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&second.stdout).contains("gpgsig"),
+        "a signature was carried onto a commit it does not cover"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&out);
+    let _ = std::fs::remove_dir_all(&out2);
+}
+
 /// A one commit repository whose tree holds a script with the executable bit and the same bytes
 /// as a plain file. The two blobs are identical on purpose: only the mode tells them apart.
 fn make_git_repo_with_a_mode(root: &std::path::Path) -> String {

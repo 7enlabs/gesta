@@ -112,8 +112,10 @@ one repository and not a way to attach several. Detach by deleting `.gesta/` and
   of 5,465 on `jquery/jquery`, measured by `bench/ref_counts.py` on 03/12. A PR branch checked out
   locally is a normal branch and does migrate; the refs a hosting provider writes are not imported
   unless `git import --pulls N` asks for N of them.
-- **Signatures.** A git commit's GPG signature is not an object gesta verifies. Changesets are signed by
-  gesta, and a tag is not signed at all - see `docs/limits.md`.
+- **Signatures.** A git commit's signature is kept: `git import` stores the headers git wrote and the
+  object columns do not hold, `gpgsig` included, and `git export` writes them back, so a signed commit
+  keeps its name and `git verify-commit` still answers for it. A signed tag is not kept - see
+  `docs/limits.md`.
 - **The index.** There is no staging area to migrate; a changeset is a snapshot. See `docs/model.md`.
 - **Hooks.** A git hook in `.git/hooks` is not a gesta hook. `gesta hook install` writes its own, and the
   two are not interchangeable.

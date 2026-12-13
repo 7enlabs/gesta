@@ -875,6 +875,78 @@ pub fn build_commit(
     out.into_bytes()
 }
 
+/// The commit headers a round trip would otherwise lose: `gpgsig` and anything else git wrote that
+/// is not `tree`, `parent`, `author` or `committer`. Returned with their continuation lines and a
+/// trailing newline, ready to be put back by [`splice_commit_headers`].
+///
+/// A signature is a header like any other, and it is what makes a commit verifiable. Reading a git
+/// repository and writing it back dropped the header, so a signed commit came out unsigned under a
+/// new name: the content was right and the provenance was gone.
+pub fn commit_extra_headers(body: &[u8]) -> Option<String> {
+    let header_end = body
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .unwrap_or(body.len());
+    let head = String::from_utf8_lossy(&body[..header_end]);
+    let mut out = String::new();
+    let mut keeping = false;
+    for line in head.split('\n') {
+        if line.starts_with(' ') {
+            // A continuation belongs to the header above it, `gpgsig` above all.
+            if keeping {
+                out.push_str(line);
+                out.push('\n');
+            }
+            continue;
+        }
+        keeping = !line.is_empty()
+            && !line.starts_with("tree ")
+            && !line.starts_with("parent ")
+            && !line.starts_with("author ")
+            && !line.starts_with("committer ");
+        if keeping {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Put stored extra headers back between the committer line and the blank line, which is where
+/// git writes them and the only place their presence keeps the object hash identical. Without the
+/// signature in the same position and under the same name, `git verify-commit` fails and the
+/// exported commit is a different object from the one that was imported.
+pub fn splice_commit_headers(body: &[u8], extra: &str) -> Vec<u8> {
+    let extra = extra.trim_end_matches('\n');
+    if extra.is_empty() {
+        return body.to_vec();
+    }
+    match body.windows(2).position(|w| w == b"\n\n") {
+        Some(at) => {
+            let mut out = Vec::with_capacity(body.len() + extra.len() + 1);
+            out.extend_from_slice(&body[..at + 1]);
+            out.extend_from_slice(extra.as_bytes());
+            out.push(b'\n');
+            out.extend_from_slice(&body[at + 1..]);
+            out
+        }
+        // No blank line means no message; appending after the headers is still the right place.
+        None => {
+            let mut out = body.to_vec();
+            if !out.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(extra.as_bytes());
+            out.push(b'\n');
+            out
+        }
+    }
+}
+
 /// Split a git author line into its name and mail, for reporting.
 pub fn author_parts(line: &str) -> (String, String) {
     match (line.find('<'), line.find('>')) {

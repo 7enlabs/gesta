@@ -154,13 +154,19 @@ next number can be argued about instead of assumed.
 **`git notes` are writable but separate.** `notes add`, `notes show` and `notes remove` attach an
 annotation to a changeset without creating a second commit or changing the changeset id.
 
-**A signed tag's signature does not travel to git.** `gesta tag v1.0 --sign` stores an Ed25519
-signature over the tag's name and the changeset it resolved to, and `gesta tag v1.0 --verify` checks
-it. `git export` still writes the tag as a ref pointing at the exported commit: a git lightweight tag
-is a ref and has nowhere to put a signature, and writing an annotated tag object would make the
-export produce a different history than the store records. So `git tag -v` in an exported repository
-knows nothing about the signature; it exists in the gesta store and is checked there. Importing a
-signed git tag does not bring its signature in either.
+**Commit signatures travel, tag signatures do not.** `git import` keeps the headers git wrote and the
+object columns do not hold, `gpgsig` above all, in `changesets.git_extra`; `git export` splices them
+back at the same place git wrote them and only when the rebuilt commit hashes to the commit they came
+from. A signed commit therefore round trips byte for byte under its original name and
+`git verify-commit` still answers for it against the signer's key. A changeset whose content changed
+after import has no such commit to hash to, so its export comes out unsigned rather than carrying a
+signature over bytes that no longer exist. A signed tag's signature still does not travel: `gesta tag
+v1.0 --sign` stores an Ed25519 signature over the tag's name and the changeset it resolved to, and
+`gesta tag v1.0 --verify` checks it, but `git export` writes the tag as a ref pointing at the exported
+commit. A git lightweight tag is a ref and has nowhere to put a signature, and writing an annotated
+tag object would make the export produce a different history than the store records. So `git tag -v`
+in an exported repository knows nothing about the tag signature; it exists in the gesta store and is
+checked there. Importing a signed git tag does not bring its signature in either.
 
 **The 512 MB limit is one HTTP body, not an object.** A local commit of a 600 MB sparse file succeeds;
 objects at or above 4 MB live in `.gesta/objects` and are read through the same object API. The
