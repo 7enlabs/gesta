@@ -123,5 +123,75 @@ finally:
     serve.wait(timeout=10)
     shutil.rmtree(root, ignore_errors=True)
 
+# The other side of the wait. The first phase shows a push waiting out a lock that ends inside the
+# timeout; past the timeout the push cannot land at all, and the answer has to be one the client
+# can act on: 503 with Retry-After, not 500, which reads as a defect in the server. A server
+# started with GESTA_BUSY_TIMEOUT_MS=800 keeps the check at a second instead of thirty.
+root2 = tempfile.mkdtemp(prefix="gesta-lock-timeout-")
+srv2 = os.path.join(root2, "srv")
+os.makedirs(srv2)
+say(run(["init"], srv2)[0] == 0, "a second repository initialises for the timeout side")
+rc, out = commit(srv2, "base.txt", "base\n", "base")
+say(rc == 0, "the timeout repository has one commit", out[:120])
+s2 = socket.socket()
+s2.bind(("127.0.0.1", 0))
+port2 = s2.getsockname()[1]
+s2.close()
+serve2 = subprocess.Popen([GESTA, "serve", "--port", str(port2)], cwd=srv2,
+                          env=dict(os.environ, GESTA_BUSY_TIMEOUT_MS="800"),
+                          stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+try:
+    up2 = False
+    for _ in range(150):
+        try:
+            socket.create_connection(("127.0.0.1", port2), timeout=1).close()
+            up2 = True
+            break
+        except OSError:
+            time.sleep(0.1)
+    say(up2, "the timeout server answers on its port", f"port={port2}")
+
+    cli2 = os.path.join(root2, "cli")
+    rc, out = run(["remote", "clone", f"http://127.0.0.1:{port2}", cli2], root2)
+    say(rc == 0, "a client can clone the timeout server", out[:120])
+    rc, out = commit(cli2, "d.txt", "d\n", "d")
+    say(rc == 0, "the second client has a changeset to push", out[:120])
+
+    db2 = os.path.join(srv2, ".gesta", "gesta.db")
+    held2 = threading.Event()
+
+    def hold2():
+        c = sqlite3.connect(db2, timeout=60)
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("UPDATE branches SET created_at = created_at WHERE name = 'main'")
+            held2.set()
+            time.sleep(3.0)
+            c.commit()
+        finally:
+            c.close()
+
+    t2 = threading.Thread(target=hold2)
+    t2.start()
+    held2.wait(timeout=10)
+    say(held2.is_set(), "a writer holds BEGIN IMMEDIATE past the 800 ms timeout")
+    started = time.monotonic()
+    rc, out = run(["remote", "push"], cli2)
+    waited = time.monotonic() - started
+    t2.join(timeout=60)
+
+    say(rc != 0 and "answered 503" in out,
+        "a push past the timeout is answered 503", f"rc={rc} {out[:200]}")
+    say("500" not in out, "the busy store is not reported as a broken one", out[:160])
+    say(0.5 <= waited < 3.0, "it gave up at its configured timeout, not after 30 s", f"waited={waited:.1f}s")
+    say("database is locked" in out.lower(),
+        "the body still names the lock, so the operator learns why", out[:160])
+    rc, out = run(["remote", "push"], cli2)
+    say(rc == 0, "the same push lands once the lock is gone", f"rc={rc} {out[:160]}")
+finally:
+    serve2.terminate()
+    serve2.wait(timeout=10)
+    shutil.rmtree(root2, ignore_errors=True)
+
 print(f"lock_wait: {'PASS' if fails == 0 else 'FAIL'} ({fails} failed)")
 sys.exit(1 if fails else 0)

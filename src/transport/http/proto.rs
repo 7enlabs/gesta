@@ -220,6 +220,9 @@ impl Response {
             if self.status == 401 {
                 head.push_str("WWW-Authenticate: Basic realm=\"gesta\"\r\n");
             }
+            if self.status == 503 {
+                head.push_str("Retry-After: 1\r\n");
+            }
             head.push_str("Cache-Control: no-store\r\n\r\n");
             head.into_bytes()
         } else {
@@ -232,6 +235,12 @@ impl Response {
             );
             if self.status == 401 {
                 head.push_str("WWW-Authenticate: Basic realm=\"gesta\"\r\n");
+            }
+            // 503 means the request may be retried as it is. Saying so in a header is what lets a
+            // client back off without parsing the body, and the readiness route already answered
+            // 503 without it, which left every 503 ambiguous between "wait" and "give up".
+            if self.status == 503 {
+                head.push_str("Retry-After: 1\r\n");
             }
             head.push_str("Cache-Control: no-store\r\n\r\n");
             let mut out = head.into_bytes();

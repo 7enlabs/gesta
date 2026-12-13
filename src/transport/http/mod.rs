@@ -641,6 +641,16 @@ fn handle_connection(
 /// a status. A boxed error that is not a `gesta` `Error` came from somewhere the code did not
 /// classify, and 500 is the honest answer for it.
 fn status_of(e: &(dyn std::error::Error + 'static)) -> (u16, &'static str) {
+    // A store that was busy is not a store that is broken. The write lock is held by another
+    // writer for at most `busy_timeout`, and the same request succeeds once it is released, so
+    // telling the client 500 sends it looking for a bug in code that is right. The driver's own
+    // classification is checked before the gesta error, because a busy error reaches a handler as
+    // a bare `rusqlite::Error` (the store returns `Box<dyn Error>`).
+    if let Some(err) = e.downcast_ref::<rusqlite::Error>() {
+        if crate::store::is_busy(err) {
+            return (503, "Service Unavailable");
+        }
+    }
     match e.downcast_ref::<crate::support::error::Error>() {
         Some(err) => (err.code.status(), reason_for(err.code.status())),
         None => (500, "Internal Server Error"),

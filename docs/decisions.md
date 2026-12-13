@@ -627,3 +627,39 @@ writer, and if another writer committed in between the upgrade returns `SQLITE_B
 locked" without ever reaching the comparison. An immediate transaction takes the write lock at the
 start, which turns the race into a wait and then into an ordinary head mismatch with a sentence to
 read.
+
+## A busy store answers 503, not 500
+
+A push that arrived while another writer held the store's write lock for longer than `busy_timeout`
+came back as `500: database is locked`, and a push through the bundle route came back as
+`400 Bad Request`. Both statuses say something false. 500 tells the client the server has a defect,
+and its own retry logic, if any, is written for 5xx-that-means-transient, which this is; 400 tells it
+the bundle is malformed, which sends it looking at bytes that are fine. The truth is the third thing:
+the request was correct, the store was occupied, and the same request succeeds later.
+
+The classification lives at the HTTP edge because that is the last place that knows what the request
+was. The store returns `Box<dyn Error>`, so a busy failure reaches a handler as a bare
+`rusqlite::Error`; `crate::store::is_busy` already asked the driver which codes mean "someone else is
+writing", and the handlers downcast to reuse that answer rather than matching on the message text,
+which SQLite owns and may reword. Three kinds of route needed the same treatment: the changeset route
+(`ChangeErr`), the two bundle routes (`ApplyError`), and every route that turns a handler error into a
+status through `status_of`. Fixing only the first left the push path answering 500, which the first
+end-to-end run showed.
+
+503 says the store is busy. `Retry-After: 1` says when to come back, and it is produced in `to_bytes`
+for every 503 this server emits, so the readiness probe answers with it too. The body keeps SQLite's
+own sentence, because an operator reading a log wants to know which lock it was; a client reads the
+status and the header and never parses the text.
+
+`busy_timeout` became a setting (`GESTA_BUSY_TIMEOUT_MS`, default 30000, raised to 100 when lower) for
+two reasons: an operator on slow storage can wait longer without a rebuild, and the test can hold a
+lock past the timeout without sleeping thirty seconds. Reading the variable at every connection open
+is deliberate; a server restarted with a new value gets it, and nothing has to be threaded through.
+
+`bench/lock_wait.py` had one side of this and now has both. Its first phase holds the lock for three
+seconds under the default timeout and checks the push waits and lands, which it did before and still
+does (2.7 s). Its second phase starts the server with an 800 ms timeout, holds the lock for three
+seconds, and checks the push answers 503 in 0.8 s, that the text does not contain 500, that the body
+still names the lock, and that the same push lands once the lock is released. The unit tests cover the
+same classification at the response layer for both 503 and the unchanged 500 on a genuinely broken
+store.

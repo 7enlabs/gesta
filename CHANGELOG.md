@@ -18,6 +18,16 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Fixed
 
+- A push that met a store lock held past `busy_timeout` answered `500: database is locked`, which reads
+  as a defect in the server, and a push through the bundle route answered `400 Bad Request`, which reads
+  as a broken bundle. The store's busy error now keeps its own classification at the HTTP edge: the
+  changeset route, both bundle routes and every route that derives its status from the handler error
+  answer `503` with `Retry-After: 1`; every other store failure still answers 500. `busy_timeout` is also
+  configurable with `GESTA_BUSY_TIMEOUT_MS` (default 30000, raised to 100 when lower). Measured
+  13/12/2026 with the timeout at 800 ms and a writer holding `BEGIN IMMEDIATE` for three seconds: the
+  push waited 0.8 s and answered 503, and the same push landed once the lock was released
+  (`bench/lock_wait.py`, second phase).
+
 - A signed commit exported from gesta came back unsigned and under a different name. `git import`
   parsed the commit body and rebuilt it from the columns it stores, which had no place for `gpgsig`,
   so the signature line was dropped and the hash changed: a source commit `9cc41f9...` exported as

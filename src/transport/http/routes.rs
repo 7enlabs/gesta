@@ -1266,6 +1266,10 @@ pub fn route(
                 Err(ChangeErr::Denied(msg)) => Response::error(403, "Forbidden", msg),
                 Err(ChangeErr::NotFound(msg)) => Response::error(404, "Not Found", msg),
                 Err(ChangeErr::Conflict(msg)) => Response::error(409, "Conflict", msg),
+                // Nothing was written and nothing is wrong: another writer held the lock past
+                // `busy_timeout`. 503 plus `Retry-After` is the one answer a client can act on
+                // without reading the body; 500 told it to open a bug against a working server.
+                Err(ChangeErr::Busy(msg)) => Response::error(503, "Service Unavailable", msg),
                 Err(ChangeErr::Internal(msg)) => Response::error(500, "Internal Server Error", msg),
             }
         }
@@ -1291,6 +1295,9 @@ pub fn route(
                     Response::ok_text(msg)
                 }
                 Err(ApplyError::Rejected(msg)) => Response::error(409, "Conflict", msg),
+                // Held lock, not a malformed bundle: 400 asked the client to fix a body that was
+                // fine. 503 with `Retry-After` is the answer it can act on by sending it again.
+                Err(ApplyError::Busy(msg)) => Response::error(503, "Service Unavailable", msg),
                 Err(ApplyError::Other(e)) => Response::error(400, "Bad Request", e.to_string()),
             }
         }
@@ -1342,6 +1349,9 @@ pub fn route(
                     Response::ok_text(msg)
                 }
                 Err(ApplyError::Rejected(msg)) => Response::error(409, "Conflict", msg),
+                // Held lock, not a malformed bundle: 400 asked the client to fix a body that was
+                // fine. 503 with `Retry-After` is the answer it can act on by sending it again.
+                Err(ApplyError::Busy(msg)) => Response::error(503, "Service Unavailable", msg),
                 Err(ApplyError::Other(e)) => Response::error(400, "Bad Request", e.to_string()),
             }
         }

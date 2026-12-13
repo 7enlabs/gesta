@@ -452,6 +452,7 @@ fn a_changeset_on_an_unlisted_branch_is_refused() {
         Err(ChangeErr::Bad(m))
         | Err(ChangeErr::NotFound(m))
         | Err(ChangeErr::Conflict(m))
+        | Err(ChangeErr::Busy(m))
         | Err(ChangeErr::Internal(m)) => {
             panic!("the branch scope must refuse with Denied, got {m}")
         }
@@ -1162,6 +1163,45 @@ fn response_has_content_length_and_connection_close() {
     assert!(text.ends_with("hello"));
 }
 #[test]
+fn a_busy_store_is_answered_503_with_retry_after() {
+    // Two claims, both from `docs/limits.md`: a lock held past `busy_timeout` is the store saying
+    // "not now", not a server bug; and the answer has to say when to come back. 500 with no
+    // `Retry-After` sent callers to look for a fault in code that worked.
+    let busy = rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(5), // SQLITE_BUSY
+        Some("database is locked".to_string()),
+    );
+    let msg = match super::handlers::change_err(Box::new(busy)) {
+        super::handlers::ChangeErr::Busy(msg) => msg,
+        _ => panic!("a busy store was not classified as busy"),
+    };
+    let text =
+        String::from_utf8_lossy(&Response::error(503, "Service Unavailable", msg).to_bytes())
+            .to_string();
+    assert!(text.starts_with("HTTP/1.1 503 Service Unavailable"));
+    assert!(text.contains("Retry-After: 1\r\n"));
+    assert!(text.contains("database is locked"));
+}
+
+#[test]
+fn a_broken_store_is_still_500_and_says_nothing_about_retrying() {
+    // The classification must not swallow real failures: 503 tells a client the request is fine
+    // and will work later, which is a lie for an error that will repeat.
+    let other = rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(1), // SQLITE_ERROR
+        Some("no such table: changesets".to_string()),
+    );
+    match super::handlers::change_err(Box::new(other)) {
+        super::handlers::ChangeErr::Internal(_) => {}
+        _ => panic!("a broken store was not classified as internal"),
+    }
+    let text =
+        String::from_utf8_lossy(&Response::error(500, "Internal Server Error", "boom").to_bytes())
+            .to_string();
+    assert!(text.starts_with("HTTP/1.1 500 Internal Server Error"));
+    assert!(!text.contains("Retry-After"));
+}
+#[test]
 fn force_releasing_another_clients_lfs_lock_needs_a_real_credential() {
     // #153. Two separate holes on the lock surface, and the route check was already fixed, so
     // what is left is the one the issue's second half names: `force` came from the request body,
@@ -1419,6 +1459,7 @@ fn a_bundle_push_outside_the_path_scope_writes_nothing() {
         Ok(_) => panic!("a docs-scoped token pushed src/main.rs"),
         // `ApplyError` has no `Debug`, and printing a variant by hand is what the other tests
         // here do rather than deriving it for a test's convenience.
+        Err(ApplyError::Busy(m)) => panic!("the store was busy, not the path: {m}"),
         Err(ApplyError::Other(e)) => panic!("wrong failure: {e}"),
     }
 

@@ -14,18 +14,30 @@ pub(super) enum ChangeErr {
     /// The caller's request was valid and the state it was built on is gone: same shape as the 409
     /// the bundle routes answer with, so a client handles both with one branch.
     Conflict(String),
+    /// Another writer held the store's write lock for longer than `busy_timeout`, so this request
+    /// was never attempted. Nothing is wrong with it and nothing has to be repaired: the same
+    /// request answers normally once the writer finishes. It used to arrive as `Internal`, which
+    /// answered 500 and told the caller to look for a bug in code that has none.
+    Busy(String),
     Internal(String),
 }
 
 /// Turn a `gesta` error into the variant its code already names, instead of folding every failure
 /// into `Internal`. `Code` classifies; folding threw the classification away at the last step.
-fn change_err(e: Box<dyn std::error::Error>) -> ChangeErr {
+pub(super) fn change_err(e: Box<dyn std::error::Error>) -> ChangeErr {
     use crate::support::error::Code;
     let message = e.to_string();
     let code = match e.downcast_ref::<crate::support::error::Error>() {
         Some(err) => err.code,
-        // Not a `gesta` error, so nothing classified it. 500 is the honest answer.
-        None => return ChangeErr::Internal(message),
+        // Not a `gesta` error. The store returns `Box<dyn Error>` and `?` boxes the driver's error
+        // as it is, so a refused write reaches here as a bare `rusqlite::Error` - which is where
+        // the one classification drivers do make, busy versus broken, would otherwise be lost.
+        None => {
+            return match e.downcast_ref::<rusqlite::Error>() {
+                Some(err) if crate::store::is_busy(err) => ChangeErr::Busy(message),
+                _ => ChangeErr::Internal(message),
+            };
+        }
     };
     match code {
         Code::NotFound | Code::PathNotFound => ChangeErr::NotFound(message),
@@ -60,8 +72,8 @@ pub(super) fn create_changeset_from_json(
 ) -> Result<crate::support::json::Json, ChangeErr> {
     use crate::support::json::{self, field, Json};
 
-    let conn = crate::store::open_db(root).map_err(|e| ChangeErr::Internal(e.to_string()))?;
-    crate::store::init_schema(&conn).map_err(|e| ChangeErr::Internal(e.to_string()))?;
+    let conn = crate::store::open_db(root).map_err(change_err)?;
+    crate::store::init_schema(&conn).map_err(change_err)?;
 
     let message = field(payload, "message")
         .and_then(json::as_str)
@@ -210,8 +222,8 @@ pub(super) fn create_changeset_from_json(
 
     if commit {
         let id = result.id.clone();
-        let n = crate::store::with_retry(|| crate::repo::commit_one(&conn, &id))
-            .map_err(|e| ChangeErr::Internal(e.to_string()))?;
+        let n =
+            crate::store::with_retry(|| crate::repo::commit_one(&conn, &id)).map_err(change_err)?;
         out.push(("committed", Json::Bool(n > 0)));
     } else {
         out.push(("committed", Json::Bool(false)));
@@ -517,7 +529,9 @@ pub(super) fn receive_bundle_stream<R: std::io::Read + Send>(
             if let Some(moved) = e.downcast_ref::<remote::HeadMoved>() {
                 return Err(ApplyError::Rejected(moved.message.clone()));
             }
-            return Err(ApplyError::Other(e));
+            // Not a moved head, so it is the apply itself that failed; `From` decides whether that
+            // is a busy store or a real refusal.
+            return Err(ApplyError::from(e));
         }
     };
     let head = branch_head(&conn, branch)?;
@@ -537,6 +551,9 @@ pub(super) fn receive_bundle_stream<R: std::io::Read + Send>(
 pub enum ApplyError {
     /// The push would lose changes: the remote head is not an ancestor.
     Rejected(String),
+    /// The store's write lock was held past `busy_timeout`. The bundle was not applied and nothing
+    /// was lost: the same push succeeds once the writer finishes, so the answer is 503, not 400.
+    Busy(String),
     Other(Box<dyn std::error::Error>),
 }
 
@@ -547,6 +564,7 @@ impl std::fmt::Display for ApplyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ApplyError::Rejected(m) => write!(f, "{m}"),
+            ApplyError::Busy(m) => write!(f, "{m}"),
             ApplyError::Other(e) => write!(f, "{e}"),
         }
     }
@@ -554,12 +572,23 @@ impl std::fmt::Display for ApplyError {
 
 impl From<Box<dyn std::error::Error>> for ApplyError {
     fn from(e: Box<dyn std::error::Error>) -> Self {
+        // The store boxes its driver errors, so the busy half of `rusqlite`'s own classification is
+        // still inside the box; reading it here is what keeps it out of the 400 "Bad Request" that
+        // says the bundle was malformed.
+        if let Some(err) = e.downcast_ref::<rusqlite::Error>() {
+            if crate::store::is_busy(err) {
+                return ApplyError::Busy(e.to_string());
+            }
+        }
         ApplyError::Other(e)
     }
 }
 
 impl From<rusqlite::Error> for ApplyError {
     fn from(e: rusqlite::Error) -> Self {
+        if crate::store::is_busy(&e) {
+            return ApplyError::Busy(e.to_string());
+        }
         ApplyError::Other(Box::new(e))
     }
 }
@@ -689,7 +718,9 @@ pub(super) fn receive_bundle(
             if let Some(moved) = e.downcast_ref::<remote::HeadMoved>() {
                 return Err(ApplyError::Rejected(moved.message.clone()));
             }
-            return Err(ApplyError::Other(e));
+            // Not a moved head, so it is the apply itself that failed; `From` decides whether that
+            // is a busy store or a real refusal.
+            return Err(ApplyError::from(e));
         }
     };
 

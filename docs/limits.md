@@ -179,14 +179,17 @@ protocol gives it no length prefix, so it stops at 512 MB, matching the non-stre
 A protocol request (wants, haves, shallow boundaries) stops at 64 MB. Both refusals name the limit
 instead of growing the process until the kernel kills it.
 
-**A writer holding the store lock longer than 30 seconds turns a push into a 500.** The connection
-opens with `PRAGMA busy_timeout=30000`, so a push that arrives while another writer holds
-`BEGIN IMMEDIATE` waits its turn and then lands (`bench/lock_wait.py` holds the lock for three seconds
-and checks the push waited 2.7 s, did not surface SQLite, and left both sides on the same changeset).
-Past 30 seconds the server answers `500: database is locked` and the client exits 2. Measured by
-holding the lock past the timeout: the push waited 30.0 s and then reported the SQLite message. There
-is no queue and no `Retry-After`; the message is the one SQLite produced, not a status that says the
-store is busy.
+**A writer holding the store lock longer than the timeout turns a push into a 503, not a 500.** The
+connection opens with `PRAGMA busy_timeout=30000`, or the value in milliseconds from
+`GESTA_BUSY_TIMEOUT_MS` (values under 100 are raised to 100), so a push that arrives while another
+writer holds `BEGIN IMMEDIATE` waits its turn and then lands (`bench/lock_wait.py` holds the lock for
+three seconds and checks the push waited 2.7 s, did not surface SQLite, and left both sides on the same
+changeset). Past the timeout the server answers `503: database is locked` with `Retry-After: 1`, and the
+client exits 2. Measured 13/12/2026 with `GESTA_BUSY_TIMEOUT_MS=800` and a writer holding the lock for
+three seconds: the push waited 0.8 s and answered 503, the second phase of `bench/lock_wait.py` checks
+that status and header, and the same push landed once the lock was released. The status says the store
+is busy and the header says when to come back; the body still carries SQLite's message, so the operator
+learns which lock. There is no queue: a client that wants the push to survive contention retries it.
 
 ## The rule this page follows
 

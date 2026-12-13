@@ -56,18 +56,36 @@ const SCHEMA_VERSION: i64 = 10;
 
 pub fn open_db(root: &Path) -> ZResult<Connection> {
     let conn = Connection::open(db_path(root))?;
+    let timeout = busy_timeout_ms();
     conn.execute_batch(
         // Before WAL: a page size chosen after the database has a journal is ignored. 512 is the
         // smallest SQLite offers and the cheapest for a store whose rows are small: thirty mostly
         // empty tables cost 120 KB at 4096 and 15 KB at 512. Existing databases keep their page size;
         // the pragma is a no-op on them.
-        "PRAGMA page_size=512;
+        &format!(
+            "PRAGMA page_size=512;
          PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
          PRAGMA foreign_keys=ON;
-         PRAGMA busy_timeout=30000;",
+         PRAGMA busy_timeout={timeout};"
+        ),
     )?;
     Ok(conn)
+}
+
+/// How long a write waits for the lock before SQLite reports the database as busy.
+///
+/// 30 s is long enough for the writes a server actually serialises and short enough that a client
+/// blocked behind a wedged writer gets an answer rather than a hang. `GESTA_BUSY_TIMEOUT_MS` exists
+/// so that answer can be tested without a 30 s sleep, and so an operator on slow storage can raise
+/// it; values outside 100 ms - 10 min are clamped rather than refused, because a bad tuning knob
+/// should not stop a repository from opening.
+fn busy_timeout_ms() -> u64 {
+    std::env::var("GESTA_BUSY_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|ms| ms.clamp(100, 600_000))
+        .unwrap_or(30_000)
 }
 
 /// Copy the log back into the database and truncate it.
@@ -108,7 +126,8 @@ pub fn open_db_read_only(root: &Path) -> ZResult<Connection> {
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(&path, flags)?;
-    conn.execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=30000;")?;
+    conn.execute_batch("PRAGMA query_only=ON;")?;
+    conn.execute_batch(&format!("PRAGMA busy_timeout={};", busy_timeout_ms()))?;
     Ok(conn)
 }
 
