@@ -207,19 +207,19 @@ pub fn cmd_status() -> ZResult<()> {
         if !d.added.is_empty() {
             println!("\nnew files ({}):", d.added.len());
             for f in &d.added {
-                println!("  A {}", f);
+                println!("  A {}", crate::support::quote::path(f));
             }
         }
         if !d.modified.is_empty() {
             println!("\nmodified ({}):", d.modified.len());
             for f in &d.modified {
-                println!("  M {}", f);
+                println!("  M {}", crate::support::quote::path(f));
             }
         }
         if !d.deleted.is_empty() {
             println!("\ndeleted ({}):", d.deleted.len());
             for f in &d.deleted {
-                println!("  D {}", f);
+                println!("  D {}", crate::support::quote::path(f));
             }
         }
         // Not `D`: `D` means the user removed the file, and here the user never had it. A push put
@@ -229,7 +229,7 @@ pub fn cmd_status() -> ZResult<()> {
         if !d.absent.is_empty() {
             println!("\nnot checked out ({}):", d.absent.len());
             for f in &d.absent {
-                println!("  - {}", f);
+                println!("  - {}", crate::support::quote::path(f));
             }
             println!("  these are on the branch but were never written here; `gesta checkout .` brings them");
         }

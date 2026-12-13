@@ -59,10 +59,14 @@ pub fn cmd_changeset_create_paths(
         branch
     );
     for (rel, old, _) in &cs.files {
-        println!("  {} {}", if old.is_none() { "A" } else { "M" }, rel);
+        println!(
+            "  {} {}",
+            if old.is_none() { "A" } else { "M" },
+            crate::support::quote::path(rel)
+        );
     }
     for rel in &cs.deleted {
-        println!("  D {}", rel);
+        println!("  D {}", crate::support::quote::path(rel));
     }
     // "next:" is an instruction, and an instruction that is wrong is worse than none: with
     // `--commit` there is no next step, and printing one sends the reader to run a command that
@@ -682,7 +686,7 @@ pub fn cmd_cherry_pick(source: &str, onto: Option<&str>, author: &str) -> ZResul
             out.conflicts.len()
         );
         for p in &out.conflicts {
-            println!("  {}", p);
+            println!("  {}", crate::support::quote::path(p));
         }
         println!("the head is unchanged; their side was written beside each file as .theirs");
         return Err(bad("cherry-pick refused the conflicted paths".to_string()));
