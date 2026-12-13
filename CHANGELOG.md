@@ -14,6 +14,14 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [0.14.1] - 2026-12-13
+
+### Fixed
+
+- Repository discovery treated any directory named `.gesta` as a repository root, including the key store `~/.gesta`: every path under `$HOME` then counted as inside a repository, `gesta status` in an empty subdirectory answered `no such table: repo_state`, and it left an empty `gesta.db` behind. The marker is a store that holds rows now, the same test `repo_db` already applied, so both `status` and `serve` refuse a directory that merely carries the name and write nothing into it.
+- `gesta_log` was the one MCP tool that answered with a bare JSON array instead of the object every other tool returns, so a client validating `structuredContent` against `docs/json-contract.md` refused it. It answers `{"schema":"gesta@1","count":n,"changesets":[…]}` now. The CLI still prints the array, because `jq '.[0]'` is how people pipe it, and the `limit` argument still cuts the list after the filtered rows.
+- `gesta revert` accepted only a full changeset id: `revert HEAD`, `revert main` and the prefix `gesta log` prints each answered `no such changeset`, while `show`, `ls`, `archive` and `merge` resolve the same forms. It goes through `resolve_rev` at the CLI edge now, prints the id it resolved, and `revert_changeset` still receives a concrete changeset id.
+
 ## [0.14.0] - 2026-12-12
 
 ### Added

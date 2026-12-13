@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "gesta"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "clap",
  "embed-resource",
