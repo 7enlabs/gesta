@@ -24,6 +24,10 @@ steps that ran passed and at least one did not run. **A `3` is not a pass.**
 - One change per commit, and stage paths: `git add src/store/tree.rs src/store/tests.rs`. `git add
   -A` has put a helper script into a commit here twice; a dot-prefixed Python file at the root is a
   script written in a hurry, never source.
+- Commits and tags are signed: `commit.gpgsign` and `tag.gpgsign` are on, `gpg.format=ssh`, and the key
+  is the ED25519 signing key registered on the `7enlab` account (`SHA256:HExRUM8G...`). GitHub shows
+  `verified: true` for both. A commit that shows up unverified was made on a machine without the key,
+  which is a question to answer, not a formatting detail.
 
 ## What a change needs
 
