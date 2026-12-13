@@ -196,7 +196,7 @@ Mapped to the team release process, so this page and that process cannot disagre
 |---|---|---|
 | Version bump | `Cargo.toml` equals the tag without `v` | `grep version Cargo.toml`, `git describe --tags` |
 | Changelog | `## [X.Y.Z]` section exists, `[Unreleased]` emptied | section rendered in the release body |
-| Gate | 432/432 on the release commit, and the `gate` workflow green on it | gate log; run 49129573515 succeeded on `60a6f8c` |
+| Gate | every step passes on the release commit, and the `gate` workflow green on it | gate log; run 49129573515 succeeded on `60a6f8c` at 432 steps, before `push-lost-update` and `path-adversarial` were added |
 | Fresh clone | build, test, clippy in a clone of the tag | command output |
 | Dependencies | `cargo audit` clean, or a named accepted advisory | audit output |
 | Build matrix | all 6 targets green on the tag | check-runs for the tag sha |

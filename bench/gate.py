@@ -4928,6 +4928,19 @@ def main():
         rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/push_head.py target/release/gesta'")
         record("a push names the head it was prepared against and is refused before its body", rc == 0,
                out[-500:] if rc != 0 else "13 checks")
+    if want("push-lost-update"):
+        # Both pushes pass the head check, then queue behind a held write lock. Exactly one may
+        # land, and the one refused must not have moved the branch: a check that passes twice is
+        # the lost update the transaction exists to prevent.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/lost_update.py target/release/gesta'")
+        record("two pushes past the head check cannot both land", rc == 0,
+               out[-500:] if rc != 0 else "3 checks")
+    if want("path-adversarial"):
+        # Names and paths the filesystem accepts and a shell does not: a newline in a name has to
+        # be quoted, a path that climbs out has to be refused, and no argument shape may panic.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/adversarial.py target/release/gesta'")
+        record("odd names, escaping paths and argument edges are answered, not panicked on", rc == 0,
+               out[-500:] if rc != 0 else "36 checks")
     if want("status-breakdown"):
         # Printed, not asserted against a budget: this box's spread is 4x (#530) and a threshold on a
         # 300 ms measurement would fail for the machine. What it records is the shape, by removing one
