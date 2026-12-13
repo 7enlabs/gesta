@@ -11,6 +11,9 @@ pub(super) enum ChangeErr {
     ///
     /// A caller reading 500 retries or opens a bug; a caller reading 404 fixes the name.
     NotFound(String),
+    /// The caller's request was valid and the state it was built on is gone: same shape as the 409
+    /// the bundle routes answer with, so a client handles both with one branch.
+    Conflict(String),
     Internal(String),
 }
 
@@ -35,6 +38,9 @@ fn change_err(e: Box<dyn std::error::Error>) -> ChangeErr {
         // conflict arm and the server opens its own store before accepting requests, which makes
         // this branch nearly unreachable over HTTP. 400 with the message is honest enough here.
         Code::TooNew => ChangeErr::Bad(message),
+        // A push prepared against a head the store no longer has. The bundle routes answer 409, so
+        // this arm does too: one shape for a lost race, whichever route reported it.
+        Code::Conflict => ChangeErr::Conflict(message),
         Code::Remote | Code::Corrupt | Code::Other => ChangeErr::Internal(message),
     }
 }
@@ -396,6 +402,34 @@ pub(super) fn fetch_bundle_stream<W: std::io::Write + ?Sized>(
     Ok(Some(()))
 }
 
+/// Scion principle 5, at the push endpoint: a push says which head it was prepared against, and
+/// the server applies it only if that is still the head.
+///
+/// The ancestry check inside `receive_bundle` refuses the same race, but it can only run after the
+/// bundle has been decoded and every object in it written, and it explains itself in terms of
+/// ancestry. Comparing the head the client read against the head the store holds is one read with
+/// no writes, and it is the shape the race actually has.
+///
+/// `-` is the head of a branch that does not exist yet, the same spelling `/v1/branches` uses, so a
+/// push that expects to create a branch also refuses if someone else created it first.
+fn check_expect_head(
+    branch: &str,
+    previous: Option<&str>,
+    expect_head: Option<&str>,
+) -> Result<(), ApplyError> {
+    let Some(expected) = expect_head else {
+        return Ok(());
+    };
+    let actual = previous.unwrap_or("-");
+    if expected != actual {
+        return Err(ApplyError::Rejected(format!(
+            "remote branch {} is at {} but this push was prepared against {}; pull first",
+            branch, actual, expected
+        )));
+    }
+    Ok(())
+}
+
 /// Stream a bundle from a chunked request body directly into the store.
 /// Reads chunked transfer encoding, zlib-decompresses, and applies incrementally.
 /// Avoids holding the entire bundle in memory at once.
@@ -405,6 +439,7 @@ pub(super) fn receive_bundle_stream<R: std::io::Read + Send>(
     reader: R,
     who: &str,
     grant: Option<&crate::transport::auth::Grant>,
+    expect_head: Option<&str>,
 ) -> Result<String, ApplyError> {
     // Branch scope check first (same as receive_bundle)
     if let Some(g) = grant {
@@ -422,11 +457,14 @@ pub(super) fn receive_bundle_stream<R: std::io::Read + Send>(
         }
     }
 
-    // Stream-decode the bundle: decompress incrementally, store objects to DB immediately.
-    // Avoids holding the entire decompressed bundle in memory at once.
+    // The head this push was prepared against, checked before the body is read at all.
     let conn = open_db(root)?;
     init_schema(&conn)?;
+    let previous = branch_head(&conn, branch)?;
+    check_expect_head(branch, previous.as_deref(), expect_head)?;
 
+    // Stream-decode the bundle: decompress incrementally, store objects to DB immediately.
+    // Avoids holding the entire decompressed bundle in memory at once.
     let bundle = Bundle::decode_stream(reader, &conn)?;
 
     if bundle.branch != branch {
@@ -520,6 +558,7 @@ pub(super) fn receive_bundle(
     body: &[u8],
     who: &str,
     grant: Option<&crate::transport::auth::Grant>,
+    expect_head: Option<&str>,
 ) -> Result<String, ApplyError> {
     // The grant's branch scope, asked before the bundle is decoded or applied. The JSON changeset
     // route has always checked it; this route checked only the role, so a token scoped to one branch
@@ -539,6 +578,18 @@ pub(super) fn receive_bundle(
             )));
         }
     }
+    // The head the client read, compared before the body is decoded and before anything at all is
+    // written. The ancestry check further down refuses the same race, but it can only run after the
+    // whole body has arrived, every object has been stored and the ref has been moved and rolled
+    // back - and a body from a client that has moved on is no bundle at all, so the decoder answers
+    // first with a parse error. One read here answers with the two heads instead.
+    {
+        let conn = open_db(root)?;
+        init_schema(&conn)?;
+        let previous = branch_head(&conn, branch)?;
+        check_expect_head(branch, previous.as_deref(), expect_head)?;
+    }
+
     let bundle = Bundle::decode(body)?;
 
     // The branch the caller asked for and the branch the bundle claims to be must be the same.

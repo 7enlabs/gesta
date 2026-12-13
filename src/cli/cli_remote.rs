@@ -1243,13 +1243,31 @@ pub(super) fn push_http(
     let changeset_count = bundle.changesets.len();
 
     let target = format!("{}/v1/bundle?branch={}", base, branch);
-    let (status, body) = http::request_with_pin(
+    // The head this bundle was computed against, sent with it. The server compares it to the branch
+    // it holds before reading the body, so a push that lost a race is refused with the two heads
+    // named instead of after the whole upload has been decoded and rolled back - Scion principle 5,
+    // and the difference between a 409 in one round trip and one after the bytes.
+    let expect = remote_head.clone().unwrap_or_else(|| "-".to_string());
+    let (status, body) = http::request_with_pin_headers(
         "POST",
         &target,
         Some(&wire),
         token.as_deref(),
         pin.as_deref(),
+        &[("Expect-Head", expect.as_str())],
     )?;
+    if status == 409 {
+        // The remote moved. Nothing about this command is wrong, which is why it is not `Usage`,
+        // and the URL answered correctly, which is why it is not `Remote`.
+        return Err(Box::new(crate::support::error::Error::new(
+            crate::support::error::Code::Conflict,
+            format!(
+                "push rejected by {}: {}",
+                remote_name,
+                String::from_utf8_lossy(&body).trim()
+            ),
+        )));
+    }
     if status != 200 {
         return Err(bad(format!(
             "push rejected by {} ({}): {}",

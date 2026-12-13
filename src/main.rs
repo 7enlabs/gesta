@@ -310,6 +310,7 @@ fn main() {
             error::Code::Usage => 2,
             error::Code::Auth => 4,
             error::Code::DirtyWorktree | error::Code::Unmerged => 5,
+            error::Code::Conflict => 6,
             _ => 1,
         });
     }

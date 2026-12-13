@@ -51,6 +51,12 @@ pub enum Code {
     TooNew,
     /// Something else. Kept so a failure is still reported, never silent.
     Other,
+    /// The remote moved under a push that was prepared against an older head.
+    ///
+    /// Its own code because nothing is wrong with the request, the token or the network: the same
+    /// command succeeds after a pull. Reporting it as `Usage` told a script to fix its arguments,
+    /// and reporting it as `Remote` sent someone to check a URL that answered correctly.
+    Conflict,
 }
 
 impl Code {
@@ -67,6 +73,7 @@ impl Code {
             Code::Corrupt => "corrupt",
             Code::TooNew => "store-too-new",
             Code::Other => "error",
+            Code::Conflict => "conflict",
         }
     }
 
@@ -96,6 +103,9 @@ impl Code {
             // The caller's build and the store disagree about the shape. 409 says the request was
             // understood and the state is the obstacle, which is what happened.
             Code::TooNew => 409,
+            // The request was read and understood; the remote's state is the obstacle. 409 is the
+            // answer the server already gives for a refused push, so the client keeps the shape.
+            Code::Conflict => 409,
             Code::NotARepo | Code::Other => 500,
         }
     }
@@ -118,6 +128,7 @@ impl Code {
             Code::Corrupt => "run `gesta fsck` to see what is damaged before writing more",
             Code::TooNew => "install the gesta version that wrote this repository, or newer",
             Code::Other => "read the message",
+            Code::Conflict => "pull the remote branch, merge it, then push again",
         }
     }
 }

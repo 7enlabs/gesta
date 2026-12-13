@@ -76,7 +76,7 @@ fn the_host_header_brackets_an_ipv6_literal() {
 fn a_request_head_carries_the_bracketed_host() {
     // The header the client actually sends, not only the value it is built from.
     let u = parse_http_url("http://[::1]:8080/base").unwrap();
-    let head = build_request_head("GET", &u, None, None);
+    let head = build_request_head("GET", &u, None, None, &[]);
     assert!(
         head.contains("Host: [::1]:8080\r\n"),
         "the request line has to carry a valid authority, got: {head}"
@@ -449,7 +449,10 @@ fn a_changeset_on_an_unlisted_branch_is_refused() {
     let msg = match create_changeset_from_json(&dir, &payload, "t", Some(&g)) {
         Ok(_) => panic!("a token scoped to main created a changeset on release"),
         Err(ChangeErr::Denied(m)) => m,
-        Err(ChangeErr::Bad(m)) | Err(ChangeErr::NotFound(m)) | Err(ChangeErr::Internal(m)) => {
+        Err(ChangeErr::Bad(m))
+        | Err(ChangeErr::NotFound(m))
+        | Err(ChangeErr::Conflict(m))
+        | Err(ChangeErr::Internal(m)) => {
             panic!("the branch scope must refuse with Denied, got {m}")
         }
     };
@@ -574,7 +577,7 @@ fn a_bundle_push_to_an_unlisted_branch_is_refused_before_anything_is_written() {
     std::fs::create_dir_all(&dir).unwrap();
 
     let g = grant_to(&["release/*"]);
-    let err = receive_bundle(&dir, "main", b"not a bundle", "t", Some(&g)).unwrap_err();
+    let err = receive_bundle(&dir, "main", b"not a bundle", "t", Some(&g), None).unwrap_err();
     let msg = err.to_string();
     assert!(
         msg.contains("may not write branch") && msg.contains("release/*"),
@@ -584,8 +587,15 @@ fn a_bundle_push_to_an_unlisted_branch_is_refused_before_anything_is_written() {
     // The empty directory proves nothing was written: a decode of the same bytes with a
     // permitted branch fails later, which is what tells the two paths apart.
     let allowed = grant_to(&["release/*"]);
-    let err2 =
-        receive_bundle(&dir, "release/1.0", b"not a bundle", "t", Some(&allowed)).unwrap_err();
+    let err2 = receive_bundle(
+        &dir,
+        "release/1.0",
+        b"not a bundle",
+        "t",
+        Some(&allowed),
+        None,
+    )
+    .unwrap_err();
     assert!(
         !err2.to_string().contains("may not write branch"),
         "the permitted branch must get past the scope check: {err2}"
@@ -664,7 +674,7 @@ fn a_bundle_naming_a_different_branch_is_refused_before_anything_is_written() {
     };
 
     let g = grant_to(&[]);
-    let err = receive_bundle(&dst, "main", &body, "t", Some(&g)).unwrap_err();
+    let err = receive_bundle(&dst, "main", &body, "t", Some(&g), None).unwrap_err();
     let msg = err.to_string();
     assert!(
         msg.contains("release") && msg.contains("main"),
@@ -739,7 +749,7 @@ fn a_bundle_pushed_to_the_branch_it_names_still_applies() {
     };
 
     let g = grant_to(&[]);
-    let out = receive_bundle(&dst, "main", &body, "t", Some(&g));
+    let out = receive_bundle(&dst, "main", &body, "t", Some(&g), None);
     assert!(
         out.is_ok(),
         "a bundle naming the branch it is pushed to must apply: {:?}",
@@ -750,12 +760,65 @@ fn a_bundle_pushed_to_the_branch_it_names_still_applies() {
 }
 
 #[test]
+fn a_push_prepared_against_another_head_is_refused_without_reading_the_bundle() {
+    // Scion principle 5: the push says which head it was prepared against and the server compares
+    // before anything else. The body here is not a bundle at all, so reaching the decoder would
+    // fail with a decode error instead: the message is the proof that the check came first, and
+    // that a caller who lost the race is not made to pay for a decode, an apply or a rollback.
+    let dir = std::env::temp_dir().join(format!("gesta-expect-head-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    {
+        let conn = crate::store::open_db(&dir).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        crate::store::migrate(&conn).unwrap();
+        // An empty `main`: the branch exists and has no head, so the only correct expectation is
+        // `-` - the same spelling `/v1/branches` uses for a branch with nothing on it.
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let err = receive_bundle(
+        &dir,
+        "main",
+        b"not a bundle",
+        "t",
+        None,
+        Some("cs0000000000"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("prepared against cs0000000000") && err.contains("is at -"),
+        "the refusal has to name both heads, got: {err}"
+    );
+    assert!(
+        !err.contains("bundle"),
+        "the body must not have been read as a bundle, got: {err}"
+    );
+
+    // The same body with the head the store actually has gets past the check and dies in the
+    // decoder, which is what makes the assertion above mean something.
+    let err = receive_bundle(&dir, "main", b"not a bundle", "t", None, Some("-"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !err.contains("prepared against"),
+        "a matching head must not be refused, got: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_unscoped_grant_may_push_anywhere() {
     let dir = std::env::temp_dir().join(format!("gesta-bundle-open-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let g = grant_to(&[]);
-    let err = receive_bundle(&dir, "anything", b"not a bundle", "t", Some(&g)).unwrap_err();
+    let err = receive_bundle(&dir, "anything", b"not a bundle", "t", Some(&g), None).unwrap_err();
     assert!(!err.to_string().contains("may not write branch"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -991,6 +1054,7 @@ fn the_lfs_href_is_absolute_when_the_client_sent_a_host() {
         host: Some("127.0.0.1:8787".into()),
         authorization: None,
         git_protocol: None,
+        expect_head: None,
         body_file: None,
         _body_budget: None,
     };
@@ -1015,6 +1079,7 @@ fn unknown_route_is_404() {
         host: None,
         authorization: None,
         git_protocol: None,
+        expect_head: None,
         body_file: None,
         _body_budget: None,
     };
@@ -1037,6 +1102,7 @@ fn wrong_method_on_a_known_path_is_405() {
         host: None,
         authorization: None,
         git_protocol: None,
+        expect_head: None,
         body_file: None,
         _body_budget: None,
     };
@@ -1059,6 +1125,7 @@ fn health_needs_no_repository() {
         host: None,
         authorization: None,
         git_protocol: None,
+        expect_head: None,
         body_file: None,
         _body_budget: None,
     };
@@ -1127,6 +1194,7 @@ fn force_releasing_another_clients_lfs_lock_needs_a_real_credential() {
         host: None,
         authorization: None,
         git_protocol: None,
+        expect_head: None,
         body_file: None,
         _body_budget: None,
     };
@@ -1193,6 +1261,7 @@ fn a_path_scoped_read_token_cannot_take_a_whole_repository() {
             host: None,
             authorization: Some("Bearer scoped".to_string()),
             git_protocol: None,
+            expect_head: None,
             body_file: None,
             _body_budget: None,
         };
@@ -1225,6 +1294,7 @@ fn a_path_scoped_read_token_cannot_take_a_whole_repository() {
         host: None,
         authorization: Some("Bearer wide".to_string()),
         git_protocol: None,
+        expect_head: None,
         body_file: None,
         _body_budget: None,
     };
@@ -1268,6 +1338,7 @@ fn the_owner_can_still_release_their_own_lock_without_force() {
         host: None,
         authorization: Some("Basic b3duZXI6d2hhdGV2ZXI=".to_string()),
         git_protocol: None,
+        expect_head: None,
         body_file: None,
         _body_budget: None,
     };
@@ -1339,7 +1410,7 @@ fn a_bundle_push_outside_the_path_scope_writes_nothing() {
     };
 
     let g = grant_to_paths(&["docs/**"]);
-    let res = receive_bundle(&dst, "main", &body, "t", Some(&g));
+    let res = receive_bundle(&dst, "main", &body, "t", Some(&g), None);
     match res {
         Err(ApplyError::Rejected(msg)) => assert!(
             msg.contains("src/main.rs"),
@@ -1391,6 +1462,7 @@ fn force_still_works_on_a_server_without_tokens() {
         host: None,
         authorization: Some("Basic YWxpY2U6eA==".to_string()), // alice:x
         git_protocol: None,
+        expect_head: None,
         body_file: None,
         _body_budget: None,
     };
@@ -1490,6 +1562,7 @@ fn readiness_reports_a_store_that_cannot_be_read() {
         host: None,
         authorization: None,
         git_protocol: None,
+        expect_head: None,
         body_file: None,
         _body_budget: None,
     };
@@ -1502,6 +1575,7 @@ fn readiness_reports_a_store_that_cannot_be_read() {
         host: None,
         authorization: None,
         git_protocol: None,
+        expect_head: None,
         body_file: None,
         _body_budget: None,
     };
@@ -1557,6 +1631,7 @@ fn metrics_names_the_branch_and_counts_the_store() {
         host: None,
         authorization: None,
         git_protocol: None,
+        expect_head: None,
         body_file: None,
         _body_budget: None,
     };

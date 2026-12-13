@@ -1265,12 +1265,21 @@ pub fn route(
                 Err(ChangeErr::Bad(msg)) => Response::error(400, "Bad Request", msg),
                 Err(ChangeErr::Denied(msg)) => Response::error(403, "Forbidden", msg),
                 Err(ChangeErr::NotFound(msg)) => Response::error(404, "Not Found", msg),
+                Err(ChangeErr::Conflict(msg)) => Response::error(409, "Conflict", msg),
                 Err(ChangeErr::Internal(msg)) => Response::error(500, "Internal Server Error", msg),
             }
         }
         ("POST", "/v1/bundle") => {
             let branch = req.param("branch").unwrap_or("main");
-            match receive_bundle(root, branch, &req.body, &who, grant.as_ref()) {
+            let expect_head = req.expect_head.clone();
+            match receive_bundle(
+                root,
+                branch,
+                &req.body,
+                &who,
+                grant.as_ref(),
+                expect_head.as_deref(),
+            ) {
                 Ok(msg) => {
                     // A push brings history the same way an import does, so the blame it owes is
                     // recorded rather than rebuilt here: the reader builds the path it asks about.
@@ -1290,10 +1299,18 @@ pub fn route(
         // or a caller of an older build) still decodes from `req.body`.
         ("POST", "/v1/bundle/stream") => {
             let branch = req.param("branch").unwrap_or("main");
+            let expect_head = req.expect_head.clone();
             let result = match &req.body_file {
                 Some(path) => match std::fs::File::open(path) {
                     Ok(file) => {
-                        let r = receive_bundle_stream(root, branch, file, &who, grant.as_ref());
+                        let r = receive_bundle_stream(
+                            root,
+                            branch,
+                            file,
+                            &who,
+                            grant.as_ref(),
+                            expect_head.as_deref(),
+                        );
                         let _ = std::fs::remove_file(path);
                         r
                     }
@@ -1312,6 +1329,7 @@ pub fn route(
                     std::io::Cursor::new(&req.body),
                     &who,
                     grant.as_ref(),
+                    expect_head.as_deref(),
                 ),
             };
             match result {

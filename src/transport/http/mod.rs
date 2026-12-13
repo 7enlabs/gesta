@@ -91,11 +91,16 @@ pub(crate) fn host_header(u: &HttpUrl) -> String {
     }
 }
 
+/// The request line and headers for one call.
+///
+/// `extra` carries the headers a caller must add to the request itself; today that is only
+/// `Expect-Head` on a push, which the server reads before it decodes anything.
 fn build_request_head(
     method: &str,
     u: &HttpUrl,
     body: Option<&[u8]>,
     token: Option<&str>,
+    extra: &[(&str, &str)],
 ) -> String {
     let mut head = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: */*\r\n",
@@ -117,6 +122,12 @@ fn build_request_head(
             "Content-Type: application/octet-stream\r\nContent-Length: {}\r\n",
             b.len()
         ));
+    }
+    for (name, value) in extra {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
     }
     head.push_str("\r\n");
     head
@@ -696,6 +707,7 @@ fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
     // A v2 client says which protocol it speaks on every request, including the advertisement.
     // Read here, beside the credential, and before `head` is destructured.
     let git_protocol = head.header("Git-Protocol").map(|v| v.to_string());
+    let expect_head = head.header("Expect-Head").map(|v| v.trim().to_string());
     let method = head.method;
     let path = head.path;
     let query = head.query;
@@ -788,6 +800,7 @@ fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
             host: host.clone(),
             authorization,
             git_protocol,
+            expect_head,
             _body_budget: None,
         });
     }
@@ -844,6 +857,7 @@ fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
         host,
         authorization,
         git_protocol,
+        expect_head,
         _body_budget: Some(reservation),
     })
 }

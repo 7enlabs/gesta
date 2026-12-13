@@ -66,6 +66,11 @@ pub struct Request {
     /// Raw `Git-Protocol` header value. A v2 client sends `version=2` on every request,
     /// and that header is the only way to tell a v2 body from a v0 one before parsing it.
     pub git_protocol: Option<String>,
+    /// `Expect-Head`, when the caller sent one: the branch head its push was prepared against.
+    ///
+    /// Read as a field rather than from a header table because it is the only header a route acts
+    /// on as data, and because the push route needs it before it touches the body at all.
+    pub expect_head: Option<String>,
     /// Holds this body's share of the in-flight budget for as long as the body is in memory.
     ///
     /// It used to live in the reader, where it was dropped when the `Request` was returned - at which
@@ -470,11 +475,27 @@ pub fn request_with_pin(
     url: &str,
     body: Option<&[u8]>,
     token: Option<&str>,
+    pin: Option<&str>,
+) -> ZResult<(u16, Vec<u8>)> {
+    request_with_pin_headers(method, url, body, token, pin, &[])
+}
+
+/// `request_with_pin` with headers the caller needs on the request itself.
+///
+/// A push sends `Expect-Head` here, so the server can compare it against the branch before it
+/// reads the bundle. Putting it in the URL would make it a query parameter the router has to
+/// know about; a header is what it is.
+pub fn request_with_pin_headers(
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    token: Option<&str>,
     #[allow(unused_variables)] pin: Option<&str>,
+    extra: &[(&str, &str)],
 ) -> ZResult<(u16, Vec<u8>)> {
     let u = parse_http_url(url)?;
     let timeout = Duration::from_secs(120);
-    let head = build_request_head(method, &u, body, token);
+    let head = build_request_head(method, &u, body, token, extra);
 
     // Both transports run the same request bytes and the same response parser;
     // only the socket differs.
