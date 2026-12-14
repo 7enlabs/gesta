@@ -14,6 +14,25 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [0.17.0] - 2026-12-14
+
+### Changed
+
+- `status` answers from a packed blob instead of reading the rows: a 100,000-file tree reads in
+  **201.8 ms** where 0.16.2 read 302.4 ms over 21 interleaved rounds (p10 174.0, p90 230.6), **1.50x**.
+  `cache_pack` holds the worktree cache and the committed tree as one BLOB each, written in path order
+  when the cache is stored, and the scan walks it with a cursor that only moves forward instead of
+  building a map of 100,000 rows as `String` paths and hex hashes. The rows stay and remain the
+  authority: a blob that fails one of its own checks (magic with a format digit, exact count, strictly
+  increasing paths, a length that lands on the last entry) is rejected whole and the read falls back to
+  the rows, and a store under 512 cached files keeps reading rows because a second copy would cost more
+  than it saves. The committed tree is packed the same way. The schema is now version 13 and a store
+  from an earlier version gains the table on open. Measured 14/12/2026 on box hermes-work, 4 vCPU:
+  `git status` on the same tree reads 116.2 ms, so the command is 2.04x git and still over the 150 ms
+  budget, and `GESTA_PROFILE=1` reads `cache pack: packed=true store=0 ms, sort walk 12 ms` with
+  `hash_file calls 0`. A test builds a blob-backed store, edits one file, adds one and removes one, and
+  checks the packed answer against the row answer path for path.
+
 ## [0.16.2] - 2026-12-14
 
 ### Added
