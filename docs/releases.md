@@ -7,16 +7,18 @@ and again on 13/12/2026 against `main` at `36559d5`, and once more on 13/12/2026
 
 ## Where the project stands
 
-The table is the 13/12/2026 snapshot. What changed after it, including the tag count, the installer
-run and the checksums for all seven 0.17.0 assets, is in "Status on 14/12: 0.17.0" below, and the
-0.17.1 follow-up is in "Status on 14/12: 0.17.1" after it.
+The table is the 13/12/2026 snapshot, carried forward: what changed after it, including the tag count,
+the installer run and the checksums for all seven 0.17.0 assets, is in "Status on 14/12: 0.17.0"
+below, and the 0.17.1 follow-up is in "Status on 14/12: 0.17.1" after it. The rows naming the newest
+tag, the newest release and the version in `Cargo.toml` are rewritten with each release, because a
+stale number there is a claim the page cannot back; every other row is left as it was measured.
 
 | Fact | Value | What it means |
 |---|---|---|
-| Tags | 22, latest `v0.16.1` | 0.16.0 is a protocol change: every push names the head it was prepared against, and the server refuses a stale push with 409 before it reads the body. The client exits 6 and says to pull first. 0.16.1 keeps the header and moves the decision: the expected head and the fast-forward rule are checked inside the transaction that moves the branch, and the chunked route checks them too |
-| Last release | 2026-12-13, `v0.16.1`, seven assets | published 15:48Z from `60a6f8c`; the release run stayed on `upload-artifact@v7`, `download-artifact@v8` and `actions/attest@v4.2.2` |
+| Tags | 25, latest `v0.17.1` | 0.17.0 made `status` read a packed blob instead of walking the whole worktree, and 0.17.1 fixed the two ways that cache could lie: it switched itself off forever after one deleted path, and `gc` left one tree blob per commit behind. Sixteen of the twenty-five tags carry an SSH signature |
+| Last release | 2026-12-14, `v0.17.1`, seven assets | published 16:04Z from `fa83664`; `sha256sum -c` on all six archives, `gh attestation verify` and an isolated `install.sh` run were all re-measured on 14/12 after the download |
 | Commits in `v0.12.0` | **554** since `v0.11.2` (71 feat, 225 fix, 36 perf, 60 docs, 34 bench) | released, not carried |
-| Version in `Cargo.toml` | `0.17.0` | matches the tag, which is the check the checklist names |
+| Version in `Cargo.toml` | `0.17.2` | the tag is cut from this commit, which is the check the checklist names; 0.17.2 is the `winfsp` 0.13.3 bump that drops `paste` from the graph |
 | Assets per release | 7: six archives plus `SHA256SUMS.txt` | linux gnu, linux musl, linux arm64, macOS Intel, macOS arm64, windows |
 | `CHANGELOG.md` | no `[Unreleased]` section | entries are written per version, after the fact |
 | Checksums | 0.16.1 carries `SHA256SUMS.txt` with six lines | all six downloaded on 13/12/2026 pass `sha256sum -c`: six OK. The negative case was measured on 0.12.0: FAILED after a byte was appended |
