@@ -14,6 +14,19 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [0.17.2] - 2026-12-14
+
+### Changed
+
+- `winfsp` 0.13.2 -> 0.13.3, which replaces `paste` with `pastey`, the maintained fork, following
+  `SnowflakePowered/winfsp-rs#62`. `paste` was the only crate in the graph carrying `RUSTSEC-2024-0436`,
+  an unmaintained-dependency warning with no vulnerability and no fixed version, so the gate had to
+  accept it by name. It is no longer in the graph: `cargo tree -i paste --target all` finds no such
+  package, `cargo audit` scans 192 crates and prints nothing, and the allowlist in `bench/gate.py` is
+  now empty rather than carrying an entry whose reason had left. Nothing in gesta's own code changed,
+  and the Windows mount is unchanged at the API level; the only target that compiles this dependency is
+  `cfg(windows)`.
+
 ## [0.17.1] - 2026-12-14
 
 ### Fixed
