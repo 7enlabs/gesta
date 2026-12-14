@@ -685,3 +685,35 @@ held by tests: a filled store ends at 4096 with every row kept, and a small one 
 Measured 13/12/2026 on the 100,000-file fixture at `/tmp/gesta_scale/g100000`: before `gc`, 512 pages,
 55 MiB, `gesta status` median 147.9 ms over 21 runs; after, 4096 pages, 44 MiB, median 134.2 ms.
 
+## A scan answers from one packed blob instead of 100,000 rows
+
+Schema 13 adds `cache_pack`, a table with one row, holding two BLOBs: the worktree cache and the
+committed tree, each encoded in path order. The rows stay and remain the authority. A blob is an answer
+to a question already asked, so any store that cannot read it reads the rows instead and comes to the
+same result.
+
+The cost it removes is not the query. `load_cache` was 84 to 89 ms of a 126 ms scan over 100,000 files,
+and almost all of it was column conversion: a `String` per path, a hex `String` per hash, and 100,000
+insertions into a hash map that the scan then reads once per file, in path order. The map is the wrong
+shape for a walk that is already sorted. One buffer plus one forward cursor answers the same question
+with a comparison per line and allocates nothing until a hit is used.
+
+The non-obvious part is the cursor. It only moves forward, which is what makes the read one pass, and
+which also means a blob whose entries are out of order would stop matching half the tree and report
+those files unchanged without comparing them. So the reader checks strictly increasing paths, exact
+count, a length that lands on the last entry, and header magic with a format digit, and rejects the
+whole blob as a unit when any of it is off. `MIN_ROWS` is 512: below that the row read is cheap and a
+second copy costs more explanation than it saves.
+
+The same shape answers the committed tree, where the saving is smaller because the row read there was
+already a single query, and both are held by a test that builds a blob-backed store, edits one file, adds
+one and removes one, and checks the packed answer matches the row answer path for path.
+
+Measured 14/12/2026 on box hermes-work, 4 vCPU, 100,000 files in 500 directories, 21 interleaved rounds
+on one tree copied twice: base 0.16.2 at 302.4 ms (p10 229.0, p90 317.4) against this branch at 201.8 ms
+(p10 174.0, p90 230.6), 1.50x. `GESTA_PROFILE=1` names the path it took: `cache pack: packed=true
+store=0 ms, sort walk 12 ms`, `tree pack 19 ms, 100000 rows, packed=true`, `hash_file calls 0`. The load
+line times the whole load phase, walk included, and read 91 ms here against 114 ms on the base binary on
+the same tree, where that phase builds a map of 100,000 rows. What is left is the walk, 44 ms, and the
+stat, 34 ms, of a 110 ms scan.
+

@@ -32,13 +32,22 @@ Read `python3 bench/thresholds.py` for the whole table; these are the rows a rea
   and **0.68x** on the rows that never hit an empty reply. That distinction is the point of the row now:
   12 runs produced 7 empty replies for gesta and 5 for git, and a retried turn is the provider's
   accounting, not the tool's friction. The 3.41x this row carried was read off such a run.
-- `status.100k` reads **200.5 ms** against a **150 ms** budget, `OVER`: 21 interleaved rounds on 12/12
-  against `2cdba5c` gave a median of 200.5 ms (p10 181.8, p90 207.3) against `git status` at 69.6 ms on
-  the same tree, **2.88x**, on 100,000 two-line files of 30 bytes each in 500 directories of 200
-  (`bench/scale.py --sizes 100000` built it, `bench/status_vs_git.py --rounds 21` timed the pair). This
-  row carried 131 ms and `within` before, and that figure was the mistake: it measured
+- `status.100k` reads **237.2 ms** against a **150 ms** budget, `OVER`: 21 interleaved rounds on 14/12
+  against `25e631c` gave a median of 237.2 ms (p10 209.0, p90 253.5) against `git status` at 116.2 ms on
+  the same tree, **2.04x**, on 100,000 two-line files of 30 bytes each in 500 directories of 200
+  (`bench/scale.py --sizes 100000` built it, `bench/status_vs_git.py --rounds 21` timed the pair).
+  Milliseconds on this box do not travel across days: the same script read git at 69.6 ms on 12/12 and at
+  116.2 ms on 14/12, so the figure that travels is the pair timed inside one session. That pair is base
+  0.16.2 (`a8469e1`) at **302.4 ms** (p10 229.0, p90 317.4) against `25e631c` at **201.8 ms** (p10 174.0,
+  p90 230.6), **1.50x** over 21 interleaved rounds, each tool opening a store it built itself on the same
+  100,000-file tree copied twice. Schema 13 is where the 1.50x comes from: the scan no longer reads
+  100,000 rows into a map, it decodes one packed blob in one pass, and `GESTA_PROFILE` reads `cache pack:
+  packed=true store=0 ms, sort walk 12 ms` with `hash_file calls 0`. The load line there times the whole
+  load phase, walk included, and read 91 ms against 114 ms on the base binary over the same tree. This
+  row carried 131 ms and `within` once, and that figure was the mistake: it measured
   `committed_tree_sorted` in isolation rather than the command, which is how this page came to contradict
-  `docs/limits.md`. The 209.5 ms before it was the same fixture on 10/12. The repair history still
+  `docs/limits.md`. The 200.5 ms on 12/12 and 209.5 ms on 10/12 were this fixture and this procedure. The
+  repair history still
   stands: `SELECT path, hash FROM branch_tree ... ORDER BY path` cost 148 ms in `sqlite3` with no gesta
   code in the path, because the view ranks every candidate with
   `ROW_NUMBER() OVER (PARTITION BY branch, path ORDER BY depth)` and sorts into a temp B-tree. Reading
@@ -46,8 +55,8 @@ Read `python3 bench/thresholds.py` for the whole table; these are the rows a rea
   500-file repository is eight links, and the branch tree of any repository with history has a parent.
   The current shape merges one list per link in a single pass, newest tree winning and a tombstone
   dropping the path, and measured **148.4 ms through the view against 131.1 ms through the merge** on a
-  four-link 100,000-file tree. What is left is the walk and the stat of 100,000 files, which is the
-  kernel's cost rather than this code's.
+  four-link 100,000-file tree. After the packed cache what is left is the walk and the stat of 100,000
+  files, 44 ms and 37 ms of a 117 ms scan, which is the kernel's cost rather than this code's.
 - `git.import.100k` is **55.4 s** against a **120 s** budget, `within`. It carried no number for two
   days: the import did not finish in thirty minutes while writing 100,102 objects. Three fixes later it
   does, at 0.55 ms per file against 0.36 at 20,000, which is the number to watch.
