@@ -340,6 +340,30 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
          (SELECT 1 FROM objects WHERE objects.group_id = object_groups.id)",
         [],
     )?;
+
+    // The packed answers are derived state, not history, and both are rebuilt on demand.
+    //
+    // A `tree_pack` row is keyed by the tree its branch currently names, and only a branch is read
+    // through it, so a blob for a tree no branch names can never be answered from again: every
+    // commit left one behind (two commits, two rows, observed). A `cache_pack` row summarises
+    // `worktree_cache`; if its count disagrees with the rows, the next scan would read a blob it
+    // cannot trust and the count column would be a lie, so the row is dropped here as well. Neither
+    // is counted in `deleted`, which reports objects: these are caches, not content.
+    let packed_trees_dropped = conn.execute(
+        "DELETE FROM tree_pack WHERE tree_id NOT IN
+         (SELECT tree_id FROM branches WHERE tree_id IS NOT NULL)",
+        [],
+    )?;
+    let packed_cache_dropped = conn.execute(
+        "DELETE FROM cache_pack WHERE only_row = 1
+         AND count <> (SELECT COUNT(*) FROM worktree_cache)",
+        [],
+    )?;
+    if std::env::var_os("GESTA_PROFILE").is_some() {
+        eprintln!(
+            "[p] gc packs: tree_pack {packed_trees_dropped}, cache_pack {packed_cache_dropped}"
+        );
+    }
     tx.commit()?;
 
     // No `VACUUM` here.

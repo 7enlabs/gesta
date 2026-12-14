@@ -526,18 +526,22 @@ fn scan_with_cache_opts_paths(
     // hit consumes a distinct path, so `cached == known.len()` says every row names a file on disk,
     // and `cached == files.len()` says every file on disk had a row: the two sets are equal.
     let cache_is_current = cached == known_len && cached == files.len();
-    let ms_prune = if cache_is_current {
-        0
+    let (ms_prune, pruned) = if cache_is_current {
+        (0, 0usize)
     } else {
         let t = std::time::Instant::now();
-        prune_cache(conn, &files, &mut known)?;
-        t.elapsed().as_millis()
+        let pruned = prune_cache(conn, &files, &mut known)?;
+        (t.elapsed().as_millis(), pruned)
     };
-    // A scan that read the rows, found the cache current and wrote nothing has just proved that the
-    // map equals the table, which is the one moment a blob can be written without risking a copy
-    // that is already stale.
+    // A scan that wrote no row and pruned no live path has left the table equal to the tree, which is
+    // the one moment a blob can be written without risking a copy that is already stale. `cached` is
+    // the number of live paths that came from a row and `pruned` the rows dropped as dead, so
+    // `cached + pruned == known_len` says every loaded row was accounted for. A scan that had to
+    // write rows leaves the old blob deleted and lets the next one rebuild it.
+    let table_matches_walk =
+        pending_writes.is_empty() && cached == files.len() && cached + pruned == known_len;
     let mut ms_store = 0;
-    if !known_was_packed && cache_is_current {
+    if !known_was_packed && table_matches_walk {
         if let Known::Map(map) = &known {
             let t = std::time::Instant::now();
             store_cache_pack(conn, map)?;
@@ -735,7 +739,7 @@ pub(crate) fn load_cache(conn: &Connection) -> ZResult<FxHashMap<String, (i64, i
 ///
 /// Equal counts do not prove equal membership. Populate a temporary live set and
 /// delete stale rows by membership, including when the two counts are equal.
-fn prune_cache(conn: &Connection, files: &[ScannedFile], known: &mut Known) -> ZResult<()> {
+fn prune_cache(conn: &Connection, files: &[ScannedFile], known: &mut Known) -> ZResult<usize> {
     // Delete cache rows whose path is no longer on disk, by walking two sorted lists once.
     //
     // The old body created a temp table, inserted every live path into it, deleted the rows not in
@@ -743,7 +747,7 @@ fn prune_cache(conn: &Connection, files: &[ScannedFile], known: &mut Known) -> Z
     // scan, paid to compare two lists that were already in memory. A row only needs deleting when a
     // path leaves the tree, so this costs one pass and writes nothing on the common path.
     if known.len() == 0 {
-        return Ok(());
+        return Ok(0);
     }
     // A packed cache is expanded only here, and only when rows actually have to go: the common scan
     // prunes nothing, so it never pays for the map.
@@ -764,7 +768,7 @@ fn prune_cache(conn: &Connection, files: &[ScannedFile], known: &mut Known) -> Z
     let cache: &FxHashMap<String, (i64, i64, String)> = match (&*known, &expanded) {
         (Known::Map(m), _) => m,
         (_, Some(m)) => m,
-        (_, None) => return Ok(()),
+        (_, None) => return Ok(0),
     };
     let mut cached: Vec<&str> = cache.keys().map(|k| k.as_str()).collect();
     cached.sort_unstable();
@@ -785,8 +789,9 @@ fn prune_cache(conn: &Connection, files: &[ScannedFile], known: &mut Known) -> Z
         }
     }
     if stale.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
+    let dropped = stale.len();
     let tx = conn.unchecked_transaction()?;
     {
         let mut stmt = tx.prepare("DELETE FROM worktree_cache WHERE path = ?1")?;
@@ -794,8 +799,14 @@ fn prune_cache(conn: &Connection, files: &[ScannedFile], known: &mut Known) -> Z
             stmt.execute(params![path])?;
         }
     }
+    // The blob summarised the rows above, so it now describes paths that are gone. It cannot be
+    // edited in place (a pack is one unit), and leaving it would keep answering `known.len()` from a
+    // tree that no longer exists: the next scan would count 600 cached paths against 595 files, decide
+    // the cache is stale forever, and never rebuild. Drop it in the same transaction as the rows;
+    // the scan that rebuilt the rows rebuilds the blob.
+    tx.execute("DELETE FROM cache_pack", [])?;
     tx.commit()?;
-    Ok(())
+    Ok(dropped)
 }
 
 /// Update one path's cache row after its content is known.
@@ -842,8 +853,8 @@ mod tests {
     fn pruning_compares_membership_when_counts_are_equal() {
         let conn = mem_db();
         conn.execute_batch(
-            "INSERT INTO worktree_cache(path, mtime, size, hash) VALUES
-             ('stale.txt', 0, 1, X'00'), ('keep.bin', 0, 1, X'01');",
+            "INSERT INTO worktree_cache(path, mtime, size, hash, cache_version) VALUES
+             ('stale.txt', 0, 1, X'00', 1), ('keep.bin', 0, 1, X'01', 1);",
         )
         .unwrap();
         let files = vec![ScannedFile {
@@ -853,8 +864,16 @@ mod tests {
             mode: "100644".into(),
         }];
         // `known` is what the scan already loaded; the function reads it instead of the table.
-        let known = Known::Map(load_cache(&conn).unwrap());
-        prune_cache(&conn, &files, &mut { known }).unwrap();
+        // The fixture must be visible to `load_cache`: a row without a current `cache_version` is
+        // skipped there, so the whole test would pass without pruning anything.
+        let loaded = load_cache(&conn).unwrap();
+        assert_eq!(loaded.len(), 2, "the fixture must reach the scan");
+        let known = Known::Map(loaded);
+        assert_eq!(
+            prune_cache(&conn, &files, &mut { known }).unwrap(),
+            2,
+            "both rows left, and the caller needs the number to tell a whole table from a patched one"
+        );
         let rows = load_cache(&conn).unwrap();
         assert!(
             !rows.contains_key("stale.txt"),

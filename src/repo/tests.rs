@@ -3100,3 +3100,45 @@ fn the_blob_follows_the_head_across_changes_and_deletions() {
         .unwrap();
     assert_eq!(packs, 2, "two trees, and the old blob keeps its own name");
 }
+
+/// A blob for a tree no branch names can never answer again, so `gc` drops it.
+///
+/// Without this, every commit adds a row that no read can use: a branch reads only the tree it
+/// names, so the blobs of past heads are dead weight that only grows.
+#[test]
+fn gc_drops_tree_blobs_no_branch_names() {
+    let conn = mem_db();
+    let files: Vec<(String, String)> = (0..600)
+        .map(|i| (format!("f{i:04}"), format!("v{i}")))
+        .collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    commit_files(&conn, "c1", "first", &refs);
+    let first = committed_tree_sorted(&conn, "main").unwrap();
+    let _ = committed_tree_view(&conn, "main").unwrap();
+    commit_files(&conn, "c2", "second", &[("f0000", "changed")]);
+    let second = committed_tree_sorted(&conn, "main").unwrap();
+    let _ = committed_tree_view(&conn, "main").unwrap();
+    let packs: i64 = conn
+        .query_row("SELECT count(*) FROM tree_pack", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(packs, 2, "one blob per head, and the old head is dead");
+
+    crate::store::gc(&conn).unwrap();
+
+    let packs: i64 = conn
+        .query_row("SELECT count(*) FROM tree_pack", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(packs, 1, "only the tree the branch names survives");
+    // The live blob still answers, and it still answers the current tree.
+    let view = committed_tree_view(&conn, "main").unwrap();
+    assert!(matches!(view, TreeView::Packed(_)));
+    assert_eq!(view.len(), second.len());
+    assert_ne!(first.len(), 0);
+    for (i, (path, hash)) in second.iter().enumerate() {
+        assert_eq!(view.path(i), path);
+        assert_eq!(view.hash(i), hash);
+    }
+}

@@ -847,6 +847,68 @@ fn missing_object_is_an_error_not_empty_string() {
 }
 
 #[test]
+fn deleting_a_path_drops_the_blob_and_the_next_scan_rebuilds_it() {
+    // A blob that outlives the rows it summarised makes `known.len()` a number no tree has, so every
+    // later scan calls the cache stale and the blob is never rebuilt: the packed path quietly stops
+    // being used after the first deletion. The rows and the blob must leave in one step.
+    let (conn, root) = gc_disk_repo("pack-prune");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    for i in 0..520 {
+        let p = root.join(format!("f{i:04}.txt"));
+        std::fs::write(&p, format!("v{i}\n")).unwrap();
+        // Older than the racy window, or every row is untrusted and no blob is ever written.
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    let rules = crate::store::walk::IgnoreRules::new(Vec::new());
+    let attrs = crate::support::attributes::Rules::load(&root);
+    let scan =
+        || crate::store::cache::scan_with_cache_opts(&conn, &root, &rules, &attrs, false).unwrap();
+    let blob = || -> Option<(i64, i64)> {
+        conn.query_row("SELECT count, LENGTH(bytes) FROM cache_pack", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .ok()
+    };
+
+    assert_eq!(
+        scan().cached,
+        0,
+        "the first scan has nothing to answer from"
+    );
+    let second = scan();
+    assert_eq!(second.cached, 520, "the second scan answers from the rows");
+    assert_eq!(blob().map(|b| b.0), Some(520), "and leaves a blob behind");
+
+    for i in 0..3 {
+        std::fs::remove_file(root.join(format!("f{i:04}.txt"))).unwrap();
+    }
+    let after_delete = scan();
+    assert_eq!(after_delete.files.len(), 517);
+    assert_eq!(after_delete.cached, 517, "the remaining rows are still hit");
+    assert_eq!(
+        blob(),
+        None,
+        "the blob named paths that are gone, so it leaves with the rows"
+    );
+
+    let rebuilt = scan();
+    assert_eq!(rebuilt.cached, 517);
+    assert_eq!(
+        blob().map(|b| b.0),
+        Some(517),
+        "the scan that found the table whole rebuilds the blob from it"
+    );
+
+    drop(conn);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_dirty_scan_updates_only_the_paths_it_was_given() {
     // The fast path a running watcher enables: the cache is the tree, the journal is what changed.
     // A deleted path must leave the cache with its children, or the next full scan would resurrect it.
