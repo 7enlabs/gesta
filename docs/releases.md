@@ -8,7 +8,8 @@ and again on 13/12/2026 against `main` at `36559d5`, and once more on 13/12/2026
 ## Where the project stands
 
 The table is the 13/12/2026 snapshot. What changed after it, including the tag count, the installer
-run and the checksums for all seven 0.17.0 assets, is in "Status on 14/12: 0.17.0" below.
+run and the checksums for all seven 0.17.0 assets, is in "Status on 14/12: 0.17.0" below, and the
+0.17.1 follow-up is in "Status on 14/12: 0.17.1" after it.
 
 | Fact | Value | What it means |
 |---|---|---|
@@ -215,6 +216,37 @@ gate at the tag        435/435 gate steps pass, the tree is releasable, run on 7
 the correction of the store version named on this page. They are a fast-forward, so `main` reaches
 `71cb7a8` with no merge commit.
 
+## Status on 14/12: 0.17.1
+
+`v0.17.1` is published from `fa83664`. The tag is signed, its object is `1d30f08e`, and it peels to
+that commit, which the attestation confirms: it records `gitCommit` `fa83664`. Twenty-five tags exist
+and sixteen of them carry a signature.
+
+0.17.1 is a cache-consistency fix, not a format change: schema 13 and the blob layout are the same as
+0.17.0, so a repository written by either release is read by the other. The packed path used to switch
+itself off for good after the first deleted file, and `gc` left one tree blob per commit behind. The
+two commits that carry the fix are `a5c0e62`, the fix and its tests, and `fa83664`, the changelog and
+the version. `4dc0fff` adds the corruption tests and landed after the tag, so it is on `main` and not
+in the archive.
+
+The release run `49317026193` is the clearest case of the cancelled Apple job below: the first attempt
+cancelled `aarch64-apple-darwin` at fifteen minutes with no step started, the second attempt did the
+same at fifteen minutes with no step started, and the third rerun built it. Nothing in the workflow
+changed between the three attempts, and the x86_64 Apple job succeeded on the first one. What the
+published artifacts answered:
+
+```
+assets                 7: six archives plus SHA256SUMS.txt, 654 bytes, six lines
+sha256sum -c           all six archives downloaded; 6 of 6 OK
+attestation            1 record, sigstore, gitCommit fa83664
+install.sh             GESTA_VERSION=0.17.1 exit 0, --version prints 0.17.1; no version at all
+                       resolves to 0.17.1 and prints the same
+smoke on that binary   init, commit cs94872014fd4e, status (1 file tracked), fsck: consistent (1 object)
+gate at the tag        435/435 gate steps pass, the tree is releasable, run on fa83664; the same
+                       435/435 on 4dc0fff
+tests                  1189 pass, 0 fail, on 4dc0fff
+```
+
 ## Checklist for a release
 
 Mapped to the team release process, so this page and that process cannot disagree.
@@ -244,6 +276,11 @@ assets, `sha256sum -c` OK on the arm64 archive.
 So a cancelled Apple job is worth one rerun before it is worth an edit. The archive that proves the
 point is the arm64 macOS one, which is exactly the job that kept being cancelled and cannot be built
 locally here.
+
+`v0.17.1` repeated it with one detail worth keeping: two attempts were cancelled at fifteen minutes
+with `started_at` set and zero steps run, so the runner was assigned and never began; the third rerun
+built the same commit from the same workflow. Timing alone does not separate a dead runner from a slow
+build, the step list does.
 
 ## Rollback
 
