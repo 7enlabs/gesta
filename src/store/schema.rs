@@ -284,6 +284,14 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             -- backfilled; readers treat NULL as "unknown" and fall back to the plain walk.
             generation INTEGER
         );
+        -- The paths whose changeset recorded only some hunks. The checkout keeps the hunks nobody
+        -- named, so the recorded bytes differ from disk on purpose; these rows are what tells the
+        -- stale-snapshot guard the difference is the design, not a snapshot left behind by an edit.
+        CREATE TABLE IF NOT EXISTS staged_files (
+            changeset TEXT NOT NULL,
+            path      TEXT NOT NULL,
+            PRIMARY KEY (changeset, path)
+        ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS changeset_files_bin (
             rowid        INTEGER PRIMARY KEY,
             changeset_id TEXT NOT NULL,

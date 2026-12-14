@@ -428,6 +428,14 @@ pub(crate) fn changeset_out_of_date(
     if recorded.is_empty() {
         return Ok(Vec::new());
     }
+    // A changeset that recorded only some hunks of a file is deliberately behind the checkout for
+    // that file: the hunks nobody named are still on disk. Committing it is the whole point of the
+    // feature, so those paths are not a snapshot the disk moved past.
+    let partial: std::collections::HashSet<String> = {
+        let mut stmt = conn.prepare("SELECT path FROM staged_files WHERE changeset = ?1")?;
+        let rows = stmt.query_map(rusqlite::params![id], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?
+    };
     let known: FxHashMap<String, (i64, i64, String)> = crate::store::cache::load_cache(conn)?;
     let attrs = crate::support::attributes::Rules::load(root);
     let now_ns = std::time::SystemTime::now()
@@ -436,6 +444,9 @@ pub(crate) fn changeset_out_of_date(
         .unwrap_or(0);
     let mut stale = Vec::new();
     for (path, wanted) in recorded {
+        if partial.contains(&path) {
+            continue;
+        }
         // Only a file that exists on both sides can disagree. A path the changeset adds and the disk
         // never had is an API write (`POST /v1/changeset` carries its own content), and a path the
         // changeset deletes is gone by design; neither is evidence that the disk moved. What is left

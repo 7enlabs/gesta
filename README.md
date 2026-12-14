@@ -81,7 +81,7 @@ gesta blame src/main.rs
 | `status` | Branch, HEAD, pending changesets, added/modified/deleted files |
 | `diff [--changeset <id>] [--name-only]` | Working tree diff, or one changeset's diff |
 | `log [--limit N] [--oneline]` | Changesets, newest first |
-| `changeset create <msg> --author <a> [--session S] [--intent I]` | Snapshot the tree, recording which session made the change and why |
+| `changeset create <msg> --author <a> [--session S] [--intent I] [--path P] [--hunk P:N]` | Snapshot the tree, or only the named paths or hunks of them, recording which session made the change and why |
 | `changeset commit <id>` | Commit one changeset, move the branch head |
 | `changeset commit-all` | Commit every pending changeset in order |
 | `changeset apply <id>` | Commit this and all earlier pending changesets |

@@ -75,6 +75,12 @@ stricter than git on purpose. `git commit` writes the index and says "changes no
 changeset has no index, so a commit of a stale snapshot would have nothing to compare against and no
 way to mention it afterwards.
 
+One case is exempt, and it is the one that looks like a stale snapshot: `changeset create --hunk
+PATH:N` records the committed bytes of that path with the named hunks replaced, while the checkout
+keeps every hunk. A `staged_files` row names the file, and the refusal skips it, because the hunks
+left out are meant to still be there. The rest of the file, the mode, and every other path go
+through the same checks.
+
 ## What stays the same as git
 
 Objects, trees, branches as pointers to a changeset, a head per branch, fast-forwards, three-way merge,
@@ -83,4 +89,4 @@ work. The model differs in one place: what sits between the disk and history.
 
 ## The one-sentence version
 
-git stages changes; gesta snapshots them.
+git stages changes; gesta snapshots them, a whole file or the hunks you name.

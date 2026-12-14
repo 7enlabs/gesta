@@ -779,6 +779,11 @@ pub enum ChangesetCmd {
         /// share: each would record the other's work as its own.
         #[arg(long = "path", value_name = "PATH")]
         paths: Vec<String>,
+        /// Record only these hunks of a file, PATH:NUMBER, as `diff` numbers them. Repeat to name
+        /// more. The file stays as it is on disk, so the hunks left out are still uncommitted: that
+        /// is what lets one finished edit be recorded while a second one waits.
+        #[arg(long = "hunk", value_name = "PATH:NUMBER")]
+        hunks: Vec<String>,
         /// Which session produced this change, so the reasoning stays attached.
         /// Defaults to GESTA_SESSION when that is set.
         #[arg(long)]

@@ -78,6 +78,8 @@ pub mod checkpoint;
 // Creating and committing a changeset: moved to `repo/commit.rs` (#379). Re-exported so
 // `repo::create_changeset`, `repo::commit_one` and `repo::NewChangeset` keep working.
 mod commit;
+/// Chosen hunks of a file, the bytes git's index would hold.
+pub mod stage;
 pub use commit::*;
 
 // Blame: moved to `repo/blame.rs` (#379). Re-exported so `repo::recompute_blame`,
@@ -749,12 +751,18 @@ fn a_scoped_snapshot_leaves_another_writer_files_alone() {
     std::fs::write(d.join("a.txt"), "a2\n").unwrap();
     std::fs::write(d.join("sub/c.txt"), "c2\n").unwrap();
 
-    let mine =
-        crate::repo::create_changeset_scoped(&conn, &d, "mine", "alice", &["a.txt".to_string()])
-            .unwrap()
-            .expect("alice changed a.txt");
+    let mine = crate::repo::create_changeset_scoped(
+        &conn,
+        &d,
+        "mine",
+        "alice",
+        &["a.txt".to_string()],
+        &[],
+    )
+    .unwrap()
+    .expect("alice changed a.txt");
     let theirs =
-        crate::repo::create_changeset_scoped(&conn, &d, "theirs", "bob", &["sub".to_string()])
+        crate::repo::create_changeset_scoped(&conn, &d, "theirs", "bob", &["sub".to_string()], &[])
             .unwrap()
             .expect("bob changed sub/c.txt");
 

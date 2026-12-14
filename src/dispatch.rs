@@ -66,7 +66,8 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             let message = message.ok_or_else(|| {
                 bad("commit needs a message: `gesta commit -m \"what changed\"`".to_string())
             })?;
-            let id = cli::cmd_changeset_create_paths(&message, &author, None, None, &[], false)?;
+            let id =
+                cli::cmd_changeset_create_paths(&message, &author, None, None, &[], &[], false)?;
             cli::cmd_changeset_commit(Some(&id))
         }
         Cmd::Status if json => cli::cmd_status_json(),
@@ -257,6 +258,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
                 message,
                 author,
                 paths,
+                hunks,
                 session,
                 intent,
                 commit,
@@ -268,6 +270,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
                     session.as_deref(),
                     intent.as_deref(),
                     &paths,
+                    &hunks,
                     commit,
                 );
                 match made {

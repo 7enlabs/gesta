@@ -17,6 +17,7 @@ pub fn cmd_changeset_create_paths(
     session: Option<&str>,
     intent: Option<&str>,
     paths: &[String],
+    hunks: &[String],
     commit: bool,
 ) -> ZResult<String> {
     let (root, conn) = open_repo()?;
@@ -27,8 +28,9 @@ pub fn cmd_changeset_create_paths(
     // than what already was.
     repo::hooks::run(&root, "pre-changeset", &["changeset", &branch])?;
 
-    let snapshot =
-        store::with_retry(|| repo::create_changeset_scoped(&conn, &root, message, author, paths))?;
+    let snapshot = store::with_retry(|| {
+        repo::create_changeset_scoped(&conn, &root, message, author, paths, hunks)
+    })?;
     let outcome = match &snapshot {
         Some(cs) => SnapshotOutcome::Created(cs.id.clone()),
         None => SnapshotOutcome::Nothing(skipped_directories(&conn, &root, &branch)),
@@ -535,6 +537,7 @@ pub fn cmd_changeset_json(sub: crate::ChangesetCmd) -> YResultAlias {
             message,
             author,
             paths,
+            hunks,
             session,
             intent,
             commit,
@@ -553,6 +556,7 @@ pub fn cmd_changeset_json(sub: crate::ChangesetCmd) -> YResultAlias {
                     session.as_deref(),
                     intent.as_deref(),
                     &paths,
+                    &hunks,
                     Emit::Later,
                 )?;
                 cmd_changeset_commit_json(None)
@@ -563,6 +567,7 @@ pub fn cmd_changeset_json(sub: crate::ChangesetCmd) -> YResultAlias {
                     session.as_deref(),
                     intent.as_deref(),
                     &paths,
+                    &hunks,
                     Emit::Now,
                 )
             }
@@ -599,6 +604,7 @@ fn cmd_changeset_create_json(
     session: Option<&str>,
     intent: Option<&str>,
     paths: &[String],
+    hunks: &[String],
     emit_now: Emit,
 ) -> YResultAlias {
     let (root, conn) = open_repo()?;
@@ -607,8 +613,9 @@ fn cmd_changeset_create_json(
     // every agent uses, and the base of every bench in this repository - skipped `pre-changeset`
     // entirely while the hook was listed as installed.
     repo::hooks::run(&root, "pre-changeset", &["changeset", &branch])?;
-    let made =
-        store::with_retry(|| repo::create_changeset_scoped(&conn, &root, message, author, paths))?;
+    let made = store::with_retry(|| {
+        repo::create_changeset_scoped(&conn, &root, message, author, paths, hunks)
+    })?;
     let Some(cs) = made else {
         // Nothing to snapshot is not an error, and a caller still needs a shape to read.
         emit(Json::obj(vec![
@@ -1060,10 +1067,178 @@ mod find_tests {
         crate::repo::commit_one(&conn, &cs.id).unwrap();
 
         let nothing =
-            crate::repo::create_changeset_scoped(&conn, &dir, "nothing", "alice", &[]).unwrap();
+            crate::repo::create_changeset_scoped(&conn, &dir, "nothing", "alice", &[], &[])
+                .unwrap();
         assert!(
             nothing.is_none(),
             "the tree matches the branch, so there is nothing to snapshot"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_changeset_can_record_one_hunk_and_leave_the_other_on_disk() {
+        // The two edits in one file, one of them named with `--hunk`, driven through the same
+        // functions the CLI calls. Three things have to hold at once: the committed bytes carry only
+        // the named edit, the checkout still carries both, and the guard that refuses a snapshot the
+        // disk moved past does not fire on the file it was told to cut.
+        let dir = std::env::temp_dir().join(format!("gesta-cs-hunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+        let conn = crate::store::open_db(&dir).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, ?1, NULL)",
+            rusqlite::params![0i64],
+        )
+        .unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+
+        std::fs::write(dir.join("f.txt"), "one\ntwo\nthree\nfour\nfive\nsix\n").unwrap();
+        let base = crate::repo::create_changeset(&conn, &dir, "base", "alice")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &base.id).unwrap();
+
+        let both = "one\ntwo changed\nthree\nfour\nfive\nsix changed\n";
+        std::fs::write(dir.join("f.txt"), both).unwrap();
+        let cs = crate::repo::create_changeset_scoped(
+            &conn,
+            &dir,
+            "first hunk only",
+            "alice",
+            &[],
+            &["f.txt:1".to_string()],
+        )
+        .unwrap()
+        .expect("a named hunk is a change");
+        commit_checked(&conn, &dir, &cs.id).expect("a partial stage is exactly what this records");
+
+        let committed = crate::repo::committed_tree(&conn, "main").unwrap();
+        let text = crate::store::get_object(&conn, &committed["f.txt"]).unwrap();
+        assert_eq!(text, "one\ntwo changed\nthree\nfour\nfive\nsix\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("f.txt")).unwrap(),
+            both,
+            "the hunk nobody named has to stay on disk"
+        );
+
+        // The hunk left out is still a pending change, and naming it records the rest.
+        let rest = crate::repo::create_changeset_scoped(
+            &conn,
+            &dir,
+            "the other hunk",
+            "alice",
+            &[],
+            &["f.txt:1".to_string()],
+        )
+        .unwrap()
+        .expect("the hunk left out is still a change");
+        commit_checked(&conn, &dir, &rest.id).unwrap();
+        let committed = crate::repo::committed_tree(&conn, "main").unwrap();
+        assert_eq!(
+            crate::store::get_object(&conn, &committed["f.txt"]).unwrap(),
+            both
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_crlf_checkout_stages_the_stored_bytes_not_the_carriage_returns() {
+        // Objects hold LF. Reading the body raw made the diff see every line as changed, and the
+        // splice then dropped a carriage return from each line it copied, so the blob disagreed with
+        // a plain commit of the same file. This holds the two paths to the same bytes.
+        let dir = std::env::temp_dir().join(format!("gesta-cs-hunk-crlf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+        let conn = crate::store::open_db(&dir).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, ?1, NULL)",
+            rusqlite::params![0i64],
+        )
+        .unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+        std::fs::write(dir.join("f.txt"), b"a\r\nb\r\nc\r\n").unwrap();
+        let made = crate::repo::create_changeset(&conn, &dir, "base", "alice")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &made.id).unwrap();
+
+        std::fs::write(dir.join("f.txt"), b"a\r\nB\r\nc\r\nD\r\n").unwrap();
+        let cs = crate::repo::create_changeset_scoped(
+            &conn,
+            &dir,
+            "one edit",
+            "alice",
+            &[],
+            &["f.txt:1".to_string()],
+        )
+        .unwrap()
+        .expect("the edits are changes");
+        assert_eq!(cs.files.len(), 1, "a CRLF body is not every line changed");
+        commit_checked(&conn, &dir, &cs.id).unwrap();
+
+        let committed = crate::repo::committed_tree(&conn, "main").unwrap();
+        assert_eq!(
+            crate::store::get_object(&conn, &committed["f.txt"]).unwrap(),
+            "a\nB\nc\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("f.txt")).unwrap(),
+            "a\r\nB\r\nc\r\nD\r\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hunk_number_past_the_end_is_refused_before_anything_is_recorded() {
+        let dir = std::env::temp_dir().join(format!("gesta-cs-hunk-oob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+        let conn = crate::store::open_db(&dir).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, ?1, NULL)",
+            rusqlite::params![0i64],
+        )
+        .unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+        std::fs::write(dir.join("f.txt"), "a\nb\n").unwrap();
+        let made = crate::repo::create_changeset(&conn, &dir, "base", "alice")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &made.id).unwrap();
+        std::fs::write(dir.join("f.txt"), "a\nB\n").unwrap();
+
+        let err = match crate::repo::create_changeset_scoped(
+            &conn,
+            &dir,
+            "too far",
+            "alice",
+            &[],
+            &["f.txt:2".to_string()],
+        ) {
+            Ok(_) => panic!("a hunk past the end has to be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("has 1 hunks and --hunk names 2"),
+            "the refusal has to say what exists: {err}"
+        );
+        let pending: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM changesets WHERE status = 'pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            pending, 0,
+            "a refused spec must not leave a changeset behind"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

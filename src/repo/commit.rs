@@ -32,7 +32,7 @@ pub fn create_changeset(
     message: &str,
     author: &str,
 ) -> ZResult<Option<NewChangeset>> {
-    create_changeset_scoped(conn, root, message, author, &[])
+    create_changeset_scoped(conn, root, message, author, &[], &[])
 }
 
 /// `create_changeset`, optionally limited to a set of paths.
@@ -46,6 +46,7 @@ pub fn create_changeset_scoped(
     message: &str,
     author: &str,
     paths: &[String],
+    hunks: &[String],
 ) -> ZResult<Option<NewChangeset>> {
     let mut wanted: Vec<String> = Vec::with_capacity(paths.len());
     for raw in paths {
@@ -75,6 +76,17 @@ pub fn create_changeset_scoped(
             wanted.push(p);
         }
     }
+    // A hunk names a path as well, so the scan has to visit that path: a file nobody listed in
+    // `paths` is filtered out below, and the staged bytes would be dropped with it.
+    for path in crate::repo::stage::parse_specs(hunks)?.keys() {
+        let p = path
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_string();
+        if !p.is_empty() && !wanted.contains(&p) {
+            wanted.push(p);
+        }
+    }
     let in_scope = |rel: &str| -> bool {
         if wanted.is_empty() {
             return true;
@@ -97,6 +109,9 @@ pub fn create_changeset_scoped(
     // The modes live beside `branch_tree` and are updated by the same commit that moves the head;
     // this is a single table read, not a walk through the branch's history.
     let committed_modes = crate::store::branch_modes(conn, &branch)?;
+    // The bytes of the hunks that were named, built once before the walk. A path absent from this
+    // map is recorded as it stands on disk, which is the whole-file behaviour.
+    let staged = crate::repo::stage::build(conn, root, &branch, hunks)?;
 
     let attrs = crate::support::attributes::Rules::load(root);
     let scanned = crate::store::cache::scan_with_cache_paths(conn, root, &rules, &attrs, &wanted)?;
@@ -140,11 +155,20 @@ pub fn create_changeset_scoped(
             f.mode.clone()
         };
         let mode_changed = old_mode != mode;
-        if old_hash.as_deref() != Some(f.hash.as_str()) || mode_changed {
+        // A staged path is recorded with the bytes of its chosen hunks, not with the hash the walk
+        // took from the file, because the file on disk still holds the hunks nobody named.
+        let staged_here = staged.get(&f.rel);
+        let new_hash = match staged_here {
+            Some(s) => s.hash.as_str(),
+            None => f.hash.as_str(),
+        };
+        if old_hash.as_deref() != Some(new_hash) || mode_changed {
             // Only a changed file needs its bytes. A stat cache hit returns an
             // empty body, so read it here rather than opening every file in the
             // tree on every snapshot.
-            let content = if old_hash.as_deref() == Some(f.hash.as_str()) {
+            let content = if let Some(s) = staged_here {
+                Some(s.text.clone())
+            } else if old_hash.as_deref() == Some(f.hash.as_str()) {
                 // Same bytes, different mode. The object is already in the store; there is nothing
                 // to write, and reading the file would only turn a metadata change into I/O.
                 None
@@ -196,7 +220,7 @@ pub fn create_changeset_scoped(
             } else {
                 Some(f.content)
             };
-            changes.push((f.rel, old_hash, f.hash, content, mode));
+            changes.push((f.rel, old_hash, new_hash.to_string(), content, mode));
         }
     }
     let mut tracked: Vec<String> = committed.keys().cloned().collect();
@@ -245,6 +269,14 @@ pub fn create_changeset_scoped(
             "INSERT INTO changeset_files(changeset_id, path, old_hash, new_hash)
              VALUES(?1, ?2, ?3, NULL)",
             params![id, path, latest_hash(&tx, path, &branch)?],
+        )?;
+    }
+    // The guard that refuses a snapshot the disk has moved past has to know these paths were cut
+    // on purpose; without the rows it would refuse to commit every partial stage.
+    for path in staged.keys() {
+        tx.execute(
+            "INSERT OR IGNORE INTO staged_files(changeset, path) VALUES(?1, ?2)",
+            params![id, path],
         )?;
     }
     tx.commit()?;

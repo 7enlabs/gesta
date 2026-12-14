@@ -16,7 +16,17 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ## [Unreleased]
 
-### Changed
+### Added
+
+- `changeset create --hunk PATH:N` records only the hunks a caller names, so one finished edit in a
+  file can be committed while a second edit in the same file stays in the checkout. `N` is the number
+  `gesta diff` prints. The recorded blob holds the committed bytes with the named hunks replaced, the
+  file on disk keeps every hunk, and the next `diff` or `status` reports the hunks left out as still
+  uncommitted. A `staged_files` row marks the path so the stale-snapshot guard, which otherwise
+  refuses a snapshot whose file moved on, lets the deliberate difference through; the schema is now
+  version 11 and a store from version 10 gains the table on open. Measured 13/12/2026 on a two-edit
+  file: naming `f.txt:1` committed `two changed` and left `six changed` pending, and naming the
+  remaining hunk afterwards committed it, with `git`-style bytes on both commits.
 
 - A store that `gc` vacuums while it holds more than 8 MiB is rewritten at 4096-byte pages instead of
   512. On the 100,000-file fixture the same data is 44 MiB instead of 55 MiB, and `gesta status` reads

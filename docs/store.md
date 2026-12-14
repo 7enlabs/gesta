@@ -126,8 +126,11 @@ store with a 16 MB binary and two changesets backed up to 17.4 MB.
 
 ## What there is not
 
-No `index`: a changeset is a snapshot, not something staged - see `docs/model.md`. No lock file in the store directory: concurrency is SQLite's
-job, described in `docs/concurrency.md`.
+No `index` file or staged area: a changeset is a snapshot, not something staged - see
+`docs/model.md`. The one exception leaves nothing behind on disk: `changeset create --hunk PATH:N`
+stores an ordinary blob holding the committed bytes with the named hunks replaced, plus a
+`staged_files` row saying the path was cut on purpose, which is what the stale-snapshot guard reads.
+No lock file in the store directory: concurrency is SQLite's job, described in `docs/concurrency.md`.
 
 ## What a full check costs
 
