@@ -14,6 +14,21 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [0.17.1] - 2026-12-14
+
+### Fixed
+
+- A deleted file no longer disables the packed `status` path for good. `prune_cache` removed rows from
+  `worktree_cache` and left `cache_pack` behind, so the blob named a tree that no longer existed, every
+  later scan called the cache stale, and no blob was ever written again; the rows and the blob now leave
+  in one transaction and a later scan rebuilds it. `gc` also drops `tree_pack` rows whose tree no branch
+  names, which used to grow by one per commit with no read able to reach them, and a `cache_pack` whose
+  count no longer matches the rows. Measured on a 600-file store: after deleting five files the blob read
+  `(600, 54614)` against 595 rows before the fix and `(595, 54159)` after the rebuild; two commits left
+  two `tree_pack` rows and `gc` now leaves one. The `prune_cache` test had been passing without pruning
+  anything because its rows carried no `cache_version`; it now inserts one and asserts the fixture reaches
+  the scan.
+
 ## [0.17.0] - 2026-12-14
 
 ### Changed

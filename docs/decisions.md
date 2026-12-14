@@ -717,3 +717,29 @@ line times the whole load phase, walk included, and read 91 ms here against 114 
 the same tree, where that phase builds a map of 100,000 rows. What is left is the walk, 44 ms, and the
 stat, 34 ms, of a 110 ms scan.
 
+## A blob leaves with the rows it counted
+
+The blob is only trustworthy while the table it summarises is the table it was built from, and two
+paths broke that without anyone noticing.
+
+`prune_cache` deletes rows whose paths are gone. It did not touch `cache_pack`, so after one deleted
+file the blob still said 600 while the table held 595. Every later scan then compared `cached` against
+a count that named a tree no longer on disk, called the cache stale, and the blob was never written
+again: the packed path switched itself off for the life of the repository, silently, from the first
+deletion onward. The blob and the rows now leave in one transaction, because the blob is one block and
+half a block cannot be patched; the next scan rebuilds it from a table it just proved equal to the tree.
+
+`gc` swept unreachable objects and left two kinds of dead weight behind. `tree_pack` is keyed by the
+tree a branch names, and a branch reads only its own head, so every commit added a row no read could
+ever reach, one per commit, forever. `cache_pack` was kept when its count no longer matched
+`worktree_cache`, which is the same lie in the other direction. Both are dropped now, and neither
+counts toward the object total `gc` reports: they are caches, not content, and the functions that
+return that number are asserted on object counts.
+
+Measured on a real store, 600 files, one commit, five files deleted: before the fix `cache_pack`
+stayed at `(600, 54614)` against 595 rows; after it, `(None)` with the rows, then `(595, 54159)` on the
+scan that found the table whole. Two commits left `tree_pack` at 2 rows; `gc` leaves 1. The pruning
+test also never ran: its rows carried no `cache_version`, `load_cache` filters on that column, so it
+passed by pruning nothing. It now inserts the current version and asserts the two rows reach the scan,
+because a test that can go quiet is worse than no test.
+
