@@ -52,6 +52,13 @@ GitHub for the newest release tag, builds the asset name the release actually ca
 (`gesta-<version>-<platform>.tar.gz`), unpacks it and installs the binary. Without a release, it builds
 from source and says how to get Rust in one command.
 
+Two runtime facts are read from the published archives, not assumed. The Windows `.exe` imports
+`VCRUNTIME140.dll` alongside the UCRT stubs, so a machine without the Microsoft Visual C++ 2015-2022
+redistributable stops at a missing-DLL dialog before `gesta` prints anything; `winget install
+Microsoft.VCRedist.2015+.x64` is the one-line fix. The macOS binaries are built but not notarized,
+so a downloaded one needs `xattr -d com.apple.quarantine gesta` once. Their minimum systems differ
+because `rustc` defaults differ: the x86_64 binary declares 10.12, the arm64 one 11.0.
+
 From source, without the installer:
 
 ```sh

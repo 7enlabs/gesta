@@ -193,10 +193,15 @@ allowlist that is not trimmed when its reason disappears turns into a place wher
 hides.
 
 What the bump does not prove is that the Windows mount still builds, because a Linux worker has no
-MSVC headers: `cargo check --target x86_64-pc-windows-gnu` stops in `winfsp-sys`' bindgen step at
-mingw's intrinsics headers, before reaching a line of gesta. The Windows job in CI is what builds that
-target, so a dependency change that touches only `cfg(windows)` is merged on the strength of the
-Windows job, not of a local build.
+MSVC headers: `cargo check --target x86_64-pc-windows-gnu` never reaches a line of gesta. The first
+blocker is bindgen looking for `libclang` and finding none. Pointing it at the one this box has
+(`LIBCLANG_PATH=/usr/lib/x86_64-linux-gnu`, clang 19) moves the failure one step: `winfsp-sys`
+0.12.2's bindgen step then dies inside mingw's own gcc 14 headers, `ia32intrin.h` redefining
+`__rdtsc` and `xmmintrin.h` converting `__m128` to `int`, and `build.rs` turns that into
+`Unable to generate bindings`. That is clang failing to parse gcc's intrinsics headers for a mingw
+target; nothing in that log is about gesta. The Windows job in CI is what builds that target, so a
+dependency change that touches only `cfg(windows)` is merged on the strength of the Windows job, not
+of a local build.
 
 ### The three that were yanked, and are not any more
 
