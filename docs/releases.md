@@ -7,6 +7,9 @@ and again on 13/12/2026 against `main` at `36559d5`, and once more on 13/12/2026
 
 ## Where the project stands
 
+The table is the 13/12/2026 snapshot. What changed after it, including the tag count, the installer
+run and the checksums for all seven 0.17.0 assets, is in "Status on 14/12: 0.17.0" below.
+
 | Fact | Value | What it means |
 |---|---|---|
 | Tags | 22, latest `v0.16.1` | 0.16.0 is a protocol change: every push names the head it was prepared against, and the server refuses a stale push with 409 before it reads the body. The client exits 6 and says to pull first. 0.16.1 keeps the header and moves the decision: the expected head and the fast-forward rule are checked inside the transaction that moves the branch, and the chunked route checks them too |
@@ -200,8 +203,9 @@ describes. What the published artifacts answered:
 
 ```
 assets                 7: six archives plus SHA256SUMS.txt, 654 bytes, six lines
-sha256sum -c           OK on the downloaded linux-gnu archive; FAILED after a null byte was appended
+sha256sum -c           all six archives downloaded; 6 of 6 OK. A copy with a null byte appended: FAILED
 attestation            1 record, sigstore, gitCommit 71cb7a8
+install.sh             0.17.0, v0.17.0 and no version at all: each exit 0 and --version prints 0.17.0
 smoke on that binary   init, commit cs627c27, status, log, fsck: repository is consistent (1 object)
 gate at the tag        435/435 gate steps pass, the tree is releasable, run on 71cb7a8
 ```
