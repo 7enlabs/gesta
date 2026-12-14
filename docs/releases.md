@@ -188,6 +188,29 @@ and all three workflows finished green: `gate`, `release` and the push-to-main c
   carry no bypass actors, which also means a mistaken tag cannot be deleted without editing the
   ruleset first.
 
+## Status on 14/12: 0.17.0
+
+`v0.17.0` is published from `71cb7a8`. The tag is signed, its object is `c5c97644`, and it peels to
+that commit, which `git ls-remote` and the attested archive both confirm: the attestation records
+`gitCommit` `71cb7a8`. Twenty-four tags exist and fifteen of them carry a signature.
+
+Release run `49241457280` cancelled `aarch64-apple-darwin` on its first attempt, and the seven assets
+came from one rerun of the failed jobs, which is the case the cancelled Apple job section below
+describes. What the published artifacts answered:
+
+```
+assets                 7: six archives plus SHA256SUMS.txt, 654 bytes, six lines
+sha256sum -c           OK on the downloaded linux-gnu archive; FAILED after a null byte was appended
+attestation            1 record, sigstore, gitCommit 71cb7a8
+smoke on that binary   init, commit cs627c27, status, log, fsck: repository is consistent (1 object)
+gate at the tag        435/435 gate steps pass, the tree is releasable, run on 71cb7a8
+```
+
+0.17.0 carries four commits over `main` at `8684394`: the packed blob that answers `status` at schema
+13, the measurements written into `bench/thresholds.py` and three docs pages, the version bump, and
+the correction of the store version named on this page. They are a fast-forward, so `main` reaches
+`71cb7a8` with no merge commit.
+
 ## Checklist for a release
 
 Mapped to the team release process, so this page and that process cannot disagree.
