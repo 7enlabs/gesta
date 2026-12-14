@@ -15,8 +15,8 @@ stale number there is a claim the page cannot back; every other row is left as i
 
 | Fact | Value | What it means |
 |---|---|---|
-| Tags | 25, latest `v0.17.1` | 0.17.0 made `status` read a packed blob instead of walking the whole worktree, and 0.17.1 fixed the two ways that cache could lie: it switched itself off forever after one deleted path, and `gc` left one tree blob per commit behind. Sixteen of the twenty-five tags carry an SSH signature |
-| Last release | 2026-12-14, `v0.17.1`, seven assets | published 16:04Z from `fa83664`; `sha256sum -c` on all six archives, `gh attestation verify` and an isolated `install.sh` run were all re-measured on 14/12 after the download |
+| Tags | 26, latest `v0.17.2` | 0.17.0 made `status` read a packed blob instead of walking the whole worktree, and 0.17.1 fixed the two ways that cache could lie: it switched itself off forever after one deleted path, and `gc` left one tree blob per commit behind. 0.17.2 moves `winfsp` to 0.13.3, which drops the archived `paste` crate and the advisory against it, so `cargo audit` has nothing to suppress. Seventeen of the twenty-six tags carry an SSH signature |
+| Last release | 2026-12-14, `v0.17.2`, seven assets | published 18:57Z from `66b94a7`; `sha256sum -c` on all six archives, `gh attestation verify`, `install.sh` and a smoke run on the downloaded binary were re-measured on 14/12 after the download |
 | Commits in `v0.12.0` | **554** since `v0.11.2` (71 feat, 225 fix, 36 perf, 60 docs, 34 bench) | released, not carried |
 | Version in `Cargo.toml` | `0.17.2` | the tag is cut from this commit, which is the check the checklist names; 0.17.2 is the `winfsp` 0.13.3 bump that drops `paste` from the graph |
 | Assets per release | 7: six archives plus `SHA256SUMS.txt` | linux gnu, linux musl, linux arm64, macOS Intel, macOS arm64, windows |
@@ -249,6 +249,41 @@ gate at the tag        435/435 gate steps pass, the tree is releasable, run on f
 tests                  1189 pass, 0 fail, on 4dc0fff
 ```
 
+## Status on 14/12: 0.17.2
+
+`v0.17.2` is published from `66b94a7`. The tag is signed, its object is `e535b1bb`, and it peels to
+that commit, which the attestation confirms: its single SLSA provenance v1 record names `gitCommit`
+`66b94a74264d35e084ef339a6feb9b73dbcf2cd3`, `refs/tags/v0.17.2`, and all seven assets as subjects.
+Twenty-six tags exist and seventeen of them carry a signature.
+
+0.17.2 changes no source of gesta's own. It moves `winfsp` from 0.13.2 to 0.13.3 on both Windows
+dependency blocks, which swaps the archived `paste` crate for `pastey` and takes `RUSTSEC-2024-0436`
+out of the graph instead of suppressing it, so the allowlist that used to hold that advisory is empty
+now. Schema 13 and the blob layout are unchanged: a repository written by 0.17.1 is read by 0.17.2
+and the other way round. The commits are `cef9afa` (the dependency bump), `66b94a7` (the version and
+the changelog) and `c03c077` (this page's table), each signed.
+
+The release run `49348050935` cancelled `build (x86_64-apple-darwin)` on four attempts and built it on
+the fifth, so `publish` was skipped four times and ran once. What the published artifacts answered:
+
+```
+assets                 7: six archives plus SHA256SUMS.txt, 654 bytes, six lines
+sha256sum -c           all six archives downloaded from the release; 6 of 6 OK
+attestation            one SLSA provenance v1 record, refs/tags/v0.17.2, seven subjects,
+                       gitCommit 66b94a74264d35e084ef339a6feb9b73dbcf2cd3; all six archives verify
+install.sh             GESTA_VERSION=0.17.2 exit 0, --version prints 0.17.2; with no version at
+                       all it resolved the newest tag and printed the same
+smoke on that binary   init, status (empty branch), add of one file staged as A f.txt, and a scan
+                       that reports "0 from the stat cache, 1 re-hashed"
+gate at the tag        435/435 gate steps pass on c03c077, run 49344084527, with the linux gate and
+                       the windows build job both success
+tests                  1189 pass, 0 fail, on the same tree
+audit                  cargo audit over 192 crates, no advisory left to suppress
+not tested             the Intel macOS archive is a cross-build from the arm64 `macos-latest`
+                       image, and nothing here ran it on an Intel Mac; the Windows archive was
+                       built, not mounted
+```
+
 ## Checklist for a release
 
 Mapped to the team release process, so this page and that process cannot disagree.
@@ -283,6 +318,12 @@ locally here.
 with `started_at` set and zero steps run, so the runner was assigned and never began; the third rerun
 built the same commit from the same workflow. Timing alone does not separate a dead runner from a slow
 build, the step list does.
+
+`v0.17.2` added the control that was missing. A `workflow_dispatch` run of the same workflow on `main`,
+which publishes nothing, left both macOS jobs queued with zero steps while the four Linux and Windows
+jobs started within four seconds and finished in three minutes; the tag run's next rerun then got a
+runner and built in twelve steps. A shortage that holds both `macos-latest` jobs while every other
+label is served is a pool shortage, not a label that disagrees with one target.
 
 ## Rollback
 
