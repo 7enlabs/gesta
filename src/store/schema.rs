@@ -591,6 +591,24 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             mode    TEXT NOT NULL DEFAULT '100644',
             PRIMARY KEY (tree_id, path)
         ) WITHOUT ROWID;
+        -- A whole tree in one blob, keyed by the tree value's own name: the tree is immutable, so
+        -- the blob can never go stale, and a copy of it costs one buffer read instead of 100,000
+        -- row conversions. See `treepack` for the format and the measurement behind it.
+        CREATE TABLE IF NOT EXISTS tree_pack (
+            tree_id TEXT PRIMARY KEY,
+            count   INTEGER NOT NULL,
+            bytes   BLOB NOT NULL
+        ) WITHOUT ROWID;
+        -- The stat cache as one blob, so a scan copies a buffer instead of converting 100,000 rows
+        -- and filling a hash map it reads once. One row, and it exists only while it matches the
+        -- table: every writer deletes it in the same transaction that writes `worktree_cache`, so a
+        -- blob that is present is a blob built from the whole table.
+        CREATE TABLE IF NOT EXISTS cache_pack (
+            only_row INTEGER PRIMARY KEY CHECK (only_row = 1),
+            count    INTEGER NOT NULL,
+            bytes    BLOB NOT NULL
+        ) WITHOUT ROWID;
+
         CREATE TABLE IF NOT EXISTS branch_tree_bin (
             branch  TEXT NOT NULL,
             path    TEXT NOT NULL,

@@ -2920,3 +2920,183 @@ fn a_checkpoint_records_the_tree_without_a_changeset() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The packed path answers exactly the rows the plain read does, entry for entry.
+///
+/// The whole risk of the blob is that it quietly disagrees with the rows, so this compares them
+/// rather than trusting the format: same length, same order, same strings.
+#[test]
+fn packed_tree_answers_the_same_rows_as_the_plain_read() {
+    let conn = mem_db();
+    let files: Vec<(String, String)> = (0..600)
+        .map(|i| {
+            (
+                format!("dir{:02}/file{:03}.txt", i % 7, i),
+                format!("content {i}"),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    commit_files(&conn, "c1", "many files", &refs);
+
+    let rows = committed_tree_sorted(&conn, "main").unwrap();
+    assert_eq!(rows.len(), 600);
+    // The first read after a commit answers from the rows and leaves the blob behind; every read
+    // after that is the blob. Both must answer the same thing, so both are compared.
+    let cold = committed_tree_view(&conn, "main").unwrap();
+    let packs: i64 = conn
+        .query_row("SELECT count(*) FROM tree_pack", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        packs, 1,
+        "600 files are above the packing floor, so a blob is written"
+    );
+    let view = committed_tree_view(&conn, "main").unwrap();
+    assert!(
+        matches!(view, TreeView::Packed(_)),
+        "the second read takes the blob"
+    );
+    assert_eq!(cold.len(), rows.len());
+    assert_eq!(view.len(), rows.len());
+    for (i, (path, hash)) in rows.iter().enumerate() {
+        assert_eq!(view.path(i), path);
+        assert_eq!(view.hash(i), hash);
+    }
+
+    assert_eq!(packs, 1, "one tree, one blob");
+}
+
+/// A small tree keeps the plain read: a second copy of a few hundred bytes is a file to explain,
+/// not a saving.
+#[test]
+fn a_small_tree_is_not_packed() {
+    let conn = mem_db();
+    commit_files(&conn, "c1", "three", &[("a", "1"), ("b", "2"), ("c", "3")]);
+    let view = committed_tree_view(&conn, "main").unwrap();
+    assert!(matches!(view, TreeView::Owned(_)));
+    let packs: i64 = conn
+        .query_row("SELECT count(*) FROM tree_pack", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(packs, 0);
+}
+
+/// A blob that does not decode falls back to the rows, drops the bad blob, and is rebuilt.
+#[test]
+fn a_corrupt_blob_falls_back_to_the_rows_and_is_rebuilt() {
+    let conn = mem_db();
+    let files: Vec<(String, String)> = (0..600)
+        .map(|i| (format!("f{:04}", i), format!("v{i}")))
+        .collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    commit_files(&conn, "c1", "many", &refs);
+    let rows = committed_tree_sorted(&conn, "main").unwrap();
+    // First read packs the rows, second read takes the blob.
+    let _ = committed_tree_view(&conn, "main").unwrap();
+    assert!(matches!(
+        committed_tree_view(&conn, "main").unwrap(),
+        TreeView::Packed(_)
+    ));
+
+    conn.execute("UPDATE tree_pack SET bytes = x'00' WHERE 1", [])
+        .unwrap();
+    let view = committed_tree_view(&conn, "main").unwrap();
+    assert!(matches!(view, TreeView::Owned(_)), "bad blob is refused");
+    assert_eq!(view.len(), rows.len());
+    assert_eq!(view.path(0), rows[0].0);
+
+    // The refused blob is gone, and the next read packs the rows again.
+    let view = committed_tree_view(&conn, "main").unwrap();
+    assert!(matches!(view, TreeView::Packed(_)));
+    assert_eq!(view.len(), rows.len());
+}
+
+/// A new commit is a new tree name, so the blob of the old tree can never answer for it: the view
+/// follows the head through a change, an addition and a deletion.
+#[test]
+fn the_blob_follows_the_head_across_changes_and_deletions() {
+    let conn = mem_db();
+    let files: Vec<(String, String)> = (0..600)
+        .map(|i| (format!("f{:04}", i), format!("v{i}")))
+        .collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    commit_files(&conn, "c1", "many", &refs);
+    // Pack, then read the blob, so the old tree is genuinely served from its blob below.
+    let first = committed_tree_view(&conn, "main").unwrap();
+    assert_eq!(first.len(), 600);
+    assert!(matches!(
+        committed_tree_view(&conn, "main").unwrap(),
+        TreeView::Packed(_)
+    ));
+    let first_name: String = conn
+        .query_row("SELECT tree_id FROM branches WHERE name='main'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+
+    // One change, one addition, one deletion, committed through the same path a real commit takes.
+    let parent = crate::store::branch_head(&conn, "main").unwrap();
+    conn.execute(
+        "INSERT INTO changesets(id,message,author,created_at,status,parent,branch)
+         VALUES('c2','edit',  'a',2,'pending',?1,'main')",
+        params![parent],
+    )
+    .unwrap();
+    let old: String = conn
+        .query_row(
+            "SELECT hash FROM objects WHERE id = (SELECT hash_id FROM tree_delta WHERE tree_id=?1 AND path='f0001')",
+            params![&first_name],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let new_hash = put_object(&conn, "changed").unwrap();
+    conn.execute(
+        "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash) VALUES('c2','f0001',?1,?2)",
+        params![old, new_hash],
+    )
+    .unwrap();
+    let added = put_object(&conn, "added").unwrap();
+    conn.execute(
+        "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash) VALUES('c2','added.txt',NULL,?1)",
+        params![added],
+    )
+    .unwrap();
+    let doomed: String = conn
+        .query_row(
+            "SELECT hash FROM objects WHERE id = (SELECT hash_id FROM tree_delta WHERE tree_id=?1 AND path='f0002')",
+            params![&first_name],
+            |r| r.get(0),
+        )
+        .unwrap();
+    conn.execute(
+        "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash) VALUES('c2','f0002',?1,NULL)",
+        params![doomed],
+    )
+    .unwrap();
+    commit_one(&conn, "c2").unwrap();
+
+    let rows = committed_tree_sorted(&conn, "main").unwrap();
+    let view = committed_tree_view(&conn, "main").unwrap();
+    assert_eq!(view.len(), 600, "one deleted, one added");
+    for (i, (path, hash)) in rows.iter().enumerate() {
+        assert_eq!(view.path(i), path, "entry {i}");
+        assert_eq!(view.hash(i), hash, "entry {i}");
+    }
+    let mut paths: Vec<&str> = (0..view.len()).map(|i| view.path(i)).collect();
+    paths.sort_unstable();
+    assert!(paths.binary_search(&"added.txt").is_ok());
+    assert!(paths.binary_search(&"f0002").is_err());
+
+    let packs: i64 = conn
+        .query_row("SELECT count(*) FROM tree_pack", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(packs, 2, "two trees, and the old blob keeps its own name");
+}

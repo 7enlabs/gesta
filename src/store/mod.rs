@@ -21,10 +21,12 @@ pub mod sidecar;
 pub mod sparse;
 // Compiled on every platform so its tests run everywhere, but only the two mount drivers use it:
 // on a platform with neither, every item is dead and clippy is right to say so.
+pub mod statpack;
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub mod tree_overlay;
 pub mod tree_value;
 pub mod treeindex;
+pub mod treepack;
 #[cfg(windows)]
 pub mod vfs;
 pub mod walk;
@@ -52,7 +54,7 @@ pub fn db_path(root: &Path) -> PathBuf {
 /// paying the migration cost on every open - and, worse, a table added without the bump is never
 /// created on those repositories at all, so the first query against it answers `no such table`.
 /// That is what happened to `checkpoints` when it landed under a stale `8`.
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 13;
 
 pub fn open_db(root: &Path) -> ZResult<Connection> {
     let path = db_path(root);

@@ -159,6 +159,29 @@ fn read_tree_rows(conn: &Connection, tid: &str) -> ZResult<Option<TreeRows>> {
 /// so the same answer costs one pass: take the smallest current path, let the shallowest tree that has
 /// it decide, and skip the path when that tree says it was deleted.
 fn merge_chain(lists: Vec<TreeRows>) -> Vec<(String, String)> {
+    // One tree is the common shape (a branch whose head tree is unfolded all the way down), and the
+    // loop below copies every path and hash a second time to produce the answer. `read_tree_rows`
+    // already returns that answer sorted, so move it instead of rebuilding it: 100,000 paths and
+    // 100,000 hashes allocated once rather than twice.
+    if lists.len() == 1 {
+        let Some(mut rows) = lists.into_iter().next() else {
+            return Vec::new();
+        };
+        if rows.iter().all(|r| r.1.is_some()) {
+            return rows
+                .into_iter()
+                .map(|(p, h)| (p, h.unwrap_or_default()))
+                .collect();
+        }
+        // A deletion in the only tree still has to drop the path.
+        let mut out = Vec::with_capacity(rows.len());
+        for (p, h) in rows.drain(..) {
+            if let Some(h) = h {
+                out.push((p, h));
+            }
+        }
+        return out;
+    }
     let n = lists.len();
     let mut idx = vec![0usize; n];
     let mut out: Vec<(String, String)> =
@@ -255,6 +278,138 @@ pub fn committed_tree_sorted(conn: &Connection, branch: &str) -> ZResult<Vec<(St
         }
     }
     Ok(out)
+}
+
+/// A committed tree, either as the rows the view used to answer or as the packed blob.
+///
+/// The reader only walks it in path order and compares strings, so the blob is the shape it wants;
+/// the owned variant stays for stores that have not written a blob yet and for callers that need
+/// the rows back.
+pub enum TreeView {
+    Owned(Vec<(String, String)>),
+    Packed(crate::store::treepack::PackedTree),
+}
+
+impl TreeView {
+    pub fn len(&self) -> usize {
+        match self {
+            TreeView::Owned(rows) => rows.len(),
+            TreeView::Packed(tree) => tree.len(),
+        }
+    }
+
+    pub fn path(&self, i: usize) -> &str {
+        match self {
+            TreeView::Owned(rows) => &rows[i].0,
+            TreeView::Packed(tree) => tree.path(i),
+        }
+    }
+
+    pub fn hash(&self, i: usize) -> &str {
+        match self {
+            TreeView::Owned(rows) => &rows[i].1,
+            TreeView::Packed(tree) => tree.hash(i),
+        }
+    }
+}
+
+/// The committed tree of `branch`, packed when the store holds a blob for it.
+///
+/// The blob is keyed by the tree value's name, which changes whenever the tree does, so there is
+/// nothing to invalidate: a stale blob is not possible, only an absent one. The first read after a
+/// new tree is committed therefore pays for building the blob (one encode of rows already in
+/// memory, one insert), and every read after that is a buffer copy.
+pub fn committed_tree_view(conn: &Connection, branch: &str) -> ZResult<TreeView> {
+    let t0 = std::time::Instant::now();
+    let packed = packed_tree_for(conn, branch)?;
+    if std::env::var_os("GESTA_PROFILE").is_some() {
+        eprintln!(
+            "[p] tree pack {} ms, {} rows, packed={}",
+            t0.elapsed().as_millis(),
+            packed.as_ref().map(|t| t.len()).unwrap_or(0),
+            packed.is_some()
+        );
+    }
+    if let Some(tree) = packed {
+        return Ok(TreeView::Packed(tree));
+    }
+    let rows = committed_tree_sorted(conn, branch)?;
+    if rows.len() >= crate::store::treepack::MIN_ROWS {
+        // Best effort: on a read-only database, or one where another process just wrote the same
+        // tree, the answer is already correct without the blob.
+        let _ = store_tree_pack(conn, branch, &rows);
+    }
+    Ok(TreeView::Owned(rows))
+}
+
+fn branch_tree_id(conn: &Connection, branch: &str) -> ZResult<Option<String>> {
+    match conn.query_row(
+        "SELECT tree_id FROM branches WHERE name = ?1",
+        params![branch],
+        |r| r.get::<_, Option<String>>(0),
+    ) {
+        Ok(id) => Ok(id),
+        // A store too old to have the column, or no such branch: no blob either way.
+        Err(_) => Ok(None),
+    }
+}
+
+fn packed_tree_for(
+    conn: &Connection,
+    branch: &str,
+) -> ZResult<Option<crate::store::treepack::PackedTree>> {
+    let Some(id) = branch_tree_id(conn, branch)? else {
+        return Ok(None);
+    };
+    let row: Option<(i64, Vec<u8>)> = match conn
+        .query_row(
+            "SELECT count, bytes FROM tree_pack WHERE tree_id = ?1",
+            params![&id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+    {
+        Ok(row) => row,
+        Err(_) => return Ok(None),
+    };
+    let Some((count, bytes)) = row else {
+        return Ok(None);
+    };
+    match crate::store::treepack::PackedTree::decode(bytes) {
+        Some(tree) if tree.len() as i64 == count => Ok(Some(tree)),
+        // A blob that does not decode is a blob this build will not use. Drop it so the rows
+        // answer and the next read rebuilds it, rather than decoding the same bytes every run.
+        _ => {
+            let _ = conn.execute("DELETE FROM tree_pack WHERE tree_id = ?1", params![&id]);
+            Ok(None)
+        }
+    }
+}
+
+fn store_tree_pack(conn: &Connection, branch: &str, rows: &[(String, String)]) -> ZResult<()> {
+    let Some(id) = branch_tree_id(conn, branch)? else {
+        if std::env::var_os("GESTA_PROFILE").is_some() {
+            eprintln!("[p] tree pack: branch {branch} has no tree id, not packed");
+        }
+        return Ok(());
+    };
+    let blob = crate::store::treepack::PackedTree::encode(rows);
+    if blob.is_empty() {
+        if std::env::var_os("GESTA_PROFILE").is_some() {
+            eprintln!("[p] tree pack: rows do not fit the format, not packed");
+        }
+        return Ok(());
+    }
+    if let Err(e) = conn.execute(
+        "INSERT INTO tree_pack(tree_id, count, bytes) VALUES(?1, ?2, ?3)
+         ON CONFLICT(tree_id) DO NOTHING",
+        params![&id, rows.len() as i64, blob],
+    ) {
+        if std::env::var_os("GESTA_PROFILE").is_some() {
+            eprintln!("[p] tree pack: insert failed: {e}");
+        }
+    }
+    Ok(())
 }
 
 /// Write a committed file back to disk.

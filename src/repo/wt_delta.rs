@@ -112,9 +112,9 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
         .map(std::path::PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty() && p != std::path::Path::new(":memory:"))
         .map(|db| {
-            std::thread::spawn(move || -> Result<Vec<(String, String)>, String> {
+            std::thread::spawn(move || -> Result<crate::repo::diff::TreeView, String> {
                 let c = rusqlite::Connection::open(&db).map_err(|e| e.to_string())?;
-                committed_tree_sorted(&c, &branch_owned).map_err(|e| e.to_string())
+                committed_tree_view(&c, &branch_owned).map_err(|e| e.to_string())
             })
         });
     let t_ms0 = std::time::Instant::now();
@@ -147,9 +147,9 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
     let committed = match tree_loader {
         Some(handle) => match handle.join() {
             Ok(Ok(tree)) => tree,
-            _ => committed_tree_sorted(conn, branch)?,
+            _ => committed_tree_view(conn, branch)?,
         },
-        None => committed_tree_sorted(conn, branch)?,
+        None => committed_tree_view(conn, branch)?,
     };
     // A branch may track a path inside a convention directory. The default walk skips that directory,
     // so the path would land in `missing` and be reported as deleted even though it is on disk
@@ -168,10 +168,13 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
         // off the paths themselves. A directory is tracked when some path equals it or continues with
         // `dir/`, so every path prefix of every path is a candidate, and the tree is walked once.
         let mut tracked_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for (path, _) in &committed {
+        // Indexed rather than iterated: the packed tree hands out borrowed paths, and iterating it
+        // would mean building a pair of `String`s per entry just to throw them away here.
+        for i in 0..committed.len() {
+            let path = committed.path(i);
             // The path itself, because the old predicate was `path == dir || path.starts_with("dir/")`
             // and a committed path that IS the directory name has to keep matching.
-            tracked_set.insert(path.as_str());
+            tracked_set.insert(path);
             let mut idx = path.len();
             while let Some(pos) = path[..idx].rfind('/') {
                 tracked_set.insert(&path[..pos]);
@@ -215,14 +218,14 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
         }
         seen.insert(f.rel.as_str());
         // Advance committed iterator to catch up to f.rel
-        while ci < committed.len() && committed[ci].0 < f.rel {
+        while ci < committed.len() && committed.path(ci) < f.rel.as_str() {
             // Committed path not on disk - collect for classification
-            missing.push(committed[ci].0.clone());
+            missing.push(committed.path(ci).to_string());
             ci += 1;
         }
-        if ci < committed.len() && committed[ci].0 == f.rel {
+        if ci < committed.len() && committed.path(ci) == f.rel.as_str() {
             // Path exists in both
-            if committed[ci].1 != f.hash {
+            if committed.hash(ci) != f.hash {
                 d.modified.push(f.rel.clone());
             } else {
                 d.unchanged += 1;
@@ -235,7 +238,7 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
     }
     // Remaining committed paths are missing from disk
     while ci < committed.len() {
-        missing.push(committed[ci].0.clone());
+        missing.push(committed.path(ci).to_string());
         ci += 1;
     }
 

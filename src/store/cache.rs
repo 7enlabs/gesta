@@ -13,6 +13,7 @@ use rustc_hash::FxHashMap;
 
 use rusqlite::params;
 use rusqlite::Connection;
+use rusqlite::OptionalExtension;
 
 use crate::store::hash_content;
 use crate::store::walk::{read_file, IgnoreRules, ReadOutcome};
@@ -195,6 +196,7 @@ pub fn scan_with_dirty(
                 del.execute(params![rel])?;
             }
         }
+        tx.execute("DELETE FROM cache_pack", [])?;
         tx.commit()?;
     }
     for rel in &removed {
@@ -290,12 +292,10 @@ fn scan_with_cache_opts_paths(
     // sum. A second connection is opened only when the database path is known; otherwise this stays
     // sequential.
     let cache_loader = conn.path().map(std::path::PathBuf::from).map(|db| {
-        std::thread::spawn(
-            move || -> Result<FxHashMap<String, (i64, i64, String)>, String> {
-                let c = rusqlite::Connection::open(&db).map_err(|e| e.to_string())?;
-                load_cache(&c).map_err(|e| e.to_string())
-            },
-        )
+        std::thread::spawn(move || -> Result<Known, String> {
+            let c = rusqlite::Connection::open(&db).map_err(|e| e.to_string())?;
+            load_known(&c).map_err(|e| e.to_string())
+        })
     });
     // The vector is sized after the cache loader joins; see below.
 
@@ -332,13 +332,21 @@ fn scan_with_cache_opts_paths(
     } else {
         crate::store::walk::scan_files_counting_skips_scoped(root, rules, &excluded, descend_paths)?
     };
-    let known: FxHashMap<String, (i64, i64, String)> = match cache_loader {
+    // Sorted before the join, not after it: the packed cache is a cursor that only moves forward, so
+    // the scan has to ask it in path order. The sort at the end of the scan still runs and now finds
+    // an ordered slice, which is the cheapest case it has.
+    let mut walked = walked;
+    let t_sortw0 = std::time::Instant::now();
+    walked.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let ms_sort_walk = t_sortw0.elapsed().as_millis();
+    let mut known: Known = match cache_loader {
         Some(handle) => match handle.join() {
-            Ok(Ok(map)) => map,
-            _ => load_cache(conn)?,
+            Ok(Ok(known)) => known,
+            _ => load_known(conn)?,
         },
-        None => load_cache(conn)?,
+        None => load_known(conn)?,
     };
+    let known_was_packed = matches!(known, Known::Packed(_));
     let ms_load = t_load0.elapsed().as_millis();
     let known_len = known.len();
     let mut files = Vec::with_capacity(known_len.max(64));
@@ -358,7 +366,7 @@ fn scan_with_cache_opts_paths(
         // interleaved runs, because `remove` costs more than `get` plus a clone of forty bytes. The
         // clone stays.
         if let Some((cm, cs, ch)) = known.get(&rel) {
-            if *cm == mtime && *cs == size {
+            if cm == mtime && cs == size {
                 // Racy case, the same one git guards against. A file written moments ago can be
                 // written again without the stat changing in a way the next scan would see, if both
                 // writes land inside the filesystem's timestamp resolution. Such a file is re-read
@@ -484,6 +492,9 @@ fn scan_with_cache_opts_paths(
                 stmt.execute(params![rel, m, sz, cache_hash(h), CACHE_VERSION])?;
             }
         }
+        // The blob is deleted by whoever writes the table, in the same transaction, so a blob that
+        // is present is always one that was built from the whole table.
+        tx.execute("DELETE FROM cache_pack", [])?;
         tx.commit()?;
     }
     let ms_writes = t_w0.elapsed().as_millis();
@@ -519,10 +530,24 @@ fn scan_with_cache_opts_paths(
         0
     } else {
         let t = std::time::Instant::now();
-        prune_cache(conn, &files, &known)?;
+        prune_cache(conn, &files, &mut known)?;
         t.elapsed().as_millis()
     };
+    // A scan that read the rows, found the cache current and wrote nothing has just proved that the
+    // map equals the table, which is the one moment a blob can be written without risking a copy
+    // that is already stale.
+    let mut ms_store = 0;
+    if !known_was_packed && cache_is_current {
+        if let Known::Map(map) = &known {
+            let t = std::time::Instant::now();
+            store_cache_pack(conn, map)?;
+            ms_store = t.elapsed().as_millis();
+        }
+    }
     if std::env::var_os("GESTA_PROFILE").is_some() {
+        eprintln!(
+            "[p] cache pack: packed={known_was_packed} store={ms_store} ms, sort walk {ms_sort_walk} ms"
+        );
         eprintln!(
             "[p] scan: {} ms total, load_cache {} ms for {} rows, walk+hash {} ms, sort {} ms, writes {} ms for {} rows, prune {} ms, {} files ({} cached {} rehashed)",
             t_all0.elapsed().as_millis(),
@@ -589,6 +614,98 @@ fn cache_hash(hash: &str) -> Vec<u8> {
     hex::decode(hash).unwrap_or_default()
 }
 
+/// The stat cache as the scan reads it: the packed blob when the store holds one, the rows
+/// otherwise.
+///
+/// Both variants answer the same question, so the scan does not know which one it got. The packed
+/// one is a cursor and must be asked in path order, which is why the walk is sorted before the join.
+pub(crate) enum Known {
+    Map(FxHashMap<String, (i64, i64, String)>),
+    Packed(crate::store::statpack::PackedStats),
+}
+
+impl Known {
+    fn len(&self) -> usize {
+        match self {
+            Known::Map(m) => m.len(),
+            Known::Packed(p) => p.len(),
+        }
+    }
+
+    /// The row for `path`, or `None` when the cache does not hold it.
+    fn get(&mut self, path: &str) -> Option<(i64, i64, String)> {
+        match self {
+            Known::Map(m) => m.get(path).cloned(),
+            Known::Packed(p) => p.seek(path).map(|e| (e.mtime, e.size, e.hash.to_string())),
+        }
+    }
+}
+
+/// The cache, from the blob when it is there and from the rows when it is not.
+pub(crate) fn load_known(conn: &Connection) -> ZResult<Known> {
+    if let Some(packed) = load_cache_packed(conn)? {
+        return Ok(Known::Packed(packed));
+    }
+    Ok(Known::Map(load_cache(conn)?))
+}
+
+/// The blob, when the store holds one this build will vouch for.
+fn load_cache_packed(conn: &Connection) -> ZResult<Option<crate::store::statpack::PackedStats>> {
+    let row: Option<(i64, Vec<u8>)> = match conn
+        .query_row(
+            "SELECT count, bytes FROM cache_pack WHERE only_row = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+    {
+        Ok(row) => row,
+        // A store that predates the table: no blob, and the rows are the answer.
+        Err(_) => return Ok(None),
+    };
+    let Some((count, bytes)) = row else {
+        return Ok(None);
+    };
+    match crate::store::statpack::PackedStats::decode(bytes) {
+        Some(packed) if packed.len() as i64 == count => Ok(Some(packed)),
+        // A blob this build will not use is dropped, so the next scan rebuilds it instead of
+        // decoding the same bytes on every run. Falling back to the rows still answers correctly.
+        _ => {
+            let _ = conn.execute("DELETE FROM cache_pack", []);
+            Ok(None)
+        }
+    }
+}
+
+/// Write the blob back after a scan that read the rows and wrote nothing.
+///
+/// That condition is the whole validity argument: the map in memory is the table, so a blob built
+/// from it is a blob built from the table. Any writer deletes the blob in its own transaction, so a
+/// blob that is present was never left behind by a write.
+fn store_cache_pack<S: std::hash::BuildHasher>(
+    conn: &Connection,
+    known: &HashMap<String, (i64, i64, String), S>,
+) -> ZResult<()> {
+    if known.len() < crate::store::statpack::MIN_ROWS {
+        return Ok(());
+    }
+    let mut rows: Vec<(String, i64, i64, String)> = known
+        .iter()
+        .map(|(p, (m, s, h))| (p.clone(), *m, *s, h.clone()))
+        .collect();
+    rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let blob = crate::store::statpack::PackedStats::encode(&rows);
+    if blob.is_empty() {
+        return Ok(());
+    }
+    let _ = conn.execute(
+        "INSERT INTO cache_pack(only_row, count, bytes) VALUES(1, ?1, ?2)
+         ON CONFLICT(only_row) DO NOTHING",
+        rusqlite::params![rows.len() as i64, blob],
+    );
+    Ok(())
+}
+
 pub(crate) fn load_cache(conn: &Connection) -> ZResult<FxHashMap<String, (i64, i64, String)>> {
     // Reserving matters here: the map holds one entry per file and growing it by doubling rehashes
     // every string it already holds. The count is a cheap query on a table that is already in page
@@ -618,21 +735,38 @@ pub(crate) fn load_cache(conn: &Connection) -> ZResult<FxHashMap<String, (i64, i
 ///
 /// Equal counts do not prove equal membership. Populate a temporary live set and
 /// delete stale rows by membership, including when the two counts are equal.
-fn prune_cache<S: std::hash::BuildHasher>(
-    conn: &Connection,
-    files: &[ScannedFile],
-    known: &HashMap<String, (i64, i64, String), S>,
-) -> ZResult<()> {
+fn prune_cache(conn: &Connection, files: &[ScannedFile], known: &mut Known) -> ZResult<()> {
     // Delete cache rows whose path is no longer on disk, by walking two sorted lists once.
     //
     // The old body created a temp table, inserted every live path into it, deleted the rows not in
     // it, and committed - on every `status`. On a 100,000 file tree that was 69 to 73 ms of a 190 ms
     // scan, paid to compare two lists that were already in memory. A row only needs deleting when a
     // path leaves the tree, so this costs one pass and writes nothing on the common path.
-    if known.is_empty() {
+    if known.len() == 0 {
         return Ok(());
     }
-    let mut cached: Vec<&str> = known.keys().map(|k| k.as_str()).collect();
+    // A packed cache is expanded only here, and only when rows actually have to go: the common scan
+    // prunes nothing, so it never pays for the map.
+    let expanded = match known {
+        Known::Packed(p) => {
+            let mut map = FxHashMap::with_capacity_and_hasher(p.len(), Default::default());
+            for i in 0..p.len() {
+                let e = p.entry(i);
+                map.insert(
+                    p.path_at(i).to_string(),
+                    (e.mtime, e.size, e.hash.to_string()),
+                );
+            }
+            Some(map)
+        }
+        Known::Map(_) => None,
+    };
+    let cache: &FxHashMap<String, (i64, i64, String)> = match (&*known, &expanded) {
+        (Known::Map(m), _) => m,
+        (_, Some(m)) => m,
+        (_, None) => return Ok(()),
+    };
+    let mut cached: Vec<&str> = cache.keys().map(|k| k.as_str()).collect();
     cached.sort_unstable();
     // `files` arrives sorted by path (the caller sorts before pruning), so one cursor through it
     // decides every cached path and the walk is linear in the two lengths together.
@@ -719,8 +853,8 @@ mod tests {
             mode: "100644".into(),
         }];
         // `known` is what the scan already loaded; the function reads it instead of the table.
-        let known = load_cache(&conn).unwrap();
-        prune_cache(&conn, &files, &known).unwrap();
+        let known = Known::Map(load_cache(&conn).unwrap());
+        prune_cache(&conn, &files, &mut { known }).unwrap();
         let rows = load_cache(&conn).unwrap();
         assert!(
             !rows.contains_key("stale.txt"),
@@ -739,11 +873,11 @@ mod tests {
              newly scanned one, which the scan itself does"
         );
 
-        let known = load_cache(&conn).unwrap();
-        prune_cache(&conn, &[], &known).unwrap();
+        let known = Known::Map(load_cache(&conn).unwrap());
+        prune_cache(&conn, &[], &mut { known }).unwrap();
         assert!(load_cache(&conn).unwrap().is_empty());
-        let known = load_cache(&conn).unwrap();
-        prune_cache(&conn, &[], &known).unwrap();
+        let known = Known::Map(load_cache(&conn).unwrap());
+        prune_cache(&conn, &[], &mut { known }).unwrap();
         assert!(load_cache(&conn).unwrap().is_empty());
     }
 
@@ -764,6 +898,62 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(rows.contains_key("new.txt"));
         assert!(!rows.contains_key("old.txt"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The packed cache is not a second answer: a scan over the blob reports exactly what a scan
+    /// over the rows reports, before and after an edit, an addition and a deletion.
+    #[test]
+    fn a_packed_cache_answers_the_same_scan_as_the_rows() {
+        let root = tmpdir("packed_same");
+        for i in 0..600 {
+            fs::write(root.join(format!("f{i:03}.txt")), format!("v{i}")).unwrap();
+            // Outside the racy window, or every file on a second scan is read again by design and
+            // the cache never reaches the state this test is about.
+            backdate(&root.join(format!("f{i:03}.txt")), 10);
+        }
+        let conn = mem_db();
+        let rules = IgnoreRules::with_defaults(&[]);
+        let attrs = crate::support::attributes::Rules::default();
+        // The first scan fills the rows; the second finds the cache current and leaves the blob
+        // behind, which is the only moment the blob is written.
+        scan_with_cache(&conn, &root, &rules, &attrs).unwrap();
+        let from_rows = scan_with_cache(&conn, &root, &rules, &attrs).unwrap();
+        let packed: i64 = conn
+            .query_row("SELECT count FROM cache_pack WHERE only_row = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(packed, 600, "the second scan writes the blob");
+
+        // One edited, one added, one deleted, then a scan that reads the cache as a blob.
+        fs::write(root.join("f010.txt"), "edited").unwrap();
+        fs::write(root.join("added.txt"), "added").unwrap();
+        fs::remove_file(root.join("f020.txt")).unwrap();
+        let from_blob = scan_with_cache(&conn, &root, &rules, &attrs).unwrap();
+
+        let mut rows_paths: Vec<&str> = from_rows.files.iter().map(|f| f.rel.as_str()).collect();
+        rows_paths.sort_unstable();
+        let mut blob_paths: Vec<&str> = from_blob.files.iter().map(|f| f.rel.as_str()).collect();
+        blob_paths.sort_unstable();
+        assert_eq!(rows_paths.len(), 600);
+        assert_eq!(blob_paths.len(), 600, "one added and one deleted");
+        assert!(blob_paths.contains(&"added.txt"));
+        assert!(!blob_paths.contains(&"f020.txt"));
+        let edited = from_blob
+            .files
+            .iter()
+            .find(|f| f.rel == "f010.txt")
+            .unwrap();
+        let before = from_rows
+            .files
+            .iter()
+            .find(|f| f.rel == "f010.txt")
+            .unwrap();
+        assert_ne!(
+            edited.hash, before.hash,
+            "the edit is read again, not served from the blob"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
