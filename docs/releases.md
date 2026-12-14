@@ -12,7 +12,7 @@ and again on 13/12/2026 against `main` at `36559d5`, and once more on 13/12/2026
 | Tags | 22, latest `v0.16.1` | 0.16.0 is a protocol change: every push names the head it was prepared against, and the server refuses a stale push with 409 before it reads the body. The client exits 6 and says to pull first. 0.16.1 keeps the header and moves the decision: the expected head and the fast-forward rule are checked inside the transaction that moves the branch, and the chunked route checks them too |
 | Last release | 2026-12-13, `v0.16.1`, seven assets | published 15:48Z from `60a6f8c`; the release run stayed on `upload-artifact@v7`, `download-artifact@v8` and `actions/attest@v4.2.2` |
 | Commits in `v0.12.0` | **554** since `v0.11.2` (71 feat, 225 fix, 36 perf, 60 docs, 34 bench) | released, not carried |
-| Version in `Cargo.toml` | `0.16.1` | matches the tag, which is the check the checklist names |
+| Version in `Cargo.toml` | `0.17.0` | matches the tag, which is the check the checklist names |
 | Assets per release | 7: six archives plus `SHA256SUMS.txt` | linux gnu, linux musl, linux arm64, macOS Intel, macOS arm64, windows |
 | `CHANGELOG.md` | no `[Unreleased]` section | entries are written per version, after the fact |
 | Checksums | 0.16.1 carries `SHA256SUMS.txt` with six lines | all six downloaded on 13/12/2026 pass `sha256sum -c`: six OK. The negative case was measured on 0.12.0: FAILED after a byte was appended |
@@ -38,7 +38,7 @@ line, and the notes for both, on top of the page that recorded where 0.16.0 left
 Versioning is Semantic Versioning 2.0.0. For this project the public surface, and therefore what counts
 as breaking, is exactly five things:
 
-1. **The store format.** `SCHEMA_VERSION` in `src/store/mod.rs`, currently 10. A migration upgrades
+1. **The store format.** `SCHEMA_VERSION` in `src/store/mod.rs`, currently 13. A migration upgrades
    older stores on open; see the downgrade gap below.
 2. **The JSON contract.** Every document carries `"schema": "gesta@1"`. Changing a field name, or
    removing one, is breaking.
