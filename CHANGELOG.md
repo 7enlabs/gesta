@@ -14,7 +14,7 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
-## [Unreleased]
+## [0.16.2] - 2026-12-14
 
 ### Added
 
@@ -55,6 +55,19 @@ reading aid applied afterwards, not a claim about how the change was described a
   rebuilt body hashes to the commit they came from. A signed commit round trips byte for byte and
   `git verify-commit` still verifies it; a changeset edited after import exports unsigned rather
   than carrying a signature over different bytes.
+
+### Security
+
+- The store database and its side files were created with whatever the process umask allowed, so on a
+  machine with a permissive umask every other account could read the whole history, and a store that
+  `git import` wrote at 0644 stayed readable after the import. Opening a store now removes the "other"
+  bits from `.gesta/gesta.db`, its `-wal` and `-shm` files, and the `.gesta` directory itself: a fresh
+  `init` reports 0770 for the directory and 0640 for the database, a directory an older build left at
+  0755 becomes 0750, and group access is kept because a shared checkout has one group. This is not
+  encryption: the pages are still SQLite plaintext, and `docs/limits.md` now says so, side by side with
+  what a sealed backup does instead. Measured 14/12/2026 with the built binary: a fresh store reports
+  `0o770` and `0o640`, and a directory and database set to 0755 and 0644 report `0o750` and `0o640`
+  after one `gesta status`.
 
 ## [0.16.1] - 2026-12-13
 
