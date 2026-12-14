@@ -31,6 +31,37 @@ The restore was checked by content, not by exit code: `sha256sum` of a 2 MB bina
 in the restored store are the same string, and `gesta fsck` reports `repository is consistent (61
 object(s), 0 orphan(s))`.
 
+## A second implementation, self-hosted
+
+The numbers above came from a hosted bucket. The same commands were run again against Garage 2.6.0 on
+loopback: a different S3 implementation, which checks the SigV4 signature itself and serves path-style
+requests over plain HTTP, so the client is not measured only against one vendor:
+
+```
+GESTA_S3_ENDPOINT              http://127.0.0.1:3900
+GESTA_S3_REGION                garage
+GESTA_BACKUP_URL               s3://backups/gesta-test
+```
+
+```
+push   0.05 s   sealed 1 change(s), 2 object(s)
+               1,132,646 bytes sealed from 1,132,544 (102 bytes of overhead)
+list   0.02 s   1 backup(s) under gesta-test
+pull   0.03 s   restored 1 change(s), 2 object(s), 1 branch(es), 0 tag(s)
+push --keep 2   the newest 2 are kept; older ones are deleted
+push --keep 1   1 backup(s) under gesta-test, after three pushes
+```
+
+The restore was checked by content, not by exit code: `sha256sum` of `a.txt` and of a 1 MiB random
+`big.bin` match the source store byte for byte (`5891b5b5...` and `63be8866...`), and `gesta fsck`
+reports `repository is consistent (2 object(s), 0 orphan(s))`. Three pushes kept 3, then 2, then 1
+object, so retention deletes by name on this implementation too.
+
+What these numbers do not show: transfer time. 1.13 MB against a bucket on the same machine in 0.05 s
+says the seal and the request are cheap, not that a 2 MB backup crosses a continent in 6 s; the hosted
+numbers above are the ones to quote for a transfer budget. The run used a debug build, which is slower
+than the release one.
+
 ## Restoring needs a store to land in
 
 `pull` replaces a repository's store, so it asks for a repository:
