@@ -55,7 +55,9 @@ pub fn db_path(root: &Path) -> PathBuf {
 const SCHEMA_VERSION: i64 = 11;
 
 pub fn open_db(root: &Path) -> ZResult<Connection> {
-    let conn = Connection::open(db_path(root))?;
+    let path = db_path(root);
+    let conn = Connection::open(&path)?;
+    tighten_store(&path);
     let timeout = busy_timeout_ms();
     conn.execute_batch(
         // Before WAL: a page size chosen after the database has a journal is ignored. 512 is the
@@ -72,6 +74,41 @@ pub fn open_db(root: &Path) -> ZResult<Connection> {
     )?;
     Ok(conn)
 }
+
+/// Take the "anyone on this machine" bits off the store and its siblings.
+///
+/// A repository created under the usual umask is 0644, and that file holds every blob the repository
+/// has ever committed plus the sealed rows the secret store keeps. Any other local account can read
+/// it. Group-shared repositories are a real setup, so the group bit is left alone: what is removed is
+/// the "other" bit, which only ever grants access to accounts the repository owner never chose.
+///
+/// Creation flags are not enough here. Existing repositories keep the mode an older build gave them,
+/// and the `-wal`/`-shm` files are made by SQLite beside the database, so the open path is the one
+/// place that reaches all three.
+#[cfg(unix)]
+fn tighten_store(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let drop_other = |p: &Path| {
+        if let Ok(meta) = std::fs::metadata(p) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o007 != 0 {
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode & 0o770));
+            }
+        }
+    };
+    drop_other(path);
+    for suffix in ["-wal", "-shm"] {
+        let mut sibling = path.as_os_str().to_os_string();
+        sibling.push(suffix);
+        drop_other(Path::new(&sibling));
+    }
+    if let Some(dir) = path.parent() {
+        drop_other(dir);
+    }
+}
+
+#[cfg(not(unix))]
+fn tighten_store(_path: &Path) {}
 
 /// How long a write waits for the lock before SQLite reports the database as busy.
 ///

@@ -193,6 +193,37 @@ lock was released. The status says the store
 is busy and the header says when to come back; the body still carries SQLite's message, so the operator
 learns which lock. There is no queue: a client that wants the push to survive contention retries it.
 
+## What sits in plain text on disk
+
+A backup is sealed and the store is not, which is the shape to know before handing a laptop to
+somebody.
+
+Every `backup` asks for a passphrase and refuses to write without one: on a terminal it prompts, and
+without a terminal it reads `GESTA_BACKUP_PASSPHRASE` and exits 2 rather than writing an unencrypted
+copy of the whole history. Measured on a one-file repository:
+
+```
+gesta backup b1.gbk                        exit 2  a backup must be sealed, so it needs a passphrase
+GESTA_BACKUP_PASSPHRASE=... gesta backup    exit 0  69,732 bytes, mode 0600
+grep -c <the committed text> b1.gbk        0 matches
+one byte flipped, verify-backup            exit 2  wrong passphrase, or the file was truncated or edited
+wrong passphrase, verify-backup            exit 2
+right passphrase, verify-backup            exit 0  1 change, 1 object, 1 branch
+restore-repo --yes b1.gbk                  exit 0  history is back, log shows the change
+```
+
+The store itself is not encrypted. `.gesta/gesta.db` holds the blobs, the changesets and the sealed
+secrets as rows, so anybody who can read that file can read the history. What this release changes is
+who can read it. A repository made under the usual umask is a 0644 database inside a 0755 directory,
+and every command that opens the store read-write now removes the "other" bit, so the database is
+0640 and `init` makes `.gesta` 0770. Measured with `stat -c %a`: a fresh repository reports `770` for
+the directory and `640` for the database, and a directory an older build left at 0755 becomes 0750.
+A store an older build left at 0644 is tightened by the next command that opens it, so an upgrade
+needs no migration. The group bit is left alone on purpose, because a repository shared with a group
+is a setup somebody chose.
+
+The working tree and `gesta export` are plain files, like any other directory.
+
 ## The rule this page follows
 
 If a limitation stops being true, the number beside it gets re-measured and the sentence goes. A limits

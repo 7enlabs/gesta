@@ -2690,3 +2690,66 @@ fn a_repository_stamped_by_0_13_3_gains_the_checkpoints_table() {
         SCHEMA_VERSION
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn opening_a_store_stops_other_accounts_reading_it() {
+    // A repository made under the usual umask is 0644 inside a 0755 directory, and that database
+    // holds every blob committed to the repository. The group bit is a deliberate setup for a shared
+    // repository, so the fix removes only the "other" bit; this test pins both halves.
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!("gesta-store-mode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".gesta")).unwrap();
+
+    let db = db_path(&root);
+    std::fs::write(&db, b"").unwrap();
+    for p in [&db, &root.join(".gesta")] {
+        std::fs::set_permissions(
+            p,
+            std::fs::Permissions::from_mode(if p == &db { 0o644 } else { 0o755 }),
+        )
+        .unwrap();
+    }
+    for suffix in ["-wal", "-shm"] {
+        let mut s = db.as_os_str().to_os_string();
+        s.push(suffix);
+        let p = std::path::PathBuf::from(s);
+        std::fs::write(&p, b"").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    assert_eq!(
+        std::fs::metadata(&db).unwrap().permissions().mode() & 0o777,
+        0o644,
+        "the fixture must start world readable"
+    );
+
+    let conn = open_db(&root).unwrap();
+
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode(&db),
+        0o640,
+        "the store must stop being readable by other accounts"
+    );
+    assert_eq!(mode(&root.join(".gesta")), 0o750, "the directory must too");
+    for suffix in ["-wal", "-shm"] {
+        let mut s = db.as_os_str().to_os_string();
+        s.push(suffix);
+        assert_eq!(
+            mode(std::path::Path::new(&s)),
+            0o640,
+            "a log beside the store carries the same rows, so it is tightened too"
+        );
+    }
+
+    // A group-shared layout is left as the owner set it: this drops a stray "other" bit, it does not
+    // impose 0600 on a repository somebody deliberately shared with a group.
+    drop(conn);
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let _ = open_db(&root).unwrap();
+    assert_eq!(mode(&db), 0o640);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
