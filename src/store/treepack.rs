@@ -219,4 +219,50 @@ mod tests {
         let blob = PackedTree::encode(&[(long, "hash".to_string())]);
         assert!(blob.is_empty());
     }
+
+    #[test]
+    fn no_mutated_blob_can_panic_the_reader() {
+        // Same reason as the stat cache: this blob is read back from disk, and a tree that panics
+        // the reader takes `status` down instead of falling back to the rows. A cut anywhere is
+        // never a whole tree, and every accepted mutant must still read end to end.
+        let source: Vec<_> = (0..64u8)
+            .map(|i| (format!("f{i:03}"), format!("h{i:03}")))
+            .collect();
+        let blob = PackedTree::encode(&source);
+        for cut in 0..blob.len() {
+            assert!(
+                PackedTree::decode(blob[..cut].to_vec()).is_none(),
+                "a blob cut to {cut} bytes was accepted"
+            );
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let (mut accepted, mut refused) = (0, 0);
+        for _ in 0..4_000 {
+            let mut m = blob.clone();
+            let hits = 1 + (next(&mut seed) % 3) as usize;
+            for _ in 0..hits {
+                let at = (next(&mut seed) as usize) % m.len();
+                m[at] ^= 1 << (next(&mut seed) % 8);
+            }
+            match PackedTree::decode(m) {
+                Some(tree) => {
+                    accepted += 1;
+                    for i in 0..tree.len() {
+                        let _ = tree.path(i);
+                        let _ = tree.hash(i);
+                    }
+                }
+                None => refused += 1,
+            }
+        }
+        assert!(refused > 0, "not one mutation was caught");
+        assert!(accepted > 0, "the fixtures never reached the reader");
+    }
+
+    fn next(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
 }

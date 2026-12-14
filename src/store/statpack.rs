@@ -262,4 +262,52 @@ mod tests {
         let blob = PackedStats::encode(&[row("a", 1, 1, "abc".to_string())]);
         assert!(blob.is_empty());
     }
+
+    #[test]
+    fn no_mutated_blob_can_panic_the_reader() {
+        // The blob sits on disk where a crash, a bad sector or an older build can reach it, so a
+        // reader that trusts its own bytes is a `status` that panics instead of falling back to the
+        // rows. Every accepted mutant must also stay readable end to end: an offset that is in
+        // bounds for the header but not for the body is exactly what an unchecked index would miss.
+        let rows: Vec<_> = (0..64u8)
+            .map(|i| row(&format!("f{i:03}"), i as i64, i as i64, hex(i)))
+            .collect();
+        let blob = PackedStats::encode(&rows);
+        for cut in 0..blob.len() {
+            assert!(
+                PackedStats::decode(blob[..cut].to_vec()).is_none(),
+                "a blob cut to {cut} bytes was accepted"
+            );
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let (mut accepted, mut refused) = (0, 0);
+        for _ in 0..4_000 {
+            let mut m = blob.clone();
+            let hits = 1 + (next(&mut seed) % 3) as usize;
+            for _ in 0..hits {
+                let at = (next(&mut seed) as usize) % m.len();
+                m[at] ^= 1 << (next(&mut seed) % 8);
+            }
+            match PackedStats::decode(m) {
+                Some(stats) => {
+                    accepted += 1;
+                    for i in 0..stats.len() {
+                        let _ = stats.path_at(i);
+                        let e = stats.entry(i);
+                        assert!(e.hash.len() <= HASH_LEN);
+                    }
+                }
+                None => refused += 1,
+            }
+        }
+        assert!(refused > 0, "not one mutation was caught");
+        assert!(accepted > 0, "the fixtures never reached the reader");
+    }
+
+    fn next(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
 }
