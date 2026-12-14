@@ -738,13 +738,11 @@ def main():
             # Advisory ids this project has looked at and accepted, with the reason and what would
             # remove it. An allowlist rather than a relaxed check: any other advisory still fails, and
             # an entry here that stops appearing in the scan is reported as stale so it cannot be
-            # carried forever by accident.
-            ACCEPTED = {
-                # "paste is no longer maintained", with no fixed version because there is no
-                # vulnerability to fix. It arrives from winfsp, the Windows filesystem driver behind
-                # `gesta mount`, which has no release that drops it. Removed when winfsp does.
-                "RUSTSEC-2024-0436",
-            }
+            # carried forever by accident. It is empty, and that is the useful state: `paste`
+            # (RUSTSEC-2024-0436) lived here while winfsp was the only crate pulling it in, and it left
+            # when winfsp 0.13.3 moved to `pastey`. A stale entry would have failed this step, which is
+            # how the set stays honest instead of growing.
+            ACCEPTED = set()
             seen = set(re.findall(r"RUSTSEC-\d{4}-\d{4}", out))
             unexpected = seen - ACCEPTED
             stale = ACCEPTED - seen

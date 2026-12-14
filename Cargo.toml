@@ -80,7 +80,7 @@ notify = "9"
 fuser = "0.19"
 
 [target.'cfg(windows)'.dependencies]
-winfsp = "0.13.2"
+winfsp = "0.13.3"
 winfsp-sys = "0.12.1"
 
 [features]
@@ -101,5 +101,5 @@ panic = "abort"
 strip = true
 
 [target.'cfg(windows)'.build-dependencies]
-winfsp = "0.13.2"
+winfsp = "0.13.3"
 embed-resource = "3"

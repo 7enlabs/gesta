@@ -157,17 +157,15 @@ commands read, so a dashboard cannot drift from `gesta status` or `gesta remote 
   is capped by the inflate guard (1 GiB per object, 2 GiB total). A repository past that needs
   `GESTA_MAX_INFLATED_BYTES` and `GESTA_MAX_INFLATED_TOTAL_BYTES` raised, plus the memory to match.
 
-## 7. The one dependency warning that is accepted, and why
+## 7. The dependency warning that was accepted, and is now gone
 
-`cargo audit` reports `paste` as unmaintained (`RUSTSEC-2024-0436`, no fixed upgrade). The gate reads
-only vulnerabilities, so this is a warning rather than a failure, and this section is the reason it
-stays one instead of someone silencing it with an `ignore` nobody can explain later.
+`cargo audit` used to report `paste` as unmaintained (`RUSTSEC-2024-0436`, no fixed upgrade). The gate
+reads only vulnerabilities, so it was a warning rather than a failure, and this section existed so the
+reason stayed written down instead of being silenced with an `ignore` nobody could explain later.
 
-`paste` is not a dependency of gesta. `cargo tree -i paste --target all` puts it under `winfsp`, which
-is a `cfg(windows)` dependency: it is the driver `gesta mount` uses on Windows, and `paste` is the proc
-macro behind its generated bindings. `winfsp` lists it under
-`[target."cfg(windows)".dependencies.paste]` with no feature to turn it off, so it cannot be removed
-without replacing the mount driver. Unix builds never compile it, and CI builds Windows on every PR.
+`paste` was never a dependency of gesta. `cargo tree -i paste --target all` put it under `winfsp`, a
+`cfg(windows)` dependency: the driver `gesta mount` uses on Windows, with `paste` as the proc macro
+behind its generated bindings and no feature to turn it off.
 
 **An earlier version of this section said `winfsp` was a build dependency only, and it was wrong.**
 Dropping it from `[target.'cfg(windows)'.build-dependencies]` - where it was borrowed for one
@@ -175,18 +173,30 @@ Dropping it from `[target.'cfg(windows)'.build-dependencies]` - where it was bor
 after inlining that build helper into `build.rs` and deleting the build dependency, `cargo tree -i
 paste --target all` still printed `winfsp -> gesta`, and `cargo audit` still reported the warning. The
 inlining was reverted: it would have moved a link flag into hand-written code that no non-Windows job
-compiles, in exchange for a warning that did not go away.
+compiles, in exchange for a warning that did not go away. The lesson is the one that outlived the
+warning: check the dependency graph, not the manifest section you are looking at.
 
-If `winfsp` ever loses the dependency, `cargo audit` goes quiet on its own. If either one gains an
-actual vulnerability rather than a maintenance warning, the gate fails and this section is wrong -
-which is the point of writing down what was accepted rather than leaving it to memory.
+**The fix arrived from upstream on 14/12/2026.** `SnowflakePowered/winfsp-rs#62` replaced the single
+proc macro with `pastey`, the maintained fork, and merged as `4f204405`. The crate came out the same
+day as `winfsp 0.13.3+winfsp-2.1`, which is a one-line dependency difference: `paste ^1` out,
+`pastey ^0.2` in. Bumping the dependency is all gesta needed, and what the bump answered here:
 
-**A pull request upstream is open and unmerged, which means the warning is still ours.**
-`SnowflakePowered/winfsp-rs#62` changes the one line to `pastey`, the maintained fork, and reports
-`mergeable: True` - but it sits in a fork awaiting a maintainer. An earlier note in this repository
-said `cargo tree -i paste` no longer matched after that change; it was measured on the fork, not here.
-Measured here today: `paste v1.0.15 -> winfsp v0.13.2+winfsp-2.1 -> gesta`, and `cargo audit` still
-reports `RUSTSEC-2024-0436`. The claim is withdrawn.
+```
+cargo tree -i paste --target all    error: package ID specification `paste` did not match any packages
+cargo tree -i pastey --target all   pastey v0.2.3 -> winfsp v0.13.3+winfsp-2.1 -> gesta
+cargo audit                         192 crate dependencies, no warning printed, exit 0
+```
+
+The gate stopped needing the allowlist entry at the same moment: `ACCEPTED` in `bench/gate.py` is now
+empty, and had the entry been left in it, the scan would have called it stale and failed the step. An
+allowlist that is not trimmed when its reason disappears turns into a place where the next warning
+hides.
+
+What the bump does not prove is that the Windows mount still builds, because a Linux worker has no
+MSVC headers: `cargo check --target x86_64-pc-windows-gnu` stops in `winfsp-sys`' bindgen step at
+mingw's intrinsics headers, before reaching a line of gesta. The Windows job in CI is what builds that
+target, so a dependency change that touches only `cfg(windows)` is merged on the strength of the
+Windows job, not of a local build.
 
 ### The three that were yanked, and are not any more
 
@@ -198,6 +208,9 @@ one next to it. 1.0.228 was clean, 1.0.230 was newer still, so `cargo update -p 
 ```
 4 allowed warnings found   ->   1 allowed warning found
 ```
+
+That last one was `paste`, and it went to zero when the bump above landed, while these three had been
+fixed two days earlier by a version pin.
 
 `serde` was never declared in this `Cargo.toml` - it arrives through the dependencies - which is why
 the yanked version survived until something looked at the audit output rather than the build result.
