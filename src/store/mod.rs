@@ -344,6 +344,10 @@ pub(crate) fn open_store_file(path: &Path) -> ZResult<Connection> {
 fn open_store_file_with_passphrase(path: &Path, pass: Option<&str>) -> ZResult<Connection> {
     let existed = has_content(path);
     let conn = Connection::open(path)?;
+    // Same rule as `open_db_with_passphrase`: a new file is never keyed by the environment being
+    // set, so a backup staged while another test or shell has the variable does not come out
+    // encrypted beside a plaintext source (SQLCipher's backup API refuses mixed pairs).
+    let pass = if existed { pass } else { None };
     apply_store_key(&conn, path, pass, existed)?;
     tighten_store(path);
     Ok(conn)

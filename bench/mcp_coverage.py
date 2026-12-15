@@ -69,6 +69,7 @@ CLI = {
     "review": "review queue",
     "mcp": "the server itself",
     "attach": "imports a git repository; a one-time migration an operator runs",
+    "store": "encrypts or decrypts the store at rest; an explicit operator action",
     "serve": "long-running server",
     "watch": "long-running watcher",
     "mount": "filesystem mount",

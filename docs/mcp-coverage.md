@@ -36,6 +36,7 @@ no longer appears in `src/transport/mcp.rs`.
 | `name-rev` | CLI | naming a revision is covered by gesta_log/gesta_ls |
 | `shortlog` | CLI | reporting, not a daily agent act |
 | `reflog` | CLI | reporting, not a daily agent act |
+| `store` | CLI | encrypts or decrypts the store at rest; an explicit operator action |
 | `backup` | CLI | operator backup |
 | `backup-remote` | CLI | operator backup to S3 |
 | `verify-backup` | CLI | operator check |
