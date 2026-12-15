@@ -17,19 +17,17 @@ use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::{bad, ZResult};
 
-const MAGIC: &[u8; 8] = b"GSEALED2";
+const MAGIC: &[u8; 8] = b"GSEALED3";
 /// Plaintext bytes per block; only the last block may be shorter.
 const BLOCK: usize = 64 * 1024;
 const TAG: usize = 16;
-/// Distinct from every other use of the passphrase (`derive_key` salts the credential store too).
-const SALT: &[u8] = b"gesta-store-file-v1";
-/// Per-file random nonce prefix in the header, so two files under one key never share a nonce.
-const PREFIX: usize = 8;
-const HEADER: usize = MAGIC.len() + PREFIX;
+/// Random per-file salt in the header: every file has its own key and nonce prefix.
+const SALT_LEN: usize = 32;
+const HEADER: usize = MAGIC.len() + SALT_LEN;
 const LAST: u32 = 1 << 31;
 
-fn key(pass: &str) -> ZResult<LessSafeKey> {
-    let bytes = crate::support::secrets::derive_key(pass, SALT)?;
+fn key(pass: &str, salt: &[u8]) -> ZResult<LessSafeKey> {
+    let bytes = crate::support::secrets::derive_key(pass, salt)?;
     let unbound = UnboundKey::new(&CHACHA20_POLY1305, &bytes)
         .map_err(|_| bad("could not build the store file cipher"))?;
     Ok(LessSafeKey::new(unbound))
@@ -38,8 +36,8 @@ fn key(pass: &str) -> ZResult<LessSafeKey> {
 /// The high bit marks the last block, so a truncated file is refused rather than read short.
 fn nonce(prefix: &[u8], counter: u32) -> [u8; 12] {
     let mut n = [0u8; 12];
-    n[..PREFIX].copy_from_slice(prefix);
-    n[PREFIX..].copy_from_slice(&counter.to_be_bytes());
+    n[..8].copy_from_slice(prefix);
+    n[8..].copy_from_slice(&counter.to_be_bytes());
     n
 }
 
@@ -50,18 +48,18 @@ pub fn is_sealed(bytes: &[u8]) -> bool {
 
 /// Encrypt `plain` for storage in a file beside the store.
 pub fn seal(pass: &str, plain: &[u8]) -> ZResult<Vec<u8>> {
-    let key = key(pass)?;
     let blocks = plain.len().div_ceil(BLOCK).max(1);
     if blocks > LAST as usize {
         return Err(bad("store file is too large to seal"));
     }
-    let mut prefix = [0u8; PREFIX];
+    let mut salt = [0u8; SALT_LEN];
     SystemRandom::new()
-        .fill(&mut prefix)
-        .map_err(|_| bad("could not draw a nonce for a store file"))?;
+        .fill(&mut salt)
+        .map_err(|_| bad("could not draw a salt for a store file"))?;
+    let key = key(pass, &salt)?;
     let mut out = Vec::with_capacity(HEADER + plain.len() + blocks * TAG);
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&prefix);
+    out.extend_from_slice(&salt);
     for i in 0..blocks {
         let start = i * BLOCK;
         let end = (start + BLOCK).min(plain.len());
@@ -69,7 +67,7 @@ pub fn seal(pass: &str, plain: &[u8]) -> ZResult<Vec<u8>> {
         let last = i + 1 == blocks;
         let counter = i as u32 | if last { LAST } else { 0 };
         key.seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(nonce(&prefix, counter)),
+            Nonce::assume_unique_for_key(nonce(&salt[..8], counter)),
             Aad::from(&out[..HEADER]),
             &mut block,
         )
@@ -84,8 +82,8 @@ pub fn open(pass: &str, sealed: &[u8]) -> ZResult<Vec<u8>> {
     if !is_sealed(sealed) || sealed.len() < HEADER {
         return Err(bad("not a sealed store file"));
     }
-    let key = key(pass)?;
-    let prefix = &sealed[MAGIC.len()..HEADER];
+    let salt = &sealed[MAGIC.len()..HEADER];
+    let key = key(pass, salt)?;
     let mut rest = &sealed[HEADER..];
     let mut out = Vec::with_capacity(rest.len());
     let mut i = 0u32;
@@ -102,7 +100,7 @@ pub fn open(pass: &str, sealed: &[u8]) -> ZResult<Vec<u8>> {
         let counter = i | if last { LAST } else { 0 };
         let plain = key
             .open_in_place(
-                Nonce::assume_unique_for_key(nonce(prefix, counter)),
+                Nonce::assume_unique_for_key(nonce(&salt[..8], counter)),
                 Aad::from(&sealed[..HEADER]),
                 &mut block,
             )
