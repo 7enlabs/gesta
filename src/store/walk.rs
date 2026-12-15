@@ -660,10 +660,10 @@ fn scan_files_inner(
     descend_conventions: bool,
     descend_paths: &[String],
 ) -> std::io::Result<Walked> {
-    // Two phases, because they cost different things and only one of them parallelises. Readdir is
-    // one call per directory and the walk is already cheap; stat is one syscall per file and on this
-    // filesystem it dominates. Measured on 100,003 files: 78 ms of stats against 17 ms of readdir,
-    // and the stats fall to 23.7 ms with four threads while the walk does not move.
+    // Two phases, because they cost different things and both parallelise only over enough work.
+    // Readdir is one call per directory and cheap per call, so the walk ran on one thread while the
+    // stats spread over four. On a 100,003-file tree that left 52 ms of readdir beside 33 ms of
+    // stats on this box, so once a walk has a wide frontier the listing threads too.
     let mut found: Vec<(String, PathBuf)> = Vec::new();
     // The directory being walked, with its relative path already built. Carrying the prefix down the
     // stack means a file's repository path is one concatenation instead of a component walk over an
@@ -675,88 +675,101 @@ fn scan_files_inner(
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     // Convention directories met at this level, so `status` can name them instead of staying silent.
     let mut skipped_dirs: Vec<String> = Vec::new();
+    // Narrow trees - one package, a handful of subdirectories - stay on this loop: the root's own
+    // readdir has to happen before a thread is worth spawning, and a serial walk cannot lose order.
+    // A frontier past WALK_MIN_PENDING is a flat or wide tree, and reading those directories in
+    // parallel is the only part of the walk that was left serial.
+    let mut wide = false;
     while let Some((dir, prefix)) = stack.pop() {
-        dirs_seen += 1;
-        let entries = match fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        for entry in entries {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            // The name is compared without allocating: a String per entry was
-            // 8000 allocations on a large tree for a four word lookup.
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            // `file_type()` costs nothing: readdir already reported the type, and this just reads it
-            // out of the entry. `metadata()` is a stat per entry, which measured 122 ms over 100,000
-            // files against 21.7 ms for readdir alone. An earlier comment here said metadata cost
-            // nothing beyond readdir, which a measurement in this container contradicts.
-            //
-            // Directories are decided by file_type. A file still needs its metadata, because the
-            // scan compares size and mtime, and a symlink is treated as a file whose stat is taken
-            // without following it, which is what metadata() does.
-            let ftype = match entry.file_type() {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-            // Only a directory is skipped. The list names directories never descended into, and
-            // checking it before the type test dropped a regular file called `build` or `dist` from
-            // every scan with no warning - a file the user asked to track and never could.
-            let is_convention = CONVENTION_DIRS.contains(&name.as_ref());
-            let is_vcs = SKIP_DIRS.contains(&name.as_ref()) && !is_convention;
-            // A convention directory is walked when the caller asked for everything, or when an
-            // explicit path names a file inside it. A VCS directory never is, on any call, because it
-            // is not content under any name.
-            let dir_rel = if prefix.is_empty() {
-                name.to_string()
-            } else {
-                format!("{}/{}", prefix, name)
-            };
-            let named = descend_paths.iter().any(|p| {
-                let p = p.trim_start_matches("./").trim_end_matches('/');
-                p == dir_rel || p.starts_with(&(dir_rel.clone() + "/"))
-            });
-            if ftype.is_dir() && (is_vcs || (is_convention && !descend_conventions && !named)) {
-                // The VCS directories are never content, so they are not worth mentioning. The rest
-                // are named so a caller can say "I did not look in build/".
-                if is_convention {
-                    skipped_dirs.push(dir_rel);
-                }
-                continue;
-            }
-            // One allocation: the prefix, a separator and the name. A `PathBuf` was built here before
-            // and thrown away for every file the cache could answer for, which is most of them.
-            let mut rel = String::with_capacity(prefix.len() + 1 + name.len());
-            if !prefix.is_empty() {
-                rel.push_str(&prefix);
-                rel.push('/');
-            }
-            rel.push_str(&name);
-            let is_dir = ftype.is_dir();
-            let ign_t0 = std::time::Instant::now();
-            let ign = rules.is_ignored(&rel, is_dir);
-            ign_ns += ign_t0.elapsed().as_nanos() as u64;
-            if is_dir {
-                if ign {
-                    continue;
-                }
-                if is_inside_sub(&rel, exclude) {
-                    continue;
-                }
-                stack.push((entry.path(), rel));
-                continue;
-            }
-            // Not a directory: a file, a symlink, or a socket. The stat is taken below, in the
-            // second phase, because taking it here is what made the walk serial.
-            if is_dir || ign {
-                continue;
-            }
-            entries_seen += 1;
-            found.push((rel, entry.path()));
+        let batch = scan_one_dir(
+            &dir,
+            &prefix,
+            rules,
+            exclude,
+            descend_conventions,
+            descend_paths,
+        );
+        entries_seen += batch.entries;
+        dirs_seen += batch.dirs;
+        ign_ns += batch.ign_ns;
+        found.extend(batch.found);
+        skipped_dirs.extend(batch.skipped);
+        stack.extend(batch.children);
+        if stack.len() >= WALK_MIN_PENDING {
+            wide = true;
+            break;
         }
+    }
+    if wide && !stack.is_empty() {
+        let next = std::sync::Mutex::new(stack);
+        let results = std::sync::Mutex::new(Vec::<DirBatch>::new());
+        let active = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..WALK_THREADS {
+                scope.spawn(|| {
+                    let mut mine: Vec<DirBatch> = Vec::new();
+                    loop {
+                        // Popping a job and marking it active happens under the same lock: a worker
+                        // that saw an empty queue while another had popped but not yet incremented
+                        // would leave with children still to be pushed.
+                        let job = {
+                            let mut q = match next.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            match q.pop() {
+                                Some(j) => {
+                                    active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    Some(j)
+                                }
+                                None => None,
+                            }
+                        };
+                        let Some((dir, prefix)) = job else {
+                            if active.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                                break;
+                            }
+                            std::thread::yield_now();
+                            continue;
+                        };
+                        let mut batch = scan_one_dir(
+                            &dir,
+                            &prefix,
+                            rules,
+                            exclude,
+                            descend_conventions,
+                            descend_paths,
+                        );
+                        let children = std::mem::take(&mut batch.children);
+                        if !children.is_empty() {
+                            let mut q = match next.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            q.extend(children);
+                        }
+                        active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        mine.push(batch);
+                    }
+                    let mut out = match results.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    out.extend(mine);
+                });
+            }
+        });
+        let Ok(batches) = results.into_inner() else {
+            return Err(std::io::Error::other("walk workers panicked"));
+        };
+        for batch in batches {
+            entries_seen += batch.entries;
+            dirs_seen += batch.dirs;
+            ign_ns += batch.ign_ns;
+            found.extend(batch.found);
+            skipped_dirs.extend(batch.skipped);
+        }
+        skipped_dirs.sort();
     }
     // The stats, spread over a few threads. Four is where the measurement peaked: two left the
     // filesystem idle between calls, eight spent more on handoff than the stat saved, and the curve
@@ -787,6 +800,126 @@ fn scan_files_inner(
     }
     Ok((statted, skipped_dirs))
 }
+
+/// What one directory's readdir produced, kept apart so the same code serves the serial walk and
+/// the parallel one. Counters travel with the batch rather than through shared atomics: the walk
+/// touches no shared state per entry, and a thread that ends mid-walk loses nothing.
+struct DirBatch {
+    found: Vec<(String, PathBuf)>,
+    children: Vec<(PathBuf, String)>,
+    skipped: Vec<String>,
+    entries: u64,
+    dirs: u64,
+    ign_ns: u64,
+}
+
+/// Read one directory and sort its entries into files to stat, subdirectories to walk, and
+/// convention directories left out.
+fn scan_one_dir(
+    dir: &Path,
+    prefix: &str,
+    rules: &IgnoreRules,
+    exclude: &[String],
+    descend_conventions: bool,
+    descend_paths: &[String],
+) -> DirBatch {
+    let mut batch = DirBatch {
+        found: Vec::new(),
+        children: Vec::new(),
+        skipped: Vec::new(),
+        entries: 0,
+        dirs: 1,
+        ign_ns: 0,
+    };
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return batch,
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        // The name is compared without allocating: a String per entry was
+        // 8000 allocations on a large tree for a four word lookup.
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // `file_type()` costs nothing: readdir already reported the type, and this just reads it
+        // out of the entry. `metadata()` is a stat per entry, which measured 122 ms over 100,000
+        // files against 21.7 ms for readdir alone. An earlier comment here said metadata cost
+        // nothing beyond readdir, which a measurement in this container contradicts.
+        //
+        // Directories are decided by file_type. A file still needs its metadata, because the
+        // scan compares size and mtime, and a symlink is treated as a file whose stat is taken
+        // without following it, which is what metadata() does.
+        let ftype = match entry.file_type() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        // Only a directory is skipped. The list names directories never descended into, and
+        // checking it before the type test dropped a regular file called `build` or `dist` from
+        // every scan with no warning - a file the user asked to track and never could.
+        let is_convention = CONVENTION_DIRS.contains(&name.as_ref());
+        let is_vcs = SKIP_DIRS.contains(&name.as_ref()) && !is_convention;
+        // A convention directory is walked when the caller asked for everything, or when an
+        // explicit path names a file inside it. A VCS directory never is, on any call, because it
+        // is not content under any name.
+        let dir_rel = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}/{}", prefix, name)
+        };
+        let named = descend_paths.iter().any(|p| {
+            let p = p.trim_start_matches("./").trim_end_matches('/');
+            p == dir_rel || p.starts_with(&(dir_rel.clone() + "/"))
+        });
+        if ftype.is_dir() && (is_vcs || (is_convention && !descend_conventions && !named)) {
+            // The VCS directories are never content, so they are not worth mentioning. The rest
+            // are named so a caller can say "I did not look in build/".
+            if is_convention {
+                batch.skipped.push(dir_rel);
+            }
+            continue;
+        }
+        // One allocation: the prefix, a separator and the name. A `PathBuf` was built here before
+        // and thrown away for every file the cache could answer for, which is most of them.
+        let mut rel = String::with_capacity(prefix.len() + 1 + name.len());
+        if !prefix.is_empty() {
+            rel.push_str(prefix);
+            rel.push('/');
+        }
+        rel.push_str(&name);
+        let is_dir = ftype.is_dir();
+        let ign_t0 = std::time::Instant::now();
+        let ign = rules.is_ignored(&rel, is_dir);
+        batch.ign_ns += ign_t0.elapsed().as_nanos() as u64;
+        if is_dir {
+            if ign {
+                continue;
+            }
+            if is_inside_sub(&rel, exclude) {
+                continue;
+            }
+            batch.children.push((entry.path(), rel));
+            continue;
+        }
+        // Not a directory: a file, a symlink, or a socket. The stat is taken later, over the whole
+        // list, because taking it here is what made the walk serial.
+        if ign {
+            continue;
+        }
+        batch.entries += 1;
+        batch.found.push((rel, entry.path()));
+    }
+    batch
+}
+
+/// How many threads the directory walk uses once its frontier is wide.
+const WALK_THREADS: usize = 4;
+
+/// Pending directories at which the walk hands the remaining frontier to threads. Below this the
+/// spawn costs more than the readdir it would share, and narrow trees never cross it.
+const WALK_MIN_PENDING: usize = 16;
 
 /// How many threads the stat phase uses.
 ///
@@ -1217,6 +1350,40 @@ mod tests {
             !all_paths.iter().any(|p| p.starts_with(".gesta/")),
             "the repository's own database is never repository content, even to a full scan"
         );
+    }
+
+    #[test]
+    fn a_wide_tree_is_walked_in_parallel_without_losing_or_repeating_a_file() {
+        // The serial walk handed a wide frontier to four threads. A race there drops a directory
+        // whose children were still being pushed, or walks one twice; the only way to see it is a
+        // tree wider than WALK_MIN_PENDING with nested directories under every top-level entry, so
+        // workers push new jobs while others are still draining the queue.
+        let tmp = tmpdir("wide");
+        let mut expected: Vec<String> = Vec::new();
+        for i in 0..24 {
+            let top = format!("pkg{i:02}");
+            fs::create_dir_all(tmp.join(&top).join("src").join("deep")).unwrap();
+            fs::write(tmp.join(&top).join("lib.rs"), "x").unwrap();
+            fs::write(tmp.join(&top).join("src").join("main.rs"), "x").unwrap();
+            fs::write(tmp.join(&top).join("src").join("deep").join("a.rs"), "x").unwrap();
+            expected.push(format!("{top}/lib.rs"));
+            expected.push(format!("{top}/src/main.rs"));
+            expected.push(format!("{top}/src/deep/a.rs"));
+        }
+        fs::create_dir_all(tmp.join("build")).unwrap();
+        fs::write(tmp.join("build/keep.txt"), "x").unwrap();
+        let r = rules(&["*.log"]);
+        fs::write(tmp.join("pkg00/drop.log"), "x").unwrap();
+
+        let (files, skipped) = scan_files_counting_skips(&tmp, &r, &[]).unwrap();
+        let mut got: Vec<String> = files.iter().map(|(p, _)| p.clone()).collect();
+        got.sort();
+        expected.sort();
+        assert_eq!(
+            got, expected,
+            "every file exactly once, across all worker threads"
+        );
+        assert_eq!(skipped, vec!["build".to_string()]);
     }
 
     #[test]

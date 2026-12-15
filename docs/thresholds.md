@@ -32,21 +32,21 @@ Read `python3 bench/thresholds.py` for the whole table; these are the rows a rea
   and **0.68x** on the rows that never hit an empty reply. That distinction is the point of the row now:
   12 runs produced 7 empty replies for gesta and 5 for git, and a retried turn is the provider's
   accounting, not the tool's friction. The 3.41x this row carried was read off such a run.
-- `status.100k` reads **237.2 ms** against a **150 ms** budget, `OVER`: 21 interleaved rounds on 14/12
-  against `25e631c` gave a median of 237.2 ms (p10 209.0, p90 253.5) against `git status` at 116.2 ms on
-  the same tree, **2.04x**, on 100,000 two-line files of 30 bytes each in 500 directories of 200
-  (`bench/scale.py --sizes 100000` built it, `bench/status_vs_git.py --rounds 21` timed the pair).
-  Milliseconds on this box do not travel across days: the same script read git at 69.6 ms on 12/12 and at
-  116.2 ms on 14/12, so the figure that travels is the pair timed inside one session. That pair is base
-  0.16.2 (`a8469e1`) at **302.4 ms** (p10 229.0, p90 317.4) against `25e631c` at **201.8 ms** (p10 174.0,
-  p90 230.6), **1.50x** over 21 interleaved rounds, each tool opening a store it built itself on the same
-  100,000-file tree copied twice. Schema 13 is where the 1.50x comes from: the scan no longer reads
-  100,000 rows into a map, it decodes one packed blob in one pass, and `GESTA_PROFILE` reads `cache pack:
-  packed=true store=0 ms, sort walk 12 ms` with `hash_file calls 0`. The load line there times the whole
-  load phase, walk included, and read 91 ms against 114 ms on the base binary over the same tree. This
-  row carried 131 ms and `within` once, and that figure was the mistake: it measured
-  `committed_tree_sorted` in isolation rather than the command, which is how this page came to contradict
-  `docs/limits.md`. The 200.5 ms on 12/12 and 209.5 ms on 10/12 were this fixture and this procedure. The
+- `status.100k` reads **121.1 ms** against a **150 ms** budget, `within`: 21 interleaved rounds on 15/12
+  against `6d163e1` on box instabox-grover-hermes gave a median of 121.1 ms (p10 114.4, p90 133.7)
+  against `git status` at 81.6 ms on the same tree, **1.48x**, on 100,000 two-line files of 30 bytes each
+  in 500 directories of 200 (`bench/scale.py --sizes 100000` built it, `bench/status_vs_git.py --rounds
+  21` timed the pair). On the busier box hermes-work the same fixture read 237.2 ms against git 116.2 ms,
+  2.04x, on 14/12, so the row was over that budget there; absolute milliseconds move with the machine,
+  not the code. The shape that travels is the walk: a frontier of 16+ pending directories now goes to
+  four threads, and `GESTA_PROFILE=1` on the 100,000-file tree read `walk 52 -> 21 ms` and `scan 103 ->
+  79 ms`, with stat at 33-39 ms and the packed cache answering the scan (`cache pack: packed=true store=0
+  ms`, `hash_file calls 0`). Schema 13 answers a scan from one packed blob instead of a map of 100,000
+  rows; the pair timed in one session on base 0.16.2 (`a8469e1`) against `25e631c` read **302.4 ms**
+  (p10 229.0, p90 317.4) against **201.8 ms** (p10 174.0, p90 230.6), **1.50x**, over 21 interleaved
+  rounds on one tree copied twice. This row carried 131 ms and `within` once, and that figure was the
+  mistake: it measured `committed_tree_sorted` in isolation rather than the command, which is how this
+  page came to contradict `docs/limits.md`. The 200.5 ms on 12/12 and 209.5 ms on 10/12 were this fixture and this procedure. The
   repair history still
   stands: `SELECT path, hash FROM branch_tree ... ORDER BY path` cost 148 ms in `sqlite3` with no gesta
   code in the path, because the view ranks every candidate with

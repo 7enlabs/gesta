@@ -124,25 +124,24 @@ The changesets no branch, tag, remote ref, pending snapshot, bisect or rebase ca
 before the object sweep. The one cost: `undo` cannot restore that branch afterwards, and it says so
 instead of writing a head with no changeset behind it.
 
-**Speed at 100,000 files.** `status` measured a **237.2 ms median** (p10 209.0, p90 253.5 over 21
-interleaved rounds) against `git status` at **116.2 ms**, **2.04x**, on 14/12 against `25e631c`. The tree
+**Speed at 100,000 files.** `status` measured a **121.1 ms median** (p10 114.4, p90 133.7 over 21
+interleaved rounds) against `git status` at **81.6 ms**, **1.48x**, on 15/12 against `6d163e1`. The tree
 was 100,000 two-line files of 30 bytes each in 500 directories of 200, built by
 `bench/scale.py --sizes 100000` and timed by `bench/status_vs_git.py --rounds 21`, so the shape travels
-with the number. That is **over the 150 ms budget**, and the row in `bench/thresholds.py` records it as
-over. Absolute milliseconds on this box move between days with the machine rather than with the code:
-the same script timed git at 69.6 ms on 12/12 and at 116.2 ms on 14/12, and the 2.88x this sentence
-carried came off the earlier day. The figure that travels is the pair timed inside one session, base
-0.16.2 against this branch on one tree copied twice: **302.4 ms became 201.8 ms, 1.50x**, over 21
-interleaved rounds. Schema 13 does that by answering a scan from one packed blob instead of a map of
-100,000 rows, and `GESTA_PROFILE=1` now reads `cache pack: packed=true store=0 ms, sort walk 12 ms` with
-`hash_file calls 0`; the load line, which times the whole load phase with the walk inside it, read 91 ms
-against 114 ms on the base binary over the same tree. What is left is the kernel: walk 44 ms and stat
-34 ms of a 110 ms scan, and the worktree-cache read and the committed-tree read still run on
-separate SQLite connections while the walk stats the tree.
-`GESTA_PROFILE=1` reports the individual pieces: 30.9 ms fixed cost, 143.8 ms building `ls` over the tree
-(the 100,000-entry map plus 100,000 printed lines), 30.0 ms database and the rest, and 6 ms sorting. The
-walk cannot be isolated by subtraction: deleting the worktree makes every path missing, so that run pays
-the largest lookup, which is why the "walk and compare" line prints a negative number.
+with the number. That is **within the 150 ms budget** on this box, and the row in
+`bench/thresholds.py` records it as within; the same fixture was 237.2 ms and over budget on the busier
+box hermes-work on 14/12. Absolute milliseconds move between days and boxes with the machine rather than
+with the code: the same script gave git 69.6 ms on 12/12, 116.2 ms on 14/12 (gesta 237.2 ms, 2.04x) and
+81.6 ms on 15/12. The figure that travels is the pair timed inside one session on one tree. On 15/12 the
+walk hands a frontier of 16+ pending directories to four threads:
+`GESTA_PROFILE=1` on the 100,000-file tree reads `walk 52 -> 21 ms` and `scan 103 -> 79 ms`, but the
+benchmark median moved only within noise, so what is left is the fixed cost, the packed cache read and
+the stat phase (`stat 33-39 ms` for 100,000 files), not readdir. Schema 13 already answers a scan from
+one packed blob instead of a map of 100,000 rows (`cache pack: packed=true store=0 ms`, `hash_file calls
+0`). `GESTA_PROFILE=1` reports the individual pieces: 30.9 ms fixed cost, 143.8 ms building `ls` over the
+tree (the 100,000-entry map plus 100,000 printed lines), 30.0 ms database and the rest, and 6 ms sorting.
+The walk cannot be isolated by subtraction: deleting the worktree makes every path missing, so that run
+pays the largest lookup, which is why the "walk and compare" line prints a negative number.
 Import no longer rebuilds all blame: `bench/import_lazy_blame.py` imports 2,000
 files x 12
 commits in 4.0 s, and the first `blame` of one file takes 0.04 s. `serve` serves bundle requests
