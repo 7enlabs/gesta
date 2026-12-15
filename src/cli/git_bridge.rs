@@ -427,8 +427,11 @@ fn import_with(
     // `v1.0`, `v2.0`, the import printed "imported 3 commit(s)" and `tag --list` then answered
     // "no tags". A tag is a ref like a branch, and losing it silently is the kind of gap that makes a
     // migration unusable rather than inconvenient.
-    let tag_refs = repo.tags()?;
-    for (name, git_sha) in &tag_refs {
+    let tag_refs = repo.tag_refs()?;
+    for (name, (ref_sha, peeled)) in &tag_refs {
+        // An annotated tag's ref names a tag object; the commit is one `object` line inside it. The
+        // body is kept so an export can write the same object back and its signature still verifies.
+        let (git_sha, tag_body) = repo.tag_target(ref_sha, peeled.as_deref())?;
         // The changeset is found by the git commit it became, which `import` already recorded.
         let cs: Option<String> = conn
             .query_row(
@@ -440,9 +443,12 @@ fn import_with(
         match cs {
             Some(id) => {
                 conn.execute(
-                    "INSERT INTO tags(name, changeset_id, message, created_at) VALUES(?1,?2,NULL,?3)
-                     ON CONFLICT(name) DO UPDATE SET changeset_id = excluded.changeset_id",
-                    rusqlite::params![name, id, crate::now()],
+                    "INSERT INTO tags(name, changeset_id, message, created_at, git_tag)
+                     VALUES(?1,?2,NULL,?3,?4)
+                     ON CONFLICT(name) DO UPDATE SET
+                        changeset_id = excluded.changeset_id,
+                        git_tag = excluded.git_tag",
+                    rusqlite::params![name, id, crate::now(), tag_body.map(hex::encode)],
                 )?;
                 out.tags.push(name.clone());
             }
@@ -1022,18 +1028,24 @@ fn export_into(
     //
     // A tag points at the git commit its changeset became, and a changeset that was not exported on
     // this run has no mapping - a tag on an unreachable changeset is not exportable, and saying so is
-    // better than writing a ref that names nothing. Annotated tags are not reconstructed: the store
-    // records a message, but git's tag object also carries a tagger and a signature this repository
-    // has no field for, so a lightweight ref is the honest representation of what is known.
-    let tags: Vec<(String, String)> = {
-        let mut stmt = conn.prepare("SELECT name, changeset_id FROM tags ORDER BY name")?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    // better than writing a ref that names nothing. An annotated tag imported from git carries its
+    // original tag object in `git_tag`, and that object is written back: byte for byte when the
+    // commit hash did not change, so a signature over it still verifies; repointed at the new commit
+    // with its signature dropped when it did. Everything else stays a lightweight ref.
+    let tags: Vec<(String, String, Option<String>)> = {
+        let mut stmt =
+            conn.prepare("SELECT name, changeset_id, git_tag FROM tags ORDER BY name")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for (name, changeset) in tags {
+    for (name, changeset, git_tag) in tags {
         match mapped_all.get(&changeset) {
             Some(git) => {
-                repo.write_ref(&format!("refs/tags/{}", name), git)?;
+                let target = match git_tag.as_deref().and_then(|h| hex::decode(h).ok()) {
+                    Some(body) => repo.write_tag_body(&body, git)?,
+                    None => git.clone(),
+                };
+                repo.write_ref(&format!("refs/tags/{}", name), &target)?;
                 out.tags.push(name);
             }
             None => {

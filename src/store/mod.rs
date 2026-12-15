@@ -54,7 +54,7 @@ pub fn db_path(root: &Path) -> PathBuf {
 /// paying the migration cost on every open - and, worse, a table added without the bump is never
 /// created on those repositories at all, so the first query against it answers `no such table`.
 /// That is what happened to `checkpoints` when it landed under a stale `8`.
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 
 pub fn open_db(root: &Path) -> ZResult<Connection> {
     let path = db_path(root);

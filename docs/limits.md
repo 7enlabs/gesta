@@ -160,19 +160,21 @@ next number can be argued about instead of assumed.
 **`git notes` are writable but separate.** `notes add`, `notes show` and `notes remove` attach an
 annotation to a changeset without creating a second commit or changing the changeset id.
 
-**Commit signatures travel, tag signatures do not.** `git import` keeps the headers git wrote and the
-object columns do not hold, `gpgsig` above all, in `changesets.git_extra`; `git export` splices them
-back at the same place git wrote them and only when the rebuilt commit hashes to the commit they came
-from. A signed commit therefore round trips byte for byte under its original name and
-`git verify-commit` still answers for it against the signer's key. A changeset whose content changed
-after import has no such commit to hash to, so its export comes out unsigned rather than carrying a
-signature over bytes that no longer exist. A signed tag's signature still does not travel: `gesta tag
-v1.0 --sign` stores an Ed25519 signature over the tag's name and the changeset it resolved to, and
-`gesta tag v1.0 --verify` checks it, but `git export` writes the tag as a ref pointing at the exported
-commit. A git lightweight tag is a ref and has nowhere to put a signature, and writing an annotated
-tag object would make the export produce a different history than the store records. So `git tag -v`
-in an exported repository knows nothing about the tag signature; it exists in the gesta store and is
-checked there. Importing a signed git tag does not bring its signature in either.
+**Tags signed by git travel.** A git tag ref points at a tag object, not a commit: that object
+carries the tagger, the message and the signature. `git import` stores the object's bytes in
+`tags.git_tag` (hex) and peels the `object` line to the commit, which the changeset is looked up
+by. `git export` writes the object back and points `refs/tags/<name>` at it when the exported
+commit hashes to the commit the body names - the common case, since commits round trip byte for
+byte. The object is then identical under its original hash and `git verify-tag` against the
+signer's key still answers; the test with a real repository is the round trip checked by hand on
+2026-12-15 with an ssh-signed tag (`git verify-tag`: "Good signature" in both the source and the
+export). A changeset whose commit hash changed after import cannot keep the old signature: export
+repoints the `object` line at the new commit and drops the `-----BEGIN ... SIGNATURE-----` block,
+keeping tagger and message, because the signature signed bytes that no longer exist. A lightweight
+tag has no tag object and imports with `git_tag` NULL. Separately, `gesta tag v1.0 --sign` signs
+a tag with the store's own Ed25519 key over the tag's name and resolved changeset; `gesta tag v1.0
+--verify` checks it; that signature is gesta's format, not a git signature, and an exported ref
+for such a tag is lightweight - `git tag -v` knows nothing about it.
 
 **The 512 MB limit is one HTTP body, not an object.** A local commit of a 600 MB sparse file succeeds;
 objects at or above 4 MB live in `.gesta/objects` and are read through the same object API. The

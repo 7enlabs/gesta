@@ -465,7 +465,11 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             -- unsigned tag is a name, not a claim. The signature is stored with the row rather
             -- than in a ref because the ref does not exist until an export writes one.
             signature    TEXT,
-            signer       TEXT
+            signer       TEXT,
+            -- The raw git tag object an annotated tag arrived as, hex encoded, so `git export`
+            -- can write it back byte for byte and a signature over it still verifies. NULL for a
+            -- lightweight tag and for a tag gesta made itself.
+            git_tag      TEXT
         );
         CREATE TABLE IF NOT EXISTS ignore_rules (
             pattern TEXT PRIMARY KEY
@@ -1075,6 +1079,7 @@ fn migrate_body(conn: &Connection) -> ZResult<bool> {
     // unsigned rather than the migration inventing a claim no key ever made.
     let _ = ensure_column(conn, "tags", "signature", "TEXT")?;
     let _ = ensure_column(conn, "tags", "signer", "TEXT")?;
+    let _ = ensure_column(conn, "tags", "git_tag", "TEXT")?;
     if !columns_cached(conn, "changesets")?
         .iter()
         .any(|c| c == "parent2")

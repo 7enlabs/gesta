@@ -998,6 +998,87 @@ fn tags_are_exported() {
 }
 
 #[test]
+fn an_imported_annotated_tag_keeps_its_tag_object() {
+    // A tag ref points at a tag object, not a commit. The old reader treated the tag object's own
+    // hash as a commit, so `SELECT id FROM changesets WHERE git_commit = ...` matched nothing and
+    // the tag was skipped. And even peeled, the tagger, message and signature live in that object:
+    // writing a lightweight ref back loses all of it, and a signed tag stops verifying.
+    let src = temp("tagimport-src");
+    let commits = make_git_repo(&src);
+    let body = format!(
+        "object {}\ntype commit\ntag v-signed\ntagger T <t@e.st> 400 +0000\n\nrelease one\n\
+         -----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n",
+        commits[1]
+    );
+    let repo = Repo::open(&src).unwrap();
+    let tag_object = repo.write_object(Kind::Tag, body.as_bytes()).unwrap();
+    repo.write_ref("refs/tags/v-signed", &tag_object).unwrap();
+
+    let conn = crate::store::tests::mem_db();
+    crate::store::init_schema(&conn).unwrap();
+    let got = import(&conn, &src, None).unwrap();
+    assert_eq!(got.tags, vec!["v-signed".to_string()]);
+    assert!(got.skipped_tags.is_empty());
+
+    let out = temp("tagimport-out");
+    let _ = std::fs::remove_dir_all(&out);
+    export(&conn, &out, None).unwrap();
+    let exported = Repo::open(&out).unwrap();
+    let written = std::fs::read_to_string(exported.git_dir.join("refs/tags/v-signed")).unwrap();
+    assert_eq!(
+        written.trim(),
+        tag_object,
+        "the commit hash did not change, so the tag object must go out byte for byte"
+    );
+    let obj = exported.read_object(written.trim()).unwrap();
+    assert_eq!(obj.kind, Kind::Tag);
+    assert_eq!(obj.body, body.as_bytes());
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn an_annotated_tag_whose_commit_moved_is_repointed_and_loses_its_signature() {
+    // The commit hash changed (a re-import, an edited history), so a tag object copied verbatim
+    // would point at an object that is not in the export. Repointing the `object` line keeps the
+    // tagger and message; keeping the old signature block would be a lie, because it signs the
+    // old bytes.
+    let conn = crate::store::tests::mem_db();
+    crate::store::init_schema(&conn).unwrap();
+    crate::repo::tests::commit_files(&conn, "cs1", "root", &[("a.txt", "one\n")]);
+    let body = "object 0123456789012345678901234567890123456789\ntype commit\ntag v1\n\
+                tagger T <t@e> 1 +0000\n\nrelease one\n-----BEGIN SSH SIGNATURE-----\nAAAA\n\
+                -----END SSH SIGNATURE-----\n";
+    conn.execute(
+        "INSERT INTO tags(name, changeset_id, message, created_at, git_tag) VALUES('v1','cs1',NULL,20,?1)",
+        rusqlite::params![hex::encode(body)],
+    )
+    .unwrap();
+
+    let out = temp("tagmove-out");
+    let _ = std::fs::remove_dir_all(&out);
+    export(&conn, &out, None).unwrap();
+    let repo = Repo::open(&out).unwrap();
+    let tag_sha = std::fs::read_to_string(repo.git_dir.join("refs/tags/v1")).unwrap();
+    let obj = repo.read_object(tag_sha.trim()).unwrap();
+    assert_eq!(obj.kind, Kind::Tag);
+    let text = String::from_utf8(obj.body).unwrap();
+    assert!(
+        text.starts_with(&format!("object {}\n", git_of(&conn, "cs1"))),
+        "the object line must name the exported commit: {text}"
+    );
+    assert!(
+        text.contains("release one"),
+        "the message must survive: {text}"
+    );
+    assert!(
+        !text.contains("BEGIN SSH SIGNATURE"),
+        "signature of another object: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
 fn a_tag_outside_every_exported_branch_is_reported_not_fatal() {
     // #330: the tag loop runs after every branch has already been written, so returning an error
     // there told the caller the export failed while the destination git repo held all the

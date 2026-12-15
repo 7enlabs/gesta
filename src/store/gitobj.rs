@@ -657,29 +657,29 @@ impl Repo {
         Ok(out)
     }
 
-    /// Tags, mapped to the commit they name.
-    ///
-    /// `branches()` reads `packed-refs` and loose refs and then keeps only `refs/heads/`, so an import
-    /// written against it could not see a tag at all: a repository with three branches and two tags
-    /// imported as three branches and "no tags", reported as success. Measured before this existed:
-    /// source `refs/tags/v1.0`, `refs/tags/v2.0`; destination `gesta tag --list` -> "no tags".
-    ///
-    /// An annotated tag has two lines in `packed-refs`: the tag object, then `^<commit>` peeled. The
-    /// commit is what a changeset stands for, so the peeled line wins when it is there; a lightweight
-    /// tag has no tag object and its only line already names the commit.
-    pub fn tags(&self) -> ZResult<BTreeMap<String, String>> {
+    /// Tag refs as the ref file holds them: an annotated tag's ref names the tag object, not the
+    /// commit, and peeling it is the caller's business. Packed entries also carry the commit git
+    /// already peeled them to on a `^` line, kept as the hint to fall back on when the tag object
+    /// itself is missing from the object database.
+    pub fn tag_refs(&self) -> ZResult<BTreeMap<String, (String, Option<String>)>> {
         let mut out = BTreeMap::new();
         let packed = self.git_dir.join("packed-refs");
         if let Ok(text) = std::fs::read_to_string(&packed) {
             let mut pending: Option<String> = None;
             for line in text.lines() {
-                if line.starts_with('#') || line.trim().is_empty() {
+                if line.trim().is_empty() {
                     continue;
                 }
                 if let Some(peeled) = line.strip_prefix('^') {
                     if let Some(name) = pending.take() {
-                        out.insert(name, peeled.trim().to_string());
+                        if let Some(v) = out.get_mut(&name) {
+                            let v: &mut (String, Option<String>) = v;
+                            v.1 = Some(peeled.trim().to_string());
+                        }
                     }
+                    continue;
+                }
+                if line.starts_with('#') {
                     continue;
                 }
                 let mut parts = line.split_whitespace();
@@ -688,19 +688,100 @@ impl Repo {
                 };
                 match name.strip_prefix("refs/tags/") {
                     Some(short) => {
-                        // Recorded now and replaced by the peeled commit if one follows.
-                        out.insert(short.to_string(), sha.to_string());
+                        out.insert(short.to_string(), (sha.to_string(), None));
                         pending = Some(short.to_string());
                     }
                     None => pending = None,
                 }
             }
         }
-        // Loose refs win, same rule as branches.
+        // Loose refs win, same rule as branches; a loose ref has no peeled line to inherit.
         let tag_dir = self.git_dir.join("refs").join("tags");
-        collect_refs(&tag_dir, &tag_dir, &mut out)?;
+        let mut loose = BTreeMap::new();
+        collect_refs(&tag_dir, &tag_dir, &mut loose)?;
+        for (name, sha) in loose {
+            out.insert(name, (sha, None));
+        }
         Ok(out)
     }
+
+    /// The commit a tag ref names, and the outermost annotated tag's raw body when the ref points at
+    /// a tag object. The body is kept verbatim so a signature over it can be written back.
+    ///
+    /// `peeled_hint` is the commit `packed-refs` already records for the ref. It is used when the
+    /// tag object is not in this repository: a hand-made or partial checkout has the ref and its
+    /// peeled commit without the tag object, and the old reader answered from the `^` line alone.
+    pub fn tag_target(
+        &self,
+        sha: &str,
+        peeled_hint: Option<&str>,
+    ) -> ZResult<(String, Option<Vec<u8>>)> {
+        let mut current = sha.to_string();
+        let mut body: Option<Vec<u8>> = None;
+        // A tag of a tag is legal; the cap keeps a cycle in a damaged repository from looping.
+        for _ in 0..4 {
+            let obj = match self.read_object(&current) {
+                Ok(o) => o,
+                Err(_) => {
+                    if let Some(hint) = peeled_hint {
+                        return Ok((hint.to_string(), body));
+                    }
+                    return Ok((current, body));
+                }
+            };
+            if obj.kind != Kind::Tag {
+                return Ok((current, body));
+            }
+            let next = String::from_utf8_lossy(&obj.body)
+                .lines()
+                .next()
+                .and_then(|l| l.strip_prefix("object "))
+                .map(|s| s.trim().to_string());
+            if body.is_none() {
+                body = Some(obj.body);
+            }
+            match next {
+                Some(n) => current = n,
+                None => return Ok((current, body)),
+            }
+        }
+        Ok((current, body))
+    }
+
+    /// Write an annotated tag object whose `object` line names `commit`. The body goes out byte for
+    /// byte when the commit is the one it was written against, which is what keeps a git tag
+    /// signature valid; otherwise the `object` line is repointed and the signature block is dropped,
+    /// because it signs bytes that no longer exist.
+    pub fn write_tag_body(&self, body: &[u8], commit: &str) -> ZResult<String> {
+        let (first, rest) = match body.iter().position(|b| *b == b'\n') {
+            Some(i) => (&body[..i], &body[i + 1..]),
+            None => (body, &b""[..]),
+        };
+        let current = std::str::from_utf8(first)
+            .unwrap_or("")
+            .strip_prefix("object ")
+            .unwrap_or("")
+            .trim();
+        let out: Vec<u8> = if current == commit {
+            body.to_vec()
+        } else {
+            let mut out = format!("object {commit}\n").into_bytes();
+            let at = find_bytes(rest, b"\n-----BEGIN ")
+                .map(|i| i + 1)
+                .or_else(|| find_bytes(rest, b"-----BEGIN ").filter(|i| *i == 0))
+                .unwrap_or(rest.len());
+            out.extend_from_slice(&rest[..at]);
+            out
+        };
+        self.write_object(Kind::Tag, &out)
+    }
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 fn collect_refs(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> ZResult<()> {
@@ -1097,18 +1178,22 @@ mod tests {
         )
         .unwrap();
         let repo = crate::store::gitobj::Repo::open(&dir).unwrap();
-        let tags = repo.tags().unwrap();
+        let refs = repo.tag_refs().unwrap();
+        let resolved = |name: &str| -> String {
+            let (sha, peeled) = &refs[name];
+            repo.tag_target(sha, peeled.as_deref()).unwrap().0
+        };
         assert_eq!(
-            tags.get("annotated").map(|s| s.as_str()),
-            Some("3333333333333333333333333333333333333333"),
+            resolved("annotated"),
+            "3333333333333333333333333333333333333333",
             "an annotated tag must resolve to the commit it peels to, not to its tag object"
         );
         assert_eq!(
-            tags.get("light").map(|s| s.as_str()),
-            Some("4444444444444444444444444444444444444444"),
+            resolved("light"),
+            "4444444444444444444444444444444444444444",
             "a lightweight tag's own line already names the commit"
         );
-        assert_eq!(tags.len(), 2, "branches must not leak into the tag list");
+        assert_eq!(refs.len(), 2, "branches must not leak into the tag list");
         let _ = std::fs::remove_dir_all(&dir);
     }
     use super::*;
