@@ -123,10 +123,11 @@ finally:
     serve.wait(timeout=10)
     shutil.rmtree(root, ignore_errors=True)
 
-# The other side of the wait. The first phase shows a push waiting out a lock that ends inside the
-# timeout; past the timeout the push cannot land at all, and the answer has to be one the client
-# can act on: 503 with Retry-After, not 500, which reads as a defect in the server. A server
-# started with GESTA_BUSY_TIMEOUT_MS=800 keeps the check at a second instead of thirty.
+# The other side of the wait. A push that meets a lock past `busy_timeout` is answered 503 with
+# `Retry-After`, and the client now retries on that answer instead of making the caller do it: a
+# lock that ends inside the retry budget still lands the push. Past the whole budget the answer is
+# the 503 the caller has to act on, not a 500 that reads as a defect in the server. A server kept
+# at GESTA_BUSY_TIMEOUT_MS=800 holds each phase to a few seconds instead of thirty.
 root2 = tempfile.mkdtemp(prefix="gesta-lock-timeout-")
 srv2 = os.path.join(root2, "srv")
 os.makedirs(srv2)
@@ -180,18 +181,85 @@ try:
     waited = time.monotonic() - started
     t2.join(timeout=60)
 
-    say(rc != 0 and "answered 503" in out,
-        "a push past the timeout is answered 503", f"rc={rc} {out[:200]}")
+    say(rc == 0,
+        "a push past the timeout retries on Retry-After and lands", f"rc={rc} {out[:200]}")
     say("500" not in out, "the busy store is not reported as a broken one", out[:160])
-    say(0.5 <= waited < 3.0, "it gave up at its configured timeout, not after 30 s", f"waited={waited:.1f}s")
-    say("database is locked" in out.lower(),
-        "the body still names the lock, so the operator learns why", out[:160])
-    rc, out = run(["remote", "push"], cli2)
-    say(rc == 0, "the same push lands once the lock is gone", f"rc={rc} {out[:160]}")
+    say(1.0 <= waited < 8.0,
+        "it retried after the 800 ms timeout instead of waiting 30 s", f"waited={waited:.1f}s")
 finally:
     serve2.terminate()
     serve2.wait(timeout=10)
     shutil.rmtree(root2, ignore_errors=True)
+
+# Past the whole retry budget. Three retries after 800 ms attempts and one second each are about
+# 5.4 s, so a lock held eight and a half seconds outlasts them: the push has to stop and report the 503 with
+# the lock named, and the same push has to land once the lock is gone.
+root3 = tempfile.mkdtemp(prefix="gesta-lock-budget-")
+srv3 = os.path.join(root3, "srv")
+os.makedirs(srv3)
+say(run(["init"], srv3)[0] == 0, "a third repository initialises for the retry-budget side")
+rc, out = commit(srv3, "base.txt", "base\n", "base")
+say(rc == 0, "the retry-budget repository has one commit", out[:120])
+s3 = socket.socket()
+s3.bind(("127.0.0.1", 0))
+port3 = s3.getsockname()[1]
+s3.close()
+serve3 = subprocess.Popen([GESTA, "serve", "--port", str(port3)], cwd=srv3,
+                          env=dict(os.environ, GESTA_BUSY_TIMEOUT_MS="800"),
+                          stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+try:
+    up3 = False
+    for _ in range(150):
+        try:
+            socket.create_connection(("127.0.0.1", port3), timeout=1).close()
+            up3 = True
+            break
+        except OSError:
+            time.sleep(0.1)
+    say(up3, "the retry-budget server answers on its port", f"port={port3}")
+
+    cli3 = os.path.join(root3, "cli")
+    rc, out = run(["remote", "clone", f"http://127.0.0.1:{port3}", cli3], root3)
+    say(rc == 0, "a client can clone the retry-budget server", out[:120])
+    rc, out = commit(cli3, "e.txt", "e\n", "e")
+    say(rc == 0, "the third client has a changeset to push", out[:120])
+
+    db3 = os.path.join(srv3, ".gesta", "gesta.db")
+    held3 = threading.Event()
+
+    def hold3():
+        c = sqlite3.connect(db3, timeout=60)
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("UPDATE branches SET created_at = created_at WHERE name = 'main'")
+            held3.set()
+            time.sleep(8.5)
+            c.commit()
+        finally:
+            c.close()
+
+    t3 = threading.Thread(target=hold3)
+    t3.start()
+    held3.wait(timeout=10)
+    say(held3.is_set(), "a writer holds BEGIN IMMEDIATE for 8.5 seconds")
+    started = time.monotonic()
+    rc, out = run(["remote", "push"], cli3)
+    waited = time.monotonic() - started
+    t3.join(timeout=60)
+
+    say(rc != 0 and "answered 503" in out,
+        "a lock past the retry budget is answered 503", f"rc={rc} {out[:200]}")
+    say("500" not in out, "the busy store is not reported as a broken one", out[:160])
+    say(4.0 <= waited < 8.5,
+        "it spent the retry budget, not 30 s", f"waited={waited:.1f}s")
+    say("database is locked" in out.lower(),
+        "the body still names the lock, so the operator learns why", out[:160])
+    rc, out = run(["remote", "push"], cli3)
+    say(rc == 0, "the same push lands once the lock is gone", f"rc={rc} {out[:160]}")
+finally:
+    serve3.terminate()
+    serve3.wait(timeout=10)
+    shutil.rmtree(root3, ignore_errors=True)
 
 print(f"lock_wait: {'PASS' if fails == 0 else 'FAIL'} ({fails} failed)")
 sys.exit(1 if fails else 0)

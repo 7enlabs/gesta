@@ -191,13 +191,16 @@ connection opens with `PRAGMA busy_timeout=30000`, or the value in milliseconds 
 writer holds `BEGIN IMMEDIATE` waits its turn and then lands (`bench/lock_wait.py` holds the lock for
 three seconds and checks the push waited 2.7 s, did not surface SQLite, and left both sides on the same
 changeset). Past the timeout the server answers `503: database is locked` with `Retry-After: 1`, and the
-client exits 2. Measured 13/12/2026 with `GESTA_BUSY_TIMEOUT_MS=800` and a writer holding the lock for
-three seconds: the push waited 0.8 s and answered 503, the second phase of `bench/lock_wait.py` checks
-that status, the client never sees the header, so `Retry-After: 1` is held by the store test that reads
-the response bytes (`a_busy_store_is_answered_503_with_retry_after`), and the same push landed once the
-lock was released. The status says the store
-is busy and the header says when to come back; the body still carries SQLite's message, so the operator
-learns which lock. There is no queue: a client that wants the push to survive contention retries it.
+client retries that answer: a 503 is refused before anything is applied, so `request_with_pin_headers`
+sends the same request again after the wait, up to three retries with the header value capped at ten
+seconds (`a_busy_503_is_retried_until_the_store_answers_200`). Measured 15/12/2026 with
+`GESTA_BUSY_TIMEOUT_MS=800`: a lock held three seconds landed the push after the retries (waited
+3.6 s), and a lock held 8.5 s spent the budget and exited 2 with `503: database is locked` (waited
+6.2 s); `bench/lock_wait.py` checks both, and the same push landed once the lock was released. Past
+the retry budget the caller gets `a_503_past_the_retry_budget_is_handed_to_the_caller`: one try and
+three retries, then the status. The body still carries SQLite's message, so the operator learns which
+lock. There is no server-side queue: a contention that outlasts the retry budget is still the
+caller's to schedule.
 
 ## What sits in plain text on disk
 

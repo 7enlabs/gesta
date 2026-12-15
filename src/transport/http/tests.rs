@@ -1184,6 +1184,75 @@ fn a_busy_store_is_answered_503_with_retry_after() {
 }
 
 #[test]
+fn a_busy_503_is_retried_until_the_store_answers_200() {
+    // The client half of the same claim: a store answering 503 with Retry-After did not apply the
+    // request, so the client sends the same bytes again after the wait instead of handing the
+    // caller a failure the caller has to retry by hand.
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = l.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        for i in 0..3 {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let (status, extra, body) = if i < 2 {
+                ("503 Service Unavailable", "Retry-After: 0\r\n", "busy")
+            } else {
+                ("200 OK", "", "ok")
+            };
+            write!(
+                s,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        3
+    });
+    let url = format!("http://127.0.0.1:{port}/v1/status");
+    let (status, body) = request_with_pin("GET", &url, None, None, None).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body, b"ok");
+    assert_eq!(
+        srv.join().unwrap(),
+        3,
+        "two 503s then a 200 is three requests"
+    );
+}
+
+#[test]
+fn a_503_past_the_retry_budget_is_handed_to_the_caller() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = l.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        let mut n = 0;
+        while let Ok((mut s, _)) = l.accept() {
+            n += 1;
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            write!(
+                s,
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nRetry-After: 0\r\nConnection: close\r\n\r\nbusy"
+            )
+            .unwrap();
+            if n == 4 {
+                break;
+            }
+        }
+        n
+    });
+    let url = format!("http://127.0.0.1:{port}/v1/status");
+    let (status, body) = request_with_pin("GET", &url, None, None, None).unwrap();
+    assert_eq!(status, 503);
+    assert_eq!(body, b"busy");
+    assert_eq!(srv.join().unwrap(), 4, "one try and three retries");
+}
+
+#[test]
 fn a_broken_store_is_still_500_and_says_nothing_about_retrying() {
     // The classification must not swallow real failures: 503 tells a client the request is fine
     // and will work later, which is a lie for an error that will repeat.

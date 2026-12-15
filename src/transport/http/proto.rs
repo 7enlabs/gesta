@@ -506,59 +506,88 @@ pub fn request_with_pin_headers(
     let timeout = Duration::from_secs(120);
     let head = build_request_head(method, &u, body, token, extra);
 
-    // Both transports run the same request bytes and the same response parser;
-    // only the socket differs.
-    let mut raw: Vec<u8> = Vec::new();
-    if u.tls {
-        #[cfg(not(feature = "tls"))]
+    let mut attempt = 0u32;
+    loop {
+        // Both transports run the same request bytes and the same response parser;
+        // only the socket differs.
+        let mut raw: Vec<u8> = Vec::new();
+        if u.tls {
+            #[cfg(not(feature = "tls"))]
         return Err(bad(
             "this build has no TLS support: rebuild with --features tls, or use http:// on a trusted network",
         ));
-        #[cfg(feature = "tls")]
-        {
-            let mut stream = crate::transport::tls::connect(&u.host, u.port, pin, timeout)?;
+            #[cfg(feature = "tls")]
+            {
+                let mut stream = crate::transport::tls::connect(&u.host, u.port, pin, timeout)?;
+                stream.write_all(head.as_bytes())?;
+                if let Some(b) = body {
+                    stream.write_all(b)?;
+                }
+                stream.flush()?;
+                if let Err(e) = read_capped(&mut stream, &mut raw, MAX_RESPONSE) {
+                    // A server that closes without close_notify leaves a complete
+                    // response that rustls refuses to hand over quietly. If bytes
+                    // arrived and the document is whole, say so instead of failing.
+                    let complete = find_subslice(&raw, b"\r\n\r\n").is_some();
+                    if !(complete && is_eof_error(&e)) {
+                        return Err(bad(format!("reading the response failed: {}", e)));
+                    }
+                }
+            }
+        } else {
+            let mut stream = TcpStream::connect((u.host.as_str(), u.port))
+                .map_err(|e| bad(format!("cannot connect to {}:{}: {}", u.host, u.port, e)))?;
+            stream.set_read_timeout(Some(timeout))?;
+            stream.set_write_timeout(Some(timeout))?;
             stream.write_all(head.as_bytes())?;
             if let Some(b) = body {
                 stream.write_all(b)?;
             }
             stream.flush()?;
-            if let Err(e) = read_capped(&mut stream, &mut raw, MAX_RESPONSE) {
-                // A server that closes without close_notify leaves a complete
-                // response that rustls refuses to hand over quietly. If bytes
-                // arrived and the document is whole, say so instead of failing.
-                let complete = find_subslice(&raw, b"\r\n\r\n").is_some();
-                if !(complete && is_eof_error(&e)) {
-                    return Err(bad(format!("reading the response failed: {}", e)));
-                }
-            }
+            read_capped(&mut stream, &mut raw, MAX_RESPONSE)?;
         }
-    } else {
-        let mut stream = TcpStream::connect((u.host.as_str(), u.port))
-            .map_err(|e| bad(format!("cannot connect to {}:{}: {}", u.host, u.port, e)))?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
-        stream.write_all(head.as_bytes())?;
-        if let Some(b) = body {
-            stream.write_all(b)?;
+
+        let split = find_subslice(&raw, b"\r\n\r\n")
+            .ok_or_else(|| bad("response has no end of headers"))?;
+        let head_text =
+            std::str::from_utf8(&raw[..split]).map_err(|_| bad("response head not UTF-8"))?;
+        let status = head_text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| bad("response has no status code"))?;
+
+        // 503 is the store saying "not now" with a `Retry-After`; nothing was applied, so the same
+        // request can be sent again. Without this the caller had to retry by hand, which is the
+        // difference between a contended push landing and a contended push failing.
+        if status == 503 && attempt < BUSY_RETRIES {
+            attempt += 1;
+            let wait = head_text
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("retry-after")
+                        .then(|| v.trim().parse::<u64>().ok())
+                        .flatten()
+                })
+                .unwrap_or(1)
+                .min(BUSY_RETRY_CAP_SECS);
+            std::thread::sleep(Duration::from_secs(wait));
+            continue;
         }
-        stream.flush()?;
-        read_capped(&mut stream, &mut raw, MAX_RESPONSE)?;
+
+        let payload = raw[split + 4..].to_vec();
+        let payload = complete_body(head_text, payload)?;
+        return Ok((status, payload));
     }
-
-    let split =
-        find_subslice(&raw, b"\r\n\r\n").ok_or_else(|| bad("response has no end of headers"))?;
-    let head_text =
-        std::str::from_utf8(&raw[..split]).map_err(|_| bad("response head not UTF-8"))?;
-    let status = head_text
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| bad("response has no status code"))?;
-
-    let payload = raw[split + 4..].to_vec();
-    let payload = complete_body(head_text, payload)?;
-    Ok((status, payload))
 }
+
+/// A 503 means the store held a write lock past `busy_timeout`; the request was refused before
+/// anything changed, so it is safe to send again. Bounded so a busy store delays a caller by
+/// seconds, not forever. See `docs/limits.md`.
+const BUSY_RETRIES: u32 = 3;
+const BUSY_RETRY_CAP_SECS: u64 = 10;
 
 /// Writer for HTTP chunked transfer encoding
 pub struct ChunkedWriter<W: std::io::Write> {
