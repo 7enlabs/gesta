@@ -14,6 +14,19 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [0.17.3] - 2026-12-15
+
+### Changed
+
+- The Windows binary now links the static C runtime. `release.yml` builds
+  `x86_64-pc-windows-msvc` with `RUSTFLAGS: -C target-feature=+crt-static`, so the import table
+  names only system DLLs: `VCRUNTIME140.dll` and the eight `api-ms-win-crt-*` stubs are gone, and a
+  machine without the Visual C++ redistributable starts `gesta` anyway. WinFsp is still needed to
+  mount and is delay-loaded, so a missing install fails at `mount`, not at startup. The archive grows
+  by 123 KB (10,033,664 -> 10,156,544 bytes). A new step, `Check the Windows import table`, reads the
+  table of the built `gesta.exe` and fails the job if either name reappears, so the guarantee is
+  measured on each release instead of assumed.
+
 ## [0.17.2] - 2026-12-14
 
 ### Changed
