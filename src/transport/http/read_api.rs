@@ -32,6 +32,41 @@ fn failed(e: Box<dyn std::error::Error>) -> Response {
     Response::error(400, "Bad Request", e.to_string())
 }
 
+/// A repository-relative path, checked before it is joined to the working tree.
+///
+/// The CLI runs as the person who owns the checkout, so `gesta blame ../secret` only reads what
+/// that person could already read. A server runs for whoever holds a token, and `join` follows
+/// `..` and symlinks out of the repository.
+fn repo_path(root: &Path, raw: &str) -> Result<String, Response> {
+    let rel = crate::normalise(raw.trim());
+    let components: Vec<_> = std::path::Path::new(&rel).components().collect();
+    if rel.is_empty()
+        || components.iter().any(|c| {
+            !matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err(Response::error(
+            400,
+            "Bad Request",
+            "path must be relative and stay inside the repository",
+        ));
+    }
+    let base = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if let Ok(real) = std::fs::canonicalize(root.join(&rel)) {
+        if !real.starts_with(&base) {
+            return Err(Response::error(
+                400,
+                "Bad Request",
+                "path must be relative and stay inside the repository",
+            ));
+        }
+    }
+    Ok(rel)
+}
+
 macro_rules! gated {
     ($root:expr, $who:expr, $grant:expr, $c:ident, $body:block) => {{
         if let Some(reason) = denial($grant) {
@@ -89,6 +124,10 @@ pub(super) fn history(
         None => return Response::error(400, "Bad Request", "path is required"),
     };
     gated!(root, who, grant, conn, {
+        let path = match repo_path(root, &path) {
+            Ok(path) => path,
+            Err(r) => return r,
+        };
         match crate::cli::history_json(&conn, &path) {
             Ok(v) => {
                 log_access(root, who, "history", &path, "");
@@ -110,15 +149,17 @@ pub(super) fn blame(
         None => return Response::error(400, "Bad Request", "path is required"),
     };
     gated!(root, who, grant, conn, {
-        let rel = crate::normalise(&path);
-        let ignore_rev: Vec<String> = match req.param("ignore_rev") {
+        let rel = match repo_path(root, &path) {
+            Ok(rel) => rel,
+            Err(r) => return r,
+        };
+        let ignore: Vec<String> = match req.param("ignore_rev") {
             Some(v) if !v.is_empty() => v.split(',').map(|s| s.to_string()).collect(),
-            _ => Vec::new(),
+            _ => crate::cli::resolve_ignore_list(root, &[]),
         };
         if let Err(e) = crate::repo::blame::ensure_blame(&conn, &rel) {
             return failed(e);
         }
-        let ignore = crate::cli::resolve_ignore_list(root, &ignore_rev);
         let content = match crate::cli::read_blame_content(root, &conn, &rel) {
             Ok(c) => c,
             Err(e) => return failed(e),

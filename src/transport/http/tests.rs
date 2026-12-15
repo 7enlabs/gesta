@@ -2088,5 +2088,54 @@ fn the_read_api_answers_every_query_the_cli_answers() {
     );
     assert_eq!(base_missing.status, 400);
 
+    for bad in ["../outside.txt", "/etc/passwd", "a/../../outside.txt"] {
+        let escaped = read_api::blame(
+            &dir,
+            &read_api_req("/v1/blame", &[("path", bad)]),
+            "t",
+            Some(&g),
+        );
+        assert_eq!(
+            escaped.status,
+            400,
+            "blame must refuse path {bad}: {}",
+            String::from_utf8_lossy(&escaped.body)
+        );
+        let escaped_history = read_api::history(
+            &dir,
+            &read_api_req("/v1/history", &[("path", bad)]),
+            "t",
+            Some(&g),
+        );
+        assert_eq!(
+            escaped_history.status, 400,
+            "history must refuse path {bad}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let outside =
+            std::env::temp_dir().join(format!("gesta-read-outside-{}", std::process::id()));
+        std::fs::write(&outside, "secret\n").unwrap();
+        let link = dir.join("escape.txt");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let through_link = read_api::blame(
+            &dir,
+            &read_api_req("/v1/blame", &[("path", "escape.txt")]),
+            "t",
+            Some(&g),
+        );
+        assert_eq!(
+            through_link.status,
+            400,
+            "blame must refuse a symlink out of the repository: {}",
+            String::from_utf8_lossy(&through_link.body)
+        );
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&outside);
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }
