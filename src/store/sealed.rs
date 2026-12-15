@@ -13,7 +13,6 @@
 use std::path::Path;
 
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
-use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::{bad, ZResult};
 
@@ -52,10 +51,12 @@ pub fn seal(pass: &str, plain: &[u8]) -> ZResult<Vec<u8>> {
     if blocks > LAST as usize {
         return Err(bad("store file is too large to seal"));
     }
-    let mut salt = [0u8; SALT_LEN];
-    SystemRandom::new()
-        .fill(&mut salt)
-        .map_err(|_| bad("could not draw a salt for a store file"))?;
+    // The salt is drawn by the same helper the secrets store uses, so the "constant then filled in"
+    // shape never appears. A zero-initialised array that is overwritten in the next statement is
+    // correct code and an audit tool cannot tell it apart from a hard-coded salt: the value reads as
+    // a literal at the point it is passed. Drawing it directly keeps the property the code always
+    // had - every file has its own salt - and keeps the static scan meaningful for the next file.
+    let salt = crate::support::secrets::random_bytes(SALT_LEN)?;
     let key = key(pass, &salt)?;
     let mut out = Vec::with_capacity(HEADER + plain.len() + blocks * TAG);
     out.extend_from_slice(MAGIC);
