@@ -7,6 +7,8 @@
 //! Blame is the first migrated kind. Its value is the map of blame ranges written for the paths a
 //! changeset touched; `blame_ranges` remains the indexed projection readers query.
 
+use std::io::{Read, Write};
+
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::{bad, ZResult};
@@ -119,13 +121,31 @@ pub fn kind_by_name(name: &str) -> Option<&'static dyn DerivedKind> {
     kinds().into_iter().find(|k| k.name() == name)
 }
 
+fn pack(value: &str) -> ZResult<Vec<u8>> {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(value.as_bytes())
+        .map_err(|e| bad(format!("compressing derived value: {e}")))?;
+    encoder
+        .finish()
+        .map_err(|e| bad(format!("compressing derived value: {e}")))
+}
+
+fn unpack(bytes: &[u8]) -> ZResult<String> {
+    let mut out = String::new();
+    flate2::read::ZlibDecoder::new(bytes)
+        .read_to_string(&mut out)
+        .map_err(|e| bad(format!("reading derived value: {e}")))?;
+    Ok(out)
+}
+
 pub fn get(
     conn: &Connection,
     kind: &str,
     version: u32,
     changeset_id: &str,
 ) -> ZResult<Option<String>> {
-    let value: Option<String> = conn
+    let bytes: Option<Vec<u8>> = conn
         .query_row(
             "SELECT value FROM derived_data
              WHERE kind = ?1 AND version = ?2 AND changeset_id = ?3",
@@ -133,7 +153,10 @@ pub fn get(
             |r| r.get(0),
         )
         .optional()?;
-    Ok(value)
+    match bytes {
+        Some(bytes) => Ok(Some(unpack(&bytes)?)),
+        None => Ok(None),
+    }
 }
 
 pub fn store(
@@ -142,6 +165,7 @@ pub fn store(
     changeset_id: &str,
     value: &str,
 ) -> ZResult<()> {
+    let packed = pack(value)?;
     conn.execute(
         "INSERT INTO derived_data(kind, version, changeset_id, value, state)
          VALUES(?1, ?2, ?3, ?4, ?5)
@@ -151,7 +175,7 @@ pub fn store(
             kind.name(),
             kind.version() as i64,
             changeset_id,
-            value,
+            packed,
             kind.state().as_str()
         ],
     )?;
