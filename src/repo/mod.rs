@@ -85,6 +85,7 @@ pub use commit::*;
 // Blame: moved to `repo/blame.rs` (#379). Re-exported so `repo::recompute_blame`,
 // `repo::rebuild_blame_chain` and `repo::rebuild_all_blame` keep working at every call site.
 pub mod blame;
+pub mod derived;
 pub use blame::*;
 
 // Applying a merge and a cherry-pick: moved to `repo/merge_apply.rs` (#379). Re-exported so

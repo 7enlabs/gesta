@@ -743,3 +743,18 @@ test also never ran: its rows carried no `cache_version`, `load_cache` filters o
 passed by pruning nothing. It now inserts the current version and asserts the two rows reach the scan,
 because a test that can go quiet is worse than no test.
 
+## Derived data goes through one registry
+
+Every derived value - blame today, path history and copy detection later - is a function of a
+changeset and the values of the parents it asks for. The registry makes that shape explicit: a kind
+declares its parent need (first parent or all), whether it is eager or lazy, and a version, and one
+table stores `(kind, version, changeset, value, state)`. Blame was the first migrated kind and now
+writes its value while the projection recomputes, so the value is eager and cacheable by changeset.
+
+The alternative is a table and a writer per kind. That is how `blame_ranges`, tree ids and the
+worktree cache grew, and it means the next derived value needs a migration and another update path
+at every commit site. The registry costs one extra lookup per commit and rewrites nothing already
+stored: bumping a kind's version computes a new key without touching changesets, and a lazy kind
+walks only to the nearest cached parent. Blame stays indexed in `blame_ranges`; readers do not pay
+for the registry. What would reopen this: a kind whose value cannot be encoded as one string, or a
+read path that needs the derived row inline without a join.

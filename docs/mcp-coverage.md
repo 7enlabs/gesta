@@ -20,6 +20,7 @@ no longer appears in `src/transport/mcp.rs`.
 | `changeset` | `gesta_create_changeset` | daily agent path |
 | `checkpoint` | `gesta_checkpoint, gesta_checkpoint_list, gesta_checkpoint_restore` | daily agent path |
 | `blame` | `gesta_blame` | daily agent path |
+| `derived` | CLI | inspection of stored derived values |
 | `history` | `gesta_history` | daily agent path |
 | `merge-base` | CLI | an agent gets the same answer from gesta_log and gesta_ls |
 | `show` | `gesta_read_file` | daily agent path |

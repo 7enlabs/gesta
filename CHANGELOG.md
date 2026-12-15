@@ -18,6 +18,10 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Added
 
+- Derived data registry (store schema 15): each derived kind declares its parent need, state and
+  version, and stores one value per `(kind, version, changeset)` in `derived_data`. Blame is the
+  first registered kind and is written eagerly when a changeset is computed; `gesta derived <kind>
+  <changeset>` resolves lazy kinds by deriving missing ancestors once, then returns the cached value.
 - Read API and client mode: `gesta serve` now answers `GET /v1/log`, `/v1/history`, `/v1/blame`,
   `/v1/diff`, `/v1/grep` and `/v1/merge-base` with the same JSON the local `--json` form prints,
   built by the same function; `gesta --remote <name|url> <read command> --json` asks a remote

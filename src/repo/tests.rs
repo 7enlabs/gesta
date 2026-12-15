@@ -552,6 +552,48 @@ fn authors(conn: &Connection, path: &str) -> Vec<String> {
 }
 
 #[test]
+fn blame_is_stored_as_eager_derived_data() {
+    let conn = mem_db();
+    commit_as(&conn, "c1", "alice", "f.txt", "one\ntwo\n");
+    let stored = crate::repo::derived::get(&conn, "blame", 1, "c1")
+        .unwrap()
+        .expect("blame value stored for the changeset");
+    assert!(stored.contains("f.txt"), "stored value names the path");
+    assert_eq!(
+        crate::repo::derived::derive(&conn, "blame", "c1").unwrap(),
+        stored,
+        "derive returns the stored value"
+    );
+    assert_eq!(authors(&conn, "f.txt"), vec!["alice", "alice"]);
+}
+
+#[test]
+fn a_lazy_derived_kind_walks_parents_once_and_caches() {
+    let conn = mem_db();
+    commit_as(&conn, "c1", "alice", "f.txt", "one\n");
+    commit_as(&conn, "c2", "bob", "f.txt", "one\ntwo\n");
+    commit_as(&conn, "c3", "carol", "f.txt", "one\ntwo\nthree\n");
+    assert_eq!(
+        crate::repo::derived::derive(&conn, "test_chain_length", "c3").unwrap(),
+        "3"
+    );
+    assert_eq!(
+        crate::repo::derived::get(&conn, "test_chain_length", 1, "c1")
+            .unwrap()
+            .as_deref(),
+        Some("1"),
+        "the walk stored the ancestors it needed"
+    );
+    assert_eq!(
+        crate::repo::derived::get(&conn, "test_chain_length", 1, "c2")
+            .unwrap()
+            .as_deref(),
+        Some("2")
+    );
+    assert!(crate::repo::derived::derive(&conn, "nope", "c3").is_err());
+}
+
+#[test]
 fn blame_keeps_the_author_of_a_line_that_survived() {
     let conn = mem_db();
     commit_as(&conn, "c1", "alice", "f.txt", "alpha\nbeta\ngamma\n");

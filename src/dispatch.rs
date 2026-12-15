@@ -91,6 +91,18 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             grep.as_deref(),
             revset.as_deref(),
         ),
+        Cmd::Derived { kind, changeset } if json => {
+            let kind = kind.ok_or_else(|| {
+                bad(
+                    "derived needs a kind and changeset: `gesta derived blame <changeset>`"
+                        .to_string(),
+                )
+            })?;
+            let changeset = changeset.ok_or_else(|| {
+                bad("derived needs a changeset: `gesta derived blame <changeset>`".to_string())
+            })?;
+            cli::cmd_derived_json(&kind, &changeset)
+        }
         Cmd::Blame { file, ignore_rev } if json => {
             let file = file
                 .ok_or_else(|| bad("blame needs a file: `gesta blame src/main.rs`".to_string()))?;
@@ -295,6 +307,18 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             ChangesetCmd::Diff { id } => cli::cmd_changeset_diff(&id),
             ChangesetCmd::List => cli::cmd_changeset_list(),
         },
+        Cmd::Derived { kind, changeset } => {
+            let kind = kind.ok_or_else(|| {
+                bad(
+                    "derived needs a kind and changeset: `gesta derived blame <changeset>`"
+                        .to_string(),
+                )
+            })?;
+            let changeset = changeset.ok_or_else(|| {
+                bad("derived needs a changeset: `gesta derived blame <changeset>`".to_string())
+            })?;
+            cli::cmd_derived(&kind, &changeset)
+        }
         Cmd::Blame { file, ignore_rev } => {
             let file = file
                 .ok_or_else(|| bad("blame needs a file: `gesta blame src/main.rs`".to_string()))?;
