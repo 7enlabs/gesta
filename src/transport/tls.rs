@@ -113,7 +113,9 @@ pub fn server_config(cert_path: &Path, key_path: &Path) -> ZResult<Arc<ServerCon
     let certs = load_certs(cert_path)?;
     let key = load_key(key_path)?;
 
-    let cfg = ServerConfig::builder()
+    let cfg = ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| bad(format!("TLS protocol versions: {}", e)))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| bad(format!("certificate and key do not match: {}", e)))?;
@@ -394,7 +396,9 @@ impl ServerCertVerifier for PinnedCert {
 pub fn client_config(pin: Option<&str>) -> ZResult<Arc<ClientConfig>> {
     install_provider();
 
-    let builder = ClientConfig::builder();
+    let builder = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| bad(format!("TLS protocol versions: {}", e)))?;
     let cfg = match pin {
         Some(hex_fp) => {
             let raw = hex::decode(hex_fp.trim())
