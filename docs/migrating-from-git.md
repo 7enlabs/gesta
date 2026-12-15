@@ -114,8 +114,10 @@ one repository and not a way to attach several. Detach by deleting `.gesta/` and
   unless `git import --pulls N` asks for N of them.
 - **Signatures.** A git commit's signature is kept: `git import` stores the headers git wrote and the
   object columns do not hold, `gpgsig` included, and `git export` writes them back, so a signed commit
-  keeps its name and `git verify-commit` still answers for it. A signed tag is not kept - see
-  `docs/limits.md`.
+  keeps its name and `git verify-commit` still answers for it. An annotated or signed tag is kept too:
+  `git import` stores the raw tag object and `git export` writes it back unchanged while the commit hash
+  is the same, so `git verify-tag` still answers; when the commit hash changes the tag is repointed and
+  the old signature dropped. See `docs/limits.md`.
 - **The index.** There is no staging area to migrate; a changeset is a snapshot. See `docs/model.md`.
 - **Hooks.** A git hook in `.git/hooks` is not a gesta hook. `gesta hook install` writes its own, and the
   two are not interchangeable.
