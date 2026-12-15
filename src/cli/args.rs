@@ -274,7 +274,10 @@ pub enum Cmd {
     /// Show version history of a file
     History { file: Option<String> },
     /// Find the common ancestor of two revisions
-    MergeBase { a: String, b: String },
+    MergeBase {
+        a: Option<String>,
+        b: Option<String>,
+    },
     /// Show a file as of a changeset or branch
     Show {
         /// Path, optionally as `rev:path`

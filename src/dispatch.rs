@@ -96,8 +96,15 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
                 .ok_or_else(|| bad("blame needs a file: `gesta blame src/main.rs`".to_string()))?;
             cli::cmd_blame_json(&file, &ignore_rev)
         }
-        Cmd::MergeBase { a, b } if json => cli::cmd_merge_base(&a, &b, true),
-        Cmd::MergeBase { a, b } => cli::cmd_merge_base(&a, &b, false),
+        Cmd::MergeBase { a, b } => {
+            let need = || {
+                bad(
+                    "merge-base needs two revisions, for example `gesta merge-base main feature`"
+                        .to_string(),
+                )
+            };
+            cli::cmd_merge_base(&a.ok_or_else(need)?, &b.ok_or_else(need)?, json)
+        }
         Cmd::History { file } if json => {
             let file = file.ok_or_else(|| {
                 bad("history needs a file: `gesta history src/main.rs`".to_string())

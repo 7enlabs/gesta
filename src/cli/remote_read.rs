@@ -151,11 +151,17 @@ pub fn run(remote: &str, cmd: &Cmd, json: bool) -> ZResult<bool> {
             }
             ("/v1/grep", q, "grep")
         }
-        Cmd::MergeBase { a, b } => (
-            "/v1/merge-base",
-            vec![("a".to_string(), a.clone()), ("b".to_string(), b.clone())],
-            "merge-base",
-        ),
+        Cmd::MergeBase { a, b } => {
+            let (Some(a), Some(b)) = (a.as_deref(), b.as_deref()) else {
+                return Err(bad(
+                    "merge-base needs two revisions, for example `gesta merge-base main feature`",
+                ));
+            };
+            let mut q = Vec::new();
+            opt(&mut q, "a", Some(a));
+            opt(&mut q, "b", Some(b));
+            ("/v1/merge-base", q, "merge-base")
+        }
         _ => return Ok(false),
     };
     let (url, token, pin) = request_url(remote, path, &query)?;
