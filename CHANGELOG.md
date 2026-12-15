@@ -14,6 +14,29 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [0.18.0] - 2026-12-15
+
+### Added
+
+- `git import` now keeps annotated and signed tags. A tag object is stored byte for byte in the new
+  `tags.git_tag` column (store schema 14), and `git export` writes it back when the commit hash still
+  matches, so an SSH or GPG signature made in git survives the round trip and `git verify-tag` still
+  answers. When the exported commit hash differs, the tag is repointed at the new commit and its
+  signature block is dropped while the tagger and message stay. Lightweight tags and tags created by
+  `gesta tag` remain plain refs.
+- The HTTP client retries a `503` when the server holds the write lock past its timeout. It reads
+  `Retry-After` (default 1 s), retries up to three times with a 10 s cap and returns the last `503` if
+  the store is still busy, so a push waits instead of failing while a concurrent write drains.
+
+### Changed
+
+- `gesta status` walks a wide tree in parallel. When sixteen or more directories are pending, four
+  threads read directories instead of one; on the 100,000-file fixture the walk dropped from 52 ms to
+  21 ms and the full scan from 103 ms to 79 ms. In 21 interleaved rounds against `git status` the
+  median was 121.1 ms against 81.6 ms (1.48x), within the 150 ms budget on the 4-vCPU test box; the
+  same fixture measured 237.2 ms and over budget on the busier `hermes-work` box the day before. The
+  threshold table and both pages carry the new measurement and its box.
+
 ## [0.17.3] - 2026-12-15
 
 ### Changed
