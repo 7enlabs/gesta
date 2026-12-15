@@ -129,8 +129,35 @@ jobs:
 
       - name: Build
         shell: bash
+        # The MSVC default links vcruntime140.dll and friends onto the import table, so the archive
+        # only runs where the Visual C++ redistributable is installed. A static CRT removes that
+        # dependency; the check two steps down proves whether it actually took.
+        env:
+          RUSTFLAGS: ${{ matrix.winfsp && '-C target-feature=+crt-static' || '' }}
         run: |
           cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Check the Windows import table
+        if: matrix.winfsp
+        shell: pwsh
+        run: |
+          $bin = "target/${{ matrix.target }}/release/gesta.exe"
+          $reader = "C:\Program Files\LLVM\bin\llvm-readobj.exe"
+          if (Test-Path $reader) {
+            $imports = & $reader --coff-imports $bin | Select-String -Pattern 'Name: (\S+\.dll)' | ForEach-Object { $_.Matches[0].Groups[1].Value }
+          } else {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vs = & $vswhere -latest -property installationPath
+            $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC" -Directory | Sort-Object Name -Descending |
+              ForEach-Object { Join-Path $_.FullName "bin\Hostx64\x64\dumpbin.exe" } |
+              Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $dumpbin) { throw "no llvm-readobj and no dumpbin: the import table cannot be read" }
+            $imports = & $dumpbin /imports $bin | Select-String -Pattern '^\s+(\S+\.dll)\s*$' | ForEach-Object { $_.Matches[0].Groups[1].Value }
+          }
+          $imports = $imports | Sort-Object -Unique
+          if (-not $imports) { throw "the import table came back empty" }
+          $imports
+          if ($imports -match '^(VCRUNTIME140|MSVCP14)') { throw "the static CRT did not take: the import table still names the MSVC runtime DLLs" }
 
       - name: Check the binary runs
         shell: bash
