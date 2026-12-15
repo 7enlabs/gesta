@@ -1748,7 +1748,11 @@ pub fn cmd_serve(
     tls: Option<&str>,
     #[allow(unused_variables)] key: Option<&str>,
 ) -> ZResult<()> {
-    let (root, _conn) = open_repo()?;
+    // Open once to validate the store, then let go: a Connection kept for the life of the server
+    // keeps the WAL-index mapping of a -shm that another writer checkpointed and unlinked, and
+    // every request that opens its own connection then fails with SQLITE_IOERR_SHORT_READ.
+    let (root, conn) = open_repo()?;
+    drop(conn);
     crate::transport::http::set_read_only(read_only);
 
     // An sshd forced command runs one process for one connection. The protocol is on stdin and
