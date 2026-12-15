@@ -25,6 +25,12 @@ pub struct Cli {
     /// Suppress stdout entirely; errors still go to stderr
     #[arg(long, global = true)]
     pub quiet: bool,
+    /// Read from a remote server instead of the local repository (one of the read commands)
+    ///
+    // Field is not named `remote`: subcommands such as `git pull` have a positional with that id,
+    // and clap treats a global arg and a positional sharing an id as the same argument.
+    #[arg(long = "remote", global = true, value_name = "REMOTE")]
+    pub from_remote: Option<String>,
     #[command(subcommand)]
     pub cmd: Cmd,
 }
@@ -267,6 +273,8 @@ pub enum Cmd {
     },
     /// Show version history of a file
     History { file: Option<String> },
+    /// Find the common ancestor of two revisions
+    MergeBase { a: String, b: String },
     /// Show a file as of a changeset or branch
     Show {
         /// Path, optionally as `rev:path`

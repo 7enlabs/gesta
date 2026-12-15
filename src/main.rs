@@ -621,6 +621,16 @@ fn run() -> ZResult<()> {
         )));
     }
 
+    if let Some(remote) = cli.from_remote.as_deref() {
+        if !crate::cli::remote_read::run(remote, &cli.cmd, json)? {
+            return Err(Box::new(error::Error::new(
+                error::Code::Usage,
+                "--remote applies to the read commands: log, diff, blame, history, grep, merge-base",
+            )));
+        }
+        return Ok(());
+    }
+
     crate::dispatch::run(cli.cmd, json)?;
 
     // A command that takes `--json` and ignores it is worse than one that refuses it (#326).

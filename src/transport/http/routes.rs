@@ -1234,6 +1234,12 @@ pub fn route(
                 Err(_) => Response::error(404, "Not Found", format!("no object {}", id)),
             }
         }
+        ("GET", "/v1/log") => super::read_api::log(root, req, &who, grant.as_ref()),
+        ("GET", "/v1/history") => super::read_api::history(root, req, &who, grant.as_ref()),
+        ("GET", "/v1/blame") => super::read_api::blame(root, req, &who, grant.as_ref()),
+        ("GET", "/v1/diff") => super::read_api::diff(root, req, &who, grant.as_ref()),
+        ("GET", "/v1/grep") => super::read_api::grep(root, req, &who, grant.as_ref()),
+        ("GET", "/v1/merge-base") => super::read_api::merge_base(root, req, &who, grant.as_ref()),
         ("GET", "/v1/file") => {
             let path = match req.param("path") {
                 Some(p) => p.to_string(),

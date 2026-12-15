@@ -421,9 +421,13 @@ gesta remote clone http://server:8787 path/to/project
 gesta remote add origin http://server:8787
 gesta remote push origin
 gesta remote pull origin
+
+# read any command the server can answer, without cloning
+gesta --remote origin log --json
+gesta --remote http://server:8787 diff --json
 ```
 
-Endpoints: `GET /v1/health`, `GET /v1/ready`, `GET /v1/branches`, `GET /v1/bundle?branch=X&have=...`, `POST /v1/bundle?branch=X`, `GET /v1/file?path=&rev=`, `POST /v1/changeset`.
+Endpoints: `GET /v1/health`, `GET /v1/ready`, `GET /v1/branches`, `GET /v1/bundle?branch=X&have=...`, `POST /v1/bundle?branch=X`, `GET /v1/file?path=&rev=`, `POST /v1/changeset`, and the read API: `GET /v1/log`, `/v1/history?path=`, `/v1/blame?path=`, `/v1/diff?changeset=` or `?from=&to=`, `/v1/grep?pattern=(&history=1)`, `/v1/merge-base?a=&b=`. A read over `--remote` prints JSON and needs `--json`. The read endpoints build their answers with the same function as the local `--json` form. They read whole-repository history, so a token scoped to particular paths or branches gets 403 there and should use `/v1/file` instead.
 
 A push that would move the server's branch to a head not containing its current head gets a 409 and the branch stays where it was.
 

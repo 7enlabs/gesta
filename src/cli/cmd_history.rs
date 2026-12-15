@@ -423,14 +423,14 @@ pub fn cmd_history(file: &str) -> ZResult<()> {
     Ok(())
 }
 
-pub fn cmd_log_json(
+pub fn log_json_value(
+    conn: &rusqlite::Connection,
     limit: usize,
     envelope: bool,
     author: Option<&str>,
     grep: Option<&str>,
     revset: Option<&str>,
-) -> ZResult<()> {
-    let (_root, conn) = open_repo()?;
+) -> ZResult<Json> {
     let (filter, fargs) = log_filters(author, grep);
     let sql = format!(
         "SELECT id, message, author, created_at, status, parent, session, intent FROM changesets{} \
@@ -478,47 +478,54 @@ pub fn cmd_log_json(
     })?;
     let mut items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     if let Some(r) = revset {
-        // The id is the first field of every document, so the filter needs no second query.
-        let keep = revset_ids(&conn, r)?;
+        let keep = revset_ids(conn, r)?;
         items.retain(|doc| match crate::support::json::field(doc, "id") {
             Some(crate::support::json::Json::Str(id)) => keep.contains(id),
             _ => false,
         });
         items.truncate(limit);
     }
-    if envelope {
-        emit(self::envelope("changesets", items));
+    Ok(if envelope {
+        super::envelope("changesets", items)
     } else {
-        emit(Json::arr(items));
-    }
+        Json::arr(items)
+    })
+}
+
+pub fn cmd_log_json(
+    limit: usize,
+    envelope: bool,
+    author: Option<&str>,
+    grep: Option<&str>,
+    revset: Option<&str>,
+) -> ZResult<()> {
+    let (_root, conn) = open_repo()?;
+    emit(log_json_value(
+        &conn, limit, envelope, author, grep, revset,
+    )?);
     Ok(())
 }
 
-pub fn cmd_blame_json(file: &str, ignore: &[String]) -> ZResult<()> {
-    let (root, conn) = open_repo()?;
-    let rel = normalise(file);
-    crate::repo::blame::ensure_blame(&conn, &rel)?;
-    // Resolved the same way the text path resolves it, because the ignore list changes which
-    // changeset a line is attributed to. Reading one path and letting the other skip the list is
-    // how JSON and text blame end up naming different changesets for the same line.
-    let ignore = resolve_ignore_list(&root, ignore);
-    let content = read_blame_content(&root, &conn, &rel)?;
-    let map = read_blame_map(&conn, &rel)?;
+pub fn blame_json_value(
+    conn: &Connection,
+    rel: &str,
+    content: &str,
+    ignore: Vec<String>,
+) -> ZResult<Json> {
+    let map = read_blame_map(conn, rel)?;
 
     let mut lines = Vec::new();
     for (i, _line) in content.lines().enumerate() {
         let n = (i + 1) as i64;
         let looked = match map.get(&n) {
             Some(found) if ignore.iter().any(|i| i == &found.0) => {
-                blame_through(&conn, &rel, n, &ignore)?
+                blame_through(conn, rel, n, &ignore)?
             }
             Some(found) => Some(found.clone()),
-            None => blame_through(&conn, &rel, n, &ignore)?,
+            None => blame_through(conn, rel, n, &ignore)?,
         };
         let (cs, author) = match looked {
             Some((cs, author, _intent)) => (Json::str(cs), Json::str(author)),
-            // A line the ignore list walked past every writer of has no changeset to name.
-            // Reporting `null` says that; an empty string reads as an author with no name.
             None => (Json::Null, Json::Null),
         };
         lines.push(Json::obj(vec![
@@ -528,7 +535,7 @@ pub fn cmd_blame_json(file: &str, ignore: &[String]) -> ZResult<()> {
         ]));
     }
     let count = lines.len();
-    emit(Json::obj(vec![
+    Ok(Json::obj(vec![
         ("path", Json::str(rel)),
         ("line_count", Json::int(count as i64)),
         (
@@ -536,7 +543,16 @@ pub fn cmd_blame_json(file: &str, ignore: &[String]) -> ZResult<()> {
             Json::arr(ignore.into_iter().map(Json::str).collect()),
         ),
         ("lines", Json::arr(lines)),
-    ]));
+    ]))
+}
+
+pub fn cmd_blame_json(file: &str, ignore: &[String]) -> ZResult<()> {
+    let (root, conn) = open_repo()?;
+    let rel = normalise(file);
+    crate::repo::blame::ensure_blame(&conn, &rel)?;
+    let ignore = resolve_ignore_list(&root, ignore);
+    let content = read_blame_content(&root, &conn, &rel)?;
+    emit(blame_json_value(&conn, &rel, &content, ignore)?);
     Ok(())
 }
 
@@ -545,7 +561,7 @@ pub fn cmd_blame_json(file: &str, ignore: &[String]) -> ZResult<()> {
 /// A value may name a revision directly or a file holding revisions, and with none given the
 /// repository's own `.gesta-blame-ignore-revs` is read. Shared by the text and JSON paths so the
 /// two cannot disagree about which changesets were skipped.
-fn resolve_ignore_list(root: &Path, ignore: &[String]) -> Vec<String> {
+pub(crate) fn resolve_ignore_list(root: &Path, ignore: &[String]) -> Vec<String> {
     if ignore.is_empty() {
         return read_ignore_revs(root);
     }
@@ -559,7 +575,7 @@ fn resolve_ignore_list(root: &Path, ignore: &[String]) -> Vec<String> {
 }
 
 /// The file's lines, from the working tree or, failing that, the last committed body.
-fn read_blame_content(root: &Path, conn: &Connection, rel: &str) -> ZResult<String> {
+pub(crate) fn read_blame_content(root: &Path, conn: &Connection, rel: &str) -> ZResult<String> {
     match walk::read_text(&root.join(rel)) {
         Some(c) => Ok(c),
         None => {
@@ -574,7 +590,7 @@ fn read_blame_content(root: &Path, conn: &Connection, rel: &str) -> ZResult<Stri
 type BlameRow = (i64, String, String, Option<String>);
 type BlameMap = std::collections::HashMap<i64, (String, String, Option<String>)>;
 
-fn read_blame_map(conn: &Connection, rel: &str) -> ZResult<BlameMap> {
+pub(crate) fn read_blame_map(conn: &Connection, rel: &str) -> ZResult<BlameMap> {
     let rows = read_blame_rows(conn, rel)?;
     Ok(rows
         .into_iter()
@@ -1140,4 +1156,34 @@ mod ignore_rev_tests {
             "a line the skipped revision never wrote lost its author"
         );
     }
+}
+
+pub fn merge_base_json_value(conn: &Connection, a: &str, b: &str) -> ZResult<Json> {
+    let resolved_a = crate::store::resolve_rev(conn, a)?;
+    let resolved_b = crate::store::resolve_rev(conn, b)?;
+    let base = match (resolved_a, resolved_b) {
+        (Some(ra), Some(rb)) => crate::store::merge_base(conn, &ra, &rb)?,
+        _ => None,
+    };
+    Ok(Json::obj(vec![
+        ("a", Json::str(a)),
+        ("b", Json::str(b)),
+        ("base", base.map(Json::str).unwrap_or(Json::Null)),
+    ]))
+}
+
+pub fn cmd_merge_base(a: &str, b: &str, json: bool) -> ZResult<()> {
+    let (_root, conn) = open_repo()?;
+    let doc = merge_base_json_value(&conn, a, b)?;
+    if json {
+        emit(doc);
+    } else {
+        if let Json::Obj(ref m) = doc {
+            match m.get("base") {
+                Some(Json::Str(base)) => println!("{}", base),
+                _ => println!("no common ancestor"),
+            }
+        }
+    }
+    Ok(())
 }

@@ -1902,3 +1902,191 @@ fn a_chunked_push_that_does_not_contain_the_branch_head_writes_nothing() {
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&dst);
 }
+
+fn read_api_req(path: &str, query: &[(&str, &str)]) -> Request {
+    Request {
+        method: "GET".to_string(),
+        path: path.to_string(),
+        query: query
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        body: Vec::new(),
+        host: None,
+        authorization: None,
+        git_protocol: None,
+        expect_head: None,
+        body_file: None,
+        _body_budget: None,
+    }
+}
+
+#[test]
+fn the_read_api_answers_every_query_the_cli_answers() {
+    let dir = std::env::temp_dir().join(format!("gesta-read-api-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    let id;
+    {
+        let conn = crate::store::open_db(&dir).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        std::fs::write(dir.join("a.txt"), "key = 1\nsecond line\n").unwrap();
+        let cs = crate::repo::create_changeset(&conn, &dir, "seed message", "t")
+            .unwrap()
+            .expect("one file is a changeset");
+        crate::repo::commit_one(&conn, &cs.id).unwrap();
+        id = cs.id;
+    }
+    let mut g = grant_to(&[]);
+    g.role = crate::transport::auth::Role::Read;
+    let mut scoped = grant_to_paths(&["a.txt"]);
+
+    let log = read_api::log(
+        &dir,
+        &read_api_req("/v1/log", &[("limit", "5")]),
+        "t",
+        Some(&g),
+    );
+    assert_eq!(
+        log.status,
+        200,
+        "log: {}",
+        String::from_utf8_lossy(&log.body)
+    );
+    assert!(String::from_utf8_lossy(&log.body).contains(&id));
+
+    let log_scoped = read_api::log(&dir, &read_api_req("/v1/log", &[]), "t", Some(&scoped));
+    assert_eq!(
+        log_scoped.status, 403,
+        "a path-scoped token read whole history"
+    );
+
+    scoped.branches = vec!["main".to_string()];
+    scoped.scope.clear();
+    let blame_branch_scoped = read_api::blame(
+        &dir,
+        &read_api_req("/v1/blame", &[("path", "a.txt")]),
+        "t",
+        Some(&scoped),
+    );
+    assert_eq!(
+        blame_branch_scoped.status, 403,
+        "a branch-scoped token read blame"
+    );
+
+    let hist = read_api::history(
+        &dir,
+        &read_api_req("/v1/history", &[("path", "a.txt")]),
+        "t",
+        Some(&g),
+    );
+    assert_eq!(
+        hist.status,
+        200,
+        "history: {}",
+        String::from_utf8_lossy(&hist.body)
+    );
+    let hist_missing = read_api::history(&dir, &read_api_req("/v1/history", &[]), "t", Some(&g));
+    assert_eq!(hist_missing.status, 400);
+
+    let blame = read_api::blame(
+        &dir,
+        &read_api_req("/v1/blame", &[("path", "a.txt")]),
+        "t",
+        Some(&g),
+    );
+    assert_eq!(
+        blame.status,
+        200,
+        "blame: {}",
+        String::from_utf8_lossy(&blame.body)
+    );
+
+    let diff = read_api::diff(
+        &dir,
+        &read_api_req("/v1/diff", &[("changeset", &id)]),
+        "t",
+        Some(&g),
+    );
+    assert_eq!(
+        diff.status,
+        200,
+        "diff: {}",
+        String::from_utf8_lossy(&diff.body)
+    );
+
+    let grep = read_api::grep(
+        &dir,
+        &read_api_req("/v1/grep", &[("pattern", "key")]),
+        "t",
+        Some(&g),
+    );
+    assert_eq!(
+        grep.status,
+        200,
+        "grep: {}",
+        String::from_utf8_lossy(&grep.body)
+    );
+    let grep_doc =
+        crate::support::json::parse(&String::from_utf8_lossy(&grep.body)).expect("grep is JSON");
+    assert_eq!(
+        crate::support::json::field(&grep_doc, "history").and_then(crate::support::json::as_bool),
+        Some(false),
+        "grep defaults to the working tree"
+    );
+    std::fs::write(dir.join("later.txt"), "key = 2\n").unwrap();
+    let worktree = read_api::grep(
+        &dir,
+        &read_api_req("/v1/grep", &[("pattern", "key")]),
+        "t",
+        Some(&g),
+    );
+    let worktree_doc = crate::support::json::parse(&String::from_utf8_lossy(&worktree.body))
+        .expect("worktree grep is JSON");
+    assert_eq!(
+        crate::support::json::field(&worktree_doc, "count").and_then(crate::support::json::as_i64),
+        Some(2),
+        "worktree grep must see a file that is not in history"
+    );
+    let in_history = read_api::grep(
+        &dir,
+        &read_api_req("/v1/grep", &[("pattern", "key"), ("history", "true")]),
+        "t",
+        Some(&g),
+    );
+    let history_doc = crate::support::json::parse(&String::from_utf8_lossy(&in_history.body))
+        .expect("history grep is JSON");
+    assert_eq!(
+        crate::support::json::field(&history_doc, "count").and_then(crate::support::json::as_i64),
+        Some(1),
+        "history grep must only see committed versions"
+    );
+
+    let base = read_api::merge_base(
+        &dir,
+        &read_api_req("/v1/merge-base", &[("a", &id), ("b", &id)]),
+        "t",
+        Some(&g),
+    );
+    assert_eq!(
+        base.status,
+        200,
+        "merge-base: {}",
+        String::from_utf8_lossy(&base.body)
+    );
+    assert!(String::from_utf8_lossy(&base.body).contains(&id));
+    let base_missing = read_api::merge_base(
+        &dir,
+        &read_api_req("/v1/merge-base", &[("a", &id)]),
+        "t",
+        Some(&g),
+    );
+    assert_eq!(base_missing.status, 400);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

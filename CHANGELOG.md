@@ -18,6 +18,12 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Added
 
+- Read API and client mode: `gesta serve` now answers `GET /v1/log`, `/v1/history`, `/v1/blame`,
+  `/v1/diff`, `/v1/grep` and `/v1/merge-base` with the same JSON the local `--json` form prints,
+  built by the same function; `gesta --remote <name|url> <read command> --json` asks a remote
+  directly without cloning, taking the URL and token from the configured remote or
+  `GESTA_REMOTE_TOKEN` for an ad-hoc URL. A token scoped to paths or branches is refused with 403
+  on these endpoints and directed to `/v1/file`. New local command `gesta merge-base <a> <b>`.
 - `gesta store encrypt|decrypt|status` encrypts the store at rest. The database is converted to
   SQLCipher (AES-256-CBC pages with an HMAC-SHA512 tag each), every file in `.gesta/objects` and
   `.gesta/chunks` is sealed with ChaCha20-Poly1305 under the same passphrase, and opening an

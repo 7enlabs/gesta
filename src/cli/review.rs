@@ -132,35 +132,26 @@ pub fn cmd_grep(s: Search) -> ZResult<()> {
     Ok(())
 }
 
-/// The machine-readable form, which is what an agent should use: it decides what to do with a
-/// list of locations instead of parsing a terminal's layout.
-pub fn cmd_grep_json(s: Search) -> ZResult<()> {
-    let hits = grep_hits(&s)?;
+pub fn grep_doc(hits: &[crate::support::grep::Hit], s: &Search) -> crate::support::json::Json {
+    use crate::support::json::Json;
     if s.files_with_matches {
         let mut seen = std::collections::BTreeSet::new();
-        let rows: Vec<crate::support::json::Json> = hits
+        let rows: Vec<Json> = hits
             .iter()
             .filter_map(|h| {
                 if seen.insert(h.path.clone()) {
-                    Some(crate::support::json::Json::str(h.path.clone()))
+                    Some(Json::str(h.path.clone()))
                 } else {
                     None
                 }
             })
             .collect();
-        emit(crate::support::json::Json::obj(vec![
-            (
-                "pattern",
-                crate::support::json::Json::str(s.pattern.clone()),
-            ),
-            ("history", crate::support::json::Json::Bool(s.history)),
-            ("files", crate::support::json::Json::arr(rows)),
-        ]));
-        return Ok(());
+        return Json::obj(vec![
+            ("pattern", Json::str(s.pattern.clone())),
+            ("history", Json::Bool(s.history)),
+            ("files", Json::arr(rows)),
+        ]);
     }
-    // A single minified line can be thousands of characters, and a person reading a terminal and
-    // an agent reading a transcript pay for all of it. Cutting is opt-in, because a caller that
-    // wants the whole line has no other place to get it, and a cut line says how long it was.
     let mut cut = 0usize;
     let clip = |text: &str| -> String {
         if s.max_line == 0 || text.chars().count() <= s.max_line {
@@ -170,35 +161,50 @@ pub fn cmd_grep_json(s: Search) -> ZResult<()> {
         out.push_str(&format!(" [{} chars, cut]", text.chars().count()));
         out
     };
-    let rows: Vec<crate::support::json::Json> = hits
+    let rows: Vec<Json> = hits
         .iter()
         .map(|h| {
             if s.max_line > 0 && h.text.chars().count() > s.max_line {
                 cut += 1;
             }
-            crate::support::json::Json::obj(vec![
-                ("path", crate::support::json::Json::str(h.path.clone())),
-                ("line", crate::support::json::Json::int(h.line as i64)),
-                ("rev", crate::support::json::Json::str(h.rev.clone())),
-                ("text", crate::support::json::Json::str(clip(&h.text))),
+            Json::obj(vec![
+                ("path", Json::str(h.path.clone())),
+                ("line", Json::int(h.line as i64)),
+                ("rev", Json::str(h.rev.clone())),
+                ("text", Json::str(clip(&h.text))),
             ])
         })
         .collect();
-    emit(crate::support::json::Json::obj(vec![
-        (
-            "pattern",
-            crate::support::json::Json::str(s.pattern.clone()),
-        ),
-        ("history", crate::support::json::Json::Bool(s.history)),
-        ("count", crate::support::json::Json::int(hits.len() as i64)),
-        ("hits", crate::support::json::Json::arr(rows)),
-        ("cut_lines", crate::support::json::Json::int(cut as i64)),
-        (
-            "max_line",
-            crate::support::json::Json::int(s.max_line as i64),
-        ),
-    ]));
+    Json::obj(vec![
+        ("pattern", Json::str(s.pattern.clone())),
+        ("history", Json::Bool(s.history)),
+        ("count", Json::int(hits.len() as i64)),
+        ("hits", Json::arr(rows)),
+        ("cut_lines", Json::int(cut as i64)),
+        ("max_line", Json::int(s.max_line as i64)),
+    ])
+}
+
+pub fn cmd_grep_json(s: Search) -> ZResult<()> {
+    let (root, conn) = open_repo()?;
+    emit(grep_json_value(&conn, &root, &s)?);
     Ok(())
+}
+
+/// The machine-readable grep answer for either source, shared by the CLI and `serve`.
+pub fn grep_json_value(
+    conn: &Connection,
+    root: &Path,
+    s: &Search,
+) -> ZResult<crate::support::json::Json> {
+    let pattern = build_pattern(&s.pattern, s.ignore_case, s.word, s.regex)?;
+    let filter = s.path.as_deref().map(normalise);
+    let hits = if s.history {
+        crate::support::grep::search_history(conn, &pattern, filter.as_deref(), s.limit)?
+    } else {
+        crate::support::grep::search_worktree(conn, root, &pattern, filter.as_deref())?
+    };
+    Ok(grep_doc(&hits, s))
 }
 
 /// Build the search from the flags, refusing `--regex` in a build that does not have it.

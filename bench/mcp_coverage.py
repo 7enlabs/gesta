@@ -43,6 +43,7 @@ CLI = {
     "restore": "discards work; an explicit operator action",
     "clean": "deletes files; an explicit operator action",
     "name-rev": "naming a revision is covered by gesta_log/gesta_ls",
+    "merge-base": "an agent gets the same answer from gesta_log and gesta_ls",
     "shortlog": "reporting, not a daily agent act",
     "reflog": "reporting, not a daily agent act",
     "backup": "operator backup",

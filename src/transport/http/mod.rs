@@ -914,6 +914,7 @@ fn required_role(method: &str, path: &str) -> Option<Role> {
 }
 
 // HTTP routing: moved to `http/routes.rs` (#379). Re-exported so `http::route` keeps working.
+mod read_api;
 mod routes;
 pub use routes::*;
 

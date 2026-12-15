@@ -21,6 +21,7 @@ no longer appears in `src/transport/mcp.rs`.
 | `checkpoint` | `gesta_checkpoint, gesta_checkpoint_list, gesta_checkpoint_restore` | daily agent path |
 | `blame` | `gesta_blame` | daily agent path |
 | `history` | `gesta_history` | daily agent path |
+| `merge-base` | CLI | an agent gets the same answer from gesta_log and gesta_ls |
 | `show` | `gesta_read_file` | daily agent path |
 | `ls` | `gesta_ls` | daily agent path |
 | `format-patch` | CLI | writes a file for a mail client |

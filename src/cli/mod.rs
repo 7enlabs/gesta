@@ -33,6 +33,7 @@ pub mod keys;
 pub mod objects;
 pub mod patch;
 pub mod queue;
+pub mod remote_read;
 pub mod review;
 pub mod security_cmds;
 pub mod subcmd;

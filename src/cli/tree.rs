@@ -1126,84 +1126,86 @@ pub fn cmd_status_json() -> ZResult<()> {
     Ok(())
 }
 
+pub fn changeset_diff_json_value(conn: &Connection, id: &str, name_only: bool) -> ZResult<Json> {
+    let files = repo::changeset_diff(conn, id)?;
+    let renames = history::detect_renames(conn, id, 0.5)?;
+    if name_only {
+        return Ok(Json::obj(vec![
+            ("changeset", Json::str(id)),
+            (
+                "files",
+                Json::arr(files.into_iter().map(|(p, _, _)| Json::str(p)).collect()),
+            ),
+        ]));
+    }
+    Ok(Json::obj(vec![
+        ("changeset", Json::str(id)),
+        (
+            "files",
+            Json::arr(
+                files
+                    .into_iter()
+                    .map(|(path, removed, added)| {
+                        Json::obj(vec![
+                            ("path", Json::str(path)),
+                            (
+                                "removed",
+                                Json::arr(removed.into_iter().map(Json::str).collect()),
+                            ),
+                            (
+                                "added",
+                                Json::arr(added.into_iter().map(Json::str).collect()),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "renames",
+            Json::arr(
+                renames
+                    .into_iter()
+                    .map(|r| {
+                        Json::obj(vec![
+                            ("from", Json::str(r.from)),
+                            ("to", Json::str(r.to)),
+                            ("similarity", Json::Float(r.similarity)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ]))
+}
+
+pub fn worktree_diff_json_value(conn: &Connection, root: &Path, branch: &str) -> ZResult<Json> {
+    let d = repo::diff_worktree(conn, root, branch)?;
+    Ok(Json::obj(vec![
+        ("branch", Json::str(branch)),
+        (
+            "added",
+            Json::arr(d.added.into_iter().map(Json::str).collect()),
+        ),
+        (
+            "modified",
+            Json::arr(d.modified.into_iter().map(Json::str).collect()),
+        ),
+        (
+            "deleted",
+            Json::arr(d.deleted.into_iter().map(Json::str).collect()),
+        ),
+        ("unchanged", Json::int(d.unchanged as i64)),
+    ]))
+}
+
 pub fn cmd_diff_json(changeset: Option<&str>, name_only: bool) -> YResultAlias {
     let (root, conn) = open_repo()?;
     match changeset {
-        Some(id) => {
-            let files = repo::changeset_diff(&conn, id)?;
-            let renames = history::detect_renames(&conn, id, 0.5)?;
-            // `--name-only` asked for a list of paths and nothing else. Accepting the flag and
-            // printing the full per-file bodies anyway answers with more than was asked, and a
-            // caller that piped the result into `wc -l` gets the wrong count, not a longer one.
-            if name_only {
-                emit(Json::obj(vec![
-                    ("changeset", Json::str(id)),
-                    (
-                        "files",
-                        Json::arr(files.into_iter().map(|(p, _, _)| Json::str(p)).collect()),
-                    ),
-                ]));
-                return Ok(());
-            }
-            emit(Json::obj(vec![
-                ("changeset", Json::str(id)),
-                (
-                    "files",
-                    Json::arr(
-                        files
-                            .into_iter()
-                            .map(|(path, removed, added)| {
-                                Json::obj(vec![
-                                    ("path", Json::str(path)),
-                                    (
-                                        "removed",
-                                        Json::arr(removed.into_iter().map(Json::str).collect()),
-                                    ),
-                                    (
-                                        "added",
-                                        Json::arr(added.into_iter().map(Json::str).collect()),
-                                    ),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ),
-                (
-                    "renames",
-                    Json::arr(
-                        renames
-                            .into_iter()
-                            .map(|r| {
-                                Json::obj(vec![
-                                    ("from", Json::str(r.from)),
-                                    ("to", Json::str(r.to)),
-                                    ("similarity", Json::Float(r.similarity)),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ),
-            ]));
-        }
+        Some(id) => emit(changeset_diff_json_value(&conn, id, name_only)?),
         None => {
             let branch = current_branch(&conn)?;
-            let d = repo::diff_worktree(&conn, &root, &branch)?;
-            emit(Json::obj(vec![
-                ("branch", Json::str(branch)),
-                (
-                    "added",
-                    Json::arr(d.added.into_iter().map(Json::str).collect()),
-                ),
-                (
-                    "modified",
-                    Json::arr(d.modified.into_iter().map(Json::str).collect()),
-                ),
-                (
-                    "deleted",
-                    Json::arr(d.deleted.into_iter().map(Json::str).collect()),
-                ),
-                ("unchanged", Json::int(d.unchanged as i64)),
-            ]));
+            emit(worktree_diff_json_value(&conn, &root, &branch)?);
         }
     }
     Ok(())
@@ -1273,19 +1275,14 @@ pub fn cmd_diff_range(from: Option<&str>, to: Option<&str>, name_only: bool) -> 
 }
 
 /// The same as `cmd_diff_range` with `--json`.
-pub fn cmd_diff_range_json(from: Option<&str>, to: Option<&str>, name_only: bool) -> ZResult<()> {
-    let (_root, conn) = open_repo()?;
-    let from = resolve_from(&conn, from, to)?;
-    let diffs = crate::repo::diff_revs(&conn, from.as_deref(), to)?;
-    if diffs.is_empty() {
-        emit(Json::obj(vec![
-            ("from", from.map(Json::str).unwrap_or(Json::Null)),
-            ("to", Json::str(to.unwrap_or("an empty tree"))),
-            ("files", Json::arr(Vec::new())),
-        ]));
-        return Ok(());
-    }
-    use crate::support::json::Json;
+pub fn diff_range_json_value(
+    conn: &Connection,
+    from: Option<&str>,
+    to: Option<&str>,
+    name_only: bool,
+) -> ZResult<Json> {
+    let from = resolve_from(conn, from, to)?;
+    let diffs = crate::repo::diff_revs(conn, from.as_deref(), to)?;
     let files: Vec<Json> = diffs
         .into_iter()
         .map(|(path, removed, added)| {
@@ -1305,11 +1302,16 @@ pub fn cmd_diff_range_json(from: Option<&str>, to: Option<&str>, name_only: bool
             ])
         })
         .collect();
-    emit(Json::obj(vec![
+    Ok(Json::obj(vec![
         ("from", from.map(Json::str).unwrap_or(Json::Null)),
         ("to", Json::str(to.unwrap_or("an empty tree"))),
         ("files", Json::arr(files)),
-    ]));
+    ]))
+}
+
+pub fn cmd_diff_range_json(from: Option<&str>, to: Option<&str>, name_only: bool) -> ZResult<()> {
+    let (_root, conn) = open_repo()?;
+    emit(diff_range_json_value(&conn, from, to, name_only)?);
     Ok(())
 }
 
