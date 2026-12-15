@@ -31,6 +31,7 @@ MCP = {
 }
 CLI = {
     "resolve": "interactive stdin; a person chooses each region",
+    "derived": "inspection of stored derived values",
     "switch": "changes the working directory of a shell session",
     "init": "creates the repository the server is started in",
     "anonymise": "rewrites author identity; an explicit operator action",

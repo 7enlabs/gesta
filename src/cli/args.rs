@@ -271,6 +271,11 @@ pub enum Cmd {
         #[arg(long = "ignore-rev")]
         ignore_rev: Vec<String>,
     },
+    /// Show a derived value for a changeset, computing and caching missing ancestors first
+    Derived {
+        kind: Option<String>,
+        changeset: Option<String>,
+    },
     /// Show version history of a file
     History { file: Option<String> },
     /// Find the common ancestor of two revisions

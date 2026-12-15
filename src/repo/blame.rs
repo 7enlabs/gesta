@@ -105,45 +105,93 @@ fn rebuild_blame_chain_inner(
     Ok(())
 }
 
-/// Attribute one version of a path, inheriting from whatever blame rows already exist.
-///
-/// This is the body of the per-path step in `recompute_blame`, split out so a chain walk can call it
-/// with whichever version it is on rather than always the newest.
-fn recompute_blame_at(
+type BlameRange = (i64, i64, String);
+
+/// Encode the blame map a changeset wrote. Paths cannot contain NUL, so NUL separates fields and
+/// records without escaping; ranges are `start,end,changeset;` joined inside one field.
+fn encode_blame_map(map: &[(String, Vec<BlameRange>)]) -> String {
+    let mut out = String::new();
+    for (path, ranges) in map {
+        out.push_str(path);
+        out.push('\0');
+        for (start, end, cs) in ranges {
+            out.push_str(&format!("{start},{end},{cs};"));
+        }
+        out.push('\0');
+    }
+    out
+}
+
+fn decode_blame_map(text: &str) -> ZResult<Vec<(String, Vec<BlameRange>)>> {
+    let mut out = Vec::new();
+    if text.is_empty() {
+        return Ok(out);
+    }
+    let mut parts = text.split('\0');
+    while let Some(path) = parts.next() {
+        if path.is_empty() {
+            break;
+        }
+        let ranges_text = parts
+            .next()
+            .ok_or_else(|| bad("truncated derived blame value"))?;
+        let mut ranges = Vec::new();
+        for item in ranges_text.split(';') {
+            if item.is_empty() {
+                continue;
+            }
+            let mut fields = item.splitn(3, ',');
+            let start: i64 = fields
+                .next()
+                .ok_or_else(|| bad("bad derived blame range"))?
+                .parse()?;
+            let end: i64 = fields
+                .next()
+                .ok_or_else(|| bad("bad derived blame range"))?
+                .parse()?;
+            let cs = fields
+                .next()
+                .ok_or_else(|| bad("bad derived blame range"))?
+                .to_string();
+            ranges.push((start, end, cs));
+        }
+        out.push((path.to_string(), ranges));
+    }
+    Ok(out)
+}
+
+/// Compute the ranges for one version of one path, without writing the projection.
+fn compute_version_ranges(
     conn: &Connection,
     path: &str,
     hash: &str,
+    this_id_hint: Option<&str>,
+    known_new: bool,
+    deleted: &std::collections::HashSet<String>,
     deleted_by_changeset: &mut std::collections::HashMap<String, bool>,
-) -> ZResult<()> {
+) -> ZResult<Option<Vec<BlameRange>>> {
     let current = match get_object(conn, hash) {
         Ok(text) => text,
-        Err(_) => {
-            // A binary file has no lines to attribute.
-            return Ok(());
-        }
+        Err(_) => return Ok(None),
     };
     let cur_lines: Vec<&str> = current.lines().collect();
 
-    // The changeset that wrote this version, found by the hash rather than by "newest", because a
-    // chain walk is not always on the newest one.
-    let (this_id, this_author, this_ts): (String, String, i64) = conn.query_row(
-        "SELECT cs.id, cs.author, cs.created_at
-         FROM file_versions fv JOIN changesets cs ON cs.id = fv.changeset_id
-         WHERE fv.path = ?1 AND fv.hash = ?2
-         ORDER BY fv.version ASC LIMIT 1",
-        params![path, hash],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
+    let this_id: String = match this_id_hint {
+        Some(id) => id.to_string(),
+        None => conn.query_row(
+            "SELECT fv.changeset_id FROM file_versions fv
+             JOIN changesets cs ON cs.id = fv.changeset_id
+             WHERE fv.path = ?1 AND fv.hash = ?2
+             ORDER BY fv.version ASC LIMIT 1",
+            params![path, hash],
+            |r| r.get(0),
+        )?,
+    };
 
-    // What the previous step attributed, one entry per line.
-    //
-    // The rows for this path are the normal case. When there are none, the lines came from a file
-    // that was renamed here, and reading only this path's rows attributes every surviving line to
-    // the commit that moved the file rather than the one that wrote the code.
-    //
-    // The rename is found through `rename_history`, which walks the chain the same way `gesta
-    // history` does. Writing a second detector here would let the two commands disagree about what
-    // counts as a rename, and the disagreement would only show up on a file old enough to matter.
+    if known_new && !deleted.contains(hash) {
+        return Ok(Some(vec![(1, cur_lines.len().max(1) as i64, this_id)]));
+    }
+
     let blame_source: String = {
         let has_rows: bool = conn
             .query_row(
@@ -156,27 +204,6 @@ fn recompute_blame_at(
         if has_rows {
             path.to_string()
         } else {
-            // The chain starts at this path and walks backwards, so the name the lines came
-            // from is the last entry. Taking the first returns the path itself, which looks
-            // harmless and silently puts every caller back on the branch with no previous
-            // version: one version means nothing to diff against, and every line is attributed
-            // to the rename.
-            // Only ask when this changeset deleted something, which is the only shape a rename can
-            // have.
-            //
-            // A rename is one path losing its content and another gaining it, in one changeset
-            // (`detect_renames` splits exactly that way). A changeset that deletes nothing cannot
-            // hold a rename, so asking `rename_history` there answers "no" at the price of re-reading
-            // the changeset and scoring content against every file in it.
-            //
-            // Measured on an import of 20,000 files in one commit: the unconditional call cost **323
-            // seconds of a 337 second rebuild**, 20,000 calls with 20,000 "no" answers.
-            //
-            // Answered from a map rather than by querying, because the answer belongs to the
-            // changeset and not to the path. An import that brings a whole tree in one commit puts
-            // every path in one changeset, so asking per path runs the same query 20,000 times and
-            // each run scans that changeset's whole row set: measured 21,092 ms of a 28,850 ms
-            // rebuild at 20,000 files, for one distinct answer.
             let deleted_in_this_changeset: bool = match deleted_by_changeset.get(&this_id) {
                 Some(v) => *v,
                 None => {
@@ -193,20 +220,21 @@ fn recompute_blame_at(
                     v
                 }
             };
-            if !deleted_in_this_changeset {
-                // No deletion here, so no rename here. The name the lines came from is this path.
-                path.to_string()
-            } else {
+            if deleted_in_this_changeset
+                && crate::repo::history::took_content_deleted_here(conn, &this_id, hash)?
+            {
                 crate::repo::history::rename_history(conn, path, 4)?
                     .into_iter()
                     .last()
                     .filter(|earlier| earlier != path)
                     .unwrap_or_else(|| path.to_string())
+            } else {
+                path.to_string()
             }
         }
     };
 
-    let previous: Vec<(String, String, i64)> = {
+    let previous: Vec<String> = {
         let mut stmt = conn.prepare(
             "SELECT start_line, end_line, changeset_id FROM blame_ranges
              WHERE path = ?1 ORDER BY start_line ASC",
@@ -223,29 +251,27 @@ fn recompute_blame_at(
         let mut out = Vec::new();
         for (start, end, cs) in ranges {
             for _ in start..=end {
-                out.push((cs.clone(), String::new(), 0i64));
+                out.push(cs.clone());
             }
         }
         out
     };
 
-    // The version immediately older than this one, by version number rather than by offset from the
-    // newest: in a chain walk the newest is not the reference point.
-    // Where the content came from, which is not always this path.
-    //
-    // Two shapes need different answers and the difference is the whole point:
-    //
-    // - an ordinary edit: this path's own previous version, one number below the newest
-    // - a rename: the renamed file's last version, because this path has exactly one version and
-    //   there is nothing below it. Asking for "the version older than this one" on a one-version
-    //   path returns nothing, `old_lines` comes back empty, and every surviving line is attributed
-    //   to the commit that moved the file rather than the one that wrote it.
     let prev_hash: Option<String> = if blame_source == *path {
-        let this_version: i64 = conn.query_row(
-            "SELECT version FROM file_versions WHERE path = ?1 AND hash = ?2 ORDER BY version ASC LIMIT 1",
-            params![path, hash],
-            |r| r.get(0),
-        )?;
+        let this_version: i64 = if this_id_hint.is_some() {
+            conn.query_row(
+                "SELECT MAX(version) FROM file_versions WHERE path = ?1 AND changeset_id = ?2",
+                params![path, this_id],
+                |r| r.get(0),
+            )?
+        } else {
+            conn.query_row(
+                "SELECT version FROM file_versions WHERE path = ?1 AND hash = ?2
+                 ORDER BY version ASC LIMIT 1",
+                params![path, hash],
+                |r| r.get(0),
+            )?
+        };
         conn.query_row(
             "SELECT hash FROM file_versions WHERE path = ?1 AND version < ?2
              ORDER BY version DESC LIMIT 1",
@@ -268,8 +294,7 @@ fn recompute_blame_at(
         None => Vec::new(),
     };
 
-    // The two matching passes, unchanged from the single-step version.
-    let mut owner: Vec<Option<(String, String, i64)>> = vec![None; cur_lines.len()];
+    let mut owner: Vec<Option<String>> = vec![None; cur_lines.len()];
     let mut used = vec![false; old_lines.len()];
     let mut j = 0usize;
     for (i, line) in cur_lines.iter().enumerate() {
@@ -286,47 +311,159 @@ fn recompute_blame_at(
     }
     let mut by_content: std::collections::HashMap<&str, Vec<usize>> =
         std::collections::HashMap::new();
-    for (k, line) in old_lines.iter().enumerate() {
+    for (k, old_line) in old_lines.iter().enumerate() {
         if !used[k] {
-            by_content.entry(line.as_str()).or_default().push(k);
+            by_content.entry(old_line.as_str()).or_default().push(k);
         }
     }
-    for i in 0..cur_lines.len() {
+    for (i, line) in cur_lines.iter().enumerate() {
         if owner[i].is_some() {
             continue;
         }
-        if let Some(cands) = by_content.get_mut(cur_lines[i]) {
-            if let Some(k) = cands.pop() {
-                if !used[k] {
-                    owner[i] = previous.get(k).cloned();
-                    used[k] = true;
-                }
+        if let Some(candidates) = by_content.get_mut(line) {
+            if let Some(k) = candidates.iter().position(|k| !used[*k]) {
+                let old_index = candidates.remove(k);
+                owner[i] = previous.get(old_index).cloned();
+                used[old_index] = true;
             }
         }
     }
 
-    // Anything still unattributed was written by this version.
-    let mut ranges: Vec<(i64, i64, String)> = Vec::new();
+    let mut ranges: Vec<BlameRange> = Vec::new();
     for (i, o) in owner.iter().enumerate() {
-        let cs = match o {
-            Some((id, _, _)) if !id.is_empty() => id.clone(),
-            _ => this_id.clone(),
-        };
+        let cs = o.clone().unwrap_or_else(|| this_id.clone());
         let line = (i + 1) as i64;
         match ranges.last_mut() {
             Some((_, end, last)) if *last == cs && *end == line - 1 => *end = line,
             _ => ranges.push((line, line, cs)),
         }
     }
-    conn.execute("DELETE FROM blame_ranges WHERE path = ?1", params![path])?;
-    let mut ins = conn.prepare(
-        "INSERT INTO blame_ranges(path, start_line, end_line, changeset_id) VALUES(?1,?2,?3,?4)",
-    )?;
-    for (start, end, cs) in ranges {
-        ins.execute(params![path, start, end, cs])?;
+    Ok(Some(ranges))
+}
+
+/// Write computed ranges into the indexed projection, touching only the suffix that changed.
+fn apply_blame_ranges(conn: &Connection, path: &str, ranges: &[BlameRange]) -> ZResult<()> {
+    if ranges.is_empty() {
+        conn.execute("DELETE FROM blame_ranges WHERE path = ?1", params![path])?;
+        return Ok(());
     }
-    let _ = (this_author, this_ts);
+    let stored: Vec<BlameRange> = {
+        let mut stmt = conn.prepare(
+            "SELECT start_line, end_line, changeset_id FROM blame_ranges
+             WHERE path = ?1 ORDER BY start_line",
+        )?;
+        let rows = stmt
+            .query_map(params![path], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    if stored == ranges {
+        return Ok(());
+    }
+    let first_diff = (0..ranges.len().max(stored.len())).find(|k| ranges.get(*k) != stored.get(*k));
+    let Some(first_diff) = first_diff else {
+        return Ok(());
+    };
+    let lo = ranges
+        .get(first_diff)
+        .map(|r| r.0)
+        .or_else(|| stored.get(first_diff).map(|r| r.0))
+        .unwrap_or(1);
+    conn.execute(
+        "DELETE FROM blame_ranges WHERE path = ?1 AND end_line >= ?2",
+        params![path, lo],
+    )?;
+    let mut stmt = conn.prepare(
+        "INSERT INTO blame_ranges(path, start_line, end_line, changeset_id)
+         VALUES(?1, ?2, ?3, ?4)",
+    )?;
+    for (start, end, cs_id) in ranges {
+        if *end >= lo {
+            stmt.execute(params![path, *start, *end, cs_id])?;
+        }
+    }
     Ok(())
+}
+
+/// The registered derived kind. Version 1 is the first blame encoding; a different computation
+/// gets version 2 and a new key, so stored values and changesets are never rewritten.
+pub struct BlameKind;
+
+impl crate::repo::derived::DerivedKind for BlameKind {
+    fn name(&self) -> &'static str {
+        "blame"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn state(&self) -> crate::repo::derived::DerivedState {
+        crate::repo::derived::DerivedState::Eager
+    }
+
+    fn compute(
+        &self,
+        ctx: &crate::repo::derived::DerivedCtx,
+        _parent_values: &[String],
+        change: &crate::repo::derived::DerivedChange,
+    ) -> ZResult<String> {
+        let conn = ctx.conn;
+        let deleted: std::collections::HashSet<String> =
+            if change.paths.iter().any(|p| matches!(p.prior, Some(false))) {
+                crate::repo::history::deletions_in(conn, &change.changeset_id)?
+            } else {
+                Default::default()
+            };
+        let mut deleted_by_changeset = std::collections::HashMap::new();
+        let mut map: Vec<(String, Vec<BlameRange>)> = Vec::new();
+        for path_change in &change.paths {
+            let Some(hash) = path_change.new_hash.as_deref() else {
+                continue;
+            };
+            let ranges = compute_version_ranges(
+                conn,
+                &path_change.path,
+                hash,
+                Some(&change.changeset_id),
+                matches!(path_change.prior, Some(false)),
+                &deleted,
+                &mut deleted_by_changeset,
+            )?
+            .unwrap_or_default();
+            map.push((path_change.path.clone(), ranges));
+        }
+        Ok(encode_blame_map(&map))
+    }
+}
+
+/// Attribute one version of a path, inheriting from whatever blame rows already exist.
+///
+/// This is the body of the per-path step in `recompute_blame`, split out so a chain walk can call it
+/// with whichever version it is on rather than always the newest.
+fn recompute_blame_at(
+    conn: &Connection,
+    path: &str,
+    hash: &str,
+    deleted_by_changeset: &mut std::collections::HashMap<String, bool>,
+) -> ZResult<()> {
+    let deleted: std::collections::HashSet<String> = Default::default();
+    let ranges = compute_version_ranges(
+        conn,
+        path,
+        hash,
+        None,
+        false,
+        &deleted,
+        deleted_by_changeset,
+    )?;
+    apply_blame_ranges(conn, path, ranges.as_deref().unwrap_or(&[]))
 }
 
 /// Rebuild blame for every path the store holds a newest version of.
@@ -420,303 +557,38 @@ pub fn rebuild_all_blame(conn: &Connection) -> ZResult<usize> {
 }
 
 pub fn recompute_blame(conn: &Connection, files: &[(String, String, Option<bool>)]) -> ZResult<()> {
-    // Deleted content for the whole changeset, read once - and only when the changeset holds any
-    // deletions at all.
-    //
-    // Reading the set unconditionally made a short commit read a long history's rows: the
-    // statement count for one changed file grew from 66 to 91 as the history went from 10 to 300
-    // changesets, which `committing_after_a_long_history_runs_the_same_statements` caught. The
-    // existence test below is one indexed row.
-    let deleted: std::collections::HashSet<String> = {
-        let any_new = files
+    if files.is_empty() {
+        return Ok(());
+    }
+    let changeset_id: String = conn.query_row(
+        "SELECT changeset_id FROM file_versions WHERE path = ?1
+         ORDER BY version DESC LIMIT 1",
+        params![&files[0].0],
+        |r| r.get(0),
+    )?;
+    let change = crate::repo::derived::DerivedChange {
+        changeset_id: changeset_id.clone(),
+        paths: files
             .iter()
-            .any(|(_, _, prior)| matches!(prior, Some(false)));
-        if !any_new {
-            Default::default()
-        } else {
-            let id: Option<String> = conn
-                .query_row(
-                    "SELECT changeset_id FROM file_versions WHERE path = ?1
-                     ORDER BY version DESC LIMIT 1",
-                    params![&files[0].0],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match id {
-                Some(id) => crate::repo::history::deletions_in(conn, &id)?,
-                None => Default::default(),
-            }
-        }
+            .map(|(path, hash, prior)| crate::repo::derived::ChangedPath {
+                path: path.clone(),
+                old_hash: None,
+                new_hash: Some(hash.clone()),
+                prior: *prior,
+            })
+            .collect(),
     };
-    for (path, hash, had_prior_version) in files {
-        // A binary file has no lines, so there is nothing to attribute. Asking for it as text
-        // failed the whole commit with a message about UTF-8, which stopped any repository
-        // holding an image from taking a snapshot at all.
-        let current = match get_object(conn, hash) {
-            Ok(text) => text,
-            Err(_) => {
-                conn.execute("DELETE FROM blame_ranges WHERE path = ?1", params![path])?;
-                continue;
-            }
-        };
-        let cur_lines: Vec<&str> = current.lines().collect();
-
-        // The commit that put this version in place. A file always has a version
-        // row by the time blame runs; a missing one is a broken store, not a
-        // case to paper over with a default.
-        let (this_id, this_author, this_ts): (String, String, i64) = conn.query_row(
-            "SELECT cs.id, cs.author, cs.created_at
-             FROM file_versions fv JOIN changesets cs ON cs.id = fv.changeset_id
-             WHERE fv.path = ?1 ORDER BY fv.version DESC LIMIT 1",
-            params![path],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-
-        // A path with no earlier version and no name it could have come from is entirely owned by
-        // this commit, so there is nothing to match against and nothing to compare with.
-        //
-        // This is the shape of a large commit. Changesets of 20,000 new files went from 20,921 ms to
-        // 1,172 ms, and 100,000 files commit in 5,754 ms; before, 100,000 did not finish at all.
-        // The general path pays six statements per file - the previous version, its blame rows, the
-        // stored ranges, then a delete and an insert - to discover that every line belongs to the
-        // commit it is already writing.
-        // `Some(false)` means the caller knows this path is new; `None` means it does not know and
-        // the general path must run. Merge and cherry-pick pass `None` on purpose: they build a
-        // tree from two sides and claiming "new" there would drop the authors the old rows hold.
-        let known_new = matches!(had_prior_version, Some(false));
-        if known_new && !deleted.contains(hash.as_str()) {
-            let lines = cur_lines.len().max(1);
-            conn.execute("DELETE FROM blame_ranges WHERE path = ?1", params![path])?;
-            conn.execute(
-                "INSERT INTO blame_ranges(path, start_line, end_line, changeset_id)
-                 VALUES(?1, 1, ?2, ?3)",
-                params![path, lines as i64, &this_id],
-            )?;
-            continue;
-        }
-
-        // Where the lines came from. Normally this path. When this path is new and has no blame of
-        // its own, the lines arrived through a rename, and the rows to inherit are the ones the old
-        // name still holds.
-        //
-        // `rename_history` is the same walk `gesta history` prints, so both commands agree about
-        // what counts as a rename. It returns this path first and the names it came from after, so
-        // the oldest is the last entry - taking the first would return the path itself and put the
-        // reader straight back on the one-version branch this block exists to avoid.
-        let blame_source: String = {
-            let has_rows: bool = conn
-                .query_row(
-                    "SELECT 1 FROM blame_ranges WHERE path = ?1 LIMIT 1",
-                    params![path],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-            if has_rows {
-                path.to_string()
-            } else if crate::repo::history::took_content_deleted_here(conn, &this_id, hash)? {
-                // The expensive walk only when the changeset that wrote this version also deleted
-                // a file with the same content, which is what a rename looks like from here.
-                //
-                // Running it unconditionally cost 87-94% of a large commit's time: a changeset of
-                // 4,000 new files spent 3,966 ms in walks whose answer was always "no rename".
-                crate::repo::history::rename_history(conn, path, 4)?
-                    .into_iter()
-                    .last()
-                    .filter(|earlier| earlier != path)
-                    .unwrap_or_else(|| path.to_string())
-            } else {
-                path.to_string()
-            }
-        };
-
-        // Blame comes back as ranges, and the match below walks two sequences line by line, so
-        // the ranges are expanded here. Line order is what lets that walk run forward instead of
-        // searching, and a range always covers consecutive lines.
-        let previous: Vec<(String, String, i64)> = {
-            let mut stmt = conn.prepare(
-                "SELECT b.start_line, b.end_line, b.changeset_id, c.author, c.created_at
-                 FROM blame_ranges b JOIN changesets c ON c.id = b.changeset_id
-                 WHERE b.path = ?1 ORDER BY b.start_line ASC",
-            )?;
-            let ranges = stmt
-                .query_map(params![blame_source], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, i64>(4)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut out = Vec::new();
-            for (start, end, cs, author, ts) in ranges {
-                for _ in start..=end {
-                    out.push((cs.clone(), author.clone(), ts));
-                }
-            }
-            out
-        };
-        // `previous` is one entry per line of the previous version, which is what the two matching
-        // passes index by line number. It is built by expanding ranges rather than by cloning per
-        // line, so a file written in one commit costs one range and one pass, not one range and
-        // N clones.
-
-        // The version the lines came from. On an ordinary edit that is the version before this one;
-        // after a rename it is the old name's last version, because this path has exactly one and
-        // there is nothing below it.
-        let prev_hash: Option<String> = if blame_source == *path {
-            conn.query_row(
-                "SELECT hash FROM file_versions WHERE path = ?1
-                 ORDER BY version DESC LIMIT 1 OFFSET 1",
-                params![path],
-                |r| r.get(0),
-            )
-            .optional()?
-        } else {
-            conn.query_row(
-                "SELECT hash FROM file_versions WHERE path = ?1 ORDER BY version DESC LIMIT 1",
-                params![blame_source],
-                |r| r.get(0),
-            )
-            .optional()?
-        };
-        let old_lines: Vec<String> = match prev_hash {
-            Some(h) => get_object(conn, &h)
-                .map(|s| s.lines().map(|l| l.to_string()).collect())
-                .unwrap_or_default(),
-            None => Vec::new(),
-        };
-
-        // Two passes. The first matches lines in order, which covers the common
-        // case and cannot attribute a line to an earlier position than the
-        // previous match. The second looks for the leftovers anywhere in the old
-        // version, so a moved line keeps the author who wrote it instead of being
-        // handed to whoever moved it.
-        let mut owner: Vec<Option<(String, String, i64)>> = vec![None; cur_lines.len()];
-        let mut used = vec![false; old_lines.len()];
-        let mut j = 0usize;
-        for (i, line) in cur_lines.iter().enumerate() {
-            let mut k = j;
-            while k < old_lines.len() {
-                if !used[k] && &old_lines[k] == line {
-                    owner[i] = previous.get(k).cloned();
-                    used[k] = true;
-                    j = k + 1;
-                    break;
-                }
-                k += 1;
-            }
-        }
-        // Second pass: a line that moved keeps its author. The old version is indexed by content
-        // once, so each unmatched line costs a lookup rather than a scan of the whole file. The
-        // scan it replaces was quadratic, and on a file with ten thousand lines that was the
-        // difference between a commit that costs 13 ms and one that costs 47.
-        let mut by_content: std::collections::HashMap<&str, Vec<usize>> =
-            std::collections::HashMap::new();
-        for (k, old_line) in old_lines.iter().enumerate() {
-            if !used[k] {
-                by_content.entry(old_line.as_str()).or_default().push(k);
-            }
-        }
-        for (i, line) in cur_lines.iter().enumerate() {
-            if owner[i].is_some() {
-                continue;
-            }
-            if let Some(candidates) = by_content.get_mut(line) {
-                // Take the first entry that this commit has not already claimed. A moved line
-                // appears once in the old version, so the list is short in the common case.
-                if let Some(k) = candidates.iter().position(|k| !used[*k]) {
-                    let old_index = candidates.remove(k);
-                    owner[i] = previous.get(old_index).cloned();
-                    used[old_index] = true;
-                }
-            }
-        }
-
-        // Whatever is still unowned was introduced by this commit.
-        let fallback = (this_id.clone(), this_author.clone(), this_ts);
-        let owner: Vec<(String, String, i64)> = owner
-            .into_iter()
-            .map(|o| o.unwrap_or_else(|| fallback.clone()))
-            .collect();
-
-        // The new blame is written as ranges, and only the ranges that differ from the stored ones
-        // are written. Deleting the file's whole blame and rewriting it cost 34 ms on a ten thousand
-        // line file, every commit, which is why a commit got slower as a file grew.
-        //
-        // Comparing line by line against the previous version would be wrong: removing one line
-        // shifts every line after it, so index i in the new file is a different line than index i in
-        // the old one. The comparison is between the old ranges and the new ones instead, which is
-        // what the table actually holds.
-        let mut ranges: Vec<(usize, usize, String)> = Vec::new();
-        let mut i = 0usize;
-        while i < owner.len() {
-            let (cs_id, _, _) = &owner[i];
-            let start = i;
-            let mut end = i;
-            while end + 1 < owner.len() && &owner[end + 1].0 == cs_id {
-                end += 1;
-            }
-            ranges.push((start + 1, end + 1, cs_id.clone()));
-            i = end + 1;
-        }
-
-        // The stored ranges, in the same shape.
-        let stored: Vec<(usize, usize, String)> = {
-            let mut stmt = conn.prepare(
-                "SELECT start_line, end_line, changeset_id FROM blame_ranges
-                 WHERE path = ?1 ORDER BY start_line",
-            )?;
-            let rows = stmt
-                .query_map(params![path], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)? as usize,
-                        r.get::<_, i64>(1)? as usize,
-                        r.get::<_, String>(2)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
-
-        if stored == ranges {
-            // Identical content with identical ownership. Nothing to write, which is the common case
-            // for a file that was touched but not changed.
-            return Ok(());
-        }
-
-        // The span covered by the ranges that differ. A range present in one list and not the other
-        // is inside it, so deleting the span and rewriting it leaves both lists in agreement.
-        let first_diff =
-            (0..ranges.len().max(stored.len())).find(|k| ranges.get(*k) != stored.get(*k));
-        let Some(first_diff) = first_diff else {
-            return Ok(());
-        };
-        // From the first difference to the end, the two lists can differ in boundaries as well as
-        // owners, so the rewrite reaches to the end of the file. A prefix that matches exactly is
-        // left alone, which is what makes the cost follow the change rather than the file: appending
-        // one line leaves every earlier range untouched.
-        let lo = ranges
-            .get(first_diff)
-            .map(|r| r.0)
-            .or_else(|| stored.get(first_diff).map(|r| r.0))
-            .unwrap_or(1);
-
-        conn.execute(
-            "DELETE FROM blame_ranges WHERE path = ?1 AND end_line >= ?2",
-            params![path, lo as i64],
-        )?;
-        let mut stmt = conn.prepare(
-            "INSERT INTO blame_ranges(path, start_line, end_line, changeset_id)
-             VALUES(?1, ?2, ?3, ?4)",
-        )?;
-        for (start, end, cs_id) in &ranges {
-            if *end >= lo {
-                stmt.execute(params![path, *start as i64, *end as i64, cs_id])?;
-            }
-        }
+    let kind = BlameKind;
+    let parent_values = crate::repo::derived::stored_parent_values(conn, &kind, &changeset_id)?;
+    let value = crate::repo::derived::compute_and_store(
+        conn,
+        &kind,
+        &changeset_id,
+        &change,
+        &parent_values,
+    )?;
+    for (path, ranges) in decode_blame_map(&value)? {
+        apply_blame_ranges(conn, &path, &ranges)?;
     }
     Ok(())
 }

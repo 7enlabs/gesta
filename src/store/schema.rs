@@ -428,6 +428,18 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             changeset_id TEXT NOT NULL,
             PRIMARY KEY (path, start_line)
         ) WITHOUT ROWID;
+        -- Values derived from a changeset and the values of its parents. A kind owns its encoding
+        -- and computation (see repo::derived); the store keeps one row per kind, version and
+        -- changeset, so adding a kind does not add a table. `state` says whether the value was
+        -- computed when the changeset was appended (eager) or on first request (lazy).
+        CREATE TABLE IF NOT EXISTS derived_data (
+            kind         TEXT NOT NULL,
+            version      INTEGER NOT NULL,
+            changeset_id TEXT NOT NULL,
+            value        TEXT NOT NULL,
+            state        TEXT NOT NULL CHECK (state IN ('eager','lazy')),
+            PRIMARY KEY (kind, version, changeset_id)
+        ) WITHOUT ROWID;
         -- No working_copy table: committed content already lives in `objects`
         -- and duplicating it doubled disk usage for nothing.
         CREATE TABLE IF NOT EXISTS branches (
