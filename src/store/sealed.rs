@@ -13,15 +13,20 @@
 use std::path::Path;
 
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::{bad, ZResult};
 
-const MAGIC: &[u8; 8] = b"GSEALED1";
+const MAGIC: &[u8; 8] = b"GSEALED2";
 /// Plaintext bytes per block; only the last block may be shorter.
 const BLOCK: usize = 64 * 1024;
 const TAG: usize = 16;
 /// Distinct from every other use of the passphrase (`derive_key` salts the credential store too).
 const SALT: &[u8] = b"gesta-store-file-v1";
+/// Per-file random nonce prefix in the header, so two files under one key never share a nonce.
+const PREFIX: usize = 8;
+const HEADER: usize = MAGIC.len() + PREFIX;
+const LAST: u32 = 1 << 31;
 
 fn key(pass: &str) -> ZResult<LessSafeKey> {
     let bytes = crate::support::secrets::derive_key(pass, SALT)?;
@@ -31,10 +36,10 @@ fn key(pass: &str) -> ZResult<LessSafeKey> {
 }
 
 /// The high bit marks the last block, so a truncated file is refused rather than read short.
-fn nonce(counter: u64) -> [u8; 12] {
+fn nonce(prefix: &[u8], counter: u32) -> [u8; 12] {
     let mut n = [0u8; 12];
-    n[..4].copy_from_slice(b"GSF1");
-    n[4..].copy_from_slice(&counter.to_be_bytes());
+    n[..PREFIX].copy_from_slice(prefix);
+    n[PREFIX..].copy_from_slice(&counter.to_be_bytes());
     n
 }
 
@@ -47,17 +52,25 @@ pub fn is_sealed(bytes: &[u8]) -> bool {
 pub fn seal(pass: &str, plain: &[u8]) -> ZResult<Vec<u8>> {
     let key = key(pass)?;
     let blocks = plain.len().div_ceil(BLOCK).max(1);
-    let mut out = Vec::with_capacity(MAGIC.len() + plain.len() + blocks * TAG);
+    if blocks > LAST as usize {
+        return Err(bad("store file is too large to seal"));
+    }
+    let mut prefix = [0u8; PREFIX];
+    SystemRandom::new()
+        .fill(&mut prefix)
+        .map_err(|_| bad("could not draw a nonce for a store file"))?;
+    let mut out = Vec::with_capacity(HEADER + plain.len() + blocks * TAG);
     out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&prefix);
     for i in 0..blocks {
         let start = i * BLOCK;
         let end = (start + BLOCK).min(plain.len());
         let mut block = plain[start..end].to_vec();
         let last = i + 1 == blocks;
-        let counter = i as u64 | if last { 1 << 63 } else { 0 };
+        let counter = i as u32 | if last { LAST } else { 0 };
         key.seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(nonce(counter)),
-            Aad::empty(),
+            Nonce::assume_unique_for_key(nonce(&prefix, counter)),
+            Aad::from(&out[..HEADER]),
             &mut block,
         )
         .map_err(|_| bad("could not encrypt a store file"))?;
@@ -68,13 +81,14 @@ pub fn seal(pass: &str, plain: &[u8]) -> ZResult<Vec<u8>> {
 
 /// Decrypt a sealed file; the wrong passphrase or a damaged byte is refused.
 pub fn open(pass: &str, sealed: &[u8]) -> ZResult<Vec<u8>> {
-    if !is_sealed(sealed) {
+    if !is_sealed(sealed) || sealed.len() < HEADER {
         return Err(bad("not a sealed store file"));
     }
     let key = key(pass)?;
-    let mut rest = &sealed[MAGIC.len()..];
+    let prefix = &sealed[MAGIC.len()..HEADER];
+    let mut rest = &sealed[HEADER..];
     let mut out = Vec::with_capacity(rest.len());
-    let mut i = 0u64;
+    let mut i = 0u32;
     loop {
         let (take, last) = if rest.len() > BLOCK + TAG {
             (BLOCK + TAG, false)
@@ -85,11 +99,11 @@ pub fn open(pass: &str, sealed: &[u8]) -> ZResult<Vec<u8>> {
             return Err(bad("sealed store file is truncated"));
         }
         let mut block = rest[..take].to_vec();
-        let counter = i | if last { 1 << 63 } else { 0 };
+        let counter = i | if last { LAST } else { 0 };
         let plain = key
             .open_in_place(
-                Nonce::assume_unique_for_key(nonce(counter)),
-                Aad::empty(),
+                Nonce::assume_unique_for_key(nonce(prefix, counter)),
+                Aad::from(&sealed[..HEADER]),
                 &mut block,
             )
             .map_err(|_| {
@@ -103,7 +117,10 @@ pub fn open(pass: &str, sealed: &[u8]) -> ZResult<Vec<u8>> {
         if last {
             break;
         }
-        i += 1;
+        i = i
+            .checked_add(1)
+            .filter(|next| *next < LAST)
+            .ok_or_else(|| bad("sealed store file has too many blocks"))?;
     }
     Ok(out)
 }
@@ -191,6 +208,16 @@ mod tests {
             assert_eq!(open("pass one", &sealed).unwrap(), body, "len {len}");
             assert!(open("pass two", &sealed).is_err(), "len {len}");
         }
+    }
+
+    #[test]
+    fn two_seals_of_the_same_body_do_not_share_bytes() {
+        let body = b"same body twice".repeat(40);
+        let one = seal("pass", &body).unwrap();
+        let two = seal("pass", &body).unwrap();
+        assert_ne!(one, two);
+        assert_eq!(open("pass", &one).unwrap(), body);
+        assert_eq!(open("pass", &two).unwrap(), body);
     }
 
     #[test]
