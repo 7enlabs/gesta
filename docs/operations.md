@@ -21,7 +21,8 @@ customer and put a reverse proxy in front.
 ## 2. Backup and restore drill
 
 A backup is sealed. `gesta backup` requires `GESTA_BACKUP_PASSPHRASE`; an unsealed copy of the history
-is a disclosure, not a backup.
+is a disclosure, not a backup. If the store is encrypted (`gesta store encrypt`), export
+`GESTA_STORE_PASSPHRASE` for the backup, verify and restore commands as well.
 
 ```bash
 export GESTA_BACKUP_PASSPHRASE='a long passphrase'

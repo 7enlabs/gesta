@@ -83,8 +83,10 @@ problem it was meant to fix.
   is however often you run it.
 - **Not verified against corruption after the fact.** `verify-backup` checks structure and integrity,
   not that the contents are what you expected. Keep more than one, and check them.
-- **Not encrypted.** The store is a SQLite file; the secret store is sealed, the repository is not.
-  Encrypt the file if the destination is not trusted.
+- **Encrypted only when the store is.** `gesta store encrypt` seals the database, its chunk files and
+  its sidecars; a backup taken from that store holds the same ciphertext and needs
+  `GESTA_STORE_PASSPHRASE` for `verify-backup` and `restore-repo`. A plaintext store makes a plaintext
+  backup: encrypt the file if the destination is not trusted.
 
 ## Related
 

@@ -14,6 +14,18 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [Unreleased]
+
+### Added
+
+- `gesta store encrypt|decrypt|status` encrypts the store at rest. The database is converted to
+  SQLCipher (AES-256-CBC pages with an HMAC-SHA512 tag each), every file in `.gesta/objects` and
+  `.gesta/chunks` is sealed with ChaCha20-Poly1305 under the same passphrase, and opening an
+  encrypted store requires `GESTA_STORE_PASSPHRASE`; without it commands exit 4. Backups of an
+  encrypted store stay ciphertext and need the store passphrase for `verify-backup` and
+  `restore-repo`, plus `GESTA_BACKUP_PASSPHRASE` for the backup file itself. `store status` reports
+  `plaintext` or `encrypted` without opening the database.
+
 ## [0.18.0] - 2026-12-15
 
 ### Added

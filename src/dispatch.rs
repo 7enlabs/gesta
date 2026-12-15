@@ -47,6 +47,7 @@ pub fn has_json_form(cmd: &Cmd) -> bool {
                 | Cmd::Fsck { .. }
                 | Cmd::Archive { .. }
                 | Cmd::Stats
+                | Cmd::Store { .. }
         ),
     }
 }
@@ -393,6 +394,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             })?;
             cli::cmd_backup(&dest, json_backup || json)
         }
+        Cmd::Store { sub } => cli::cmd_store(sub),
         Cmd::BackupRemote { sub } => cli::cmd_backup_remote(sub),
         Cmd::VerifyBackup { file } => {
             let file = file.ok_or_else(|| {

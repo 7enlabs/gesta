@@ -25,12 +25,16 @@ pub fn path_for(root: &Path, hash: &str) -> ZResult<PathBuf> {
 
 /// Write one chunk, atomically.
 pub fn write(root: &Path, hash: &str, bytes: &[u8]) -> ZResult<PathBuf> {
-    crate::store::sidecar::write_in(&dir(root), hash, bytes)
+    let stored = crate::store::sealed::for_store(root, bytes)?;
+    crate::store::sidecar::write_in(&dir(root), hash, &stored)
 }
 
 /// Read one chunk's stored bytes, or `None` when the file is gone.
-pub fn read(root: &Path, hash: &str) -> Option<Vec<u8>> {
-    crate::store::sidecar::read_in(&dir(root), hash)
+pub fn read(root: &Path, hash: &str) -> ZResult<Option<Vec<u8>>> {
+    match crate::store::sidecar::read_in(&dir(root), hash) {
+        Some(bytes) => Ok(Some(crate::store::sealed::from_store(bytes)?)),
+        None => Ok(None),
+    }
 }
 
 /// Whether the chunk file is present.

@@ -58,7 +58,8 @@ pub fn is_large(len: usize) -> bool {
 /// therefore has the whole object: a half-written file with an object's name is a corrupt object that
 /// looks present, which is the one outcome a store must not produce.
 pub fn write(root: &Path, hash: &str, bytes: &[u8]) -> ZResult<PathBuf> {
-    write_in(&dir(root), hash, bytes)
+    let stored = crate::store::sealed::for_store(root, bytes)?;
+    write_in(&dir(root), hash, &stored)
 }
 
 /// Write one file under `base`, atomically. The caller decides whether `base` is the object sidecar
@@ -77,9 +78,13 @@ pub fn write_in(base: &Path, hash: &str, bytes: &[u8]) -> ZResult<PathBuf> {
     Ok(to)
 }
 
-/// Read one object's bytes, or `None` when no sidecar holds it.
-pub fn read(root: &Path, hash: &str) -> Option<Vec<u8>> {
-    read_in(&dir(root), hash)
+/// Read one object's bytes, or `None` when no sidecar holds it. A sealed file is opened with the
+/// store passphrase; a wrong or missing one is an error, never "no such object".
+pub fn read(root: &Path, hash: &str) -> ZResult<Option<Vec<u8>>> {
+    match read_in(&dir(root), hash) {
+        Some(bytes) => Ok(Some(crate::store::sealed::from_store(bytes)?)),
+        None => Ok(None),
+    }
 }
 
 /// Read one file under `base`, or `None` when it is absent or unreadable.
@@ -134,7 +139,7 @@ mod tests {
         let body = vec![7u8; 64];
         let p = write(&root, "abcdef0123456789", &body).unwrap();
         assert!(p.exists());
-        assert_eq!(read(&root, "abcdef0123456789").unwrap(), body);
+        assert_eq!(read(&root, "abcdef0123456789").unwrap(), Some(body));
         assert!(holds(&root, "abcdef0123456789"));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -165,7 +170,7 @@ mod tests {
     #[test]
     fn a_missing_object_reads_as_none_rather_than_failing() {
         let root = repo();
-        assert!(read(&root, "deadbeef").is_none());
+        assert!(read(&root, "deadbeef").unwrap().is_none());
         assert!(!holds(&root, "deadbeef"));
         let _ = std::fs::remove_dir_all(&root);
     }

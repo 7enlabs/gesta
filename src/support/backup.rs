@@ -139,8 +139,8 @@ pub fn backup(conn: &Connection, dest: &std::path::Path) -> ZResult<BackupReport
     let before = contents(conn)?;
 
     {
-        let mut out = Connection::open(&staged)?;
-        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        let mut out = crate::store::open_store_file(&staged)?;
+        let page_size: i64 = crate::store::page_size(conn)?;
         out.pragma_update(None, "page_size", page_size)?;
         // The backup reads the source in one pass. A source being written to during the copy is
         // handled by SQLite's locking: the copy sees a consistent state as of when it started.
@@ -163,7 +163,7 @@ pub fn backup(conn: &Connection, dest: &std::path::Path) -> ZResult<BackupReport
     fold_chunk_files_in(conn, &staged)?;
 
     // The backup API writes a database without WAL settings, so the result opens as a clean store.
-    let check = Connection::open(&staged)?;
+    let check = crate::store::open_store_file(&staged)?;
     let after = contents(&check)?;
     // Against the count taken before the copy, not the live one, and for EVERY table (#295).
     if let Some(report) = rows_lost(&before, &after) {
@@ -202,11 +202,11 @@ fn fold_chunk_files_in(conn: &Connection, staged: &std::path::Path) -> ZResult<u
     if rows.is_empty() {
         return Ok(0);
     }
-    let mut out = Connection::open(staged)?;
+    let mut out = crate::store::open_store_file(staged)?;
     let tx = out.transaction()?;
     let mut folded = 0usize;
     for hash in &rows {
-        let Some(bytes) = crate::store::chunks::read(&root, hash) else {
+        let Some(bytes) = crate::store::chunks::read(&root, hash)? else {
             return Err(bad_err(format!(
                 "chunk {} is named by the database but has no file beside it; the backup would \
                  restore a store that cannot read that object",
@@ -255,11 +255,11 @@ fn fold_sidecars_in(conn: &Connection, staged: &std::path::Path) -> ZResult<usiz
         return Ok(0);
     }
 
-    let mut out = Connection::open(staged)?;
+    let mut out = crate::store::open_store_file(staged)?;
     let tx = out.transaction()?;
     let mut folded = 0usize;
     for hash in &hashes {
-        let Some(body) = crate::store::sidecar::read(&root, hash) else {
+        let Some(body) = crate::store::sidecar::read(&root, hash)? else {
             // The row says the body is outside and the file is not there. Failing now is the only
             // honest answer: a backup that silently keeps the pointer restores to a corrupt file.
             return Err(bad_err(format!(
@@ -289,7 +289,7 @@ pub fn verify(file: &std::path::Path) -> ZResult<Contents> {
             file.display()
         )));
     }
-    let conn = Connection::open(file).map_err(|e| {
+    let conn = crate::store::open_store_file(file).map_err(|e| {
         crate::support::backup::bad_err(format!("{} is not a database: {}", file.display(), e))
     })?;
 
@@ -486,10 +486,8 @@ pub fn restore(root: &std::path::Path, file: &std::path::Path) -> ZResult<Conten
 
     let installed = (|| -> ZResult<()> {
         std::fs::copy(file, &db)?;
-        let conn = Connection::open(&db)?;
-        // Reopen through the ordinary path so the schema and pragmas are what the rest of the code
-        // expects, and so a backup written by an older version migrates.
-        drop(conn);
+        // Reopen through the ordinary path: it applies the store passphrase, the schema and pragmas,
+        // and migrates a backup written by an older version.
         let conn = crate::store::open_db(root)?;
         crate::store::init_schema(&conn)?;
         Ok(())

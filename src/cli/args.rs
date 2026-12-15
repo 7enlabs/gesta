@@ -420,6 +420,11 @@ pub enum Cmd {
         /// Only entries where this ref moved
         ref_name: Option<String>,
     },
+    /// Encrypt or decrypt the store at rest. The passphrase comes from GESTA_STORE_PASSPHRASE
+    Store {
+        #[command(subcommand)]
+        sub: StoreCmd,
+    },
     /// Write the whole repository to one file: every branch, tag and blame range
     Backup {
         /// Destination file. Replaced if it exists
@@ -862,6 +867,17 @@ pub enum BisectCmd {
     Status,
     /// Abandon the search and put the working tree back
     Cancel,
+}
+
+/// Encrypting the live store at rest with SQLCipher, and turning that off again.
+#[derive(Subcommand)]
+pub enum StoreCmd {
+    /// Encrypt the store with the passphrase. Every command afterwards needs GESTA_STORE_PASSPHRASE
+    Encrypt,
+    /// Convert the store back to a plaintext SQLite file
+    Decrypt,
+    /// Print whether the store is encrypted
+    Status,
 }
 
 /// Moving an encrypted backup off the machine the repository lives on.

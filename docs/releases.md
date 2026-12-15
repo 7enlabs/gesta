@@ -20,7 +20,7 @@ stale number there is a claim the page cannot back; every other row is left as i
 | Commits in `v0.12.0` | **554** since `v0.11.2` (71 feat, 225 fix, 36 perf, 60 docs, 34 bench) | released, not carried |
 | Version in `Cargo.toml` | `0.17.2` | the tag is cut from this commit, which is the check the checklist names; 0.17.2 is the `winfsp` 0.13.3 bump that drops `paste` from the graph |
 | Assets per release | 7: six archives plus `SHA256SUMS.txt` | linux gnu, linux musl, linux arm64, macOS Intel, macOS arm64, windows |
-| `CHANGELOG.md` | no `[Unreleased]` section | entries are written per version, after the fact |
+| `CHANGELOG.md` | `[Unreleased]` holds the encrypted store | entries are written per version, after the fact |
 | Checksums | 0.16.1 carries `SHA256SUMS.txt` with six lines | all six downloaded on 13/12/2026 pass `sha256sum -c`: six OK. The negative case was measured on 0.12.0: FAILED after a byte was appended |
 | Signatures | none | release assets are unsigned |
 | Provenance | 0.16.1 carries one attestation per archive | `gh attestation verify --format json` on the Linux archive exits 0 and prints a sigstore bundle with a certificate; `GET /repos/7enlabs/gesta/attestations/sha256:<digest>` answers 1 for 0.16.1 and 1 for 0.12.0, payload `application/vnd.in-toto+json` |

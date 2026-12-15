@@ -146,10 +146,12 @@ pub fn cmd_verify_backup(file: &str) -> ZResult<()> {
         None
     };
     let path = temp.clone().unwrap_or_else(|| named.clone());
-    let c = crate::support::backup::verify(&path)?;
+    let checked = crate::support::backup::verify(&path);
+    // A failed check is the likeliest path, so the unsealed copy must not outlive it either.
     if let Some(t) = &temp {
         let _ = std::fs::remove_file(t);
     }
+    let c = checked?;
     println!(
         "{} is readable: {} change(s), {} object(s), {} branch(es), {} tag(s), {} version(s), {} blame range(s)",
         named.display(),

@@ -111,6 +111,18 @@ the delta edge, and every table carries its own B-tree pages. The delta payload 
 lives in the object's own row under `base_hash`, which is where the base was already named. Closing the
 rest needs binary object ids and a packed metadata format, not another index.
 
+## Encrypted store
+
+`gesta store encrypt` converts `.gesta/gesta.db` to SQLCipher and seals every file in
+`.gesta/chunks` and `.gesta/objects` under a key derived from the passphrase. The passphrase is read
+from `GESTA_STORE_PASSPHRASE` for every command that opens the store; there is no flag for it, so it
+stays out of the process table. `gesta store status` prints `plaintext` or `encrypted` without opening
+the database, and `gesta store decrypt` reverses the conversion given the right passphrase. The
+sealed file header names its own form, so a store caught between the two conversions is still
+readable. A backup folds chunk files into its own file and keeps the store's ciphertext as it is.
+Three things stay plain: the working tree, `gesta export`, and `.gesta/audit.log`; the key derivation
+is one HMAC-SHA256 pass, which `docs/limits.md` states.
+
 ## What to back up
 
 - **The repository**: the whole `.gesta/` directory. New stores keep every body in `gesta.db`, but an

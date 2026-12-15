@@ -2815,3 +2815,186 @@ fn opening_a_store_stops_other_accounts_reading_it() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn an_encrypted_store_needs_its_passphrase_and_survives_the_round_trip() {
+    // SQLCipher has to be transparent to every row and opaque to anyone reading the file. The check
+    // covers both: a file plaintext search must not find the payload or the SQLite header, a missing
+    // or wrong passphrase must be refused with the environment variable named, and encrypt ->
+    // decrypt -> encrypt must preserve the object and be idempotent when run twice.
+    let root = std::env::temp_dir().join(format!(
+        "gesta-store-cipher-{}-{}",
+        std::process::id(),
+        crate::support::scratch::nonce()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".gesta")).unwrap();
+    let pass = "correct horse battery staple";
+
+    let hash = {
+        let conn = open_db_with_passphrase(&root, None).unwrap();
+        init_schema(&conn).unwrap();
+        put_object(&conn, "secret-payload-7EN").unwrap()
+    };
+    assert!(!store_is_encrypted(&root), "must start as plaintext");
+
+    assert!(
+        set_store_encryption(&root, pass, true).unwrap(),
+        "encrypting a plaintext store changes it"
+    );
+    assert!(store_is_encrypted(&root));
+    let file = db_path(&root);
+    let bytes = std::fs::read(&file).unwrap();
+    assert!(
+        !bytes.starts_with(b"SQLite format 3\0"),
+        "an encrypted store must not carry SQLite's header"
+    );
+    assert!(
+        !bytes.windows(18).any(|w| w == b"secret-payload-7EN"),
+        "plaintext content must not survive in an encrypted store"
+    );
+
+    let no_key = open_db_with_passphrase(&root, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        no_key.contains(STORE_PASSPHRASE_ENV),
+        "a missing passphrase must name the environment variable: {no_key}"
+    );
+    let wrong = open_db_with_passphrase(&root, Some("wrong"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        wrong.contains(STORE_PASSPHRASE_ENV),
+        "a wrong passphrase must name the environment variable: {wrong}"
+    );
+
+    let conn = open_db_with_passphrase(&root, Some(pass)).unwrap();
+    let body = get_object_bytes(&conn, &hash).unwrap();
+    assert_eq!(body, b"secret-payload-7EN");
+    drop(conn);
+    let ro = open_db_read_only_with_passphrase(&root, Some(pass)).unwrap();
+    let n: i64 = ro
+        .query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1);
+    drop(ro);
+
+    assert!(
+        !set_store_encryption(&root, pass, true).unwrap(),
+        "encrypting an already encrypted store is a no-op"
+    );
+    assert!(
+        set_store_encryption(&root, pass, false).unwrap(),
+        "decrypting changes the file back"
+    );
+    assert!(!store_is_encrypted(&root));
+    assert!(
+        std::fs::read(&file)
+            .unwrap()
+            .starts_with(b"SQLite format 3\0"),
+        "a decrypted store is a normal SQLite file again"
+    );
+    assert!(
+        !set_store_encryption(&root, pass, false).unwrap(),
+        "decrypting a plaintext store is a no-op"
+    );
+    assert!(set_store_encryption(&root, "different pass", true).unwrap());
+    let conn = open_db_with_passphrase(&root, Some("different pass")).unwrap();
+    assert_eq!(
+        get_object_bytes(&conn, &hash).unwrap(),
+        b"secret-payload-7EN"
+    );
+    drop(conn);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_encrypted_store_seals_the_chunk_files_beside_it() {
+    // The database is not the whole store: a body over 64 KiB lives in `.gesta/chunks`, and the
+    // file name is its hash, so plaintext there is a plaintext copy of the repository next to a
+    // database that calls itself encrypted. Encrypting the store must seal those files too, seal
+    // new ones written while encrypted, and peel them back on decrypt.
+    const MARKER: &[u8] = b"chunk-secret-marker-7EN";
+    let root = std::env::temp_dir().join(format!("gesta-sealed-chunks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".gesta")).unwrap();
+    let pass = "chunk pass 9";
+    let body: Vec<u8> = MARKER.iter().copied().cycle().take(200 * 1024).collect();
+    let body2: Vec<u8> = MARKER
+        .iter()
+        .copied()
+        .rev()
+        .cycle()
+        .take(150 * 1024)
+        .collect();
+
+    let conn = open_db_with_passphrase(&root, None).unwrap();
+    init_schema(&conn).unwrap();
+    let hash = put_object_bytes(&conn, &body).unwrap();
+    drop(conn);
+
+    let chunk_files = |root: &std::path::Path| -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        if let Ok(top) = std::fs::read_dir(chunks::dir(root)) {
+            for d1 in top.flatten() {
+                if let Ok(inner) = std::fs::read_dir(d1.path()) {
+                    out.extend(inner.flatten().map(|f| f.path()));
+                }
+            }
+        }
+        out
+    };
+    let files = chunk_files(&root);
+    assert!(!files.is_empty(), "a 200 KiB body must land in chunk files");
+    assert!(
+        files
+            .iter()
+            .all(|f| !sealed::is_sealed(&std::fs::read(f).unwrap())),
+        "a plaintext store keeps its chunk files in the clear"
+    );
+
+    set_store_encryption(&root, pass, true).unwrap();
+    let files = chunk_files(&root);
+    assert!(!files.is_empty());
+    for f in &files {
+        let bytes = std::fs::read(f).unwrap();
+        assert!(
+            sealed::is_sealed(&bytes),
+            "chunk file {f:?} must be sealed once the store is encrypted"
+        );
+        assert!(
+            !bytes.windows(MARKER.len()).any(|w| w == MARKER),
+            "chunk file {f:?} must not hold plaintext"
+        );
+    }
+
+    std::env::set_var(STORE_PASSPHRASE_ENV, pass);
+    let conn = open_db_with_passphrase(&root, Some(pass)).unwrap();
+    assert_eq!(get_object_bytes(&conn, &hash).unwrap(), body);
+    let hash2 = put_object_bytes(&conn, &body2).unwrap();
+    drop(conn);
+    for f in chunk_files(&root) {
+        assert!(
+            sealed::is_sealed(&std::fs::read(&f).unwrap()),
+            "a chunk written to an encrypted store must be sealed: {f:?}"
+        );
+    }
+
+    set_store_encryption(&root, pass, false).unwrap();
+    std::env::remove_var(STORE_PASSPHRASE_ENV);
+    for f in chunk_files(&root) {
+        let bytes = std::fs::read(&f).unwrap();
+        assert!(
+            !sealed::is_sealed(&bytes),
+            "decrypting the store must peel the chunk files back: {f:?}"
+        );
+    }
+    let conn = open_db_with_passphrase(&root, None).unwrap();
+    assert_eq!(get_object_bytes(&conn, &hash).unwrap(), body);
+    assert_eq!(get_object_bytes(&conn, &hash2).unwrap(), body2);
+    drop(conn);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

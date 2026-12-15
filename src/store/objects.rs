@@ -1043,7 +1043,7 @@ pub fn get_object_bytes(conn: &Connection, hash: &str) -> ZResult<Vec<u8>> {
     // A sidecar object has no body in its row. Asked before the row, because the row is present with
     // an empty body and reading it would answer "empty object" for a large one.
     if let Some(root) = db_root(conn) {
-        if let Some(bytes) = crate::store::sidecar::read(&root, hash) {
+        if let Some(bytes) = crate::store::sidecar::read(&root, hash)? {
             the_name_matches_the_bytes(hash, &bytes)?;
             return Ok(bytes);
         }
@@ -1090,7 +1090,7 @@ pub fn get_object_bytes(conn: &Connection, hash: &str) -> ZResult<Vec<u8>> {
     // and size. The real bytes live in the sidecar, keyed by the same hash.
     if blob.starts_with(b"version https://git-lfs.github.com/spec/v1") {
         if let Some(root) = db_root(conn) {
-            if let Some(bytes) = crate::store::sidecar::read(&root, hash) {
+            if let Some(bytes) = crate::store::sidecar::read(&root, hash)? {
                 the_name_matches_the_bytes(hash, &bytes)?;
                 return Ok(bytes);
             }
@@ -1349,7 +1349,7 @@ fn read_chunked_object(conn: &Connection, object_hash: &str) -> ZResult<Vec<u8>>
                             chunk_hash, object_hash
                         ))
                     })?;
-                    crate::store::chunks::read(&root, &chunk_hash).ok_or_else(|| {
+                    crate::store::chunks::read(&root, &chunk_hash)?.ok_or_else(|| {
                         bad(format!(
                             "missing chunk file {} for object {}",
                             chunk_hash, object_hash

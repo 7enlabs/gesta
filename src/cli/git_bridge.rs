@@ -596,7 +596,7 @@ fn hash_cached(
         Some(pointer) => match crate::store::sidecar::read(
             &crate::store::root_of(conn).unwrap_or_default(),
             &pointer.oid,
-        ) {
+        )? {
             // The sidecar holds the real bytes a pointer stands for; those are what the object has
             // to be.
             Some(bytes) => store::put_object_bytes(conn, &bytes)?,

@@ -17,6 +17,7 @@ pub mod gitpack;
 pub mod nfs;
 pub mod pack;
 pub mod packfile;
+pub mod sealed;
 pub mod sidecar;
 pub mod sparse;
 // Compiled on every platform so its tests run everywhere, but only the two mount drivers use it:
@@ -56,9 +57,112 @@ pub fn db_path(root: &Path) -> PathBuf {
 /// That is what happened to `checkpoints` when it landed under a stale `8`.
 const SCHEMA_VERSION: i64 = 14;
 
-pub fn open_db(root: &Path) -> ZResult<Connection> {
+/// Environment variable holding the store passphrase. Empty or unset means a plaintext store.
+pub const STORE_PASSPHRASE_ENV: &str = "GESTA_STORE_PASSPHRASE";
+
+pub(crate) fn store_passphrase() -> Option<String> {
+    std::env::var(STORE_PASSPHRASE_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn auth_error(msg: String) -> Box<dyn std::error::Error> {
+    crate::support::error::Error::new(crate::support::error::Code::Auth, msg).into()
+}
+
+/// True when the file is missing, empty, or starts with SQLite's own header.
+///
+/// SQLCipher encrypts page one, so an encrypted store has no SQLite magic. That gives the open path
+/// a way to say \"set the passphrase\" before handing a random-looking file to SQLite, which would
+/// otherwise answer only `file is not a database`.
+fn is_plaintext_db(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return true;
+    };
+    let mut header = [0u8; 16];
+    match f.read_exact(&mut header) {
+        Ok(()) => &header == b"SQLite format 3\0",
+        Err(_) => true,
+    }
+}
+
+/// The error every path uses when the store is locked and the passphrase is unset.
+pub(crate) fn store_locked(what: String) -> Box<dyn std::error::Error> {
+    auth_error(format!(
+        "store {what} is encrypted: set {} to the store passphrase",
+        STORE_PASSPHRASE_ENV
+    ))
+}
+
+fn has_content(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.len() > 0)
+        .unwrap_or(false)
+}
+
+/// Install the key before any other statement, and prove it can read an existing file.
+///
+/// SQLCipher wants `PRAGMA key` as the first statement on a connection. A fresh keyed file has no
+/// rows to read yet, and querying it would force a page size before `open_db` sets 512, so the check
+/// query runs only when there is already content on disk.
+fn apply_store_key(
+    conn: &Connection,
+    path: &Path,
+    pass: Option<&str>,
+    existed: bool,
+) -> ZResult<()> {
+    // SQLCipher logs a HMAC failure to stderr itself; the error returned below already names the
+    // fix, and a wrong passphrase should not print a C trace in front of it.
+    let _ = conn.execute_batch("PRAGMA cipher_log_level=NONE;");
+    // A file that already starts with SQLite's header is plaintext whatever the environment says:
+    // an exported `GESTA_STORE_PASSPHRASE` handed to a plaintext repository must not turn it into a
+    // failed unlock. Only a keyed file needs a key, and only a file with no header needs the message.
+    if existed && is_plaintext_db(path) {
+        return Ok(());
+    }
+    let Some(pass) = pass else {
+        if existed {
+            return Err(auth_error(format!(
+                "store {} is encrypted: set {} to the store passphrase",
+                path.display(),
+                STORE_PASSPHRASE_ENV
+            )));
+        }
+        return Ok(());
+    };
+    conn.pragma_update(None, "key", pass).map_err(|e| {
+        auth_error(format!(
+            "cannot unlock store {}: wrong {} or not a gesta store ({e})",
+            path.display(),
+            STORE_PASSPHRASE_ENV
+        ))
+    })?;
+    if existed {
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map_err(|e| {
+            auth_error(format!(
+                "cannot unlock store {}: wrong {} or not a gesta store ({e})",
+                path.display(),
+                STORE_PASSPHRASE_ENV
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn open_db_with_passphrase(root: &Path, pass: Option<&str>) -> ZResult<Connection> {
     let path = db_path(root);
+    let existed = has_content(&path);
     let conn = Connection::open(&path)?;
+    // A store is encrypted by `gesta store encrypt`, never by having the variable exported: creating
+    // a repository with `GESTA_STORE_PASSPHRASE` set in the shell must not silently make it keyed,
+    // or a later command without the variable cannot open it.
+    let pass = if existed { pass } else { None };
+    apply_store_key(&conn, &path, pass, existed)?;
     tighten_store(&path);
     let timeout = busy_timeout_ms();
     conn.execute_batch(
@@ -75,6 +179,17 @@ pub fn open_db(root: &Path) -> ZResult<Connection> {
         ),
     )?;
     Ok(conn)
+}
+
+/// Whether the store file on disk is SQLCipher-encrypted. A missing or empty store reads as plaintext.
+pub fn store_is_encrypted(root: &Path) -> bool {
+    let path = db_path(root);
+    has_content(&path) && !is_plaintext_db(&path)
+}
+
+pub fn open_db(root: &Path) -> ZResult<Connection> {
+    let pass = store_passphrase();
+    open_db_with_passphrase(root, pass.as_deref())
 }
 
 /// Take the "anyone on this machine" bits off the store and its siblings.
@@ -156,8 +271,24 @@ const PAGE_SIZE_GROWN: i64 = 4096;
 /// Below this much data the 512-byte pages are still the cheaper shape.
 const GROWN_ABOVE_BYTES: i64 = 8 << 20;
 
+/// Read the store's page size whether SQLite answers with an integer or SQLCipher answers with the
+/// string it returns from `PRAGMA cipher_page_size`; codec-enabled connections use the text form.
+pub fn page_size(conn: &Connection) -> ZResult<i64> {
+    use rusqlite::types::Value;
+    let value: Value = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    match value {
+        Value::Integer(n) => Ok(n),
+        Value::Text(text) => text
+            .parse()
+            .map_err(|_| bad(format!("store reported an invalid page size: {text:?}"))),
+        other => Err(bad(format!(
+            "store reported an invalid page size: {other:?}"
+        ))),
+    }
+}
+
 pub fn vacuum(conn: &Connection) -> ZResult<()> {
-    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    let page_size: i64 = page_size(conn)?;
     let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
     let grow =
         page_size < PAGE_SIZE_GROWN && page_size.saturating_mul(page_count) > GROWN_ABOVE_BYTES;
@@ -186,14 +317,178 @@ pub fn vacuum(conn: &Connection) -> ZResult<()> {
 /// the writer it is not supposed to touch. Nothing here creates or migrates a schema: it is already
 /// on disk, and a reader that failed because a table was missing would be hiding a real problem
 /// behind an open.
-pub fn open_db_read_only(root: &Path) -> ZResult<Connection> {
+fn open_db_read_only_with_passphrase(root: &Path, pass: Option<&str>) -> ZResult<Connection> {
     let path = db_path(root);
+    let existed = has_content(&path);
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(&path, flags)?;
+    apply_store_key(&conn, &path, pass, existed)?;
     conn.execute_batch("PRAGMA query_only=ON;")?;
     conn.execute_batch(&format!("PRAGMA busy_timeout={};", busy_timeout_ms()))?;
     Ok(conn)
+}
+
+pub fn open_db_read_only(root: &Path) -> ZResult<Connection> {
+    let pass = store_passphrase();
+    open_db_read_only_with_passphrase(root, pass.as_deref())
+}
+
+/// Open a database copy that belongs to the store's encryption domain: a backup staging file or a
+/// backup being verified. The key comes from the environment exactly as it does for the live store.
+pub(crate) fn open_store_file(path: &Path) -> ZResult<Connection> {
+    let pass = store_passphrase();
+    open_store_file_with_passphrase(path, pass.as_deref())
+}
+
+fn open_store_file_with_passphrase(path: &Path, pass: Option<&str>) -> ZResult<Connection> {
+    let existed = has_content(path);
+    let conn = Connection::open(path)?;
+    apply_store_key(&conn, path, pass, existed)?;
+    tighten_store(path);
+    Ok(conn)
+}
+
+/// Encrypt or decrypt a store in place, keeping every row.
+///
+/// SQLCipher writes the converted image beside the current file, checks it with `quick_check`, then
+/// swaps it in and removes the old copy. A failure leaves the original database untouched. SQLCipher's
+/// own `sqlcipher_export` does the copy, so the result is a real SQLCipher file and not a wrapper this
+/// code has to know how to read back.
+///
+/// `encrypt = true` converts a plaintext store to an encrypted one with `passphrase`;
+/// `encrypt = false` converts an encrypted store back to a plaintext SQLite file. Returns whether the
+/// file changed, so calling it twice is harmless. The store must not be open by another process
+/// writing to it; the checkpoint and SQLite's own locks enforce that.
+pub fn set_store_encryption(root: &Path, passphrase: &str, encrypt: bool) -> ZResult<bool> {
+    if passphrase.is_empty() {
+        return Err(bad("the store passphrase cannot be empty"));
+    }
+    let path = db_path(root);
+    if !has_content(&path) {
+        return Err(bad(format!(
+            "store {} does not exist; run `gesta init` first",
+            path.display()
+        )));
+    }
+    let plaintext = is_plaintext_db(&path);
+    if encrypt && !plaintext {
+        // Prove the passphrase already opens this file instead of reporting success on a typo.
+        open_store_file_with_passphrase(&path, Some(passphrase))?;
+        return Ok(false);
+    }
+    if !encrypt && plaintext {
+        return Ok(false);
+    }
+
+    let tmp = {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".cipher-{}.tmp", crate::support::scratch::nonce()));
+        PathBuf::from(name)
+    };
+    let _ = std::fs::remove_file(&tmp);
+    // Reserve the temp file with the source's permissions before SQLite writes a plaintext page to it.
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let reserved = opts.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&path) {
+                let mode = meta.permissions().mode() & 0o770;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
+            }
+        }
+        drop(reserved);
+    }
+    let result = convert_image(&path, &tmp, passphrase, encrypt).and_then(|()| {
+        let check = if encrypt {
+            open_store_file_with_passphrase(&tmp, Some(passphrase))
+        } else {
+            open_store_file_with_passphrase(&tmp, None)
+        }?;
+        let verdict: String = check
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .map_err(|e| bad(format!("converted store failed quick_check: {e}")))?;
+        drop(check);
+        if verdict != "ok" {
+            return Err(bad(format!(
+                "converted store failed quick_check: {verdict}"
+            )));
+        }
+        install_db_image(&path, &tmp)?;
+        for base in [sidecar::dir(root), crate::store::chunks::dir(root)] {
+            sealed::convert_dir(&base, passphrase, encrypt)?;
+        }
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.map(|()| true)
+}
+
+fn convert_image(path: &Path, tmp: &Path, passphrase: &str, encrypt: bool) -> ZResult<()> {
+    let conn = Connection::open(path)?;
+    let source_pass = if encrypt { None } else { Some(passphrase) };
+    apply_store_key(&conn, path, source_pass, true)?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    // No stale WAL may follow the new image into place.
+    conn.execute_batch("PRAGMA journal_mode=DELETE;")?;
+    let tmp_text = tmp
+        .to_str()
+        .ok_or_else(|| bad(format!("store path is not UTF-8: {}", tmp.display())))?;
+    let key_sql = if encrypt {
+        format!("'{}'", passphrase.replace('\'', "''"))
+    } else {
+        "''".to_string()
+    };
+    conn.execute_batch(&format!(
+        "ATTACH DATABASE '{}' AS migrated KEY {key_sql};",
+        tmp_text.replace('\'', "''")
+    ))
+    .map_err(|e| bad(format!("could not open conversion target: {e}")))?;
+    conn.query_row("SELECT sqlcipher_export('migrated')", [], |_| Ok(()))
+        .map_err(|e| bad(format!("could not copy store rows: {e}")))?;
+    conn.execute_batch("DETACH DATABASE migrated;")
+        .map_err(|e| bad(format!("could not finish store copy: {e}")))?;
+    Ok(())
+}
+
+/// Put `tmp` in place of `path`, keeping the old file until the swap succeeds.
+fn install_db_image(path: &Path, tmp: &Path) -> ZResult<()> {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(sidecar));
+    }
+    let mut old = path.as_os_str().to_os_string();
+    old.push(format!(
+        ".before-cipher-{}",
+        crate::support::scratch::nonce()
+    ));
+    let old = PathBuf::from(old);
+    std::fs::rename(path, &old)?;
+    if let Err(e) = std::fs::rename(tmp, path) {
+        let _ = std::fs::rename(&old, path);
+        return Err(bad(format!(
+            "could not install converted store, original restored: {e}"
+        )));
+    }
+    if let Err(e) = std::fs::remove_file(&old) {
+        return Err(bad(format!(
+            "converted store is installed, but the old copy at {} could not be removed: {e}",
+            old.display()
+        )));
+    }
+    tighten_store(path);
+    Ok(())
 }
 
 /// The repository root, derived from the database file a connection was opened on.

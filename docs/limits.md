@@ -205,8 +205,8 @@ caller's to schedule.
 
 ## What sits in plain text on disk
 
-A backup is sealed and the store is not, which is the shape to know before handing a laptop to
-somebody.
+A backup is sealed; the store is plaintext until `gesta store encrypt` is run, which is the shape to
+know before handing a laptop to somebody.
 
 Every `backup` asks for a passphrase and refuses to write without one: on a terminal it prompts, and
 without a terminal it reads `GESTA_BACKUP_PASSPHRASE` and exits 2 rather than writing an unencrypted
@@ -222,17 +222,50 @@ right passphrase, verify-backup            exit 0  1 change, 1 object, 1 branch
 restore-repo --yes b1.gbk                  exit 0  history is back, log shows the change
 ```
 
-The store itself is not encrypted. `.gesta/gesta.db` holds the blobs, the changesets and the sealed
-secrets as rows, so anybody who can read that file can read the history. What this release changes is
-who can read it. A repository made under the usual umask is a 0644 database inside a 0755 directory,
-and every command that opens the store read-write now removes the "other" bit, so the database is
-0640 and `init` makes `.gesta` 0770. Measured with `stat -c %a`: a fresh repository reports `770` for
-the directory and `640` for the database, and a directory an older build left at 0755 becomes 0750.
-A store an older build left at 0644 is tightened by the next command that opens it, so an upgrade
-needs no migration. The group bit is left alone on purpose, because a repository shared with a group
-is a setup somebody chose.
+## Encrypting the store
 
-The working tree and `gesta export` are plain files, like any other directory.
+By default `.gesta/gesta.db` holds the blobs, the changesets and the sealed secrets as rows, so
+anybody who can read that file can read the history. `gesta store encrypt` changes that: the database
+is converted to SQLCipher (AES-256-CBC pages with an HMAC-SHA512 tag each), every file in
+`.gesta/chunks` and `.gesta/objects` is sealed with ChaCha20-Poly1305 under a key derived from the
+same passphrase, and the store refuses to open until `GESTA_STORE_PASSPHRASE` holds it. The passphrase
+comes from the environment only, so it never appears in `ps`; `gesta store encrypt` asks for it twice
+when `GESTA_STORE_PASSPHRASE` is unset, because a typo here is lost data. Measured 15/12/2026 on a
+repository with a committed file, a `*.bin large` attribute in `.gitattributes` (one sidecar file)
+and a 200 KiB checkpoint (three chunk files):
+
+```
+gesta store status                               exit 0  plaintext
+gesta store encrypt </dev/null                   exit 2  gesta: no value: set GESTA_STORE_PASSPHRASE ...
+GESTA_STORE_PASSPHRASE=... gesta store encrypt   exit 0  store is encrypted; set GESTA_STORE_PASSPHRASE for every command
+GESTA_STORE_PASSPHRASE=... gesta store encrypt   exit 0  store is already encrypted
+gesta store status                               exit 0  encrypted
+gesta log                                        exit 4  gesta: store .../.gesta/gesta.db is encrypted: set GESTA_STORE_PASSPHRASE to the store passphrase
+GESTA_STORE_PASSPHRASE=wrong gesta log           exit 4  gesta: cannot unlock store ...
+GESTA_STORE_PASSPHRASE=... gesta log             exit 0  history readable
+grep -c <the committed text> .gesta/gesta.db     0 matches
+sealed files under .gesta/objects and .gesta/chunks  1/1 and 3/3, 0 plaintext matches
+gesta backup b.gbk                               exit 4  needs GESTA_STORE_PASSPHRASE and GESTA_BACKUP_PASSPHRASE
+gesta verify-backup b.gbk                        exit 0  readable with both, fails without the store passphrase
+gesta restore-repo b.gbk --yes                   makes an encrypted store that needs GESTA_STORE_PASSPHRASE
+GESTA_STORE_PASSPHRASE=... gesta store decrypt   exit 0  store is plaintext again
+```
+
+The conversion is idempotent in both directions: encrypting an encrypted store and decrypting a
+plaintext one both report and change nothing. A store whose files are sealed keeps each file's
+header, so a failed conversion part way leaves the files readable rather than corrupt. What the
+encryption does not cover: the sidecar and chunk files derive their key with one HMAC-SHA256 pass
+over the passphrase, not thousands of rounds (the database pages go through SQLCipher's own KDF);
+the passphrase sits in the environment of every process that opens the store; and the working tree,
+`gesta export` and `.gesta/audit.log` are plain files like any other directory.
+
+Without encryption this release also narrows who can read the store. A repository made under the
+usual umask is a 0644 database inside a 0755 directory, and every command that opens the store
+read-write removes the "other" bit, so the database is 0640 and `init` makes `.gesta` 0770.
+Measured with `stat -c %a`: a fresh repository reports `770` for the directory and `640` for the
+database, and a directory an older build left at 0755 becomes 0750. A store an older build left at
+0644 is tightened by the next command that opens it, so an upgrade needs no migration. The group bit
+is left alone on purpose, because a repository shared with a group is a setup somebody chose.
 
 ## The rule this page follows
 
