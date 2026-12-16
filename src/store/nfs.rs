@@ -53,6 +53,18 @@ struct NodeRef {
     size: u64,
 }
 
+/// Where a mounted file's bytes come from.
+enum Source {
+    /// The local store's object database.
+    Local(PathBuf),
+    /// A remote `/v1/object` endpoint, cached under `.gesta/cache/objects` at `cache_root`.
+    Remote {
+        url: String,
+        token: Option<String>,
+        cache_root: PathBuf,
+    },
+}
+
 /// The tree, addressed the way a filesystem is: by inode number.
 ///
 /// The Linux driver gets its inode numbers from the kernel; here they are assigned once by a walk, so
@@ -62,20 +74,24 @@ pub(crate) struct Tree {
     by_path: HashMap<String, u64>,
     /// Children of each directory inode, in the order the index gives them (sorted by name).
     children: HashMap<u64, Vec<u64>>,
-    root: PathBuf,
     index: TreeIndex,
+    source: Source,
     /// The NFS port, so the portmapper can answer without a second source of truth.
     nfs_port: u16,
 }
 
 impl Tree {
     fn build(root: &Path, index: TreeIndex) -> Tree {
+        Self::build_with(index, Source::Local(root.to_path_buf()))
+    }
+
+    fn build_with(index: TreeIndex, source: Source) -> Tree {
         let mut t = Tree {
             nodes: HashMap::new(),
             by_path: HashMap::new(),
             children: HashMap::new(),
-            root: root.to_path_buf(),
             index,
+            source,
             nfs_port: 0,
         };
         t.nodes.insert(
@@ -134,7 +150,20 @@ impl Tree {
         if n.dir {
             return None;
         }
-        self.index.body_of(&self.root, &n.path)
+        match &self.source {
+            Source::Local(root) => self.index.body_of(root, &n.path),
+            Source::Remote {
+                url,
+                token,
+                cache_root,
+            } => {
+                let hash = self.index.hash_of(&n.path)?;
+                let (bytes, _) =
+                    crate::store::object_cache::fetch(cache_root, url, &hash, token.as_deref())
+                        .ok()?;
+                Some(bytes)
+            }
+        }
     }
 }
 
@@ -649,6 +678,36 @@ fn serve_conn(tree: &Arc<Tree>, mut s: TcpStream) {
     }
 }
 
+/// Start a lazy mount server for a revision on `remote`.
+///
+/// Only the tree listing comes from `/v1/tree`; a file's bytes are fetched on first read and cached
+/// under `.gesta/cache/objects` at `cache_root`.
+#[cfg(unix)]
+pub fn serve_remote(
+    remote: &str,
+    rev: &str,
+    token: Option<&str>,
+    cache_root: &Path,
+) -> crate::ZResult<(TcpListener, Arc<Tree>)> {
+    let entries = crate::transport::http::fetch_tree_sized(remote, rev, None, token)?;
+    let index = TreeIndex::new(entries);
+    let mut tree = Tree::build_with(
+        index,
+        Source::Remote {
+            url: remote.to_string(),
+            token: token.map(str::to_string),
+            cache_root: cache_root.to_path_buf(),
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| crate::bad(format!("cannot listen on 127.0.0.1: {}", e)))?;
+    tree.nfs_port = listener
+        .local_addr()
+        .map_err(|e| crate::bad(format!("cannot read the port: {}", e)))?
+        .port();
+    Ok((listener, Arc::new(tree)))
+}
+
 /// Start the server on `127.0.0.1`, answering with the port it bound.
 pub fn serve(root: &Path, branch: &str) -> crate::ZResult<(TcpListener, Arc<Tree>)> {
     let index = TreeIndex::from_store(root, branch)?;
@@ -677,8 +736,6 @@ pub fn run(listener: TcpListener, tree: Arc<Tree>) {
 /// returns while its filesystem is mounted leaves a reader holding a view of a dead process.
 #[cfg(unix)]
 pub fn mount(root: &Path, branch: &str, mount_point: &str) -> crate::ZResult<()> {
-    use std::process::Command;
-
     if !std::path::Path::new(mount_point).is_dir() {
         return Err(crate::bad(format!(
             "mount needs a directory that exists; {} is not one",
@@ -686,6 +743,39 @@ pub fn mount(root: &Path, branch: &str, mount_point: &str) -> crate::ZResult<()>
         )));
     }
     let (listener, tree) = serve(root, branch)?;
+    mount_tree(listener, tree, branch, mount_point)
+}
+
+/// Mount a remote revision lazily: objects are fetched into the cache on first read.
+#[cfg(unix)]
+pub fn mount_remote(
+    remote: &str,
+    rev: &str,
+    token: Option<&str>,
+    cache_root: &Path,
+    mount_point: &str,
+) -> crate::ZResult<()> {
+    if !std::path::Path::new(mount_point).is_dir() {
+        return Err(crate::bad(format!(
+            "mount needs a directory that exists; {} is not one",
+            mount_point
+        )));
+    }
+    let (listener, tree) = serve_remote(remote, rev, token, cache_root)?;
+    mount_tree(listener, tree, rev, mount_point)
+}
+
+/// Serve `tree` on the loopback and ask the kernel to mount it. Blocks until unmounted.
+#[cfg(unix)]
+fn mount_tree(
+    listener: TcpListener,
+    tree: Arc<Tree>,
+    label: &str,
+    mount_point: &str,
+) -> crate::ZResult<()> {
+    use std::process::Command;
+
+    let branch = label;
     let port = listener
         .local_addr()
         .map_err(|e| crate::bad(format!("cannot read the port: {}", e)))?
@@ -806,7 +896,7 @@ fn mount_argv(style: &str, port: u16, source: &str, point: &str) -> (String, Vec
                 "nfs".to_string(),
                 "-o".to_string(),
                 format!(
-                    "vers=3,tcp,soft,timeo=10,retrans=3,nolock,port={p},mountport={p}",
+                    "vers=3,tcp,soft,timeo=10,retrans=3,nolock,port={p},mountport={p},addr=127.0.0.1",
                     p = port
                 ),
                 source.to_string(),
@@ -987,5 +1077,80 @@ mod tests {
         assert!(opts.contains("port=45777"), "{}", opts);
         assert!(opts.contains("mountport=45777"), "{}", opts);
         assert!(opts.contains("nolock,"), "{}", opts);
+        // Newer mount helpers refuse the mount with "didn't pass remote address" without this.
+        assert!(opts.contains("addr=127.0.0.1"), "{}", opts);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_remote_mount_fetches_a_file_on_first_read_and_caches_it() {
+        let bytes = b"hello lazy mount\n";
+        let hash = crate::store::hash_bytes(bytes);
+        let tree = format!(
+            "{{\"files\":[{{\"path\":\"a.txt\",\"hash\":\"{}\",\"size\":{}}}],\"count\":1}}",
+            hash,
+            bytes.len()
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_thread = Arc::clone(&seen);
+        let tree_for_server = tree.clone();
+        let bytes_for_server = bytes.to_vec();
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = req.lines().next().unwrap_or("").to_string();
+                seen_thread.lock().unwrap().push(first.clone());
+                let (status, body): (&str, Vec<u8>) = if first.contains("/v1/tree") {
+                    ("200 OK", tree_for_server.as_bytes().to_vec())
+                } else if first.contains("/v1/object") {
+                    ("200 OK", bytes_for_server.clone())
+                } else {
+                    ("404 Not Found", b"{}".to_vec())
+                };
+                let head = format!(
+                    "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    status,
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+                let _ = std::io::Write::write_all(&mut stream, &body);
+            }
+        });
+        let cache = std::env::temp_dir().join(format!(
+            "gesta-remote-mount-{}-{}",
+            std::process::id(),
+            port
+        ));
+        let _ = std::fs::remove_dir_all(&cache);
+        let (server, mount_tree) =
+            serve_remote(&format!("http://127.0.0.1:{}", port), "main", None, &cache).unwrap();
+        drop(server);
+        assert!(seen.lock().unwrap().iter().any(|l| l.contains("/v1/tree")));
+        assert!(!seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("/v1/object")));
+        let ino = *mount_tree.by_path.get("a.txt").unwrap();
+        assert_eq!(mount_tree.body(ino).unwrap(), bytes);
+        assert!(seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("/v1/object")));
+        let cached = crate::store::object_cache::cached(&cache, &hash).unwrap();
+        assert_eq!(cached, bytes);
+        // A second read comes from the cache and makes no request.
+        let before = seen.lock().unwrap().len();
+        assert_eq!(mount_tree.body(ino).unwrap(), bytes);
+        assert_eq!(seen.lock().unwrap().len(), before);
+        let _ = std::fs::remove_dir_all(&cache);
     }
 }

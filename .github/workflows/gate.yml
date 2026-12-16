@@ -45,6 +45,8 @@ jobs:
           cargo install cargo-audit --locked
           cargo install cargo-llvm-cov --locked
           # The SQLite build needs these headers on a bare runner.
+          # Drop the runner's third-party microsoft repo: a 403 from it fails the whole update.
+          sudo rm -f /etc/apt/sources.list.d/*microsoft*
           sudo apt-get update -qq
           sudo apt-get install -y -qq pkg-config libssl-dev zlib1g-dev
           # Match the local scanner and verify the published release checksum before execution.

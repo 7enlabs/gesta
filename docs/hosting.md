@@ -47,6 +47,23 @@ Note what this does and does not buy: a tunnel removes the need to open an inbou
 port, and it terminates TLS. It does not authenticate a gesta client. The token
 check in `serve` is still the thing that decides who may read or write.
 
+## Submodules on serve
+
+A client that clones with `--recurse-submodules` resolves a relative `.gitmodules`
+url under the parent's URL. To answer those requests from the same server, list the
+child repositories in `<repo>/.gesta/submodules`, one `<url> <path>` pair per line:
+
+```
+child ../child
+vendor/lib /srv/lib
+```
+
+A relative `<path>` is resolved against the parent repository root. Git smart-HTTP
+routes (`/info/refs`, `/git-upload-pack`, `/git-receive-pack`) whose base ends in a
+listed url are answered by that child repository, with the same tokens and audit
+rules. Metadata routes stay on the parent. A listed child that is missing answers
+404 instead of falling back to the parent.
+
 ## D1: not a fit
 
 D1 is SQLite, which makes it look like a match for a repository database. The

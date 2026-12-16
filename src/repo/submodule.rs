@@ -462,6 +462,104 @@ pub fn child_head(path: &Path) -> ZResult<Option<String>> {
     Ok(None)
 }
 
+/// Child repositories a server should answer for, from `.gesta/submodules`.
+///
+/// One `<url> <path>` pair per line: `<url>` is the relative URL a parent's `.gitmodules`
+/// names (a client resolves `child` under the parent's URL), `<path>` is the child repository
+/// on this machine relative to the parent root unless absolute. This is how a single `serve`
+/// proxies a submodule's git objects instead of the client reaching a second origin.
+pub fn serve_proxies(root: &Path) -> Vec<(String, std::path::PathBuf)> {
+    let file = crate::repo_dir(root).join("submodules");
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((url, path)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let url = url.trim_matches('/');
+        let path = path.trim();
+        if url.is_empty() || path.is_empty() {
+            continue;
+        }
+        let dir = if Path::new(path).is_absolute() {
+            normalize_path(Path::new(path))
+        } else {
+            normalize_path(&root.join(path))
+        };
+        out.push((url.to_string(), dir));
+    }
+    out
+}
+
+fn normalize_path(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(part.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The path before the git smart-HTTP endpoint, when the request names one.
+fn git_endpoint_base(path: &str) -> Option<&str> {
+    for marker in ["/info/refs", "/git-upload-pack", "/git-receive-pack"] {
+        if let Some(i) = path.find(marker) {
+            return Some(path[..i].trim_matches('/'));
+        }
+    }
+    None
+}
+
+/// The repository that should answer `path`, following configured submodule proxies.
+///
+/// Only git smart-HTTP endpoints move between repositories: metadata routes keep answering for
+/// the root the server was started on. Longest url wins so `sub` and `sub/deep` stay distinct.
+pub fn resolve_proxied(root: &Path, path: &str) -> Result<std::path::PathBuf, String> {
+    let Some(base) = git_endpoint_base(path) else {
+        return Ok(root.to_path_buf());
+    };
+    let mut current = root.to_path_buf();
+    for _ in 0..8 {
+        let proxies = serve_proxies(&current);
+        let mut best: Option<(usize, std::path::PathBuf)> = None;
+        for (url, dir) in proxies {
+            if (base == url || base.ends_with(&format!("/{url}")))
+                && best.as_ref().is_none_or(|(len, _)| url.len() > *len)
+            {
+                best = Some((url.len(), dir));
+            }
+        }
+        let Some((_, child)) = best else {
+            return Ok(current);
+        };
+        if !child.is_dir() {
+            return Err(
+                "the submodule repository this path names is not available on this server".into(),
+            );
+        }
+        let child = normalize_path(&child);
+        if child == current {
+            return Ok(current);
+        }
+        current = child;
+    }
+    Err("the submodule proxy chain is too deep".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,5 +810,42 @@ mod tests {
             "a malformed header produced an entry: {:?}",
             subs.keys().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_serve_proxy_routes_git_endpoints_to_the_named_child() {
+        let dir = std::env::temp_dir().join(format!("gesta-serve-proxy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let parent = dir.join("parent");
+        let child = dir.join("child");
+        std::fs::create_dir_all(parent.join(".gesta")).unwrap();
+        std::fs::create_dir_all(child.join(".gesta")).unwrap();
+        std::fs::write(
+            parent.join(".gesta").join("submodules"),
+            "# url and path\nchild ../child\n",
+        )
+        .unwrap();
+
+        // The parent URL prefix is whatever the server is mounted under; the child url matches
+        // the tail of the git endpoint's base.
+        assert_eq!(
+            resolve_proxied(&parent, "/git/parent/child/info/refs").unwrap(),
+            child
+        );
+        assert_eq!(
+            resolve_proxied(&parent, "/git/parent/child/git-upload-pack").unwrap(),
+            child
+        );
+        // The parent's own endpoints and metadata routes stay on the parent.
+        assert_eq!(
+            resolve_proxied(&parent, "/git/parent/info/refs").unwrap(),
+            parent
+        );
+        assert_eq!(resolve_proxied(&parent, "/v1/object").unwrap(), parent);
+
+        // A configured child that is gone is an error, not a silent fallback to the parent's refs.
+        std::fs::remove_dir_all(&child).unwrap();
+        assert!(resolve_proxied(&parent, "/git/parent/child/info/refs").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

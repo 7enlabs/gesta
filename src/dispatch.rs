@@ -821,7 +821,15 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             target,
             branch,
             via,
-        } => cli::cmd_mount(target, branch.as_deref(), via.as_deref()),
+            remote,
+            token,
+        } => cli::cmd_mount(
+            target,
+            branch.as_deref(),
+            via.as_deref(),
+            remote.as_deref(),
+            token.as_deref(),
+        ),
         Cmd::Serve {
             bind,
             port,

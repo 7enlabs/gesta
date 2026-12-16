@@ -151,7 +151,13 @@ pub fn cmd_mcp_search(term: &str) -> ZResult<()> {
 /// another one, because a view that changed its contents under a reader mid-read would be worse than
 /// a stale view.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-pub fn cmd_mount(target: Option<String>, branch: Option<&str>, via: Option<&str>) -> ZResult<()> {
+pub fn cmd_mount(
+    target: Option<String>,
+    branch: Option<&str>,
+    via: Option<&str>,
+    remote: Option<&str>,
+    token: Option<&str>,
+) -> ZResult<()> {
     // clap's message for a missing argument says only that a token is absent. A refusal that names
     // the shape is what a caller can act on, and a mount is the command where the shape is least
     // obvious: the target is a directory on Linux and a drive letter or directory on Windows.
@@ -165,6 +171,27 @@ pub fn cmd_mount(target: Option<String>, branch: Option<&str>, via: Option<&str>
         )));
     };
     let target = &target;
+    #[cfg(unix)]
+    if let Some(remote) = remote {
+        if via.is_some() && via != Some("nfs") {
+            return Err(Box::new(crate::support::error::Error::new(
+                crate::support::error::Code::Usage,
+                "a remote mount reads objects lazily and cannot use `--via fuse`".to_string(),
+            )));
+        }
+        let cache_root =
+            crate::repo_root().unwrap_or_else(|_| std::env::current_dir().unwrap_or_default());
+        let rev = branch.unwrap_or("HEAD");
+        return crate::store::nfs::mount_remote(remote, rev, token, &cache_root, target);
+    }
+    #[cfg(not(unix))]
+    if remote.is_some() {
+        let _ = token;
+        return Err(Box::new(crate::support::error::Error::new(
+            crate::support::error::Code::Usage,
+            "a remote mount is only available on unix".to_string(),
+        )));
+    }
     let (root, conn) = open_repo()?;
     let branch = match branch {
         Some(b) => b.to_string(),
