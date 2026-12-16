@@ -50,6 +50,7 @@ pub struct ChangedPath {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DerivedChange {
     pub changeset_id: String,
+    pub parents: Vec<String>,
     pub paths: Vec<ChangedPath>,
 }
 
@@ -76,6 +77,8 @@ pub trait DerivedKind {
 
 static BLAME_KIND: crate::repo::blame::BlameKind = crate::repo::blame::BlameKind;
 static RENAMES_KIND: crate::repo::history::RenamesKind = crate::repo::history::RenamesKind;
+static COPIES_KIND: crate::repo::history::CopiesKind = crate::repo::history::CopiesKind;
+static SKIP_LIST_KIND: crate::repo::skip_list::SkipListKind = crate::repo::skip_list::SkipListKind;
 
 #[cfg(test)]
 pub struct ChainLength;
@@ -111,11 +114,17 @@ static TEST_LAZY_KIND: ChainLength = ChainLength;
 pub fn kinds() -> Vec<&'static dyn DerivedKind> {
     #[cfg(test)]
     {
-        vec![&BLAME_KIND, &RENAMES_KIND, &TEST_LAZY_KIND]
+        vec![
+            &BLAME_KIND,
+            &RENAMES_KIND,
+            &COPIES_KIND,
+            &SKIP_LIST_KIND,
+            &TEST_LAZY_KIND,
+        ]
     }
     #[cfg(not(test))]
     {
-        vec![&BLAME_KIND, &RENAMES_KIND]
+        vec![&BLAME_KIND, &RENAMES_KIND, &COPIES_KIND, &SKIP_LIST_KIND]
     }
 }
 
@@ -249,8 +258,15 @@ fn load_change(conn: &Connection, changeset_id: &str) -> ZResult<DerivedChange> 
     })?;
     Ok(DerivedChange {
         changeset_id: changeset_id.to_string(),
+        parents: parents_of(conn, changeset_id)?,
         paths: rows.collect::<rusqlite::Result<Vec<_>>>()?,
     })
+}
+
+/// Parents of a changeset, in stored order. Public so kinds that write their own test values can
+/// build a `DerivedChange` that matches one loaded from the store.
+pub fn parents_of(conn: &Connection, changeset_id: &str) -> ZResult<Vec<String>> {
+    parent_ids(conn, changeset_id, ParentNeed::All)
 }
 
 /// Parent values already stored for the parents this kind asks for. No recursive calculation: a

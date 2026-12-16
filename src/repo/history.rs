@@ -115,6 +115,153 @@ fn decode_renames(value: &str) -> Option<Vec<Rename>> {
     Some(out)
 }
 
+/// A file copied from another path that already existed in the first parent.
+pub struct Copy {
+    pub from: String,
+    pub to: String,
+    pub similarity: f64,
+}
+
+/// Find copies in one changeset: an added path whose content already existed unchanged at another
+/// path in the first parent. Unlike a rename, the source path is still there.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn detect_copies(conn: &Connection, changeset: &str) -> ZResult<Vec<Copy>> {
+    if let Some(value) = crate::repo::derived::get(conn, "copies", 1, changeset)? {
+        if let Some(copies) = decode_copies(&value) {
+            return Ok(copies);
+        }
+    }
+    let copies = detect_copies_raw(conn, changeset)?;
+    let _ = crate::repo::derived::store(conn, &CopiesKind, changeset, &encode_copies(&copies));
+    Ok(copies)
+}
+
+pub struct CopiesKind;
+
+impl crate::repo::derived::DerivedKind for CopiesKind {
+    fn name(&self) -> &'static str {
+        "copies"
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn state(&self) -> crate::repo::derived::DerivedState {
+        crate::repo::derived::DerivedState::Lazy
+    }
+    fn parents(&self) -> crate::repo::derived::ParentNeed {
+        crate::repo::derived::ParentNeed::None
+    }
+    fn compute(
+        &self,
+        ctx: &crate::repo::derived::DerivedCtx,
+        _parent_values: &[String],
+        change: &crate::repo::derived::DerivedChange,
+    ) -> ZResult<String> {
+        let copies = detect_copies_raw(ctx.conn, &change.changeset_id)?;
+        Ok(encode_copies(&copies))
+    }
+}
+
+fn encode_copies(copies: &[Copy]) -> String {
+    use crate::support::json::Json;
+    Json::arr(
+        copies
+            .iter()
+            .map(|c| {
+                Json::obj(vec![
+                    ("from", Json::str(c.from.clone())),
+                    ("to", Json::str(c.to.clone())),
+                    ("similarity", Json::Float(c.similarity)),
+                ])
+            })
+            .collect(),
+    )
+    .render()
+}
+
+fn decode_copies(value: &str) -> Option<Vec<Copy>> {
+    use crate::support::json::Json;
+    let Json::Arr(items) = crate::support::json::parse(value).ok()? else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Json::Obj(map) = item else {
+            return None;
+        };
+        let Json::Str(from) = map.get("from")? else {
+            return None;
+        };
+        let Json::Str(to) = map.get("to")? else {
+            return None;
+        };
+        let Json::Float(similarity) = map.get("similarity")? else {
+            return None;
+        };
+        out.push(Copy {
+            from: from.clone(),
+            to: to.clone(),
+            similarity: *similarity,
+        });
+    }
+    Some(out)
+}
+
+fn detect_copies_raw(conn: &Connection, changeset: &str) -> ZResult<Vec<Copy>> {
+    let files: Vec<(String, Option<String>, Option<String>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT path, old_hash, new_hash FROM changeset_files
+             WHERE changeset_id = ?1 ORDER BY path",
+        )?;
+        let rows = stmt.query_map(params![changeset], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let added: Vec<(String, String)> = files
+        .iter()
+        .filter_map(|(path, old, new)| match (old, new) {
+            (None, Some(h)) => Some((path.clone(), h.clone())),
+            _ => None,
+        })
+        .collect();
+    if added.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parent: Option<String> = conn
+        .query_row(
+            "SELECT parent FROM changesets WHERE id = ?1",
+            params![changeset],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(parent) = parent else {
+        return Ok(Vec::new());
+    };
+    let changed: std::collections::HashSet<&str> =
+        files.iter().map(|(path, _, _)| path.as_str()).collect();
+    let tree = crate::store::tree_at(conn, &parent)?;
+    let mut out = Vec::new();
+    for (to, hash) in &added {
+        if let Some((from, _)) = tree
+            .iter()
+            .find(|(path, h)| h == hash && path != to && !changed.contains(path.as_str()))
+        {
+            out.push(Copy {
+                from: from.clone(),
+                to: to.clone(),
+                similarity: 1.0,
+            });
+        }
+    }
+    Ok(out)
+}
+
 fn detect_renames_raw(conn: &Connection, changeset: &str, threshold: f64) -> ZResult<Vec<Rename>> {
     let files: Vec<(String, Option<String>, Option<String>)> = {
         let mut stmt = conn.prepare(
@@ -982,6 +1129,48 @@ y = 3
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn an_added_file_with_existing_content_is_a_copy() {
+        let conn = mem_db();
+        commit_files(
+            &conn,
+            "cs1",
+            "base",
+            &[("src/app.py", "def run():\n    return 1\n")],
+        );
+        let h = put_object(&conn, "def run():\n    return 1\n").unwrap();
+        conn.execute(
+            "INSERT INTO changesets(id,message,author,created_at,status,parent,branch)
+             VALUES('cs2','copy','a',2,'pending','cs1','main')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash)
+             VALUES('cs2','src/copy.py',NULL,?1)",
+            params![h],
+        )
+        .unwrap();
+        commit_one(&conn, "cs2").unwrap();
+
+        let copies = detect_copies(&conn, "cs2").unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].from, "src/app.py");
+        assert_eq!(copies[0].to, "src/copy.py");
+        assert_eq!(copies[0].similarity, 1.0);
+        assert!(crate::repo::derived::get(&conn, "copies", 1, "cs2")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn a_new_file_with_new_content_is_not_a_copy() {
+        let conn = mem_db();
+        commit_files(&conn, "cs1", "base", &[("a.txt", "one\n")]);
+        commit_files(&conn, "cs2", "new", &[("b.txt", "two\n")]);
+        assert!(detect_copies(&conn, "cs2").unwrap().is_empty());
     }
 
     #[test]

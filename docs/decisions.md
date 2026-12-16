@@ -534,8 +534,9 @@ there is no longer a moment between deciding and acting for another push to land
 which head it was prepared against" at the end of this file. The remaining commit cost is the stat
 per tracked file when no watcher is running: a running `gesta watch` feeds a dirty journal so
 `changeset create` rehashes only changed paths, and otherwise - watcher absent, journal overflow,
-directory event, or a missing cache entry - the full scan runs. A directory digest would remove the
-full-scan fallback; it is not implemented.
+or a missing cache entry - the full scan runs. A directory event rescans that directory subtree
+against the stat cache instead of scanning the whole worktree, so a directory created or renamed
+in one burst no longer costs a full walk.
 
 **The working copy is optional and sparse by design.** `--sparse` limits both the snapshot and the
 checkout, `gesta mount --driver fuse` materialises files on demand, `attach` keeps a git checkout in
@@ -553,8 +554,10 @@ holds one row per path with its stat and hash. The generic mechanism exists sinc
 (`src/repo/derived.rs`, `derived_data` table): each kind declares its parent need, state and version,
 and one `derive` function resolves missing ancestors. Blame is registered eager; `renames` is the
 first lazy shipped kind, needing no parents and caching the default 0.5 similarity threshold when
-first asked (`gesta derived renames <changeset>` reads it). Path history is already materialised in
-`file_versions`; commit-graph skip lists and copy detection are not migrated kinds yet. The community
+first asked (`gesta derived renames <changeset>` reads it). Copy detection (`copies`) is a lazy kind
+for exact-content copies from the first parent, and commit-graph skip lists (`skip_list`) are a lazy
+kind recording first-parent ancestors at distances 1, 2, 4, ...; all are readable through
+`gesta derived <kind> <changeset>`. Path history is already materialised in `file_versions`. The community
 also noted that this recursion closely resembles Meta's Mononoke (2017, open source); that is a reason
 to read Mononoke as well, not a reason to discount the post.
 
@@ -573,8 +576,8 @@ Adopted in order, each a change this repository owes:
 4. Commit cost proportional to the change. The cache already avoids rehashing; the remaining cost is a
    stat per tracked file, and `gesta watch` proves the dirty set can be tracked. Done in the unreleased
    work after 0.19.0 when a watcher is running: `changeset create` rehashes only journal-dirty paths.
-   Without a watcher, or after a journal overflow or directory event, the full scan remains; a
-   directory digest is still the open piece.
+   Without a watcher or after a journal overflow the full scan remains; directory events already
+   rescan just their subtree.
 
 Declined, with the reason:
 

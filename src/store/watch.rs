@@ -474,7 +474,6 @@ mod platform {
 #[cfg(not(target_os = "linux"))]
 mod platform {
     use super::*;
-    use notify::event::{CreateKind, ModifyKind, RemoveKind};
     use notify::{Event, EventKind, RecursiveMode, Watcher as NotifyWatcher};
 
     /// How long `pump` waits for one native event. Windows and macOS deliver events through
@@ -548,22 +547,12 @@ mod platform {
         }
 
         fn event(&mut self, event: Event) -> std::io::Result<usize> {
-            let full_scan = matches!(
-                event.kind,
-                EventKind::Create(CreateKind::Folder)
-                    | EventKind::Remove(RemoveKind::Folder)
-                    | EventKind::Modify(ModifyKind::Name(_))
-            );
-            let mut count = 0;
-            if full_scan {
-                self.append("!");
-                return Ok(1);
-            }
             // Access events are reads, not changes; notifying them would make `status` chase its
             // own file reads.
             if matches!(event.kind, EventKind::Access(_)) {
                 return Ok(0);
             }
+            let mut count = 0;
             for path in event.paths {
                 let Some(rel) = path.strip_prefix(&self.root).ok() else {
                     continue;
