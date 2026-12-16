@@ -503,10 +503,12 @@ with no route out, and that agent still commits.
 
 **Client-server asymmetry.** Scion's server answers history and blame questions, creates commits and
 performs merges; the client keeps a bounded cache and lays out files. gesta's CLI opens the database
-itself, so the client is the server: fast on one machine, wrong for a fleet, since a CI job that needs
-one diff has to hold the whole store. The gap to close is a read path over `serve` for `diff`, `show`
-and merge base. `docs/hosting.md` describes the server; what is missing is a client mode that answers
-these questions from it.
+itself by default, so on one machine the client is the server. The read path over `serve` landed in
+0.19.0: `GET /v1/log`, `/v1/history`, `/v1/blame`, `/v1/diff`, `/v1/grep` and `/v1/merge-base`
+answer with the same JSON as the local commands, `gesta --remote <name|url> <read command> --json`
+asks a remote without cloning, and `/v1/tree` plus `gesta fetch-tree` lays out a subtree through
+the object cache. Writes still go through the CLI's store or the push API; a remote-only writer is
+not part of this client mode.
 
 **Every query is also an API.** Scion's automated bisect and revert pipelines need it. gesta has 25
 MCP tools and the `/v1` HTTP routes, and the docs gate asserts that every surface the docs name still
@@ -529,22 +531,32 @@ been decoded. Closed in 0.16.0 by an `Expect-Head` header that every push now se
 properly in 0.16.1: the header check answers before the body is read, but the decision that moves the
 branch - the expected head and the fast-forward rule - now runs inside the transaction that writes, so
 there is no longer a moment between deciding and acting for another push to land; see "A push says
-which head it was prepared against" at the end of this file.
+which head it was prepared against" at the end of this file. The remaining commit cost is the stat
+per tracked file when no watcher is running: a running `gesta watch` feeds a dirty journal so
+`changeset create` rehashes only changed paths, and otherwise - watcher absent, journal overflow,
+directory event, or a missing cache entry - the full scan runs. A directory digest would remove the
+full-scan fallback; it is not implemented.
 
 **The working copy is optional and sparse by design.** `--sparse` limits both the snapshot and the
 checkout, `gesta mount --driver fuse` materialises files on demand, `attach` keeps a git checkout in
-step, and `archive` writes a whole repository to one file. What is missing is the protocol: a client
-cannot ask for a subtree of a tree it does not have, because it would need the store to ask from.
+step, and `archive` writes a whole repository to one file. The read protocol landed in the unreleased
+work after 0.19.0: `GET /v1/tree?rev=&path=` returns the paths and hashes under one prefix, and
+`gesta fetch-tree <rev> --path <prefix> --dest <dir> --remote <url>` fetches only the missing blobs
+through `/v1/object` into `.gesta/cache/objects`, refusing path and metadata escapes before writing.
 
 **Derived data.** This is the idea worth copying literally. Scion defines blame, path history,
 commit-graph skip lists and copy detection each as a recursion over a changeset's parents, computed
 eagerly or deferred per type, through one generic mechanism. gesta has the same shape at a smaller
 scale: `src/repo/blame.rs` rebuilds a blame chain per path, `mark_blame_pending` defers the work and
 `ensure_blame` fills it on demand; tree ids exist so a read does not walk history; `worktree_cache`
-holds one row per path with its stat and hash. What gesta does not have is the generic mechanism:
-each is written by hand, so a sixth kind of derived data means a sixth table. The community also noted
-that this recursion closely resembles Meta's Mononoke (2017, open source); that is a reason to read
-Mononoke as well, not a reason to discount the post.
+holds one row per path with its stat and hash. The generic mechanism exists since 0.19.0
+(`src/repo/derived.rs`, `derived_data` table): each kind declares its parent need, state and version,
+and one `derive` function resolves missing ancestors. Blame is registered eager; `renames` is the
+first lazy shipped kind, needing no parents and caching the default 0.5 similarity threshold when
+first asked (`gesta derived renames <changeset>` reads it). Path history is already materialised in
+`file_versions`; commit-graph skip lists and copy detection are not migrated kinds yet. The community
+also noted that this recursion closely resembles Meta's Mononoke (2017, open source); that is a reason
+to read Mononoke as well, not a reason to discount the post.
 
 Adopted in order, each a change this repository owes:
 
@@ -555,8 +567,14 @@ Adopted in order, each a change this repository owes:
    expressed in the protocol gesta already speaks, and no flag: a push has no use for a lease that
    differs from its own base.
 3. Read queries over `serve`, so a job without a store can ask for a diff, a file, or a merge base.
+   Done in 0.19.0: the `/v1` read routes and `gesta --remote <name|url> <read command> --json` use
+   the same JSON builders as the local commands; `/v1/tree` and `gesta fetch-tree` add subtree
+   checkout over the object cache.
 4. Commit cost proportional to the change. The cache already avoids rehashing; the remaining cost is a
-   stat per tracked file, and `gesta watch` proves the dirty set can be tracked.
+   stat per tracked file, and `gesta watch` proves the dirty set can be tracked. Done in the unreleased
+   work after 0.19.0 when a watcher is running: `changeset create` rehashes only journal-dirty paths.
+   Without a watcher, or after a journal overflow or directory event, the full scan remains; a
+   directory digest is still the open piece.
 
 Declined, with the reason:
 

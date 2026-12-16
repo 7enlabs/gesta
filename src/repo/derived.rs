@@ -16,8 +16,7 @@ use crate::{bad, ZResult};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DerivedState {
     Eager,
-    /// Supported by `derive`; no shipped kind is lazy yet.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Computed when first asked for, then stored for later reads.
     Lazy,
 }
 
@@ -32,6 +31,8 @@ impl DerivedState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParentNeed {
+    /// The value depends only on the changeset itself.
+    None,
     First,
     All,
 }
@@ -74,6 +75,7 @@ pub trait DerivedKind {
 }
 
 static BLAME_KIND: crate::repo::blame::BlameKind = crate::repo::blame::BlameKind;
+static RENAMES_KIND: crate::repo::history::RenamesKind = crate::repo::history::RenamesKind;
 
 #[cfg(test)]
 pub struct ChainLength;
@@ -109,11 +111,11 @@ static TEST_LAZY_KIND: ChainLength = ChainLength;
 pub fn kinds() -> Vec<&'static dyn DerivedKind> {
     #[cfg(test)]
     {
-        vec![&BLAME_KIND, &TEST_LAZY_KIND]
+        vec![&BLAME_KIND, &RENAMES_KIND, &TEST_LAZY_KIND]
     }
     #[cfg(not(test))]
     {
-        vec![&BLAME_KIND]
+        vec![&BLAME_KIND, &RENAMES_KIND]
     }
 }
 
@@ -206,6 +208,9 @@ fn parent_ids(conn: &Connection, changeset_id: &str, need: ParentNeed) -> ZResul
         return Err(bad(format!("changeset {changeset_id} not found")));
     };
     let mut out = Vec::new();
+    if need == ParentNeed::None {
+        return Ok(out);
+    }
     if let Some(p) = first {
         out.push(p);
     }
