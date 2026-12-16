@@ -319,9 +319,6 @@ fn materialize_cache(
     let mut keys: Vec<&str> = updates.keys().map(|k| k.as_str()).collect();
     keys.sort_unstable();
     let mut files = Vec::with_capacity(base.map_or(keys.len(), |b| b.len() + keys.len()));
-    let mut bi = 0usize;
-    let mut ki = 0usize;
-    let base_len = base.map_or(0, |b| b.len());
     let emit = |files: &mut Vec<ScannedFile>, rel: &str, hash: String| {
         files.push(ScannedFile {
             mode: modes.get(rel).cloned().unwrap_or_default(),
@@ -330,12 +327,18 @@ fn materialize_cache(
             content: String::new(),
         });
     };
+    let Some(base) = base else {
+        for k in keys {
+            if let Some(Some((_, _, hash))) = updates.get(k) {
+                emit(&mut files, k, hash.clone());
+            }
+        }
+        return files;
+    };
+    let mut bi = 0usize;
+    let mut ki = 0usize;
     loop {
-        let bp = if bi < base_len {
-            base.map(|b| b.path_at(bi))
-        } else {
-            None
-        };
+        let bp = (bi < base.len()).then(|| base.path_at(bi));
         let kp = keys.get(ki).copied();
         match (bp, kp) {
             (None, None) => break,
@@ -346,14 +349,12 @@ fn materialize_cache(
                 ki += 1;
             }
             (Some(b), None) => {
-                let e = base.expect("base_len checked").entry(bi);
-                emit(&mut files, b, e.hash.to_string());
+                emit(&mut files, b, base.entry(bi).hash.to_string());
                 bi += 1;
             }
             (Some(b), Some(k)) => match b.cmp(k) {
                 std::cmp::Ordering::Less => {
-                    let e = base.expect("base_len checked").entry(bi);
-                    emit(&mut files, b, e.hash.to_string());
+                    emit(&mut files, b, base.entry(bi).hash.to_string());
                     bi += 1;
                 }
                 std::cmp::Ordering::Greater => {
