@@ -87,6 +87,17 @@ jobs:
           choco install winfsp -y --no-progress
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
 
+          # The vendored OpenSSL in SQLCipher is configured by a Perl script. On this image the
+          # first `perl` on PATH is Git for Windows' MSYS build, which lacks Locale::Maketext::Simple
+          # (Configure.pm needs it). openssl-src honours OPENSSL_SRC_PERL, so name Strawberry Perl
+          # explicitly instead of depending on PATH order.
+          $perl = "C:\Strawberry\perl\bin\perl.exe"
+          if (-not (Test-Path $perl)) { choco install strawberryperl -y --no-progress }
+          if (-not (Test-Path $perl)) { throw "Strawberry Perl is required to configure the vendored OpenSSL" }
+          & $perl -MLocale::Maketext::Simple -e "print qq(perl ok\n)"
+          if ($LASTEXITCODE -ne 0) { throw "Strawberry Perl is missing Locale::Maketext::Simple" }
+          "OPENSSL_SRC_PERL=$perl" >> $env:GITHUB_ENV
+
           # The crate source has to exist before its directory can be written into, and a fresh runner
           # has an empty registry. This also fronts the download so the build step does not have to.
           cargo fetch
