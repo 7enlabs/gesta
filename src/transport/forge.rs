@@ -22,7 +22,7 @@
 //! request is the same one git makes, and the pieces that differ per forge (the URL path, the
 //! authentication header) are parameters rather than assumptions.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::Connection;
 
@@ -378,6 +378,37 @@ pub fn objects_to_send(all: Vec<Entry>, have_remote: &HashSet<String>) -> Vec<En
     all.into_iter().filter(|e| !seen.contains(&e.sha)).collect()
 }
 
+/// Whether `old` is an ancestor of `new` in the exported git objects.
+///
+/// A receive-pack update carries no force bit: git decides on the client whether a non-fast-forward
+/// update may be sent, and the server only checks that `old` matches what it holds. Without this
+/// check `forge push` would overwrite a diverged branch by default.
+pub fn is_fast_forward(objects: &[Entry], old: &str, new: &str) -> bool {
+    if old == new {
+        return true;
+    }
+    let mut parents: HashMap<String, Vec<String>> = HashMap::new();
+    for e in objects.iter().filter(|e| e.kind == 1) {
+        if let Ok(c) = crate::store::gitobj::parse_commit(&e.body) {
+            parents.insert(e.sha.clone(), c.parents);
+        }
+    }
+    let mut stack = vec![new.to_string()];
+    let mut seen: HashSet<String> = HashSet::new();
+    while let Some(sha) = stack.pop() {
+        if sha == old {
+            return true;
+        }
+        if !seen.insert(sha.clone()) {
+            continue;
+        }
+        if let Some(ps) = parents.get(&sha) {
+            stack.extend(ps.iter().cloned());
+        }
+    }
+    false
+}
+
 /// Push one branch to a forge, without the git binary.
 ///
 /// Returns what the remote said about the ref. A refusal is an error, and the message is the remote's
@@ -389,12 +420,14 @@ pub fn push_branch(
     endpoint: &Endpoint,
     branch: &str,
     remote_ref: &str,
+    force: bool,
 ) -> ZResult<UpdateResult> {
     let mut out = push_refs(
         conn,
         root,
         endpoint,
         &[(branch.to_string(), remote_ref.to_string())],
+        force,
     )?;
     // One pair in, one result out. `push_refs` answers per ref so a multi-ref push can report every
     // one; this caller asked for exactly one.
@@ -420,6 +453,7 @@ pub fn push_all(
     conn: &Connection,
     root: &std::path::Path,
     endpoint: &Endpoint,
+    force: bool,
 ) -> ZResult<Vec<UpdateResult>> {
     let adv = advertise(endpoint)?;
 
@@ -442,7 +476,7 @@ pub fn push_all(
     if pairs.is_empty() {
         return Ok(Vec::new());
     }
-    push_refs(conn, root, endpoint, &pairs)
+    push_refs(conn, root, endpoint, &pairs, force)
 }
 
 /// The push itself: every (local branch, remote ref) pair in one request, one pack.
@@ -451,6 +485,7 @@ fn push_refs(
     root: &std::path::Path,
     endpoint: &Endpoint,
     pairs: &[(String, String)],
+    force: bool,
 ) -> ZResult<Vec<UpdateResult>> {
     let adv = advertise(endpoint)?;
 
@@ -484,6 +519,21 @@ fn push_refs(
         // git does for the same case and it is the answer the caller wanted: nothing to do.
         if old == want {
             continue;
+        }
+        // git's force decision is a client-side one: the server only checks `old`. Refusing here
+        // keeps a diverged branch from being overwritten by ordinary `forge push`; `--force` sends
+        // the same `old` the remote advertised, which is what `git push --force` sends.
+        if !force
+            && !old.bytes().all(|b| b == b'0')
+            && !is_fast_forward(&exported.objects, &old, &want)
+        {
+            return Err(Box::new(Error::new(
+                Code::Conflict,
+                format!(
+                    "non-fast-forward update to {}: the remote is at {}, which is not an ancestor of {}; fetch and merge first, or pass --force",
+                    remote_ref, old, want
+                ),
+            )));
         }
         updates.push(Update {
             name: remote_ref.clone(),

@@ -1257,6 +1257,13 @@ pub enum ForgeCmd {
         /// branch the remote already has at the same commit is skipped rather than sent again.
         #[arg(long)]
         all: bool,
+        /// Allow a non-fast-forward update, as `git push --force` does
+        ///
+        /// By default a push whose new tip is not a descendant of the remote's tip is refused
+        /// before anything is sent. The remote cannot enforce this itself: the receive-pack
+        /// protocol has no force bit, so the decision belongs to the client.
+        #[arg(long)]
+        force: bool,
         /// A token with write access. Falls back to GESTA_FORGE_TOKEN.
         #[arg(long)]
         token: Option<String>,

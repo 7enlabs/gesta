@@ -255,6 +255,7 @@ pub fn cmd_forge_push(
     remote_ref: &str,
     token: Option<&str>,
     user: &str,
+    force: bool,
     json: bool,
 ) -> ZResult<()> {
     let push_root = crate::repo_root()?;
@@ -287,7 +288,8 @@ pub fn cmd_forge_push(
         ep = ep.with_token(t);
     }
 
-    let result = crate::transport::forge::push_branch(&conn, &root, &ep, branch, remote_ref)?;
+    let result =
+        crate::transport::forge::push_branch(&conn, &root, &ep, branch, remote_ref, force)?;
 
     if json {
         crate::cli::jsonutil::emit(Json::obj(vec![
@@ -621,7 +623,13 @@ pub fn cmd_forge_pull(
 /// two invocations and two packs, and without the second push re-sending objects the first already
 /// delivered. This is the same request with several commands in it, which is what `git push --all`
 /// sends.
-pub fn cmd_forge_push_all(url: &str, token: Option<&str>, user: &str, json: bool) -> ZResult<()> {
+pub fn cmd_forge_push_all(
+    url: &str,
+    token: Option<&str>,
+    user: &str,
+    force: bool,
+    json: bool,
+) -> ZResult<()> {
     let push_root = crate::repo_root()?;
     repo::hooks::run(&push_root, "pre-push", &[url, "*"])?;
     let (root, conn) = open_repo()?;
@@ -645,7 +653,7 @@ pub fn cmd_forge_push_all(url: &str, token: Option<&str>, user: &str, json: bool
         ep = ep.with_token(t);
     }
 
-    let results = crate::transport::forge::push_all(&conn, &root, &ep)?;
+    let results = crate::transport::forge::push_all(&conn, &root, &ep, force)?;
 
     if json {
         crate::cli::jsonutil::emit(Json::arr(

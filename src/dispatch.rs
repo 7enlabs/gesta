@@ -502,6 +502,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
                 all,
                 token,
                 user,
+                force,
                 json,
             } => {
                 // The token comes from GESTA_FORGE_TOKEN or the terminal. It stays reachable as an
@@ -524,9 +525,17 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
                     )
                 };
                 if all {
-                    cli::cmd_forge_push_all(&url, token.as_deref(), &user, json)
+                    cli::cmd_forge_push_all(&url, token.as_deref(), &user, force, json)
                 } else {
-                    cli::cmd_forge_push(&url, &branch, &remote_ref, token.as_deref(), &user, json)
+                    cli::cmd_forge_push(
+                        &url,
+                        &branch,
+                        &remote_ref,
+                        token.as_deref(),
+                        &user,
+                        force,
+                        json,
+                    )
                 }
             }
             ForgeCmd::Pull {

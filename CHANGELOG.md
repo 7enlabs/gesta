@@ -14,6 +14,16 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [Unreleased]
+
+### Fixed
+
+- `forge push` refuses a non-fast-forward branch update locally unless `--force` is passed. The
+  receive-pack protocol has no force bit: git decides on the client whether to send an update whose
+  new tip is not a descendant of the old tip, and the server only checks that `old` matches what it
+  holds. Sending the update with the remote's current id was therefore an implicit force push;
+  `--force` now opts in explicitly with the same request `git push --force` sends.
+
 ## [0.22.0] - 2026-12-16
 
 ### Changed

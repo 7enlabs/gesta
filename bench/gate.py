@@ -6151,6 +6151,16 @@ def main():
             r[0] == 0 and ("forge checks pass" in r[1] or "is readable by git" in r[1]),
             (r[1] or "")[-600:],
         )
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'forge_push_force.py')}",
+            cwd=ZF_DIR,
+            timeout=120,
+        )
+        record(
+            "a non-fast-forward forge push is refused unless --force is passed",
+            r[0] == 0 and "force checks pass" in r[1],
+            (r[1] or "")[-600:],
+        )
 
     if want("history"):
         # The property is that the walk reads the parent table once instead of once per step. Two
