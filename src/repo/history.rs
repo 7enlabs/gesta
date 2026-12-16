@@ -25,8 +25,97 @@ pub struct Rename {
 /// Find renames in one changeset by matching deleted paths to added paths with
 /// similar content. git does the same at diff time, and so does this: nothing is
 /// recorded when the change is committed, so a rename is detected whenever it is
-/// asked about.
+/// asked about. The default 0.5 threshold is cached as a lazy derived value; other
+/// thresholds are computed directly and not stored.
 pub fn detect_renames(conn: &Connection, changeset: &str, threshold: f64) -> ZResult<Vec<Rename>> {
+    if (threshold - 0.5).abs() > 1e-9 {
+        return detect_renames_raw(conn, changeset, threshold);
+    }
+    if let Some(value) = crate::repo::derived::get(conn, "renames", 1, changeset)? {
+        if let Some(renames) = decode_renames(&value) {
+            return Ok(renames);
+        }
+    }
+    let renames = detect_renames_raw(conn, changeset, threshold)?;
+    // The cache is best effort: a read-only store still has to answer.
+    let _ = crate::repo::derived::store(conn, &RENAMES_KIND, changeset, &encode_renames(&renames));
+    Ok(renames)
+}
+
+pub struct RenamesKind;
+
+impl crate::repo::derived::DerivedKind for RenamesKind {
+    fn name(&self) -> &'static str {
+        "renames"
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn state(&self) -> crate::repo::derived::DerivedState {
+        crate::repo::derived::DerivedState::Lazy
+    }
+    fn parents(&self) -> crate::repo::derived::ParentNeed {
+        crate::repo::derived::ParentNeed::None
+    }
+    fn compute(
+        &self,
+        ctx: &crate::repo::derived::DerivedCtx,
+        _parent_values: &[String],
+        change: &crate::repo::derived::DerivedChange,
+    ) -> ZResult<String> {
+        let renames = detect_renames_raw(ctx.conn, &change.changeset_id, 0.5)?;
+        Ok(encode_renames(&renames))
+    }
+}
+
+const RENAMES_KIND: RenamesKind = RenamesKind;
+
+fn encode_renames(renames: &[Rename]) -> String {
+    use crate::support::json::Json;
+    Json::arr(
+        renames
+            .iter()
+            .map(|r| {
+                Json::obj(vec![
+                    ("from", Json::str(r.from.clone())),
+                    ("to", Json::str(r.to.clone())),
+                    ("similarity", Json::Float(r.similarity)),
+                ])
+            })
+            .collect(),
+    )
+    .render()
+}
+
+fn decode_renames(value: &str) -> Option<Vec<Rename>> {
+    use crate::support::json::Json;
+    let Json::Arr(items) = crate::support::json::parse(value).ok()? else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Json::Obj(map) = item else {
+            return None;
+        };
+        let Json::Str(from) = map.get("from")? else {
+            return None;
+        };
+        let Json::Str(to) = map.get("to")? else {
+            return None;
+        };
+        let Json::Float(similarity) = map.get("similarity")? else {
+            return None;
+        };
+        out.push(Rename {
+            from: from.clone(),
+            to: to.clone(),
+            similarity: *similarity,
+        });
+    }
+    Some(out)
+}
+
+fn detect_renames_raw(conn: &Connection, changeset: &str, threshold: f64) -> ZResult<Vec<Rename>> {
     let files: Vec<(String, Option<String>, Option<String>)> = {
         let mut stmt = conn.prepare(
             "SELECT path, old_hash, new_hash FROM changeset_files
@@ -793,6 +882,32 @@ y = 3
         assert_eq!(renames[0].from, "app.py");
         assert_eq!(renames[0].to, "main.py");
         assert!(renames[0].similarity > 0.99);
+        assert!(
+            crate::repo::derived::get(&conn, "renames", 1, "cs2")
+                .unwrap()
+                .is_some(),
+            "the default threshold is cached as a derived value"
+        );
+        assert!(
+            crate::repo::derived::get(&conn, "renames", 1, "cs1")
+                .unwrap()
+                .is_none(),
+            "a kind that needs no parent must not derive the parent chain"
+        );
+        conn.execute(
+            "DELETE FROM derived_data WHERE kind = 'renames' AND version = 1",
+            [],
+        )
+        .unwrap();
+        let derived = crate::repo::derived::derive(&conn, "renames", "cs2").unwrap();
+        assert!(derived.contains("\"from\":\"app.py\""), "{derived}");
+        assert!(derived.contains("\"to\":\"main.py\""), "{derived}");
+        assert!(
+            crate::repo::derived::get(&conn, "renames", 1, "cs1")
+                .unwrap()
+                .is_none(),
+            "deriving the lazy kind on a miss still does not walk the parent chain"
+        );
     }
 
     #[test]

@@ -18,6 +18,10 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Added
 
+- `renames` is the first lazy derived kind: `detect_renames` at the default 0.5 threshold caches its
+  result in `derived_data` (JSON, version 1) and reuses it on later reads; other thresholds are
+  computed directly and not stored. The kind declares `ParentNeed::None` so deriving it never walks
+  the parent chain, and cache writes are best effort so a read-only store still answers.
 - Watched commits: `changeset create` uses a running `gesta watch` journal to re-hash only dirty
   paths and answers the rest from the worktree cache, instead of walking and statting every
   tracked file. A journal overflow, directory event, missing cache entry for an existing tracked
