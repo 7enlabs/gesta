@@ -53,10 +53,6 @@ struct NodeRef {
     size: u64,
 }
 
-/// The tree, addressed the way a filesystem is: by inode number.
-///
-/// The Linux driver gets its inode numbers from the kernel; here they are assigned once by a walk, so
-/// that a file handle stays valid for the life of the mount without asking the store again.
 /// Where a mounted file's bytes come from.
 enum Source {
     /// The local store's object database.
@@ -69,6 +65,10 @@ enum Source {
     },
 }
 
+/// The tree, addressed the way a filesystem is: by inode number.
+///
+/// The Linux driver gets its inode numbers from the kernel; here they are assigned once by a walk, so
+/// that a file handle stays valid for the life of the mount without asking the store again.
 pub(crate) struct Tree {
     nodes: HashMap<u64, NodeRef>,
     by_path: HashMap<String, u64>,
