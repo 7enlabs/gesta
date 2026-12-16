@@ -488,11 +488,28 @@ pub fn serve_proxies(root: &Path) -> Vec<(String, std::path::PathBuf)> {
             continue;
         }
         let dir = if Path::new(path).is_absolute() {
-            std::path::PathBuf::from(path)
+            normalize_path(Path::new(path))
         } else {
-            root.join(path)
+            normalize_path(&root.join(path))
         };
         out.push((url.to_string(), dir));
+    }
+    out
+}
+
+fn normalize_path(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(part.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
     }
     out
 }
@@ -534,7 +551,7 @@ pub fn resolve_proxied(root: &Path, path: &str) -> Result<std::path::PathBuf, St
                 "the submodule repository this path names is not available on this server".into(),
             );
         }
-        let child = child.canonicalize().unwrap_or(child);
+        let child = normalize_path(&child);
         if child == current {
             return Ok(current);
         }

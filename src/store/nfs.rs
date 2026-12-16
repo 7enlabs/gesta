@@ -1085,6 +1085,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_remote_mount_fetches_a_file_on_first_read_and_caches_it() {
         let bytes = b"hello lazy mount\n";
         let hash = crate::store::hash_bytes(bytes);
