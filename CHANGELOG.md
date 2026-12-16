@@ -14,6 +14,23 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [0.21.0] - 2026-12-16
+
+### Added
+
+- `cache_patch` (store schema 16) overlays a packed stat cache instead of rewriting it: a watched
+  scan which sees edits writes one row per touched path, and `deleted=1` masks a packed base row.
+  A clean read merges the sorted base and sorted patch in one pass without expanding the base into a
+  100,000-entry map. `gc` drops patch rows left without a packed base.
+
+### Changed
+
+- `status` over 100,000 files is inside its 150 ms budget: 117.0 ms against git's 77.5 ms (1.51x;
+  150.5-157.2 ms before this change). With `gesta watch` running it is 33.6 ms (0.45x git's
+  75.3 ms), and 35.1 ms after one edited file. Lookups in the packed blob use binary search
+  (`PackedStats::get` and `lower_bound`). A patch holding more than a quarter of the base (min 1024
+  rows) is dropped so the next clean scan rebuilds the blob in full.
+
 ## [0.20.0] - 2026-12-16
 
 ### Added
