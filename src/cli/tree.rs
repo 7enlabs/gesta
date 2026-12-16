@@ -138,7 +138,9 @@ pub fn cmd_anonymise(authors: &[String], to: &str, branch: &str, dry_run: bool) 
 }
 
 pub fn cmd_status() -> ZResult<()> {
+    let t_open = std::time::Instant::now();
     let (root, conn) = open_repo()?;
+    let ms_open = t_open.elapsed().as_millis();
     if is_docker() && is_bind_mount(&root) {
         eprintln!(
             "warning: this repository sits on a Docker/WSL2 bind mount; SQLite I/O there can be \
@@ -192,9 +194,16 @@ pub fn cmd_status() -> ZResult<()> {
         }
     }
 
+    let ms_branch = t_open.elapsed().as_millis();
+    let t_diff = std::time::Instant::now();
     let d = repo::diff_worktree(&conn, &root, &branch)?;
+    let ms_diff = t_diff.elapsed().as_millis();
 
     if std::env::var_os("GESTA_PROFILE").is_some() {
+        eprintln!(
+            "[p] status: open {ms_open} ms, header {} ms, diff {ms_diff} ms",
+            ms_branch - ms_open
+        );
         eprintln!(
             "[p] hash_file calls {}",
             crate::store::HASH_FILE_CALLS.load(std::sync::atomic::Ordering::Relaxed)

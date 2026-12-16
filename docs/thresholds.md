@@ -28,7 +28,7 @@ which one a row is stops "we measured this once" from reading as "this is checke
 Read `python3 bench/thresholds.py` for the whole table; these are the rows a reader should not miss.
 
 Every row is within its budget today. `status.100k` was the last one failing, at 156.2 ms against
-150 ms before `cache_patch`; on 16/12 it reads 117.0 ms (1.51x `git status`) and the watched path
+150 ms before `cache_patch`; on 16/12 it reads 78.1 ms (0.99x `git status`) and the watched path
 33.6 ms against a 50 ms budget. `bench/thresholds_doc.py` checks this page against the table.
 
 - `agent.tool_ab` measures **1,140 ms** against a **1,200 ms** budget, `within`. It is the tokens an

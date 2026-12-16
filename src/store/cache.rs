@@ -6,6 +6,7 @@
 //! index and only re-reading files whose stat changed; this does the same in a
 //! `worktree_cache` table.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -34,8 +35,54 @@ pub struct ScannedFile {
     ///
     /// A mode is not content. A script that is executable and the same script without the bit are the
     /// same bytes and different trees, and a store that only records content silently turns every
-    /// executable into a plain file on the way out.
-    pub mode: String,
+    /// executable into a plain file on the way out. Borrowed for the common modes because a scan of
+    /// 100,000 files otherwise makes 100,000 six-byte heap allocations of the same string.
+    pub mode: Cow<'static, str>,
+}
+
+/// Stat fields one scan needs to sort and join without moving `fs::Metadata` (128 bytes) around.
+struct CompactWalk {
+    rel: String,
+    mtime: i64,
+    size: i64,
+    mode: Cow<'static, str>,
+    symlink: bool,
+}
+
+impl CompactWalk {
+    fn from_meta(rel: String, meta: &fs::Metadata) -> Self {
+        // Nanoseconds, not seconds. Two writes inside one second with the same
+        // size are indistinguishable at second resolution, and the cache would
+        // then serve the first write's hash for the second write's content.
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
+        Self {
+            rel,
+            mtime,
+            size: meta.len() as i64,
+            mode: mode_of_cow(meta),
+            symlink: meta.file_type().is_symlink(),
+        }
+    }
+}
+
+pub(crate) fn mode_of_cow(meta: &fs::Metadata) -> Cow<'static, str> {
+    if meta.file_type().is_symlink() {
+        return Cow::Borrowed("120000");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 != 0 {
+            return Cow::Borrowed("100755");
+        }
+    }
+    let _ = meta;
+    Cow::Borrowed("100644")
 }
 
 /// The git mode for a path, from its own metadata.
@@ -268,7 +315,10 @@ pub fn scan_with_dirty(
     let mut files: Vec<ScannedFile> = known
         .into_iter()
         .map(|(rel, (_, _, hash))| ScannedFile {
-            mode: modes.get(&rel).cloned().unwrap_or_default(),
+            mode: modes
+                .get(&rel)
+                .map(|m| Cow::Owned(m.clone()))
+                .unwrap_or(Cow::Borrowed("")),
             rel,
             hash,
             content: String::new(),
@@ -321,7 +371,10 @@ fn materialize_cache(
     let mut files = Vec::with_capacity(base.map_or(keys.len(), |b| b.len() + keys.len()));
     let emit = |files: &mut Vec<ScannedFile>, rel: &str, hash: String| {
         files.push(ScannedFile {
-            mode: modes.get(rel).cloned().unwrap_or_default(),
+            mode: modes
+                .get(rel)
+                .map(|m| Cow::Owned(m.clone()))
+                .unwrap_or(Cow::Borrowed("")),
             rel: rel.to_string(),
             hash,
             content: String::new(),
@@ -756,9 +809,12 @@ fn scan_with_cache_opts_paths(
     // Sorted before the join, not after it: the packed cache is a cursor that only moves forward, so
     // the scan has to ask it in path order. The sort at the end of the scan still runs and now finds
     // an ordered slice, which is the cheapest case it has.
-    let mut walked = walked;
+    let mut walked: Vec<CompactWalk> = walked
+        .into_iter()
+        .map(|(rel, meta)| CompactWalk::from_meta(rel, &meta))
+        .collect();
     let t_sortw0 = std::time::Instant::now();
-    walked.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    walked.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));
     let ms_sort_walk = t_sortw0.elapsed().as_millis();
     let mut known: Known = match cache_loader {
         Some(handle) => match handle.join() {
@@ -771,17 +827,14 @@ fn scan_with_cache_opts_paths(
     let ms_load = t_load0.elapsed().as_millis();
     let known_len = known.len();
     let mut files = Vec::with_capacity(known_len.max(64));
-    for (rel, meta) in walked {
-        // Nanoseconds, not seconds. Two writes inside one second with the same
-        // size are indistinguishable at second resolution, and the cache would
-        // then serve the first write's hash for the second write's content.
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(0);
-        let size = meta.len() as i64;
+    for walked_file in walked {
+        let CompactWalk {
+            rel,
+            mtime,
+            size,
+            mode,
+            symlink,
+        } = walked_file;
 
         // Borrowed, not taken. Removing the row to hand its hash over measured 5 ms slower over 15
         // interleaved runs, because `remove` costs more than `get` plus a clone of forty bytes. The
@@ -794,7 +847,7 @@ fn scan_with_cache_opts_paths(
                 // instead of trusted. Once it is a couple of seconds old the stat is stable and the
                 // fast path applies.
                 let young = now_ns.saturating_sub(mtime) < RACY_WINDOW_NS;
-                if !young && !meta.file_type().is_symlink() {
+                if !young && !symlink {
                     // The stat matches, so the recorded hash is the answer and the file is never
                     // opened. Reading it anyway made the cache worthless: a 2000 file status read all
                     // 2000 files.
@@ -803,7 +856,7 @@ fn scan_with_cache_opts_paths(
                         rel,
                         hash: ch,
                         content: String::new(),
-                        mode: mode_of(&meta),
+                        mode,
                     });
                     continue;
                 }
@@ -820,7 +873,7 @@ fn scan_with_cache_opts_paths(
         let path = root.join(&rel);
         match read_file(&path) {
             ReadOutcome::Text(content) => {
-                let content = if plan.normalise && !meta.file_type().is_symlink() {
+                let content = if plan.normalise && !symlink {
                     match String::from_utf8(plan.stored(content.as_bytes())) {
                         Ok(s) => s,
                         // Normalising never changes bytes for a body that parsed as UTF-8, so this
@@ -842,7 +895,7 @@ fn scan_with_cache_opts_paths(
                     rel,
                     hash,
                     content,
-                    mode: mode_of(&meta),
+                    mode,
                 });
             }
             ReadOutcome::Binary => {
@@ -890,7 +943,7 @@ fn scan_with_cache_opts_paths(
                     rel,
                     hash,
                     content: String::new(),
-                    mode: mode_of(&meta),
+                    mode,
                 });
             }
             ReadOutcome::Unreadable(e) => unreadable.push(format!("{}: {}", rel, e)),
@@ -1077,6 +1130,7 @@ pub(crate) fn load_known(conn: &Connection) -> ZResult<Known> {
 
 /// The blob, when the store holds one this build will vouch for.
 fn load_cache_packed(conn: &Connection) -> ZResult<Option<crate::store::statpack::PackedStats>> {
+    let t0 = std::time::Instant::now();
     let row: Option<(i64, Vec<u8>)> = match conn
         .query_row(
             "SELECT count, bytes FROM cache_pack WHERE only_row = 1",
@@ -1089,10 +1143,20 @@ fn load_cache_packed(conn: &Connection) -> ZResult<Option<crate::store::statpack
         // A store that predates the table: no blob, and the rows are the answer.
         Err(_) => return Ok(None),
     };
+    let query_ms = t0.elapsed().as_millis();
     let Some((count, bytes)) = row else {
         return Ok(None);
     };
-    match crate::store::statpack::PackedStats::decode(bytes) {
+    let len = bytes.len();
+    let t1 = std::time::Instant::now();
+    let decoded = crate::store::statpack::PackedStats::decode(bytes);
+    if std::env::var_os("GESTA_PROFILE").is_some() {
+        eprintln!(
+            "[p] cache pack select {query_ms} ms + decode {} ms, {len} bytes",
+            t1.elapsed().as_millis()
+        );
+    }
+    match decoded {
         Some(packed) if packed.len() as i64 == count => Ok(Some(packed)),
         // A blob this build will not use is dropped, so the next scan rebuilds it instead of
         // decoding the same bytes on every run. Falling back to the rows still answers correctly.

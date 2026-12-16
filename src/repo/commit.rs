@@ -191,18 +191,18 @@ pub fn create_changeset_scoped(
         // answer is unchanged and keeps its committed mode; an untracked one is stat'd here because
         // it is a change the scan did not need to hash (`scan_with_dirty` already included its hash
         // in the known cache).
-        let mode = if !f.mode.is_empty()
+        let mode: std::borrow::Cow<'static, str> = if !f.mode.is_empty()
             && !(cfg!(windows) && old_hash.is_some() && old_mode != "100644")
         {
             f.mode.clone()
         } else if old_hash.is_some() {
-            old_mode.to_string()
+            std::borrow::Cow::Owned(old_mode.to_string())
         } else {
             std::fs::symlink_metadata(root.join(&f.rel))
-                .map(|m| crate::store::cache::mode_of(&m))
-                .unwrap_or_else(|_| "100644".to_string())
+                .map(|m| crate::store::cache::mode_of_cow(&m))
+                .unwrap_or(std::borrow::Cow::Borrowed("100644"))
         };
-        let mode_changed = old_mode != mode;
+        let mode_changed = old_mode != mode.as_ref();
         // A staged path is recorded with the bytes of its chosen hunks, not with the hash the walk
         // took from the file, because the file on disk still holds the hunks nobody named.
         let staged_here = staged.get(&f.rel);
@@ -268,7 +268,13 @@ pub fn create_changeset_scoped(
             } else {
                 Some(f.content)
             };
-            changes.push((f.rel, old_hash, new_hash.to_string(), content, mode));
+            changes.push((
+                f.rel,
+                old_hash,
+                new_hash.to_string(),
+                content,
+                mode.into_owned(),
+            ));
         }
     }
     let mut tracked: Vec<String> = committed.keys().cloned().collect();

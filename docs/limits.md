@@ -123,13 +123,18 @@ The changesets no branch, tag, remote ref, pending snapshot, bisect or rebase ca
 before the object sweep. The one cost: `undo` cannot restore that branch afterwards, and it says so
 instead of writing a head with no changeset behind it.
 
-**Speed at 100,000 files.** On 16/12 against `038403e`, `status` measured a **117.0 ms median** (p10
-106.5, p90 127.9 over 21 interleaved rounds) against `git status` at **77.5 ms** (p10 71.6, p90 92.7),
-**1.51x**, within the 150 ms budget on box instabox-grover-hermes. Before the `cache_patch` overlay,
+**Speed at 100,000 files.** On 16/12 on `/tmp/gesta_scale/g100000`, `status` measured a **78.1 ms median**
+(p10 72.0, p90 85.9 over 21 interleaved rounds) against `git status` at **79.1 ms** (p10 72.3, p90 83.5),
+**0.99x**, within the 150 ms budget on box instabox-grover-hermes. The same day before the stat-through-readdir
+change, against `038403e` (the `cache_patch` overlay), the pair read 117.0 ms (p10 106.5, p90 127.9) against
+77.5 ms (p10 71.6, p90 92.7), **1.51x**. That change moved walk+stat from 76 ms to 55 ms and takes the
+result from slower than git to level with it, not faster. Before the `cache_patch` overlay,
 three 21-round runs the same day against `7f97081` read 150.5, 156.2 and 157.2 ms against 68.9, 77.4
 and 78.0 ms (2.02x-2.19x), OVER the budget. The tree was 100,000 two-line files of 30 bytes each in 500
 directories of 200, built by `bench/scale.py --sizes 100000` and timed by
-`bench/status_vs_git.py --rounds 21`, so the shape travels with the number. With a running
+`bench/status_vs_git.py --rounds 21`, so the shape travels with the number. The current `GESTA_PROFILE=1`
+run reads `walk+stat 55 ms over 100000 entries in 501 dirs` and `hash_file calls 0`, with cache_pack and
+tree_pack selecting underneath it. With a running
 `gesta watch`, the same tree read **33.6 ms median** (p10 32.6, p90 34.6) against git 75.3 ms
 (p10 72.8, p90 82.0), **0.45x git**, and 35.1 ms with one edited file reported;
 `bench/watch_status.py` passed on 30,000 files with watched status at 0.21x the no-watcher scan.
@@ -138,8 +143,9 @@ earlier run on 15/12 against `6d163e1` read 121.1 ms against git 81.6 ms (1.48x)
 travels is the pair timed inside one session on one tree. Schema 16 adds `cache_patch`, a sorted
 overlay merged over the packed base in one pass, so a touched file writes one row instead of
 rewriting the packed blob. A `GESTA_PROFILE=1` run of the full scan read `walk 22 ms over 100000
-entries in 501 dirs`, `stat 49 ms for 100000 files` and `hash_file calls 0`: the remaining cost is the
-walk and stat of the live tree, not the cache load or reading file contents. The 100,000-file pair
+entries in 501 dirs`, `stat 49 ms for 100000 files` and `hash_file calls 0`; the stat now runs through
+each directory's readdir handle and the walk+stat pair is the remaining cost, not the cache load or
+reading file contents. The 100,000-file pair
 has also been measured against different machine load: 237.2 ms against git 116.2 ms (2.04x) on the
 busier box hermes-work on 14/12.
 Import no longer rebuilds all blame: `bench/import_lazy_blame.py` imports 2,000

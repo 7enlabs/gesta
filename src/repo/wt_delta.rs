@@ -240,6 +240,9 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
     }
 
     let ms_compare = t_cmp0.elapsed().as_millis();
+    if std::env::var_os("GESTA_PROFILE").is_some() {
+        eprintln!("[p] compare {ms_compare} ms");
+    }
     if let Some(first) = scanned.unreadable.first() {
         // A file that cannot be read cannot be compared, so reporting it as
         // unchanged or missing would be a lie either way.

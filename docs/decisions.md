@@ -738,6 +738,22 @@ line times the whole load phase, walk included, and read 91 ms here against 114 
 the same tree, where that phase builds a map of 100,000 rows. What is left is the walk, 44 ms, and the
 stat, 34 ms, of a 110 ms scan.
 
+## A scan stats files through the directory handle it is already holding
+
+The walk used to read every directory into a list of paths, drop the directory handles, and stat
+the paths in four threads. That made the stat phase parallel, but each of 100,000 stats re-walked the
+absolute path through the kernel and the walk carried an allocated `PathBuf` beside every relative
+path. `DirEntry::metadata` already calls `fstatat` on the readdir directory descriptor, so taking the
+metadata while the entry is in hand removes both the path allocation and the repeated component
+lookup, and lets each directory be read and stats together on the same worker.
+
+On 16/12/2026 on the 100,000-file fixture in `/tmp/gesta_scale/g100000`, `GESTA_PROFILE=1` moved
+walk+stat from 76 ms to 55 ms and the full `bench/status_vs_git.py --rounds 21` pair from 1.51x git
+to 78.1 ms against git 79.1 ms, 0.99x. `gesta status` is now level with git on this fixture, not
+faster: the remaining 55 ms is the 100,000-entry live-tree walk and stat, while the cache_pack and
+tree_pack reads finish underneath it. The same measurement on a VACUUMed 4096-page copy read 73.0 ms
+against the 0.21.0 binary at 104.5 ms, 0.70x.
+
 ## A blob leaves with the rows it counted
 
 The blob is only trustworthy while the table it summarises is the table it was built from, and two
