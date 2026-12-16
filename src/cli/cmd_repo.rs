@@ -171,6 +171,7 @@ pub fn cmd_mount(
         )));
     };
     let target = &target;
+    #[cfg(unix)]
     if let Some(remote) = remote {
         if via.is_some() && via != Some("nfs") {
             return Err(Box::new(crate::support::error::Error::new(
@@ -178,20 +179,18 @@ pub fn cmd_mount(
                 "a remote mount reads objects lazily and cannot use `--via fuse`".to_string(),
             )));
         }
-        #[cfg(unix)]
-        {
-            let cache_root =
-                crate::repo_root().unwrap_or_else(|_| std::env::current_dir().unwrap_or_default());
-            let rev = branch.unwrap_or("HEAD");
-            return crate::store::nfs::mount_remote(remote, rev, token, &cache_root, target);
-        }
-        #[cfg(not(unix))]
-        {
-            return Err(Box::new(crate::support::error::Error::new(
-                crate::support::error::Code::Usage,
-                "a remote mount is only available on unix".to_string(),
-            )));
-        }
+        let cache_root =
+            crate::repo_root().unwrap_or_else(|_| std::env::current_dir().unwrap_or_default());
+        let rev = branch.unwrap_or("HEAD");
+        return crate::store::nfs::mount_remote(remote, rev, token, &cache_root, target);
+    }
+    #[cfg(not(unix))]
+    if remote.is_some() {
+        let _ = token;
+        return Err(Box::new(crate::support::error::Error::new(
+            crate::support::error::Code::Usage,
+            "a remote mount is only available on unix".to_string(),
+        )));
     }
     let (root, conn) = open_repo()?;
     let branch = match branch {
