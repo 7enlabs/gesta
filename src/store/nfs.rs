@@ -74,7 +74,6 @@ pub(crate) struct Tree {
     by_path: HashMap<String, u64>,
     /// Children of each directory inode, in the order the index gives them (sorted by name).
     children: HashMap<u64, Vec<u64>>,
-    root: PathBuf,
     index: TreeIndex,
     source: Source,
     /// The NFS port, so the portmapper can answer without a second source of truth.
@@ -83,15 +82,14 @@ pub(crate) struct Tree {
 
 impl Tree {
     fn build(root: &Path, index: TreeIndex) -> Tree {
-        Self::build_with(root, index, Source::Local(root.to_path_buf()))
+        Self::build_with(index, Source::Local(root.to_path_buf()))
     }
 
-    fn build_with(root: &Path, index: TreeIndex, source: Source) -> Tree {
+    fn build_with(index: TreeIndex, source: Source) -> Tree {
         let mut t = Tree {
             nodes: HashMap::new(),
             by_path: HashMap::new(),
             children: HashMap::new(),
-            root: root.to_path_buf(),
             index,
             source,
             nfs_port: 0,
@@ -694,7 +692,6 @@ pub fn serve_remote(
     let entries = crate::transport::http::fetch_tree_sized(remote, rev, None, token)?;
     let index = TreeIndex::new(entries);
     let mut tree = Tree::build_with(
-        cache_root,
         index,
         Source::Remote {
             url: remote.to_string(),
