@@ -154,19 +154,18 @@ measured the commands an agent runs after `status`:
 
 ```
 command     gesta med      p10      p90   git med      p10      p90   ratio
-ls              95.6ms    91.0ms   101.8ms     13.4ms    13.2ms    13.9ms   7.12x
-log              2.1ms     2.1ms     3.1ms      0.9ms     0.8ms     1.4ms   2.32x
-show             2.7ms     2.6ms     3.6ms      0.8ms     0.7ms     0.9ms   3.37x
-history          3.9ms     3.1ms     4.3ms     31.7ms    31.0ms    32.6ms   0.12x
-blame            3.2ms     3.0ms     3.6ms     14.3ms    14.0ms    16.7ms   0.22x
+ls              24.5ms    24.1ms    26.0ms     14.8ms    14.3ms    16.5ms   1.65x
+log              3.3ms     3.0ms     3.9ms      1.4ms     1.2ms     1.7ms   2.40x
+show             3.3ms     3.3ms     3.8ms      1.1ms     1.0ms     1.3ms   3.11x
+history          4.2ms     4.0ms     7.4ms     34.8ms    34.0ms    36.0ms   0.12x
+blame            3.9ms     3.7ms     4.2ms     18.3ms    17.2ms    19.7ms   0.21x
 ```
 
 The tree was 100,000 two-line files of 30 bytes each in 500 directories of 200, with 12 commits.
-`cmd_ls` now writes through a `BufWriter`; in the run immediately before that change on the same
-fixture its median was 125.1 ms against git's 14.0 ms (8.95x), and the final table above is after
-it. `ls` is still the one command in this set slower than git by a wide margin; the other four are
-in the same range or faster, and these are measurements of the commands, not a claim that gesta is
-faster than git overall.
+On 16/12 `ls` read the branch head from the packed tree instead of walking the changeset chain,
+which moved it from 95.6 ms against git's 13.4 ms (7.12x) to the table above (1.65x). The other
+four commands are in the same range or faster, and these are measurements of the commands, not a
+claim that gesta is faster than git overall.
 
 Import no longer rebuilds all blame: `bench/import_lazy_blame.py` imports 2,000
 files x 12

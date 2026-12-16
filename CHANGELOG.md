@@ -31,6 +31,9 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Fixed
 
+- `gesta ls` reads a branch head from the packed tree instead of walking the changeset chain.
+  Measured on the 100,000-file fixture, `ls` went from 95.6 ms median against git's 13.4 ms
+  (7.12x) to 24.5 ms against 14.8 ms (1.65x, 11 interleaved rounds, 16/12/2026).
 - On Linux, the NFS mount option list now includes `addr=127.0.0.1`; newer mount helpers refuse
   the loopback mount with "didn't pass remote address" without it.
 - `forge push` refuses a non-fast-forward branch update locally unless `--force` is passed. The
