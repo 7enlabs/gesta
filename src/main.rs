@@ -622,6 +622,22 @@ fn run() -> ZResult<()> {
     }
 
     if let Some(remote) = cli.from_remote.as_deref() {
+        if let crate::cli::args::Cmd::FetchTree {
+            rev,
+            path,
+            dest,
+            token,
+        } = &cli.cmd
+        {
+            cli::cmd_fetch_tree(
+                rev.as_deref(),
+                path.as_deref(),
+                dest.as_deref(),
+                Some(remote),
+                token.as_deref(),
+            )?;
+            return Ok(());
+        }
         if !crate::cli::remote_read::run(remote, &cli.cmd, json)? {
             return Err(Box::new(error::Error::new(
                 error::Code::Usage,

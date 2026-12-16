@@ -412,11 +412,14 @@ pub fn cmd_ls(rev: Option<&str>, prefix: Option<&str>, long: bool) -> ZResult<()
     Ok(())
 }
 
-/// The same list as one JSON object, so a caller does not parse lines.
-pub fn cmd_ls_json(rev: Option<&str>, prefix: Option<&str>) -> ZResult<()> {
-    let (_root, conn) = open_repo()?;
-    let entries = ls_entries(&conn, rev, prefix)?;
-    emit(crate::support::json::Json::obj(vec![
+/// The same list as one JSON value, so a caller does not parse lines.
+pub fn ls_json_value(
+    conn: &rusqlite::Connection,
+    rev: Option<&str>,
+    prefix: Option<&str>,
+) -> ZResult<crate::support::json::Json> {
+    let entries = ls_entries(conn, rev, prefix)?;
+    Ok(crate::support::json::Json::obj(vec![
         (
             "files",
             crate::support::json::Json::arr(
@@ -435,7 +438,14 @@ pub fn cmd_ls_json(rev: Option<&str>, prefix: Option<&str>) -> ZResult<()> {
             "count",
             crate::support::json::Json::int(entries.len() as i64),
         ),
-    ]));
+    ]))
+}
+
+/// The same list as one JSON object, so a caller does not parse lines.
+pub fn cmd_ls_json(rev: Option<&str>, prefix: Option<&str>) -> ZResult<()> {
+    let (_root, conn) = open_repo()?;
+    let value = ls_json_value(&conn, rev, prefix)?;
+    emit(value);
     Ok(())
 }
 

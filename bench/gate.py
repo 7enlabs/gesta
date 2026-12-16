@@ -481,6 +481,17 @@ def main():
 ,          r[0] == 0 and "PASS:" in r[1], (r[1] or "")[-300:],
         )
 
+    if want("fetch-tree"):
+        # A sparse checkout should ask for one subtree and its blobs, not clone every changeset.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fetch_tree.py')}"
+,          cwd=ZF_DIR,
+        )
+        record(
+            "one subtree checks out over the read API with no history and a blob cache"
+,          r[0] == 0 and "PASS:" in r[1], (r[1] or "")[-300:],
+        )
+
     if want("revsets"):
         # Ranges, parents, branch/author filters and complements, against a real repository.
         r = sh(

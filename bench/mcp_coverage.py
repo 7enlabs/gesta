@@ -65,6 +65,7 @@ CLI = {
     "forge": "forge REST administration",
     "secret": "credential store",
     "fetch-object": "protocol plumbing",
+    "fetch-tree": "protocol plumbing; checkouts files over the read API",
     "queue": "review queue",
     "land": "landing a reviewed change",
     "landed": "landing report",

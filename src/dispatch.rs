@@ -754,6 +754,18 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             other => cli::cmd_secret(other),
         },
         Cmd::Queue { sub } => cli::cmd_queue(sub, json),
+        Cmd::FetchTree {
+            rev,
+            path,
+            dest,
+            token,
+        } => cli::cmd_fetch_tree(
+            rev.as_deref(),
+            path.as_deref(),
+            dest.as_deref(),
+            None,
+            token.as_deref(),
+        ),
         Cmd::FetchObject { id, remote, token } => {
             cli::cmd_fetch_object(id.as_deref(), remote.as_deref(), token.as_deref())
         }

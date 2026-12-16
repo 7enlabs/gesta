@@ -1234,6 +1234,7 @@ pub fn route(
                 Err(_) => Response::error(404, "Not Found", format!("no object {}", id)),
             }
         }
+        ("GET", "/v1/tree") => super::read_api::tree(root, req, &who, grant.as_ref()),
         ("GET", "/v1/log") => super::read_api::log(root, req, &who, grant.as_ref()),
         ("GET", "/v1/history") => super::read_api::history(root, req, &who, grant.as_ref()),
         ("GET", "/v1/blame") => super::read_api::blame(root, req, &who, grant.as_ref()),
