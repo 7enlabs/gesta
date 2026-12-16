@@ -148,6 +148,24 @@ each directory's readdir handle and the walk+stat pair is the remaining cost, no
 reading file contents. The 100,000-file pair
 has also been measured against different machine load: 237.2 ms against git 116.2 ms (2.04x) on the
 busier box hermes-work on 14/12.
+**Other commands at 100,000 files.** On 16/12 against `0.22.0` plus `5cd1e15`, on a copy of the same
+fixture on box instabox-grover-hermes over 11 interleaved rounds, `bench/commands_vs_git.py` measured the
+commands an agent runs after `status`:
+
+```
+command     gesta med      p10      p90   git med      p10      p90   ratio
+ls             140.1ms   128.1ms   158.1ms     15.3ms    14.6ms    16.9ms   9.14x
+log              3.8ms     3.5ms     5.1ms      1.4ms     1.3ms     1.7ms   2.69x
+show             4.4ms     3.6ms     6.4ms      1.5ms     1.2ms     1.8ms   3.03x
+history          5.0ms     4.5ms   654.5ms     35.3ms    34.8ms    37.0ms   0.14x
+blame            4.2ms     3.9ms     4.6ms     17.3ms    17.0ms    17.9ms   0.24x
+```
+
+The tree was 100,000 two-line files of 30 bytes each in 500 directories of 200, with 12 commits; the
+`history` p90 has one 654.5 ms round. `ls` is the one command in this set slower than git by a wide
+margin; the other four are in the same range or faster, and these are measurements of the commands, not
+a claim that gesta is faster than git overall.
+
 Import no longer rebuilds all blame: `bench/import_lazy_blame.py` imports 2,000
 files x 12
 commits in 4.0 s, and the first `blame` of one file takes 0.04 s. `serve` serves bundle requests
