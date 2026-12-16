@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The documentation policy, as a check instead of a paragraph.
 
-Three failures this catches, each of which happened in this repository:
+Four failures this catches, each of which happened in this repository:
 
 - Plans and studies shipped as tracked markdown and then went stale (`upgrade-plan.md`
   listed gaps that had been closed, `review-corrections.md` kept a review alive after it
@@ -10,6 +10,9 @@ Three failures this catches, each of which happened in this repository:
   reached, which costs tokens in every listing and teaches nothing.
 - A rule written twice gets a third copy. The router (`AGENTS.md`) is the only place a
   rule may live; everything else is linked from it or gone.
+- A live page keeps citing a document that was deleted. References in backticks and
+  markdown links have to name a file that exists; `CHANGELOG.md` is exempt because it
+  records what the tree looked like at an earlier release.
 
 Run: python3 bench/docs_policy.py        (exit 0 = the policy holds)
 """
@@ -39,6 +42,7 @@ FORBIDDEN = [
 LINK = re.compile(r"\[[^\]]*\]\(([^)#]+\.md)(?:#[^)]*)?\)")
 CHECKBOX = re.compile(r"^\s*[-*]\s+\[ \]\s", re.M)
 CODE_PATH = re.compile(r"`(docs/[A-Za-z0-9._/-]+\.md)`")
+HISTORICAL = {"CHANGELOG.md"}
 
 
 def tracked(pattern: str = "*.md") -> list[str]:
@@ -98,6 +102,16 @@ def main() -> int:
         text = open(os.path.join(ROOT, path), encoding="utf-8", errors="replace").read()
         if CHECKBOX.search(text):
             problems.append(f"{path} carries an unchecked checkbox; a plan belongs in the issue tracker")
+        if path not in HISTORICAL:
+            for ref in sorted(set(CODE_PATH.findall(text))):
+                if not os.path.exists(os.path.join(ROOT, os.path.normpath(ref))):
+                    problems.append(f"{path} cites {ref}, which does not exist")
+            for ref in sorted(set(LINK.findall(text))):
+                if ref.startswith(("http://", "https://")):
+                    continue
+                target = os.path.normpath(os.path.join(os.path.dirname(path), ref))
+                if not os.path.exists(os.path.join(ROOT, target)):
+                    problems.append(f"{path} links to {target}, which does not exist")
         size = len(text.encode("utf-8"))
         if path.startswith("docs/") and path != "docs/decisions.md" and size > PAGE_MAX_BYTES:
             problems.append(f"{path} is {size} bytes, over the {PAGE_MAX_BYTES}-byte page budget")

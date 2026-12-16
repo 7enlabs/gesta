@@ -3,7 +3,7 @@
 
 A clone is the unit git and gesta both start from, and it is the wrong unit for a reader: a
 repository with a gigabyte of binaries hands over two gigabytes for a reader that wanted one file
-(`docs/speed.md` measured the 2 GB). An object is immutable and addressed by the hash of its bytes, so
+(the file-growth bench measured the 2 GB). An object is immutable and addressed by the hash of its bytes, so
 one of them can be asked for alone and cached without a version check.
 
 Three numbers, because a feature that only moves fewer bytes but cannot be reused is half a feature:

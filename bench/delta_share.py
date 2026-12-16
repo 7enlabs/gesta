@@ -69,7 +69,7 @@ def main() -> int:
     base = tempfile.mkdtemp(prefix="delta-share-")
     try:
         shapes = {}
-        # The three shapes docs/storage.md measures, so the answer is comparable to the 4.09x / 8.24x
+        # The three shapes measured earlier, so the answer is comparable to the 4.09x / 8.24x
         # / 4.39x figures rather than to a new experiment.
         shapes["distinct"] = [
             (f"distinct/f{i:04d}.txt", f"file {i} unique body {i * 7919}\n".encode())

@@ -16,7 +16,7 @@ Every script under `bench/`, with the first line of its own docstring. Generated
 | `bench/audit_e2e.py` | Does an audit line reach a collector across a socket, with the token and without the URL carrying it? |
 | `bench/audit_local.py` | Does the record hold what the machine did, not only what a request asked for? |
 | `bench/backup_remote.py` | Does an encrypted backup survive a round trip through an S3-shaped server? |
-| `bench/bench.py` | Reproducible measurements behind docs/upgrade-plan.md. |
+| `bench/bench.py` | Reproducible measurements behind the limits and thresholds pages. |
 | `bench/big_changeset.py` | Does committing one changeset of N files cost N, or N squared? |
 | `bench/bisect_run.py` | Does one command drive a whole bisect search, including the case git calls "skip"? |
 | `bench/blame_cases.py` | Blame cases: which changeset a line belongs to, across renames and edits. |

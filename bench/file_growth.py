@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What a commit costs as the file it commits grows.
 
-`docs/speed.md` says a commit that touches one line of a 2000 line file pays for a diff of 2000
+A commit that touches one line of a 2000 line file pays for a diff of 2000
 lines, and that this is the one place the design is quadratic where git is not. That is a property
 of the file, not of the history, and it is worth measuring on its own.
 
@@ -90,7 +90,7 @@ def main() -> int:
             f"\nthe file grew {grew:.0f}x ({small[0]} -> {large[0]} lines); "
             f"a commit costs {ratio:.2f}x ({small[1]:.1f} -> {large[1]:.1f} ms)"
         )
-        # Named, not bounded. This is the shape the design has, documented in `docs/speed.md`, and a
+        # Named, not bounded. This is the shape the design has, and a
         # gate that fails on it would be failing on a known property rather than a regression. What
         # the gate is for is that the cost does not also grow with the history, and that is measured
         # by `bench/long_history.py` on a fixed-size file.

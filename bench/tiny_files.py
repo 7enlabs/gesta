@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What does a tree of tiny files actually cost, now?
 
-`docs/storage.md` records 6.6x against git for 1000 files of seven bytes, and records that the
+An earlier measurement recorded 6.6x against git for 1000 files of seven bytes, and recorded that the
 number was taken before blame became ranges. This measures the current build against the same shape,
 so the doc and the code agree or the difference is visible.
 

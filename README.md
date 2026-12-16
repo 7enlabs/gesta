@@ -490,7 +490,7 @@ A token may carry a third field with a comma separated list of path globs. A wri
 <token>:write:docbot:docs/**,README.md
 ```
 
-An empty scope means every path. A pattern without a slash matches the file name at any depth, so `*.md` covers `docs/a.md` as well as `a.md`.
+An empty scope means every path. A pattern without a slash matches the file name at any depth, so `*.md` covers `docs/install.md` as well as `a.md`.
 
 ## Checkpoints
 
@@ -770,13 +770,13 @@ Commands run in a scrubbed environment: an allowlist plus an explicit list, with
 name dropped even when listed. Credentials are not on either list.
 
 Writing this found three checks that performed the goal instead of verifying it, and one stash task
-that could not tell its result from its starting state. See `docs/harness.md`.
+that could not tell its result from its starting state.
 
 ## Limitations
 
 - **TLS needs a certificate you supply or pin.** `serve --tls self-signed` works on a private network once a client pins the fingerprint; a public deployment needs a real certificate from a CA.
 - **A token is revoked by name and the running server honours it on the next request.** `remote token remove <name|last-four>` and `remote token rotate <name>` both write `.gesta/auth`, and `gesta serve` reads that file on every request rather than caching it at start, so neither needs a restart. Measured on a real socket: a `GET /v1/branches` with a valid token answered 200, `token remove` ran, and the same token answered 401 with no server restart and no other change.
-- **SSH works through the system `ssh`; `serve` is not an SSH server.** `forge pull` and `forge push` run `git-upload-pack` / `git-receive-pack` over the user's own `ssh`, so `ssh://` and `git@host:path` remotes work and inherit keys, config and agent. `serve --stdio` speaks the protocol an sshd runs as a forced command, taking `git-upload-pack` or `git-receive-pack` from `SSH_ORIGINAL_COMMAND`; `serve` itself does not accept an SSH connection. See `docs/git-parity.md`.
+- **SSH works through the system `ssh`; `serve` is not an SSH server.** `forge pull` and `forge push` run `git-upload-pack` / `git-receive-pack` over the user's own `ssh`, so `ssh://` and `git@host:path` remotes work and inherit keys, config and agent. `serve --stdio` speaks the protocol an sshd runs as a forced command, taking `git-upload-pack` or `git-receive-pack` from `SSH_ORIGINAL_COMMAND`; `serve` itself does not accept an SSH connection.
 - **Small files cost more than git, and how much depends on what they share.** Between 2.28x and 2.75x
   for 1000 files, both stores compacted, measured on 10/12 by `bench/storage_real.py`: 2.28x when nothing
   is shared, 2.75x when every file carries the same 200-line prologue, 2.48x for small JSON of the same
@@ -789,18 +789,19 @@ that could not tell its result from its starting state. See `docs/harness.md`.
   previous version and runs a line diff so `blame` answers without walking history, and the scan that finds
   what changed is what grows with the tree. This line said 13x at 500 files and 7x at 2,000; that was a
   broken measurement, not an earlier version, and the numbers beside it were not comparable to git's.
-  `log` and `blame` are level with git or faster. `status` is 2.6x on 5,000 files (9.0 vs 3.4 ms) and 2.9x
-  on 100,000 (200.5 vs 69.6 ms), because the stat cache misses and every file is re-hashed.
+  `log` and `blame` are level with git or faster. `status` is 1.83x on 5,000 files (12.4 vs 6.8 ms) and
+  2.02x on 100,000 (156.2 vs 77.4 ms), measured on 16/12; on a clean 100,000-file tree the packed cache
+  answers all paths with 0 re-hashed files, so the remaining cost is the walk and stat of the live tree.
 - **Blame is line-sequence based.** A line moved and edited in the same commit loses its original author. A line that only moved keeps its author, and a file renamed with no edit keeps its whole history, including across a merge.
 - **Binary files are stored but not diffed.** They are kept raw and restored byte for byte, and `blame` has nothing to attribute for them. A binary at or above 4 MB, or any path a `.gitattributes` rule marks `large`, lives beside the database in `.gesta/objects/aa/rest` rather than inside a table, so a backup or a `VACUUM` stops paying for it. A tree that holds one exports to git as a three-line LFS pointer, and `gesta serve` answers the batch API and the object route a client uses to resolve it. The lock API is present: list, create and release are served, and `bench/lfs_locks.py` passes 12 of 12 checks. What is still absent is any transfer adapter other than `basic`. See `docs/lfs.md`.
-- **Submodules survive an import and an export.** A git submodule is recorded as a pointer (mode 160000) and restored as one. The parent never records the child's files, and the child clones at its pin. The limitation is the same as git: the child is a separate repository, and `gesta serve` does not yet proxy the child's objects; a client that needs the child must fetch it from its own remote. See `docs/git-parity.md`.
+- **Submodules survive an import and an export.** A git submodule is recorded as a pointer (mode 160000) and restored as one. The parent never records the child's files, and the child clones at its pin. The limitation is the same as git: the child is a separate repository, and `gesta serve` does not yet proxy the child's objects; a client that needs the child must fetch it from its own remote.
 - **Both git object formats.** A repository made with `git init --object-format=sha256` imports and exports, and a round trip keeps the commit name: 64-character oids are carried through the tree parser, the tree writer and the name a commit is given. The protocol still advertises `object-format=sha1`, and that is the honest answer rather than an oversight: this server puts its own changeset names on the wire (`cs` plus twelve hex characters), not git object ids, so a client told `sha256` parses those names as 64-character ids and rejects the response with `invalid ls-refs response`. Measured, on a real client. `gesta stats` reports the format a store's names are in.
 - **`gesta backup` / `gesta restore-repo` copy the whole store, not one branch.** Every branch, tag and blame range, verified before it replaces anything. See `docs/backup.md`.
 - **`gesta serve` answers the git protocol well enough to clone and push.** `git clone` and `git push` against `http://host/git/repo` with a plain git client, over v0 or v2, with `multi_ack_detailed` negotiation and delta compression in the packs.
 - **`gesta forge push` pushes to GitHub, GitLab or Gitea with no git binary.** Three HTTP requests, the same ones git makes: read the advertisement, send the commands and a pack, read the report-status. Verified by pushing to this tool's own server and cloning the result with real git. One branch by default, every branch with `--all` in one request and one pack, no force push; `gesta forge pull` fetches a branch from a forge. See `docs/forge.md`.
 - **`gc` groups objects into shared compressed streams.** 50 to a group, sorted by size, because that gets 1.36x of the 1.50x available. Each object keeps its own row and hash.
 - **Secret scanning refuses a commit rather than warning.** Rules, entropy floors and an allowlist; no network validation, because a tool that makes a key authenticate has sent the key somewhere.
-- **`.gitattributes` covers line endings and the LFS filter.** `text`, `-text`/`binary`, `eol=lf`, `eol=crlf` and `filter=lfs` are honoured; other filter programs, diff drivers and merge drivers are recorded, not executed, because a cloned rule is attacker-controlled. See `docs/git-parity.md`.
+- **`.gitattributes` covers line endings and the LFS filter.** `text`, `-text`/`binary`, `eol=lf`, `eol=crlf` and `filter=lfs` are honoured; other filter programs, diff drivers and merge drivers are recorded, not executed, because a cloned rule is attacker-controlled.
 - **Conflicts are resolved by editing files**, then committing the result. There is no interactive resolver.
 - **Large histories are measured to 100,000 files, not past it.** Behaviour up to 100,000 files is measured (`docs/limits.md`): a one file commit costs 1.03x more in a repository 100x larger, against 14.34x for git. A commit of 100,000 new files in one changeset took 5,754 ms. What is still lightly measured is history *depth*: 200 changesets is the deepest tree measured, and a repository with a year of daily commits is not.
 

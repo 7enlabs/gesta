@@ -32,31 +32,19 @@ Read `python3 bench/thresholds.py` for the whole table; these are the rows a rea
   and **0.68x** on the rows that never hit an empty reply. That distinction is the point of the row now:
   12 runs produced 7 empty replies for gesta and 5 for git, and a retried turn is the provider's
   accounting, not the tool's friction. The 3.41x this row carried was read off such a run.
-- `status.100k` reads **121.1 ms** against a **150 ms** budget, `within`: 21 interleaved rounds on 15/12
-  against `6d163e1` on box instabox-grover-hermes gave a median of 121.1 ms (p10 114.4, p90 133.7)
-  against `git status` at 81.6 ms on the same tree, **1.48x**, on 100,000 two-line files of 30 bytes each
-  in 500 directories of 200 (`bench/scale.py --sizes 100000` built it, `bench/status_vs_git.py --rounds
-  21` timed the pair). On the busier box hermes-work the same fixture read 237.2 ms against git 116.2 ms,
-  2.04x, on 14/12, so the row was over that budget there; absolute milliseconds move with the machine,
-  not the code. The shape that travels is the walk: a frontier of 16+ pending directories now goes to
-  four threads, and `GESTA_PROFILE=1` on the 100,000-file tree read `walk 52 -> 21 ms` and `scan 103 ->
-  79 ms`, with stat at 33-39 ms and the packed cache answering the scan (`cache pack: packed=true store=0
-  ms`, `hash_file calls 0`). Schema 13 answers a scan from one packed blob instead of a map of 100,000
-  rows; the pair timed in one session on base 0.16.2 (`a8469e1`) against `25e631c` read **302.4 ms**
-  (p10 229.0, p90 317.4) against **201.8 ms** (p10 174.0, p90 230.6), **1.50x**, over 21 interleaved
-  rounds on one tree copied twice. This row carried 131 ms and `within` once, and that figure was the
-  mistake: it measured `committed_tree_sorted` in isolation rather than the command, which is how this
-  page came to contradict `docs/limits.md`. The 200.5 ms on 12/12 and 209.5 ms on 10/12 were this fixture and this procedure. The
-  repair history still
-  stands: `SELECT path, hash FROM branch_tree ... ORDER BY path` cost 148 ms in `sqlite3` with no gesta
-  code in the path, because the view ranks every candidate with
-  `ROW_NUMBER() OVER (PARTITION BY branch, path ORDER BY depth)` and sorts into a temp B-tree. Reading
-  the one tree a branch names only helped a tree nothing had committed on top of yet: eight commits on a
-  500-file repository is eight links, and the branch tree of any repository with history has a parent.
-  The current shape merges one list per link in a single pass, newest tree winning and a tombstone
-  dropping the path, and measured **148.4 ms through the view against 131.1 ms through the merge** on a
-  four-link 100,000-file tree. After the packed cache what is left is the walk and the stat of 100,000
-  files, 44 ms and 37 ms of a 117 ms scan, which is the kernel's cost rather than this code's.
+- `status.100k` is **156.2 ms** against a **150 ms** budget, `OVER`: three 21-round runs on 16/12
+  against `7f97081` on box instabox-grover-hermes read 150.5, 156.2 and 157.2 ms (the recorded run
+  p10 148.9, p90 168.7) against `git status` at 68.9, 77.4 and 78.0 ms, 2.02x-2.19x, on 100,000
+  two-line files of 30 bytes each in 500 directories of 200 (`bench/scale.py --sizes 100000` built it,
+  `bench/status_vs_git.py --rounds 21` timed the pair). Absolute milliseconds move with the machine,
+  not the code; the 15/12 run against `6d163e1` read 121.1 ms against 81.6 ms (1.48x, within) and did
+  not reproduce on current main. The remaining cost is the walk and stat of the live tree, not the
+  cache: `GESTA_PROFILE=1` on 16/12 read `tree pack 30 ms, 100000 rows, packed=true`, `walk 26 ms over
+  100000 entries in 501 dirs ... stat 54 ms for 100000 files`, `cache pack: packed=true store=0 ms,
+  sort walk 13 ms`, `scan: 117 ms total, load_cache 93 ms for 100000 rows, walk+hash 115 ms, 100000
+  cached 0 rehashed`, `committed_tree join 117 ms` and `hash_file calls 0`. Schema 13 answers a scan
+  from one packed blob instead of a map of 100,000 rows. The row previously carried 121.1 ms and
+  `within`; that was one quieter session and the table now reports the current measurement as `OVER`.
 - `git.import.100k` is **55.4 s** against a **120 s** budget, `within`. It carried no number for two
   days: the import did not finish in thirty minutes while writing 100,102 objects. Three fixes later it
   does, at 0.55 ms per file against 0.36 at 20,000, which is the number to watch.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """No tracked file carries a merge conflict marker.
 
-Two markers sat in `docs/harness.md` through a merge and a release because nothing checked: the merge
+Two markers once sat in a documentation page through a merge and a release because nothing checked: the merge
 resolved by keeping both sides and left the fences behind, and every later gate passed over them. A
 document with `=======` in it is worse than a missing one - it reads as a decision nobody made.
 
