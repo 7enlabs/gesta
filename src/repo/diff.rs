@@ -383,6 +383,7 @@ fn packed_tree_for(
     let Some(id) = branch_tree_id(conn, branch)? else {
         return Ok(None);
     };
+    let t0 = std::time::Instant::now();
     let row: Option<(i64, Vec<u8>)> = match conn
         .query_row(
             "SELECT count, bytes FROM tree_pack WHERE tree_id = ?1",
@@ -394,10 +395,20 @@ fn packed_tree_for(
         Ok(row) => row,
         Err(_) => return Ok(None),
     };
+    let query_ms = t0.elapsed().as_millis();
     let Some((count, bytes)) = row else {
         return Ok(None);
     };
-    match crate::store::treepack::PackedTree::decode(bytes) {
+    let len = bytes.len();
+    let t1 = std::time::Instant::now();
+    let decoded = crate::store::treepack::PackedTree::decode(bytes);
+    if std::env::var_os("GESTA_PROFILE").is_some() {
+        eprintln!(
+            "[p] tree pack select {query_ms} ms + decode {} ms, {len} bytes",
+            t1.elapsed().as_millis()
+        );
+    }
+    match decoded {
         Some(tree) if tree.len() as i64 == count => Ok(Some(tree)),
         // A blob that does not decode is a blob this build will not use. Drop it so the rows
         // answer and the next read rebuilds it, rather than decoding the same bytes every run.
