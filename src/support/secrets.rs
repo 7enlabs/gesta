@@ -88,6 +88,16 @@ impl SecretStore {
                 ))
             }
         };
+        // `secret init` refuses a short passphrase (docs/credentials.md), and every other
+        // `secret` command opens the store through here, so the same floor has to hold on this
+        // path too: `secret set` with a short env value used to create a sealed store that
+        // `secret init` would have refused.
+        if passphrase.len() < 8 {
+            return Err(bad(
+                "a passphrase shorter than 8 characters is not worth the file it protects"
+                    .to_string(),
+            ));
+        }
         Ok(SecretStore { path, passphrase })
     }
 
