@@ -725,7 +725,7 @@ fn scan_files_inner(
     // Readdir is one call per directory and cheap per call, so the walk ran on one thread while the
     // stats spread over four. On a 100,003-file tree that left 52 ms of readdir beside 33 ms of
     // stats on this box, so once a walk has a wide frontier the listing threads too.
-    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    let mut found: Vec<(String, fs::Metadata)> = Vec::new();
     // The directory being walked, with its relative path already built. Carrying the prefix down the
     // stack means a file's repository path is one concatenation instead of a component walk over an
     // absolute path, which measured 21 ms per 100,000 files.
@@ -832,20 +832,11 @@ fn scan_files_inner(
         }
         skipped_dirs.sort();
     }
-    // The stats, spread over a few threads. Four is where the measurement peaked: two left the
-    // filesystem idle between calls, eight spent more on handoff than the stat saved, and the curve
-    // between them is flat enough that the exact number is not worth tuning per machine.
-    //
-    // Sorted order is not used by any caller. The scan's result becomes a map keyed by relative
-    // path, and the tests ask whether a path is present. Sorting 100,002 PathBuf values measured
-    // 79 ms of a 244 ms walk, because comparing paths compares components rather than bytes.
     let walked = started.elapsed().as_nanos() as u64;
     let files = found.len();
-    let st0 = std::time::Instant::now();
-    let statted = stat_in_parallel(found, STAT_THREADS);
     if std::env::var_os("GESTA_PROFILE").is_some() {
         eprintln!(
-            "[p] walk {} ms over {} entries in {} dirs, is_ignored {} ms with {} patterns ({} anchored dirs, {} names, {} suffixes, {} in order), stat {} ms for {} files",
+            "[p] walk+stat {} ms over {} entries in {} dirs, is_ignored {} ms with {} patterns ({} anchored dirs, {} names, {} suffixes, {} in order), {} files",
             walked / 1_000_000,
             entries_seen,
             dirs_seen,
@@ -855,18 +846,17 @@ fn scan_files_inner(
             rules.shapes().1,
             rules.shapes().2,
             rules.shapes().3,
-            st0.elapsed().as_millis(),
             files
         );
     }
-    Ok((statted, skipped_dirs))
+    Ok((found, skipped_dirs))
 }
 
 /// What one directory's readdir produced, kept apart so the same code serves the serial walk and
 /// the parallel one. Counters travel with the batch rather than through shared atomics: the walk
 /// touches no shared state per entry, and a thread that ends mid-walk loses nothing.
 struct DirBatch {
-    found: Vec<(String, PathBuf)>,
+    found: Vec<(String, fs::Metadata)>,
     children: Vec<(PathBuf, String)>,
     skipped: Vec<String>,
     entries: u64,
@@ -968,13 +958,19 @@ fn scan_one_dir(
             batch.children.push((entry.path(), rel));
             continue;
         }
-        // Not a directory: a file, a symlink, or a socket. The stat is taken later, over the whole
-        // list, because taking it here is what made the walk serial.
+        // Not a directory: a file, a symlink, or a socket. Stat through the directory handle
+        // returned by readdir (fstatat on its fd) instead of resolving the full path again for
+        // every file; the absolute PathBuf this used to carry cost 100,000 allocations and a
+        // component walk in the kernel per stat.
         if ign {
             continue;
         }
         batch.entries += 1;
-        batch.found.push((rel, entry.path()));
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() || meta.file_type().is_symlink() {
+                batch.found.push((rel, meta));
+            }
+        }
     }
     batch
 }
@@ -985,84 +981,6 @@ const WALK_THREADS: usize = 4;
 /// Pending directories at which the walk hands the remaining frontier to threads. Below this the
 /// spawn costs more than the readdir it would share, and narrow trees never cross it.
 const WALK_MIN_PENDING: usize = 16;
-
-/// How many threads the stat phase uses.
-///
-/// Four, from a measurement rather than a guess. The walk is bound by syscalls the kernel serves
-/// concurrently, so the curve flattens early: 1 thread 78 ms, 2 threads 43, 4 threads 24, 8 threads
-/// 34. The cost past four is thread handoff on 100,003 very short items.
-const STAT_THREADS: usize = 4;
-
-/// Stat every path, spread over `workers` threads.
-///
-/// Chunked rather than queued: each thread gets one contiguous slice and touches no shared state, so
-/// there is no lock on the hot path. The queue version measured 31 ms against 24, and the lock is the
-/// difference.
-fn stat_in_parallel(found: Vec<(String, PathBuf)>, workers: usize) -> Vec<(String, fs::Metadata)> {
-    if found.len() < 512 || workers < 2 {
-        // Below this size the thread spawn costs more than the stats. A small repository, which is
-        // most of them, takes the loop it always took.
-        return stat_range(found);
-    }
-    let n = found.len();
-    let chunk = n.div_ceil(workers);
-
-    // Split by ownership rather than borrowing slices. A slice forced `rel.clone()` for every
-    // file, which was 100,000 extra String allocations per scan just to hand each name to a
-    // thread; moving the entry into the worker keeps the one name the directory read already
-    // built. The per-thread vectors are the same shape the borrowed version had.
-    let mut parts: Vec<Vec<(String, PathBuf)>> = Vec::with_capacity(workers);
-    let mut rest = found;
-    while !rest.is_empty() {
-        let take = chunk.min(rest.len());
-        let tail = rest.split_off(take);
-        parts.push(rest);
-        rest = tail;
-    }
-
-    // `thread::scope` lets each thread own its part and the handles are joined inside the scope.
-    let mut out: Vec<(String, fs::Metadata)> = Vec::with_capacity(n);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = parts
-            .into_iter()
-            .map(|part| {
-                let len = part.len();
-                scope.spawn(move || {
-                    let mut mine = Vec::with_capacity(len);
-                    for (rel, path) in part {
-                        // Keep the link itself, including directory and dangling links.
-                        if let Ok(meta) = fs::symlink_metadata(&path) {
-                            if meta.is_file() || meta.file_type().is_symlink() {
-                                mine.push((rel, meta));
-                            }
-                        }
-                    }
-                    mine
-                })
-            })
-            .collect();
-        for h in handles {
-            if let Ok(v) = h.join() {
-                out.extend(v);
-            }
-        }
-    });
-    out
-}
-
-/// Stat one slice, keeping regular files and symbolic links.
-fn stat_range(items: Vec<(String, PathBuf)>) -> Vec<(String, fs::Metadata)> {
-    let mut out = Vec::with_capacity(items.len());
-    for (rel, path) in items {
-        // Keep the link itself, including directory and dangling links.
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if meta.is_file() || meta.file_type().is_symlink() {
-                out.push((rel, meta));
-            }
-        }
-    }
-    out
-}
 
 /// Path relative to `root`, with `/` between components.
 ///
