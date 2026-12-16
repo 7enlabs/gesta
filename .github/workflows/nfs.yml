@@ -68,3 +68,41 @@ jobs:
           fi
           sudo umount "$work/mnt"
           wait $pid || true
+
+      - name: Mount a remote revision lazily
+        run: |
+          set -eux
+          work=$(mktemp -d)
+          mkdir -p "$work/src" "$work/mnt" "$work/cachehost"
+          GESTA="$GITHUB_WORKSPACE/target/release/gesta"
+
+          cd "$work/src"
+          "$GESTA" init
+          printf 'hello from a remote branch\n' > remote.txt
+          "$GESTA" commit -m "remote seed"
+          "$GESTA" serve --port 18787 --quiet &
+          servepid=$!
+          trap 'kill $servepid 2>/dev/null || true' EXIT
+          for _ in $(seq 1 60); do
+            if curl -sf 'http://127.0.0.1:18787/v1/tree?rev=main' >/dev/null; then break; fi
+            sleep 0.2
+          done
+
+          cd "$work/cachehost"
+          "$GESTA" init
+          sudo "$GESTA" mount "$work/mnt" --remote http://127.0.0.1:18787 --branch main --via nfs \
+            > "$work/mount.log" 2>&1 &
+          pid=$!
+          for _ in $(seq 1 60); do
+            if mount | grep -q "$work/mnt"; then break; fi
+            sleep 1
+          done
+          cat "$work/mount.log" || true
+          mount | grep "$work/mnt"
+
+          test -f "$work/mnt/remote.txt"
+          test -z "$(find "$work/cachehost/.gesta/cache/objects" -type f 2>/dev/null)"
+          grep -q "hello from a remote branch" "$work/mnt/remote.txt"
+          test "$(find "$work/cachehost/.gesta/cache/objects" -type f | wc -l)" -eq 1
+          sudo umount "$work/mnt"
+          wait $pid || true
