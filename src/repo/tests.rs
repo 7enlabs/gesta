@@ -105,7 +105,11 @@ fn a_folded_tree_reads_its_flat_rows_beside_the_leftover_overlay() {
     .unwrap();
 
     let fast = committed_tree_sorted(&conn, "main").unwrap();
-    assert_eq!(fast.len(), 600, "the flat rows beside the overlay were lost");
+    assert_eq!(
+        fast.len(),
+        600,
+        "the flat rows beside the overlay were lost"
+    );
     let mut stmt = conn
         .prepare("SELECT path, hash FROM branch_tree WHERE branch = 'main' ORDER BY path")
         .unwrap();

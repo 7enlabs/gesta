@@ -998,10 +998,7 @@ const STAT_THREADS: usize = 4;
 /// Chunked rather than queued: each thread gets one contiguous slice and touches no shared state, so
 /// there is no lock on the hot path. The queue version measured 31 ms against 24, and the lock is the
 /// difference.
-fn stat_in_parallel(
-    found: Vec<(String, PathBuf)>,
-    workers: usize,
-) -> Vec<(String, fs::Metadata)> {
+fn stat_in_parallel(found: Vec<(String, PathBuf)>, workers: usize) -> Vec<(String, fs::Metadata)> {
     if found.len() < 512 || workers < 2 {
         // Below this size the thread spawn costs more than the stats. A small repository, which is
         // most of them, takes the loop it always took.

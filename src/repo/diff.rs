@@ -151,10 +151,20 @@ fn read_tree_rows(conn: &Connection, tid: &str) -> ZResult<Option<TreeRows>> {
     while let (Some(a), Some(b)) = (d.peek(), e.peek()) {
         let ord = a.0.cmp(&b.0);
         match ord {
-            std::cmp::Ordering::Less => out.push(d.next().unwrap()),
-            std::cmp::Ordering::Greater => out.push(e.next().unwrap()),
+            std::cmp::Ordering::Less => {
+                if let Some(row) = d.next() {
+                    out.push(row);
+                }
+            }
+            std::cmp::Ordering::Greater => {
+                if let Some(row) = e.next() {
+                    out.push(row);
+                }
+            }
             std::cmp::Ordering::Equal => {
-                out.push(d.next().unwrap());
+                if let Some(row) = d.next() {
+                    out.push(row);
+                }
                 e.next();
             }
         }
