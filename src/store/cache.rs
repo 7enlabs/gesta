@@ -131,6 +131,7 @@ pub fn scan_with_dirty(
     let mut pending: Vec<(String, i64, i64, String)> = Vec::new();
     let mut removed: Vec<String> = Vec::new();
     let mut unreadable: Vec<String> = Vec::new();
+    let mut modes: FxHashMap<String, String> = FxHashMap::default();
     let mut rehashed = 0usize;
 
     for rel in dirty {
@@ -168,6 +169,7 @@ pub fn scan_with_dirty(
             Ok(hash) => {
                 known.insert(rel.clone(), (mtime, size, hash.clone()));
                 pending.push((rel.clone(), mtime, size, hash));
+                modes.insert(rel.clone(), mode_of(&meta));
                 rehashed += 1;
             }
             Err(e) => unreadable.push(format!("{}: {}", rel, e)),
@@ -208,10 +210,10 @@ pub fn scan_with_dirty(
     let mut files: Vec<ScannedFile> = known
         .into_iter()
         .map(|(rel, (_, _, hash))| ScannedFile {
+            mode: modes.get(&rel).cloned().unwrap_or_default(),
             rel,
             hash,
             content: String::new(),
-            mode: String::new(),
         })
         .collect();
     files.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));

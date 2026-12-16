@@ -18,6 +18,11 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Added
 
+- Watched commits: `changeset create` uses a running `gesta watch` journal to re-hash only dirty
+  paths and answers the rest from the worktree cache, instead of walking and statting every
+  tracked file. A journal overflow, directory event, missing cache entry for an existing tracked
+  path, or no watcher falls back to the full scan; file modes are preserved for unchanged tracked
+  paths and read for changed or new ones. `bench/watch_commit.py` checks both paths.
 - Sparse checkout over the read API: `GET /v1/tree?rev=&path=` returns the same `(path, hash)`
   listing `gesta ls --json` prints, and `gesta fetch-tree <rev> --path <prefix> --dest <dir>
   --remote <url>` fetches only that subtree's missing blobs through `/v1/object` into

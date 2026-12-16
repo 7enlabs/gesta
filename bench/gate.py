@@ -1405,6 +1405,18 @@ def main():
             (r[1] or "")[-400:],
         )
 
+    if want("watch-commit"):
+        # A watcher records the dirty set for status; committing with it should hash only those
+        # paths, and the no-watcher fallback should still record the same changes.
+        r = sh(
+            f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'watch_commit.py')}"
+,          cwd=ZF_DIR,
+        )
+        record(
+            "a watched commit hashes only dirty paths and the fallback agrees"
+,          r[0] == 0 and "PASS:" in r[1], (r[1] or "")[-300:],
+        )
+
     if want("watch-status"):
         # A watcher records dirty paths; status reads the cache and re-hashes only those. The bench
         # also kills the watcher and requires the full walk to report the same three changes.
