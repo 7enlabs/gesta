@@ -14,6 +14,18 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [0.22.0] - 2026-12-16
+
+### Changed
+
+- `status` over 100,000 files now measures 78.1 ms median (p10 72.0, p90 85.9) against git's 79.1 ms
+  (p10 72.3, p90 83.5), 0.99x over 21 interleaved rounds on `instabox-grover-hermes`. The previous
+  0.21.0 measurement on the same fixture was 117.0 ms against 77.5 ms (1.51x). The directory walk now
+  stats each entry through the readdir directory handle instead of collecting `PathBuf`s and statting
+  them on parallel threads; `stat_in_parallel` and `STAT_THREADS` are removed. `ScannedFile.mode` is a
+  borrowed `Cow`, and the compact walk entry avoids the per-entry tuple allocation. The 150 ms budget
+  is unchanged.
+
 ## [0.21.0] - 2026-12-16
 
 ### Added
