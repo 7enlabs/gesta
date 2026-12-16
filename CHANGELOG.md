@@ -18,6 +18,11 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Added
 
+- `gesta serve` proxies git smart-HTTP endpoints of configured submodule child repositories.
+  List `<url> <path>` pairs in `<repo>/.gesta/submodules`; a request whose git endpoint base ends
+  in a listed url is answered by that child repository with the same tokens and audit rules, so a
+  clone with `--recurse-submodules` fetches the child's objects from the same server. A listed
+  child that is missing answers 404 instead of falling back to the parent.
 - `gesta mount <target> --remote <url> [--branch <rev>] [--token <t>]` mounts a revision from a
   `gesta serve` instance without cloning it first. The NFS driver reads `/v1/tree` once and fetches
   each file from `/v1/object` on its first read, caching it under `.gesta/cache/objects` of the

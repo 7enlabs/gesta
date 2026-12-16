@@ -117,6 +117,14 @@ pub fn route(
 ) -> Response {
     let path = req.path.trim_end_matches('/');
 
+    // A configured submodule proxy hands the git endpoints to the child repository, so a client
+    // clone with --recurse-submodules gets child objects from this same server.
+    let target = match crate::repo::submodule::resolve_proxied(root, path) {
+        Ok(t) => t,
+        Err(msg) => return Response::error(404, "Not Found", &msg),
+    };
+    let root = target.as_path();
+
     // A replica answers reads and refuses writes. There is no merge protocol behind two primaries,
     // so accepting a change here would diverge the store with nothing to reconcile it later.
     if crate::transport::http::read_only() && !is_read_only_request(&req.method, path) {
