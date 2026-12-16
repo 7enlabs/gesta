@@ -23,28 +23,19 @@ shows up as a red step. `checkable: False` means the number is real, dated, and 
 the gate does not have: a 100,000 file tree, a 94 MB store, or a Linux box with a FUSE mount. Writing
 which one a row is stops "we measured this once" from reading as "this is checked".
 
-## The rows that are not passing, and the one that only looks like it
+## The rows worth a second look
 
 Read `python3 bench/thresholds.py` for the whole table; these are the rows a reader should not miss.
+
+Every row is within its budget today. `status.100k` was the last one failing, at 156.2 ms against
+150 ms before `cache_patch`; on 16/12 it reads 117.0 ms (1.51x `git status`) and the watched path
+33.6 ms against a 50 ms budget. `bench/thresholds_doc.py` checks this page against the table.
 
 - `agent.tool_ab` measures **1,140 ms** against a **1,200 ms** budget, `within`. It is the tokens an
   agent spends per solved task through gesta against git: 1.14x on the raw count over 6 attempts each,
   and **0.68x** on the rows that never hit an empty reply. That distinction is the point of the row now:
   12 runs produced 7 empty replies for gesta and 5 for git, and a retried turn is the provider's
   accounting, not the tool's friction. The 3.41x this row carried was read off such a run.
-- `status.100k` is **156.2 ms** against a **150 ms** budget, `OVER`: three 21-round runs on 16/12
-  against `7f97081` on box instabox-grover-hermes read 150.5, 156.2 and 157.2 ms (the recorded run
-  p10 148.9, p90 168.7) against `git status` at 68.9, 77.4 and 78.0 ms, 2.02x-2.19x, on 100,000
-  two-line files of 30 bytes each in 500 directories of 200 (`bench/scale.py --sizes 100000` built it,
-  `bench/status_vs_git.py --rounds 21` timed the pair). Absolute milliseconds move with the machine,
-  not the code; the 15/12 run against `6d163e1` read 121.1 ms against 81.6 ms (1.48x, within) and did
-  not reproduce on current main. The remaining cost is the walk and stat of the live tree, not the
-  cache: `GESTA_PROFILE=1` on 16/12 read `tree pack 30 ms, 100000 rows, packed=true`, `walk 26 ms over
-  100000 entries in 501 dirs ... stat 54 ms for 100000 files`, `cache pack: packed=true store=0 ms,
-  sort walk 13 ms`, `scan: 117 ms total, load_cache 93 ms for 100000 rows, walk+hash 115 ms, 100000
-  cached 0 rehashed`, `committed_tree join 117 ms` and `hash_file calls 0`. Schema 13 answers a scan
-  from one packed blob instead of a map of 100,000 rows. The row previously carried 121.1 ms and
-  `within`; that was one quieter session and the table now reports the current measurement as `OVER`.
 - `git.import.100k` is **55.4 s** against a **120 s** budget, `within`. It carried no number for two
   days: the import did not finish in thirty minutes while writing 100,102 objects. Three fixes later it
   does, at 0.55 ms per file against 0.36 at 20,000, which is the number to watch.

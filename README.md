@@ -790,8 +790,9 @@ that could not tell its result from its starting state.
   what changed is what grows with the tree. This line said 13x at 500 files and 7x at 2,000; that was a
   broken measurement, not an earlier version, and the numbers beside it were not comparable to git's.
   `log` and `blame` are level with git or faster. `status` is 1.83x on 5,000 files (12.4 vs 6.8 ms) and
-  2.02x on 100,000 (156.2 vs 77.4 ms), measured on 16/12; on a clean 100,000-file tree the packed cache
+  1.51x on 100,000 (117.0 vs 77.5 ms), measured on 16/12; on a clean 100,000-file tree the packed cache
   answers all paths with 0 re-hashed files, so the remaining cost is the walk and stat of the live tree.
+  With `gesta watch` running the same tree answers in 33.6 ms against git's 75.3 ms (0.45x).
 - **Blame is line-sequence based.** A line moved and edited in the same commit loses its original author. A line that only moved keeps its author, and a file renamed with no edit keeps its whole history, including across a merge.
 - **Binary files are stored but not diffed.** They are kept raw and restored byte for byte, and `blame` has nothing to attribute for them. A binary at or above 4 MB, or any path a `.gitattributes` rule marks `large`, lives beside the database in `.gesta/objects/aa/rest` rather than inside a table, so a backup or a `VACUUM` stops paying for it. A tree that holds one exports to git as a three-line LFS pointer, and `gesta serve` answers the batch API and the object route a client uses to resolve it. The lock API is present: list, create and release are served, and `bench/lfs_locks.py` passes 12 of 12 checks. What is still absent is any transfer adapter other than `basic`. See `docs/lfs.md`.
 - **Submodules survive an import and an export.** A git submodule is recorded as a pointer (mode 160000) and restored as one. The parent never records the child's files, and the child clones at its pin. The limitation is the same as git: the child is a separate repository, and `gesta serve` does not yet proxy the child's objects; a client that needs the child must fetch it from its own remote.
