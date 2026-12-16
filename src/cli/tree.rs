@@ -450,6 +450,39 @@ pub fn ls_json_value(
     ]))
 }
 
+/// Like [`ls_json_value`], with each file's recorded size.
+///
+/// The HTTP `/v1/tree` endpoint uses this so a lazy mount can report the size a reader asks for in
+/// `getattr` without fetching the object first. Local `ls --json` keeps its published shape.
+pub fn ls_json_sized_value(
+    conn: &rusqlite::Connection,
+    rev: Option<&str>,
+    prefix: Option<&str>,
+) -> ZResult<crate::support::json::Json> {
+    let entries = ls_entries(conn, rev, prefix)?;
+    let mut stmt = conn.prepare_cached("SELECT size FROM objects WHERE hash = ?1")?;
+    let mut files = Vec::with_capacity(entries.len());
+    for (path, hash) in &entries {
+        let size: i64 = stmt
+            .query_row(rusqlite::params![hash], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0)
+            .max(0);
+        files.push(crate::support::json::Json::obj(vec![
+            ("path", crate::support::json::Json::str(path.clone())),
+            ("hash", crate::support::json::Json::str(hash.clone())),
+            ("size", crate::support::json::Json::int(size)),
+        ]));
+    }
+    Ok(crate::support::json::Json::obj(vec![
+        ("files", crate::support::json::Json::arr(files)),
+        (
+            "count",
+            crate::support::json::Json::int(entries.len() as i64),
+        ),
+    ]))
+}
+
 /// The same list as one JSON object, so a caller does not parse lines.
 pub fn cmd_ls_json(rev: Option<&str>, prefix: Option<&str>) -> ZResult<()> {
     let (_root, conn) = open_repo()?;

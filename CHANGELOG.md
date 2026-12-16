@@ -16,8 +16,18 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ## [Unreleased]
 
+### Added
+
+- `gesta mount <target> --remote <url> [--branch <rev>] [--token <t>]` mounts a revision from a
+  `gesta serve` instance without cloning it first. The NFS driver reads `/v1/tree` once and fetches
+  each file from `/v1/object` on its first read, caching it under `.gesta/cache/objects` of the
+  current repository (or current directory). `/v1/tree` now includes each file's recorded `size` so
+  the mount can answer `getattr` without fetching bytes.
+
 ### Fixed
 
+- On Linux, the NFS mount option list now includes `addr=127.0.0.1`; newer mount helpers refuse
+  the loopback mount with "didn't pass remote address" without it.
 - `forge push` refuses a non-fast-forward branch update locally unless `--force` is passed. The
   receive-pack protocol has no force bit: git decides on the client whether to send an update whose
   new tip is not a descendant of the old tip, and the server only checks that `old` matches what it

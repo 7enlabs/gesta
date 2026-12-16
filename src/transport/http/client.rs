@@ -796,6 +796,19 @@ pub fn fetch_tree(
     path: Option<&str>,
     token: Option<&str>,
 ) -> ZResult<Vec<(String, String)>> {
+    Ok(fetch_tree_sized(base, rev, path, token)?
+        .into_iter()
+        .map(|(p, h, _)| (p, h))
+        .collect())
+}
+
+/// Like [`fetch_tree`], keeping each file's recorded size.
+pub fn fetch_tree_sized(
+    base: &str,
+    rev: &str,
+    path: Option<&str>,
+    token: Option<&str>,
+) -> ZResult<Vec<(String, String, u64)>> {
     let mut url = format!(
         "{}/v1/tree?rev={}",
         base.trim_end_matches('/'),
@@ -848,7 +861,11 @@ pub fn fetch_tree(
         let hash = crate::support::json::field(item, "hash")
             .and_then(crate::support::json::as_str)
             .ok_or_else(|| crate::bad("a tree entry has no hash".to_string()))?;
-        out.push((path.to_string(), hash.to_string()));
+        let size = crate::support::json::field(item, "size")
+            .and_then(crate::support::json::as_i64)
+            .unwrap_or(0)
+            .max(0) as u64;
+        out.push((path.to_string(), hash.to_string(), size));
     }
     Ok(out)
 }

@@ -217,6 +217,10 @@ impl TreeIndex {
     /// `None` covers both "no such file" and "the bytes are gone", and the drivers report the second
     /// as an I/O error rather than as an empty file: a reader told a missing object is zero bytes
     /// long would treat corruption as a legitimately empty file.
+    pub fn hash_of(&self, path: &str) -> Option<String> {
+        self.files.get(&clean_path(path)).cloned()
+    }
+
     pub fn body_of(&self, root: &std::path::Path, path: &str) -> Option<Vec<u8>> {
         let hash = self.files.get(&clean_path(path))?.clone();
         let conn = crate::store::open_db(root).ok()?;

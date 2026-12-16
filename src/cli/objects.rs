@@ -14,11 +14,6 @@ use super::*;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-/// The path an object is cached at, created if the directory is missing.
-fn cache_path(root: &Path, id: &str) -> PathBuf {
-    repo_dir(root).join("cache").join("objects").join(id)
-}
-
 /// Fetch `id` from `remote`, from the cache when it is there.
 ///
 /// Both arguments are optional at the parser so a caller that leaves one out gets a sentence naming
@@ -41,9 +36,8 @@ pub fn cmd_fetch_object(
         ));
     }
     let (root, _conn) = open_repo()?;
-    let path = cache_path(&root, id);
-    if let Ok(meta) = fs::metadata(&path) {
-        println!("{} {} bytes from the cache", id, meta.len());
+    if let Some(bytes) = crate::store::object_cache::cached(&root, id) {
+        println!("{} {} bytes from the cache", id, bytes.len());
         return Ok(());
     }
     let bytes = crate::transport::http::fetch_object(remote, id, token)?;
@@ -56,7 +50,7 @@ pub fn cmd_fetch_object(
             id
         )));
     }
-    store_cached_object(&root, id, &bytes)?;
+    crate::store::object_cache::store(&root, id, &bytes)?;
     println!(
         "{} {} bytes over the wire, now in the cache",
         id,
@@ -69,54 +63,13 @@ fn is_object_id(id: &str) -> bool {
     id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn cached_object(root: &Path, id: &str) -> Option<Vec<u8>> {
-    let bytes = fs::read(cache_path(root, id)).ok()?;
-    // The cache is a copy, not a source of truth: a truncated or edited file must be fetched again.
-    if crate::store::hash_bytes(&bytes) == id {
-        Some(bytes)
-    } else {
-        None
-    }
-}
-
-fn store_cached_object(root: &Path, id: &str, bytes: &[u8]) -> ZResult<()> {
-    let path = cache_path(root, id);
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)
-            .map_err(|e| bad(format!("cannot create {}: {}", dir.display(), e)))?;
-    }
-    // Write beside the target and rename: a crash mid-write must not leave a short file that the
-    // next run would serve as a cache hit.
-    let tmp = path.with_extension(format!("{}.part", std::process::id()));
-    fs::write(&tmp, bytes).map_err(|e| bad(format!("cannot write {}: {}", tmp.display(), e)))?;
-    fs::rename(&tmp, &path).map_err(|e| bad(format!("cannot place {}: {}", path.display(), e)))?;
-    Ok(())
-}
-
-/// Fetch one object, from the cache when it is valid there.
 fn object_bytes(
     root: &Path,
     remote: &str,
     id: &str,
     token: Option<&str>,
 ) -> ZResult<(Vec<u8>, bool)> {
-    if let Some(bytes) = cached_object(root, id) {
-        return Ok((bytes, true));
-    }
-    let bytes = crate::transport::http::fetch_object(remote, id, token)?;
-    let got = crate::store::hash_bytes(&bytes);
-    if got != id {
-        // A remote that answers the wrong bytes for a hash is either broken or hostile, and either
-        // way this is the one place that can tell.
-        return Err(bad(format!(
-            "the remote sent {} bytes whose hash is {}, not {}",
-            bytes.len(),
-            got,
-            id
-        )));
-    }
-    store_cached_object(root, id, &bytes)?;
-    Ok((bytes, false))
+    crate::store::object_cache::fetch(root, remote, id, token)
 }
 
 fn safe_tree_path(rel: &str) -> ZResult<PathBuf> {

@@ -15,6 +15,7 @@ pub mod gitobj;
 pub mod gitpack;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod nfs;
+pub mod object_cache;
 pub mod pack;
 pub mod packfile;
 pub mod sealed;

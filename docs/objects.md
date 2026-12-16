@@ -9,7 +9,7 @@ alone and safe to cache without ever revalidating.
 
 ```
 GET /v1/object?id=<64 hex>          -> the object's bytes, application/octet-stream
-GET /v1/tree?rev=<rev>&path=<prefix> -> JSON with files: [{path, hash}, ...] and count
+GET /v1/tree?rev=<rev>&path=<prefix> -> JSON with files: [{path, hash, size}, ...] and count
 gesta fetch-object <id> --remote http://host:8787 [--token t]
 gesta fetch-tree <rev> --path <prefix> --dest <dir> --remote http://host:8787 [--token t]
 ```
@@ -62,9 +62,10 @@ the hash space and the token scope aligned per repository rather than per file: 
 A mount that materialises files on first read needs exactly two things: a way to ask for one object
 by hash, and a cache that survives. Both are here and both are measured.
 
-The macOS driver does not use them yet, and that is worth saying precisely: `gesta mount` on macOS
-serves the branch over NFSv3 on the loopback and lets the kernel mount that, because macFUSE is a
-kernel extension a CI runner cannot approve. It reads through `store::treeindex` directly, which is
-the same lookup an object-at-a-time fetch would populate. Making the mount fetch on demand - one
-object per first read, cached at `.gesta/cache/objects` - is the next step, and the pieces for it are
-the endpoint and the cache above.
+`gesta mount /mnt/x --remote http://host:8787 --branch main` uses them for real. The NFS driver
+asks `/v1/tree` for the revision once, then fetches each file from `/v1/object` on its first read
+and stores it under `.gesta/cache/objects` of the current repository (or current directory). A
+later read of the same file is answered from that cache, and no object is fetched during the mount
+or during a directory listing. `--token` is accepted for a server that requires one. The local
+`fuse` driver still reads the local store directly; a remote mount always uses the NFS driver and
+refuses `--via fuse`.

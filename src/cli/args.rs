@@ -731,6 +731,13 @@ pub enum Cmd {
         /// runner that is free to schedule.
         #[arg(long)]
         via: Option<String>,
+        /// Serve a revision from this URL without cloning it first; objects are fetched on read
+        /// and cached under `.gesta/cache/objects` of the current repository (or current directory)
+        #[arg(long)]
+        remote: Option<String>,
+        /// Token for `--remote`
+        #[arg(long)]
+        token: Option<String>,
     },
     /// Limit the working tree to a set of paths
     Sparse {

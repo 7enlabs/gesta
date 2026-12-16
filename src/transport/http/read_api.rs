@@ -153,7 +153,7 @@ pub(super) fn tree(
             _ => None,
         };
         let rev = req.param("rev").filter(|r| !r.trim().is_empty());
-        match crate::cli::ls_json_value(&conn, rev, prefix.as_deref()) {
+        match crate::cli::ls_json_sized_value(&conn, rev, prefix.as_deref()) {
             Ok(v) => {
                 log_access(
                     root,
