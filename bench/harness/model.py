@@ -2,7 +2,7 @@
 """Drive the harness tasks with a real language model, and price what it takes.
 
 The harness proves the checks can pass and can fail, using a static reference answer. It says
-nothing about what a model does, and docs/harness.md has said so since it was written: "No task
+nothing about what a model does, and the harness design has always said so: "No task
 drives a language model". A project that claims to be for agents and never measured an agent has a
 claim, not evidence.
 

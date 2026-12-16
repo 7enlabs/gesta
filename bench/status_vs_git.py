@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """How long does it take to find out what changed, here and in the tool this replaces?
 
-Every number in `docs/git-parity.md` that compares the two tools is supposed to come from a run of
+Every number in `docs/limits.md` that compares the two tools is supposed to come from a run of
 this file, because absolute times move between runs on the same machine and between machines. A ratio
 measured in one run is stable; a ratio assembled from two runs is not, and this file exists because
 that mistake was made three times in one session.

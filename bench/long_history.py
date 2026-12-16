@@ -75,7 +75,7 @@ def measure(root, reps=15):
     Two properties are easy to confuse here and the gate needs them separate:
 
     * cost depends on the history, which is what "flat as the history grows" is about;
-    * cost depends on the size of the file being committed, which `docs/speed.md` records as the one
+    * cost depends on the size of the file being committed, which `bench/file_growth.py` records as the one
       place this design is quadratic where git is not.
 
     Appending one line per commit changes both at once - the history grows and so does the file -

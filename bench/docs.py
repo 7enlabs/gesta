@@ -90,7 +90,7 @@ def features_the_docs_understate_still_pass():
 NOT_SUPPORTED_CLAIMS = [
     (
         "forge push has no ssh transport",
-        # docs/git-parity.md, section 5. The help text is the honest place to check this: running
+        # The README limitation about push transport. The help text is the honest place to check this: running
         # the command against an ssh URL stops at the token prompt, which says nothing about the
         # transport. The help names the protocol it speaks, and that is the claim.
         "forge push --help",
@@ -155,7 +155,7 @@ def documented_commands():
     # makes the count look bigger and the surface look covered when it is not.
     junk = {"keeps the", "writes and"}
     out -= junk
-    for extra in ("docs/install.md", "docs/hosting.md", "docs/secrets.md", "docs/harness.md"):
+    for extra in ("docs/install.md", "docs/hosting.md", "docs/secrets.md"):
         path = os.path.join(ROOT, extra)
         if not os.path.exists(path):
             continue

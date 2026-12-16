@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible measurements behind docs/upgrade-plan.md.
+"""Reproducible measurements behind the limits and thresholds pages.
 
 Run inside the workspace container:
     python3 bench/bench.py
@@ -232,7 +232,7 @@ def main():
     bench_blame_moved_line()
     bench_orphan_objects()
     bench_missing_commands()
-    print("\nDone. Numbers above feed docs/upgrade-plan.md.")
+    print("\nDone. Numbers above feed the limits and thresholds pages.")
 
 
 if __name__ == "__main__":
