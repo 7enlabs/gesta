@@ -261,6 +261,16 @@ pub fn cmd_secret(sub: crate::SecretCmd) -> ZResult<()> {
             Ok(())
         }
         SecretCmd::Set { name } => {
+            use std::io::IsTerminal;
+            // The value is read from the terminal, never from an argument (#339 for `secret
+            // init`). On a piped stdin `read_hidden` ran stty anyway, printed its ioctl complaint
+            // and still stored the line; refuse before touching the terminal.
+            if !std::io::stdin().is_terminal() {
+                return Err(bad(
+                    "no terminal: the value is read from the terminal, not from an argument or a pipe"
+                        .to_string(),
+                ));
+            }
             let store = crate::support::secrets::SecretStore::from_env()?;
             let value = read_hidden(&format!("value for {}: ", name))?;
             if value.is_empty() {
