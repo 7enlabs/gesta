@@ -9,8 +9,18 @@ alone and safe to cache without ever revalidating.
 
 ```
 GET /v1/object?id=<64 hex>          -> the object's bytes, application/octet-stream
+GET /v1/tree?rev=<rev>&path=<prefix> -> JSON with files: [{path, hash}, ...] and count
 gesta fetch-object <id> --remote http://host:8787 [--token t]
+gesta fetch-tree <rev> --path <prefix> --dest <dir> --remote http://host:8787 [--token t]
 ```
+
+`fetch-tree` checks out one subtree over the read API. It asks `/v1/tree` for the same `(path,
+hash)` list `gesta ls --json` prints locally, then fetches only the hashes missing from
+`.gesta/cache/objects` through `/v1/object`. It stores no changesets and no store database, so a
+sparse CI checkout pays for its files rather than for the repository. A tree entry that is empty,
+absolute, contains `..`, or names `.gesta`, `.zenforge`, or `.git` is refused before any byte is
+written. `/v1/tree` itself refuses a path- or branch-scoped token because a whole-tree listing would
+name paths outside its scope.
 
 Measured by `bench/one_object.py` on a 4 MiB file:
 
@@ -19,6 +29,9 @@ one object      4,194,304 bytes over the wire
 a clone         8,388,608 bytes (the same 2x a clone costs)
 second ask      0 bytes: answered from .gesta/cache/objects
 ```
+
+`bench/fetch_tree.py` checks out two files under `src/` with no history in the destination, then
+checks the second run answers both blobs from the same cache.
 
 ## The cache is outside the store
 

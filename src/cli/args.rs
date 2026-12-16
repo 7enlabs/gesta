@@ -592,6 +592,24 @@ pub enum Cmd {
         #[command(subcommand)]
         sub: SecretCmd,
     },
+    /// Check out one revision's files through the object cache, without fetching history
+    ///
+    /// The client asks the remote for one subtree, then fetches only the blobs whose hashes are
+    /// missing from `.gesta/cache/objects`. No changesets are downloaded, so a sparse checkout in
+    /// CI pays for the files it writes rather than for the repository.
+    FetchTree {
+        /// A branch, a tag or a changeset
+        rev: Option<String>,
+        /// Only paths under this prefix
+        #[arg(long)]
+        path: Option<String>,
+        /// Directory to write the files into
+        #[arg(long)]
+        dest: Option<String>,
+        /// Bearer token, when the remote requires one
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Fetch one object by its hash, through a cache, instead of the whole bundle
     ///
     /// An object is the unit a lazy reader needs: immutable, content addressed, and safe to

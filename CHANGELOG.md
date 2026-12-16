@@ -14,6 +14,16 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [Unreleased]
+
+### Added
+
+- Sparse checkout over the read API: `GET /v1/tree?rev=&path=` returns the same `(path, hash)`
+  listing `gesta ls --json` prints, and `gesta fetch-tree <rev> --path <prefix> --dest <dir>
+  --remote <url>` fetches only that subtree's missing blobs through `/v1/object` into
+  `.gesta/cache/objects`. No changesets or store database are written, path and metadata escapes
+  are refused before any write, and the second run moves no bytes.
+
 ## [0.19.0] - 2026-12-16
 
 ### Added

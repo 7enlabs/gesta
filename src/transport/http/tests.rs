@@ -1930,6 +1930,7 @@ fn the_read_api_answers_every_query_the_cli_answers() {
     {
         let conn = crate::store::open_db(&dir).unwrap();
         crate::store::init_schema(&conn).unwrap();
+        crate::store::migrate(&conn).unwrap();
         conn.execute(
             "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
             [],
@@ -2006,6 +2007,47 @@ fn the_read_api_answers_every_query_the_cli_answers() {
         "blame: {}",
         String::from_utf8_lossy(&blame.body)
     );
+
+    let tree = read_api::tree(
+        &dir,
+        &read_api_req("/v1/tree", &[("rev", &id)]),
+        "t",
+        Some(&g),
+    );
+    assert_eq!(
+        tree.status,
+        200,
+        "tree: {}",
+        String::from_utf8_lossy(&tree.body)
+    );
+    let tree_doc =
+        crate::support::json::parse(&String::from_utf8_lossy(&tree.body)).expect("tree is JSON");
+    let tree_files = match crate::support::json::field(&tree_doc, "files") {
+        Some(crate::support::json::Json::Arr(items)) => items,
+        _ => panic!("tree has no files array"),
+    };
+    assert!(
+        tree_files.iter().any(|f| {
+            crate::support::json::field(f, "path").and_then(crate::support::json::as_str)
+                == Some("a.txt")
+        }),
+        "tree did not list a.txt"
+    );
+    let scoped_tree = grant_to_paths(&["a.txt"]);
+    let tree_scoped = read_api::tree(
+        &dir,
+        &read_api_req("/v1/tree", &[("rev", &id)]),
+        "t",
+        Some(&scoped_tree),
+    );
+    assert_eq!(tree_scoped.status, 403, "a path-scoped token read the tree");
+    let tree_escape = read_api::tree(
+        &dir,
+        &read_api_req("/v1/tree", &[("rev", &id), ("path", "../a.txt")]),
+        "t",
+        Some(&g),
+    );
+    assert_eq!(tree_escape.status, 400, "a tree path escaped the root");
 
     let diff = read_api::diff(
         &dir,

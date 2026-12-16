@@ -138,6 +138,37 @@ pub(super) fn history(
     })
 }
 
+pub(super) fn tree(
+    root: &Path,
+    req: &Request,
+    who: &str,
+    grant: Option<&crate::transport::auth::Grant>,
+) -> Response {
+    gated!(root, who, grant, conn, {
+        let prefix = match req.param("path") {
+            Some(p) if !p.trim().is_empty() => match repo_path(root, p) {
+                Ok(path) => Some(path),
+                Err(r) => return r,
+            },
+            _ => None,
+        };
+        let rev = req.param("rev").filter(|r| !r.trim().is_empty());
+        match crate::cli::ls_json_value(&conn, rev, prefix.as_deref()) {
+            Ok(v) => {
+                log_access(
+                    root,
+                    who,
+                    "tree",
+                    prefix.as_deref().unwrap_or("-"),
+                    rev.unwrap_or("HEAD"),
+                );
+                Response::ok_json(crate::cli::jsonutil::with_schema(v))
+            }
+            Err(e) => failed(e),
+        }
+    })
+}
+
 pub(super) fn blame(
     root: &Path,
     req: &Request,

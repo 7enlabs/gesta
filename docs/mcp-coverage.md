@@ -60,6 +60,7 @@ no longer appears in `src/transport/mcp.rs`.
 | `remote` | CLI | remote administration |
 | `forge` | CLI | forge REST administration |
 | `secret` | CLI | credential store |
+| `fetch-tree` | CLI | protocol plumbing; checkouts files over the read API |
 | `fetch-object` | CLI | protocol plumbing |
 | `queue` | CLI | review queue |
 | `land` | CLI | landing a reviewed change |

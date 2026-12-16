@@ -772,3 +772,83 @@ pub fn fetch_object(base: &str, id: &str, token: Option<&str>) -> ZResult<Vec<u8
         ))),
     }
 }
+
+fn encode_query(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// List one revision's files from a remote that serves `/v1/tree`.
+///
+/// The answer is the same `(path, hash)` list `gesta ls --json` prints locally, so a reader can
+/// fetch only the blobs it needs instead of the whole bundle.
+pub fn fetch_tree(
+    base: &str,
+    rev: &str,
+    path: Option<&str>,
+    token: Option<&str>,
+) -> ZResult<Vec<(String, String)>> {
+    let mut url = format!(
+        "{}/v1/tree?rev={}",
+        base.trim_end_matches('/'),
+        encode_query(rev)
+    );
+    if let Some(p) = path {
+        url.push_str("&path=");
+        url.push_str(&encode_query(p));
+    }
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if let Some(t) = token {
+        headers.push(("Authorization".to_string(), format!("Bearer {}", t)));
+    }
+    let (status, body) = request_with_headers("GET", &url, &headers, None)?;
+    match status {
+        200 => {}
+        401 | 403 => {
+            return Err(crate::bad(format!(
+                "the remote refused this token for tree {}: {}",
+                rev,
+                String::from_utf8_lossy(&body).trim()
+            )))
+        }
+        other => {
+            return Err(crate::bad(format!(
+                "the remote answered {} for tree {}: {}",
+                other,
+                rev,
+                String::from_utf8_lossy(&body).trim()
+            )))
+        }
+    }
+    let text = std::str::from_utf8(&body)
+        .map_err(|_| crate::bad("the remote sent a tree list that is not UTF-8".to_string()))?;
+    let doc = crate::support::json::parse(text)
+        .map_err(|e| crate::bad(format!("the remote sent an unreadable tree list: {}", e)))?;
+    let files = match crate::support::json::field(&doc, "files") {
+        Some(crate::support::json::Json::Arr(items)) => items,
+        _ => {
+            return Err(crate::bad(
+                "the remote's tree list has no files array".to_string(),
+            ))
+        }
+    };
+    let mut out = Vec::with_capacity(files.len());
+    for item in files {
+        let path = crate::support::json::field(item, "path")
+            .and_then(crate::support::json::as_str)
+            .ok_or_else(|| crate::bad("a tree entry has no path".to_string()))?;
+        let hash = crate::support::json::field(item, "hash")
+            .and_then(crate::support::json::as_str)
+            .ok_or_else(|| crate::bad("a tree entry has no hash".to_string()))?;
+        out.push((path.to_string(), hash.to_string()));
+    }
+    Ok(out)
+}
