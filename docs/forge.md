@@ -25,6 +25,7 @@ Flags:
   the shell history and in `ps`.
 - `--user` sets the username paired with the token. GitHub and Gitea ignore it. GitLab wants `oauth2`.
 - `--json` prints the ref and whether the remote took it.
+- `--force` allows an update that is not a fast-forward, as `git push --force` does.
 - `--all` pushes every branch, each to a ref of the same name, in **one** request and one pack. A
   branch the remote already holds at the same commit is skipped rather than sent again, and a push with
   nothing to send says so instead of printing a success message. Two branches need two invocations
@@ -118,9 +119,11 @@ question is what a git client reads, not what this client believes it sent.
 
 ## Limits
 
-- **No force push.** The command carries the old id the remote advertised, so a non-fast-forward
-  update is refused by the remote. Sending `--force` is not implemented, and adding it means sending
-  the old id the client *wants*, which is a different decision from reading the one the remote gave.
+- **Force push is explicit.** The receive-pack protocol has no force bit: git decides on the client
+  whether a non-fast-forward update may be sent, and the server only checks that the old id matches
+  what it holds. `forge push` refuses a non-fast-forward update locally before sending anything;
+  `--force` sends the update with the remote's current id as the old id, the same request
+  `git push --force` makes. A remote policy can still reject that request, as it would reject git.
 - **Fetch has its own command.** `gesta forge pull` fetches a branch from a forge that speaks this
   tool's bundle route or git's smart HTTP protocol; `forge push` is the write side.
 - **Only github.com is verified.** GitLab and Gitea take the same request shape with a different URL
