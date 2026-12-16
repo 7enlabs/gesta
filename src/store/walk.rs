@@ -653,6 +653,67 @@ pub fn scan_files_all(
     scan_files_inner(root, rules, exclude, true, &[])
 }
 
+/// Scan one directory subtree, returning paths relative to `root`.
+///
+/// Used when the watcher reports a directory change: its children may have been created before the
+/// watch on it existed, so the journal cannot name them. Walking only this subtree applies the same
+/// ignore rules, skipped directories and subrepository exclusions as the full walk, and lets the
+/// caller refresh the stat cache for those files without re-reading the whole repository.
+pub fn scan_subtree(
+    root: &Path,
+    rel: &str,
+    rules: &IgnoreRules,
+    exclude: &[String],
+    descend_conventions: bool,
+) -> std::io::Result<Vec<(String, fs::Metadata)>> {
+    let mut out = Vec::new();
+    let start = root.join(rel);
+    if !fs::symlink_metadata(&start)
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
+        return Ok(out);
+    }
+    let mut stack: Vec<(PathBuf, String)> = vec![(start, rel.to_string())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let child = format!("{}/{}", prefix, name);
+            let ftype = match entry.file_type() {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            let is_dir = ftype.is_dir();
+            if is_dir {
+                let is_convention = CONVENTION_DIRS.contains(&name.as_ref());
+                let is_vcs = SKIP_DIRS.contains(&name.as_ref()) && !is_convention;
+                if is_vcs || (is_convention && !descend_conventions) {
+                    continue;
+                }
+            }
+            if rules.is_ignored(&child, is_dir) {
+                continue;
+            }
+            if is_dir {
+                if is_inside_sub(&child, exclude) {
+                    continue;
+                }
+                stack.push((entry.path(), child));
+                continue;
+            }
+            if let Ok(md) = entry.metadata() {
+                out.push((child, md));
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn scan_files_inner(
     root: &Path,
     rules: &IgnoreRules,

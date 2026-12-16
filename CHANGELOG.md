@@ -18,15 +18,23 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Added
 
+- `copies` is a lazy derived kind: an added path whose content already exists unchanged at another
+  path in the first parent is reported as a copy (`from`, `to`, `similarity` 1.0), and the result is
+  cached in `derived_data` at version 1. `gesta derived copies <changeset>` reads it.
+- `skip_list` is a lazy derived kind storing the first-parent ancestors at distances 1, 2, 4, ...;
+  deriving it fills the missing first-parent chain. `ancestor_at_distance` answers the nth ancestor
+  from those lists (`gesta derived skip_list <changeset>` reads the stored list).
 - `renames` is the first lazy derived kind: `detect_renames` at the default 0.5 threshold caches its
   result in `derived_data` (JSON, version 1) and reuses it on later reads; other thresholds are
   computed directly and not stored. The kind declares `ParentNeed::None` so deriving it never walks
   the parent chain, and cache writes are best effort so a read-only store still answers.
 - Watched commits: `changeset create` uses a running `gesta watch` journal to re-hash only dirty
   paths and answers the rest from the worktree cache, instead of walking and statting every
-  tracked file. A journal overflow, directory event, missing cache entry for an existing tracked
-  path, or no watcher falls back to the full scan; file modes are preserved for unchanged tracked
-  paths and read for changed or new ones. `bench/watch_commit.py` checks both paths.
+  tracked file. A directory event rescans only that directory subtree, refreshing its cache rows
+  from stat hits and dropping entries that disappeared; a journal overflow, a directory with no
+  readable walk, a missing cache entry for an existing tracked path, or no watcher falls back to
+  the full scan; file modes are preserved for unchanged tracked paths and read for changed or new
+  ones. `bench/watch_commit.py` checks both paths.
 - Sparse checkout over the read API: `GET /v1/tree?rev=&path=` returns the same `(path, hash)`
   listing `gesta ls --json` prints, and `gesta fetch-tree <rev> --path <prefix> --dest <dir>
   --remote <url>` fetches only that subtree's missing blobs through `/v1/object` into

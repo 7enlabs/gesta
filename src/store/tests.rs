@@ -951,6 +951,47 @@ fn a_dirty_scan_updates_only_the_paths_it_was_given() {
 }
 
 #[test]
+fn a_dirty_directory_rescans_only_that_subtree() {
+    let (conn, root) = gc_disk_repo("dirty-dir");
+    std::fs::write(root.join("keep.txt"), "keep\n").unwrap();
+    std::fs::create_dir_all(root.join("old")).unwrap();
+    std::fs::write(root.join("old/gone.txt"), "gone\n").unwrap();
+    let rules = crate::store::walk::IgnoreRules::new(Vec::new());
+    let attrs = crate::support::attributes::Rules::load(&root);
+    let first =
+        crate::store::cache::scan_with_cache_opts(&conn, &root, &rules, &attrs, false).unwrap();
+    assert_eq!(first.files.len(), 2);
+
+    // A directory created with files in the same burst: the journal only names the directory.
+    std::fs::create_dir_all(root.join("new/sub")).unwrap();
+    std::fs::write(root.join("new/a.txt"), "alpha\n").unwrap();
+    std::fs::write(root.join("new/sub/b.txt"), "beta\n").unwrap();
+    // An existing directory gains a file and loses one, still reported as one directory event.
+    std::fs::write(root.join("old/next.txt"), "next\n").unwrap();
+    std::fs::remove_file(root.join("old/gone.txt")).unwrap();
+
+    let dirty = ["new".to_string(), "old".to_string()];
+    let scan = crate::store::cache::scan_with_dirty(&conn, &root, &rules, &attrs, &dirty)
+        .unwrap()
+        .expect("a directory event must not fall back to the full walk");
+    let paths: Vec<&str> = scan.files.iter().map(|f| f.rel.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec!["keep.txt", "new/a.txt", "new/sub/b.txt", "old/next.txt"]
+    );
+    assert_eq!(
+        scan.rehashed, 3,
+        "only files inside the two subtrees changed"
+    );
+    assert_eq!(
+        scan.cached, 1,
+        "keep.txt stays a cache hit and is never rehashed"
+    );
+    drop(conn);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn repo_state_upsert() {
     let conn = mem_db();
     set_state(&conn, "current_branch", "main").unwrap();

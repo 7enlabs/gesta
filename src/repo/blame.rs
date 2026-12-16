@@ -568,6 +568,9 @@ pub fn recompute_blame(conn: &Connection, files: &[(String, String, Option<bool>
     )?;
     let change = crate::repo::derived::DerivedChange {
         changeset_id: changeset_id.clone(),
+        // Blame needs only its parent values below; loading the parent ids here would add a
+        // statement to every commit, and the statement-count gate says no.
+        parents: Vec::new(),
         paths: files
             .iter()
             .map(|(path, hash, prior)| crate::repo::derived::ChangedPath {

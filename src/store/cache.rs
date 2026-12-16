@@ -133,6 +133,12 @@ pub fn scan_with_dirty(
     let mut unreadable: Vec<String> = Vec::new();
     let mut modes: FxHashMap<String, String> = FxHashMap::default();
     let mut rehashed = 0usize;
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    let excluded = crate::store::walk::excluded_paths(conn, root);
+    let descend_conventions = crate::repo_dir(root).join("track-conventions").exists();
 
     for rel in dirty {
         if rel.is_empty()
@@ -150,10 +156,58 @@ pub fn scan_with_dirty(
             }
         };
         if meta.is_dir() {
-            // A directory's children are not in the journal: the watch was added when the directory
-            // appeared, and files created in that same burst can predate it. One full scan is the
-            // honest answer, and it is what a new directory costs.
-            return Ok(None);
+            // A directory's children are not in the journal: the watch on it was added after some
+            // of them were created. Rescan just this subtree and refresh the cache entries; files
+            // outside it keep their cached hashes.
+            let walked = match crate::store::walk::scan_subtree(
+                root,
+                rel,
+                rules,
+                &excluded,
+                descend_conventions,
+            ) {
+                Ok(files) => files,
+                Err(_) => return Ok(None),
+            };
+            let prefix = format!("{}/", rel);
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (child, child_meta) in walked {
+                seen.insert(child.clone());
+                let mtime = child_meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos() as i64)
+                    .unwrap_or(0);
+                let size = child_meta.len() as i64;
+                let symlink = child_meta.file_type().is_symlink();
+                if let Some((cm, cs, _)) = known.get(&child) {
+                    let young = now_ns.saturating_sub(mtime) < RACY_WINDOW_NS;
+                    if *cm == mtime && *cs == size && !young && !symlink {
+                        modes.insert(child.clone(), mode_of(&child_meta));
+                        continue;
+                    }
+                }
+                match dirty_file_hash(&child, &child_meta, attrs, root) {
+                    Ok(hash) => {
+                        known.insert(child.clone(), (mtime, size, hash.clone()));
+                        pending.push((child.clone(), mtime, size, hash));
+                        modes.insert(child.clone(), mode_of(&child_meta));
+                        rehashed += 1;
+                    }
+                    Err(e) => unreadable.push(format!("{}: {}", child, e)),
+                }
+            }
+            let stale: Vec<String> = known
+                .keys()
+                .filter(|k| k.starts_with(&prefix) && !seen.contains(*k))
+                .cloned()
+                .collect();
+            for path in stale {
+                known.remove(&path);
+                removed.push(path);
+            }
+            continue;
         }
         if rules.is_ignored(rel, false) {
             continue;
