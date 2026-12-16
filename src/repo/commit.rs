@@ -114,7 +114,44 @@ pub fn create_changeset_scoped(
     let staged = crate::repo::stage::build(conn, root, &branch, hunks)?;
 
     let attrs = crate::support::attributes::Rules::load(root);
-    let scanned = crate::store::cache::scan_with_cache_paths(conn, root, &rules, &attrs, &wanted)?;
+    // A running watcher already recorded which paths changed since the last full scan. Its journal
+    // is exact for file events, so use it and hash only those paths; a journal overflow, a directory
+    // event, or a cache that does not cover an existing tracked path falls back to the full walk.
+    let scanned = {
+        let dirty = if wanted.is_empty() {
+            crate::store::watch::DirtyBatch::begin(root)?
+        } else {
+            None
+        };
+        let mut from_dirty = None;
+        if let Some(batch) = &dirty {
+            if !batch.all {
+                if let Some(scan) =
+                    crate::store::cache::scan_with_dirty(conn, root, &rules, &attrs, &batch.paths)?
+                {
+                    let have: std::collections::HashSet<&str> =
+                        scan.files.iter().map(|f| f.rel.as_str()).collect();
+                    let stale = committed.keys().any(|path| {
+                        scope.contains(path)
+                            && !have.contains(path.as_str())
+                            && root.join(path).exists()
+                    });
+                    if !stale {
+                        from_dirty = Some(scan);
+                    }
+                }
+            }
+        }
+        if let Some(batch) = dirty {
+            batch.finish()?;
+        }
+        match from_dirty {
+            Some(scan) => scan,
+            None => {
+                crate::store::cache::scan_with_cache_paths(conn, root, &rules, &attrs, &wanted)?
+            }
+        }
+    };
     if let Some(first) = scanned.unreadable.first() {
         return Err(bad(format!(
             "cannot read {} ({} more)",
@@ -149,10 +186,21 @@ pub fn create_changeset_scoped(
         // Windows has no executable bit to read. A checkout there reports 100644 for a file git
         // recorded as 100755; using that report would strip the bit on the next commit. Preserve the
         // committed mode when the platform cannot see it; a real mode change remains a Unix job.
-        let mode = if cfg!(windows) && old_hash.is_some() && old_mode != "100644" {
+        //
+        // A watcher scan returns modes only for the paths it rehashed. A tracked path with no mode
+        // answer is unchanged and keeps its committed mode; an untracked one is stat'd here because
+        // it is a change the scan did not need to hash (`scan_with_dirty` already included its hash
+        // in the known cache).
+        let mode = if !f.mode.is_empty()
+            && !(cfg!(windows) && old_hash.is_some() && old_mode != "100644")
+        {
+            f.mode.clone()
+        } else if old_hash.is_some() {
             old_mode.to_string()
         } else {
-            f.mode.clone()
+            std::fs::symlink_metadata(root.join(&f.rel))
+                .map(|m| crate::store::cache::mode_of(&m))
+                .unwrap_or_else(|_| "100644".to_string())
         };
         let mode_changed = old_mode != mode;
         // A staged path is recorded with the bytes of its chosen hunks, not with the hash the walk
