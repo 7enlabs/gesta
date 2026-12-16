@@ -151,6 +151,29 @@ fn safe_tree_path(rel: &str) -> ZResult<PathBuf> {
     Ok(out)
 }
 
+/// Resolve one tree entry inside `dest`, refusing to write through a symlink already present in
+/// `dest` (a previous checkout or a prepared directory can make `dest/src` a link to elsewhere).
+fn checked_target(dest: &Path, rel_path: &Path) -> ZResult<PathBuf> {
+    let mut cur = dest.to_path_buf();
+    for part in rel_path.components() {
+        cur.push(part);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(bad(format!(
+                    "refusing to write through symlink {}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+    let target = dest.join(rel_path);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| bad(format!("cannot create {}: {}", parent.display(), e)))?;
+    }
+    Ok(target)
+}
+
 /// Check out one revision's files through the object cache, without fetching history.
 ///
 /// The remote answers `/v1/tree` with the same `(path, hash)` list `ls --json` prints, then each
@@ -224,11 +247,7 @@ pub fn cmd_fetch_tree(
         } else {
             wire += 1;
         }
-        let target = dest.join(rel_path);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| bad(format!("cannot create {}: {}", parent.display(), e)))?;
-        }
+        let target = checked_target(dest, rel_path)?;
         let tmp = target.with_extension(format!("{}.gesta-part", std::process::id()));
         fs::write(&tmp, &bytes)
             .map_err(|e| bad(format!("cannot write {}: {}", tmp.display(), e)))?;
@@ -269,5 +288,33 @@ mod tests {
         ] {
             assert!(safe_tree_path(bad).is_err(), "{:?} was accepted", bad);
         }
+    }
+
+    #[test]
+    fn checked_target_creates_missing_parents() {
+        let root = std::env::temp_dir().join(format!("gesta-ftree-parents-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let target = checked_target(&root, Path::new("a/b/c.txt")).unwrap();
+        assert!(target.parent().unwrap().is_dir());
+        assert_eq!(target, root.join("a/b/c.txt"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_target_refuses_a_symlinked_component_in_dest() {
+        let root = std::env::temp_dir().join(format!("gesta-ftree-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dest = root.join("dest");
+        let outside = root.join("outside");
+        fs::create_dir_all(&dest).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("src")).unwrap();
+        let err = checked_target(&dest, Path::new("src/a.txt"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("symlink"), "err: {err}");
+        assert!(!outside.join("a.txt").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }
