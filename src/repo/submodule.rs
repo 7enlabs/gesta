@@ -537,10 +537,10 @@ pub fn resolve_proxied(root: &Path, path: &str) -> Result<std::path::PathBuf, St
         let proxies = serve_proxies(&current);
         let mut best: Option<(usize, std::path::PathBuf)> = None;
         for (url, dir) in proxies {
-            if base == url || base.ends_with(&format!("/{url}")) {
-                if best.as_ref().is_none_or(|(len, _)| url.len() > *len) {
-                    best = Some((url.len(), dir));
-                }
+            if (base == url || base.ends_with(&format!("/{url}")))
+                && best.as_ref().is_none_or(|(len, _)| url.len() > *len)
+            {
+                best = Some((url.len(), dir));
             }
         }
         let Some((_, child)) = best else {
