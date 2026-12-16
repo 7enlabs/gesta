@@ -359,6 +359,11 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
          AND count <> (SELECT COUNT(*) FROM worktree_cache)",
         [],
     )?;
+    // The overlay is only meaningful over a live pack; a dropped or missing pack leaves it orphaned.
+    conn.execute(
+        "DELETE FROM cache_patch WHERE NOT EXISTS (SELECT 1 FROM cache_pack WHERE only_row = 1)",
+        [],
+    )?;
     if std::env::var_os("GESTA_PROFILE").is_some() {
         eprintln!(
             "[p] gc packs: tree_pack {packed_trees_dropped}, cache_pack {packed_cache_dropped}"

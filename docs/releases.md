@@ -44,7 +44,7 @@ line, and the notes for both, on top of the page that recorded where 0.16.0 left
 Versioning is Semantic Versioning 2.0.0. For this project the public surface, and therefore what counts
 as breaking, is exactly five things:
 
-1. **The store format.** `SCHEMA_VERSION` in `src/store/mod.rs`, currently 14. A migration upgrades
+1. **The store format.** `SCHEMA_VERSION` in `src/store/mod.rs`, currently 16. A migration upgrades
    older stores on open; see the downgrade gap below.
 2. **The JSON contract.** Every document carries `"schema": "gesta@1"`. Changing a field name, or
    removing one, is breaking.

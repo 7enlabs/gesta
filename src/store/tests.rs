@@ -951,6 +951,132 @@ fn a_dirty_scan_updates_only_the_paths_it_was_given() {
 }
 
 #[test]
+fn a_packed_dirty_scan_patches_without_rewriting_the_base() {
+    // A packed cache plus a watcher journal must not expand 100,000 rows or drop the base blob on
+    // the first edit: touched paths go to `cache_patch`, the clean path merges base and patch,
+    // directory events mask disappeared children, and a full scan converges back to an empty patch.
+    let (conn, root) = gc_disk_repo("dirty-packed");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    for i in 0..520 {
+        let name = if i < 3 {
+            format!("sub/f{i}.txt")
+        } else {
+            format!("f{i:04}.txt")
+        };
+        let p = root.join(&name);
+        std::fs::write(&p, format!("v{i}\n")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    let rules = crate::store::walk::IgnoreRules::new(Vec::new());
+    let attrs = crate::support::attributes::Rules::load(&root);
+    let scan =
+        || crate::store::cache::scan_with_cache_opts(&conn, &root, &rules, &attrs, false).unwrap();
+    let _ = scan();
+    let second = scan();
+    assert_eq!(second.cached, 520);
+    assert_eq!(scan().cached, 520, "the packed base answers a clean scan");
+
+    let age = |p: &std::path::Path| {
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    };
+    std::fs::write(root.join("f0005.txt"), "changed\n").unwrap();
+    age(&root.join("f0005.txt"));
+    std::fs::remove_file(root.join("f0006.txt")).unwrap();
+    std::fs::write(root.join("new.txt"), "new\n").unwrap();
+    age(&root.join("new.txt"));
+    let dirty = [
+        "f0005.txt".to_string(),
+        "f0006.txt".to_string(),
+        "new.txt".to_string(),
+    ];
+    let patched = crate::store::cache::scan_with_dirty(&conn, &root, &rules, &attrs, &dirty)
+        .unwrap()
+        .expect("the packed base plus patch answers a file batch");
+    assert_eq!(patched.files.len(), 520);
+    assert_eq!(patched.rehashed, 2);
+    assert_eq!(patched.cached, 518);
+    let paths: Vec<&str> = patched.files.iter().map(|f| f.rel.as_str()).collect();
+    assert!(paths.binary_search(&"f0005.txt").is_ok());
+    assert!(paths.binary_search(&"f0006.txt").is_err());
+    assert!(paths.binary_search(&"new.txt").is_ok());
+    let f5 = patched.files.iter().find(|f| f.rel == "f0005.txt").unwrap();
+    assert_eq!(f5.hash, crate::store::hash_content("changed\n"));
+
+    let pack: i64 = conn
+        .query_row("SELECT count FROM cache_pack", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(pack, 520, "the base blob survives the dirty scan");
+    let base_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM worktree_cache", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(base_rows, 520, "base rows are not rewritten per edit");
+    let (patch_rows, tombstones): (i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(deleted), 0) FROM cache_patch",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(patch_rows, 3);
+    assert_eq!(tombstones, 1);
+
+    let clean = crate::store::cache::scan_with_dirty(&conn, &root, &rules, &attrs, &[])
+        .unwrap()
+        .expect("a clean journal still reads the packed base");
+    assert_eq!(clean.files.len(), 520);
+    assert_eq!(clean.rehashed, 0);
+    assert_eq!(clean.cached, 520);
+    assert_eq!(
+        clean
+            .files
+            .iter()
+            .find(|f| f.rel == "f0005.txt")
+            .unwrap()
+            .hash,
+        crate::store::hash_content("changed\n")
+    );
+    assert!(clean.files.iter().all(|f| f.rel != "f0006.txt"));
+    assert!(clean.files.iter().any(|f| f.rel == "new.txt"));
+
+    std::fs::remove_file(root.join("sub/f0.txt")).unwrap();
+    std::fs::write(root.join("sub/new.txt"), "sub new\n").unwrap();
+    age(&root.join("sub/new.txt"));
+    let dir_scan =
+        crate::store::cache::scan_with_dirty(&conn, &root, &rules, &attrs, &["sub".to_string()])
+            .unwrap()
+            .expect("a directory event rescans only its subtree");
+    assert_eq!(dir_scan.files.len(), 520);
+    assert_eq!(dir_scan.rehashed, 1);
+    assert_eq!(dir_scan.cached, 519);
+    let paths: Vec<&str> = dir_scan.files.iter().map(|f| f.rel.as_str()).collect();
+    assert!(paths.binary_search(&"sub/f0.txt").is_err());
+    assert!(paths.binary_search(&"sub/new.txt").is_ok());
+
+    let full = scan();
+    assert_eq!(full.files.len(), 520);
+    let leftover: i64 = conn
+        .query_row("SELECT COUNT(*) FROM cache_patch", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(leftover, 0, "a full scan clears the overlay");
+    let rebuilt = scan();
+    assert_eq!(rebuilt.cached, 520, "the rebuilt base answers again");
+
+    drop(conn);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_dirty_directory_rescans_only_that_subtree() {
     let (conn, root) = gc_disk_repo("dirty-dir");
     std::fs::write(root.join("keep.txt"), "keep\n").unwrap();

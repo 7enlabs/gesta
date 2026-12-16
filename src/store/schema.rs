@@ -626,6 +626,18 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             count    INTEGER NOT NULL,
             bytes    BLOB NOT NULL
         ) WITHOUT ROWID;
+        -- Dirty stat-cache updates layered over an unchanged `cache_pack`/`worktree_cache`
+        -- base. A watched scan writes only the touched paths here, so the base blob is not
+        -- rewritten on every edit. `deleted = 1` masks a path from the base; reads merge
+        -- base then patch. The base writers clear it with the pack; gc drops orphans.
+        CREATE TABLE IF NOT EXISTS cache_patch (
+            path          TEXT PRIMARY KEY,
+            mtime         INTEGER NOT NULL,
+            size          INTEGER NOT NULL,
+            hash          BLOB NOT NULL,
+            cache_version INTEGER NOT NULL,
+            deleted       INTEGER NOT NULL DEFAULT 0
+        ) WITHOUT ROWID;
 
         CREATE TABLE IF NOT EXISTS branch_tree_bin (
             branch  TEXT NOT NULL,
