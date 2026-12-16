@@ -436,7 +436,7 @@ fn scan_with_cache_opts_paths(
                     cached += 1;
                     files.push(ScannedFile {
                         rel,
-                        hash: ch.clone(),
+                        hash: ch,
                         content: String::new(),
                         mode: mode_of(&meta),
                     });

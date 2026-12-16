@@ -109,46 +109,58 @@ type TreeRows = Vec<(String, Option<String>)>;
 /// here is what makes a merge able to drop the path instead of falling through to an older tree that
 /// still has it.
 fn read_tree_rows(conn: &Connection, tid: &str) -> ZResult<Option<TreeRows>> {
-    let in_delta: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM tree_delta WHERE tree_id = ?1 LIMIT 1",
-            params![tid],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let table = if in_delta.is_some() {
-        "tree_delta"
-    } else {
-        let in_entries: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM tree_entries WHERE tree_id = ?1 LIMIT 1",
-                params![tid],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if in_entries.is_none() {
-            return Ok(None);
+    fn read(conn: &Connection, table: &str, tid: &str) -> ZResult<TreeRows> {
+        // The table name comes from the two constants at the call sites and never from a caller.
+        let sql = format!(
+            "SELECT d.path, COALESCE(o.hash, t.hash, g.hash)
+               FROM {table} d
+               LEFT JOIN objects o ON o.id = d.hash_id
+               LEFT JOIN object_tombstones t ON t.id = d.hash_id
+               LEFT JOIN dangling_names g ON g.entry_id = -d.hash_id
+              WHERE d.tree_id = ?1
+              ORDER BY d.path"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut out = Vec::new();
+        let rows = stmt.query_map(params![tid], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        for r in rows {
+            out.push(r?);
         }
-        "tree_entries"
-    };
-    // The table name comes from the two constants above and never from a caller.
-    let sql = format!(
-        "SELECT d.path, COALESCE(o.hash, t.hash, g.hash)
-           FROM {table} d
-           LEFT JOIN objects o ON o.id = d.hash_id
-           LEFT JOIN object_tombstones t ON t.id = d.hash_id
-           LEFT JOIN dangling_names g ON g.entry_id = -d.hash_id
-          WHERE d.tree_id = ?1
-          ORDER BY d.path"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let mut out: TreeRows = Vec::with_capacity(4096);
-    let rows = stmt.query_map(params![tid], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-    })?;
-    for r in rows {
-        out.push(r?);
+        Ok(out)
     }
+    // A folded tree keeps its flat rows in `tree_entries`, but the fold leaves the last overlay's
+    // rows in `tree_delta` beside them. Both contribute, the overlay winning on a shared path, the
+    // same answer the view's UNION ALL and depth ranking give. Reading only one table loses the
+    // whole flat tree when a single overlay row is present.
+    let delta = read(conn, "tree_delta", tid)?;
+    let entries = read(conn, "tree_entries", tid)?;
+    if delta.is_empty() && entries.is_empty() {
+        return Ok(None);
+    }
+    if delta.is_empty() {
+        return Ok(Some(entries));
+    }
+    if entries.is_empty() {
+        return Ok(Some(delta));
+    }
+    let mut out = Vec::with_capacity(entries.len() + delta.len());
+    let mut d = delta.into_iter().peekable();
+    let mut e = entries.into_iter().peekable();
+    while let (Some(a), Some(b)) = (d.peek(), e.peek()) {
+        let ord = a.0.cmp(&b.0);
+        match ord {
+            std::cmp::Ordering::Less => out.push(d.next().unwrap()),
+            std::cmp::Ordering::Greater => out.push(e.next().unwrap()),
+            std::cmp::Ordering::Equal => {
+                out.push(d.next().unwrap());
+                e.next();
+            }
+        }
+    }
+    out.extend(d);
+    out.extend(e);
     Ok(Some(out))
 }
 
