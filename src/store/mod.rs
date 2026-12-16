@@ -55,7 +55,7 @@ pub fn db_path(root: &Path) -> PathBuf {
 /// paying the migration cost on every open - and, worse, a table added without the bump is never
 /// created on those repositories at all, so the first query against it answers `no such table`.
 /// That is what happened to `checkpoints` when it landed under a stale `8`.
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 
 /// Environment variable holding the store passphrase. Empty or unset means a plaintext store.
 pub const STORE_PASSPHRASE_ENV: &str = "GESTA_STORE_PASSPHRASE";

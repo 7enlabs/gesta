@@ -127,6 +127,9 @@ pub fn scan_with_dirty(
     attrs: &crate::support::attributes::Rules,
     dirty: &[String],
 ) -> ZResult<Option<ScanResult>> {
+    if let Some(base) = load_cache_packed(conn)? {
+        return scan_dirty_packed(conn, root, rules, attrs, dirty, base);
+    }
     let mut known: FxHashMap<String, (i64, i64, String)> = load_cache(conn)?;
     let mut pending: Vec<(String, i64, i64, String)> = Vec::new();
     let mut removed: Vec<String> = Vec::new();
@@ -253,6 +256,7 @@ pub fn scan_with_dirty(
             }
         }
         tx.execute("DELETE FROM cache_pack", [])?;
+        tx.execute("DELETE FROM cache_patch", [])?;
         tx.commit()?;
     }
     for rel in &removed {
@@ -272,6 +276,366 @@ pub fn scan_with_dirty(
         .collect();
     files.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));
     let cached = files.len().saturating_sub(rehashed);
+    Ok(Some(ScanResult {
+        files,
+        rehashed,
+        unreadable,
+        cached,
+        skipped_dirs: Vec::new(),
+    }))
+}
+
+/// A cached file's `(mtime, size, hash)`, with `None` meaning "deleted by the patch overlay".
+type CacheEntry = (i64, i64, String);
+type CacheOverlay = FxHashMap<String, Option<CacheEntry>>;
+
+/// Cached hash for `path` over the packed base, then the persisted patch, then this scan's
+/// in-memory changes.
+fn lookup_cache(
+    base: &crate::store::statpack::PackedStats,
+    patch: &CacheOverlay,
+    overlay: &CacheOverlay,
+    path: &str,
+) -> Option<CacheEntry> {
+    if let Some(hit) = overlay.get(path) {
+        return hit.clone();
+    }
+    if let Some(hit) = patch.get(path) {
+        return hit.clone();
+    }
+    base.get(path)
+        .map(|e| (e.mtime, e.size, e.hash.to_string()))
+}
+
+/// Resolve the packed base against a sparse patch and return the sorted scan files.
+///
+/// The base is sorted and the patch is small, so sorting only the patch and doing one merge
+/// pass beats expanding the base into a 100,000-entry hash map on every watched status.
+fn materialize_cache(
+    base: Option<&crate::store::statpack::PackedStats>,
+    updates: &CacheOverlay,
+    modes: &FxHashMap<String, String>,
+) -> Vec<ScannedFile> {
+    let mut keys: Vec<&str> = updates.keys().map(|k| k.as_str()).collect();
+    keys.sort_unstable();
+    let mut files = Vec::with_capacity(base.map_or(keys.len(), |b| b.len() + keys.len()));
+    let mut bi = 0usize;
+    let mut ki = 0usize;
+    let base_len = base.map_or(0, |b| b.len());
+    let emit = |files: &mut Vec<ScannedFile>, rel: &str, hash: String| {
+        files.push(ScannedFile {
+            mode: modes.get(rel).cloned().unwrap_or_default(),
+            rel: rel.to_string(),
+            hash,
+            content: String::new(),
+        });
+    };
+    loop {
+        let bp = if bi < base_len {
+            base.map(|b| b.path_at(bi))
+        } else {
+            None
+        };
+        let kp = keys.get(ki).copied();
+        match (bp, kp) {
+            (None, None) => break,
+            (None, Some(k)) => {
+                if let Some(Some((_, _, hash))) = updates.get(k) {
+                    emit(&mut files, k, hash.clone());
+                }
+                ki += 1;
+            }
+            (Some(b), None) => {
+                let e = base.expect("base_len checked").entry(bi);
+                emit(&mut files, b, e.hash.to_string());
+                bi += 1;
+            }
+            (Some(b), Some(k)) => match b.cmp(k) {
+                std::cmp::Ordering::Less => {
+                    let e = base.expect("base_len checked").entry(bi);
+                    emit(&mut files, b, e.hash.to_string());
+                    bi += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    if let Some(Some((_, _, hash))) = updates.get(k) {
+                        emit(&mut files, k, hash.clone());
+                    }
+                    ki += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    if let Some(Some((_, _, hash))) = updates.get(k) {
+                        emit(&mut files, k, hash.clone());
+                    }
+                    bi += 1;
+                    ki += 1;
+                }
+            },
+        }
+    }
+    files
+}
+
+fn load_cache_patch(conn: &Connection) -> ZResult<CacheOverlay> {
+    let mut out = CacheOverlay::default();
+    let mut stmt = conn.prepare(
+        "SELECT path, mtime, size, hash, deleted FROM cache_patch WHERE cache_version = ?1",
+    )?;
+    let rows = stmt.query_map([CACHE_VERSION], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, Vec<u8>>(3)?,
+            r.get::<_, i64>(4)?,
+        ))
+    })?;
+    for row in rows {
+        let (path, mtime, size, hash, deleted) = row?;
+        if deleted != 0 {
+            out.insert(path, None);
+        } else {
+            out.insert(path, Some((mtime, size, hex::encode(hash))));
+        }
+    }
+    Ok(out)
+}
+
+fn mask_base_prefix(
+    base: &crate::store::statpack::PackedStats,
+    patch: &CacheOverlay,
+    overlay: &mut CacheOverlay,
+    removed: &mut Vec<String>,
+    prefix: &str,
+) {
+    let start = base.lower_bound(prefix);
+    for i in start..base.len() {
+        let p = base.path_at(i);
+        if !p.starts_with(prefix) {
+            break;
+        }
+        removed.push(p.to_string());
+        overlay.insert(p.to_string(), None);
+    }
+    let candidates: Vec<String> = patch
+        .iter()
+        .filter(|(k, v)| k.starts_with(prefix) && v.is_some())
+        .map(|(k, _)| k.clone())
+        .chain(
+            overlay
+                .iter()
+                .filter(|(k, v)| k.starts_with(prefix) && v.is_some())
+                .map(|(k, _)| k.clone())
+                .collect::<Vec<_>>(),
+        )
+        .collect();
+    for p in candidates {
+        removed.push(p.clone());
+        overlay.insert(p, None);
+    }
+}
+
+/// Dirty scan against a packed base. The base blob and `worktree_cache` rows stay untouched;
+/// only touched paths are written to `cache_patch`, so an edit does not rewrite 10 MB of blob
+/// or force the next status back to loading 100,000 rows.
+fn scan_dirty_packed(
+    conn: &Connection,
+    root: &Path,
+    rules: &IgnoreRules,
+    attrs: &crate::support::attributes::Rules,
+    dirty: &[String],
+    base: crate::store::statpack::PackedStats,
+) -> ZResult<Option<ScanResult>> {
+    let t0 = std::time::Instant::now();
+    let mut patch = load_cache_patch(conn)?;
+    // ponytail: the patch is a sorted-row read per status; cap it at a quarter of the base so a
+    // long-lived watcher editing most of the tree falls back to one full scan that rebuilds the
+    // blob. Upgrade to compaction in place if patch reads ever show up in profiles below this.
+    if patch.len() > (base.len() / 4).max(1024) {
+        return Ok(None);
+    }
+    if dirty.is_empty() {
+        let empty = FxHashMap::default();
+        let files = materialize_cache(Some(&base), &patch, &empty);
+        let cached = files.len();
+        if std::env::var_os("GESTA_PROFILE").is_some() {
+            eprintln!(
+                "[p] dirty packed scan {} ms, {} rows, patch={}",
+                t0.elapsed().as_millis(),
+                cached,
+                patch.len()
+            );
+        }
+        return Ok(Some(ScanResult {
+            files,
+            rehashed: 0,
+            unreadable: Vec::new(),
+            cached,
+            skipped_dirs: Vec::new(),
+        }));
+    }
+
+    let mut overlay: CacheOverlay = CacheOverlay::default();
+    let mut pending: Vec<(String, i64, i64, String)> = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
+    let mut unreadable: Vec<String> = Vec::new();
+    let mut modes: FxHashMap<String, String> = FxHashMap::default();
+    let mut rehashed = 0usize;
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    let excluded = crate::store::walk::excluded_paths(conn, root);
+    let descend_conventions = crate::repo_dir(root).join("track-conventions").exists();
+
+    for rel in dirty {
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.split('/').any(|c| c == ".." || c == ".gesta")
+        {
+            return Ok(None);
+        }
+        let abs = root.join(rel);
+        let meta = match std::fs::symlink_metadata(&abs) {
+            Ok(m) => m,
+            Err(_) => {
+                let prefix = format!("{}/", rel);
+                removed.push(rel.clone());
+                overlay.insert(rel.clone(), None);
+                mask_base_prefix(&base, &patch, &mut overlay, &mut removed, &prefix);
+                continue;
+            }
+        };
+        if meta.is_dir() {
+            let walked = match crate::store::walk::scan_subtree(
+                root,
+                rel,
+                rules,
+                &excluded,
+                descend_conventions,
+            ) {
+                Ok(files) => files,
+                Err(_) => return Ok(None),
+            };
+            let prefix = format!("{}/", rel);
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (child, child_meta) in walked {
+                seen.insert(child.clone());
+                let mtime = child_meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos() as i64)
+                    .unwrap_or(0);
+                let size = child_meta.len() as i64;
+                let symlink = child_meta.file_type().is_symlink();
+                if let Some((cm, cs, _)) = lookup_cache(&base, &patch, &overlay, &child) {
+                    let young = now_ns.saturating_sub(mtime) < RACY_WINDOW_NS;
+                    if cm == mtime && cs == size && !young && !symlink {
+                        modes.insert(child.clone(), mode_of(&child_meta));
+                        continue;
+                    }
+                }
+                match dirty_file_hash(&child, &child_meta, attrs, root) {
+                    Ok(hash) => {
+                        overlay.insert(child.clone(), Some((mtime, size, hash.clone())));
+                        pending.push((child.clone(), mtime, size, hash));
+                        modes.insert(child.clone(), mode_of(&child_meta));
+                        rehashed += 1;
+                    }
+                    Err(e) => unreadable.push(format!("{}: {}", child, e)),
+                }
+            }
+            // Mask every base or patch path under this directory that the rescan did not see.
+            let mut stale: Vec<String> = Vec::new();
+            let start = base.lower_bound(&prefix);
+            for i in start..base.len() {
+                let p = base.path_at(i);
+                if !p.starts_with(&prefix) {
+                    break;
+                }
+                if !seen.contains(p) {
+                    stale.push(p.to_string());
+                }
+            }
+            for (k, v) in patch.iter() {
+                if k.starts_with(&prefix) && v.is_some() && !seen.contains(k) {
+                    stale.push(k.clone());
+                }
+            }
+            for (k, v) in overlay.iter() {
+                if k.starts_with(&prefix) && v.is_some() && !seen.contains(k) {
+                    stale.push(k.clone());
+                }
+            }
+            for path in stale {
+                removed.push(path.clone());
+                overlay.insert(path, None);
+            }
+            continue;
+        }
+        if rules.is_ignored(rel, false) {
+            continue;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
+        let size = meta.len() as i64;
+        match dirty_file_hash(rel, &meta, attrs, root) {
+            Ok(hash) => {
+                overlay.insert(rel.clone(), Some((mtime, size, hash.clone())));
+                pending.push((rel.clone(), mtime, size, hash));
+                modes.insert(rel.clone(), mode_of(&meta));
+                rehashed += 1;
+            }
+            Err(e) => unreadable.push(format!("{}: {}", rel, e)),
+        }
+    }
+
+    if !pending.is_empty() || !removed.is_empty() {
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut upsert = tx.prepare(
+                "INSERT INTO cache_patch(path, mtime, size, hash, cache_version, deleted)
+                 VALUES(?1, ?2, ?3, ?4, ?5, 0)
+                 ON CONFLICT(path) DO UPDATE SET mtime = excluded.mtime,
+                                                 size = excluded.size,
+                                                 hash = excluded.hash,
+                                                 cache_version = excluded.cache_version,
+                                                 deleted = 0",
+            )?;
+            for (rel, m, sz, h) in &pending {
+                upsert.execute(params![rel, m, sz, cache_hash(h), CACHE_VERSION])?;
+            }
+            let mut tombstone = tx.prepare(
+                "INSERT INTO cache_patch(path, mtime, size, hash, cache_version, deleted)
+                 VALUES(?1, 0, 0, X'', ?2, 1)
+                 ON CONFLICT(path) DO UPDATE SET cache_version = excluded.cache_version,
+                                                 deleted = 1",
+            )?;
+            for rel in &removed {
+                tombstone.execute(params![rel, CACHE_VERSION])?;
+            }
+        }
+        tx.commit()?;
+    }
+    for (k, v) in overlay {
+        patch.insert(k, v);
+    }
+    let files = materialize_cache(Some(&base), &patch, &modes);
+    let cached = files.len().saturating_sub(rehashed);
+    if std::env::var_os("GESTA_PROFILE").is_some() {
+        eprintln!(
+            "[p] dirty packed scan {} ms, {} rows, dirty={}, rehashed={}, patch={}",
+            t0.elapsed().as_millis(),
+            files.len(),
+            dirty.len(),
+            rehashed,
+            patch.len()
+        );
+    }
     Ok(Some(ScanResult {
         files,
         rehashed,
@@ -551,6 +915,7 @@ fn scan_with_cache_opts_paths(
         // The blob is deleted by whoever writes the table, in the same transaction, so a blob that
         // is present is always one that was built from the whole table.
         tx.execute("DELETE FROM cache_pack", [])?;
+        tx.execute("DELETE FROM cache_patch", [])?;
         tx.commit()?;
     }
     let ms_writes = t_w0.elapsed().as_millis();
@@ -732,6 +1097,7 @@ fn load_cache_packed(conn: &Connection) -> ZResult<Option<crate::store::statpack
         // decoding the same bytes on every run. Falling back to the rows still answers correctly.
         _ => {
             let _ = conn.execute("DELETE FROM cache_pack", []);
+            let _ = conn.execute("DELETE FROM cache_patch", []);
             Ok(None)
         }
     }
@@ -861,6 +1227,7 @@ fn prune_cache(conn: &Connection, files: &[ScannedFile], known: &mut Known) -> Z
     // the cache is stale forever, and never rebuild. Drop it in the same transaction as the rows;
     // the scan that rebuilt the rows rebuilds the blob.
     tx.execute("DELETE FROM cache_pack", [])?;
+    tx.execute("DELETE FROM cache_patch", [])?;
     tx.commit()?;
     Ok(dropped)
 }

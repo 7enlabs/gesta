@@ -121,6 +121,33 @@ impl PackedStats {
         self.offs.len()
     }
 
+    /// First index whose path is >= `path`. The blob is sorted, so an overlay lookup or a
+    /// prefix range costs log(n) comparisons instead of a linear pass.
+    pub fn lower_bound(&self, path: &str) -> usize {
+        let mut lo = 0;
+        let mut hi = self.offs.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.path_at(mid) < path {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// The entry for `path` by binary search. Unlike `seek`, this works in any order and
+    /// leaves the cursor alone, which is what a small dirty-path lookup needs.
+    pub fn get(&self, path: &str) -> Option<StatEntry<'_>> {
+        let i = self.lower_bound(path);
+        if i < self.offs.len() && self.path_at(i) == path {
+            Some(self.entry(i))
+        } else {
+            None
+        }
+    }
+
     pub fn path_at(&self, i: usize) -> &str {
         let p = self.offs[i] as usize;
         let pl = u16::from_le_bytes([self.buf[p], self.buf[p + 1]]) as usize;

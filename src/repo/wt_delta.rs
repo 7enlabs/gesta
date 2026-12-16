@@ -99,9 +99,7 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
         rehashed: 0,
         skipped_dirs: Vec::new(),
     };
-    // Paths seen on disk, borrowed from the scan result. Cloning each one was 100,000 allocations
-    // for a set that is read once, right here.
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // The merge cursor below already answers membership, so there is no seen set to populate.
 
     // The committed tree is fetched once, sorted by path for merge-join comparison. It is independent
     // of the worktree scan, and at 100,000 files each is 30-100 ms, so read it on a second connection
@@ -216,7 +214,6 @@ pub fn diff_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<Wo
         if !scope.contains(&f.rel) {
             continue;
         }
-        seen.insert(f.rel.as_str());
         // Advance committed iterator to catch up to f.rel
         while ci < committed.len() && committed.path(ci) < f.rel.as_str() {
             // Committed path not on disk - collect for classification
