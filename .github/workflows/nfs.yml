@@ -28,6 +28,8 @@ jobs:
 
       - name: Install the client
         run: |
+          # Drop the runner's third-party microsoft repo: a 403 from it fails the whole update.
+          sudo rm -f /etc/apt/sources.list.d/*microsoft*
           sudo apt-get update -qq
           sudo apt-get install -y -qq nfs-common
 
