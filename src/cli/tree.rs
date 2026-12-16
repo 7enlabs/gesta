@@ -1,6 +1,7 @@
 //! The tree commands.
 
 use super::*;
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
@@ -411,13 +412,17 @@ pub fn cmd_revert(id: &str, reason: Option<&str>, author: &str) -> ZResult<()> {
 /// guess. Printing one path per line is also what makes the output pipeable.
 pub fn cmd_ls(rev: Option<&str>, prefix: Option<&str>, long: bool) -> ZResult<()> {
     let (_root, conn) = open_repo()?;
-    for (path, hash) in ls_entries(&conn, rev, prefix)? {
+    let entries = ls_entries(&conn, rev, prefix)?;
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    for (path, hash) in entries {
         if long {
-            println!("{} {}", &hash[..hash.len().min(12)], path);
+            writeln!(out, "{} {}", &hash[..hash.len().min(12)], path)?;
         } else {
-            println!("{}", path);
+            writeln!(out, "{}", path)?;
         }
     }
+    out.flush()?;
     Ok(())
 }
 

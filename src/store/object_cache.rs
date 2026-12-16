@@ -6,8 +6,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{bad, ZResult};
+
+static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
 fn cache_path(root: &Path, id: &str) -> PathBuf {
     crate::repo_dir(root).join("cache").join("objects").join(id)
@@ -31,8 +34,13 @@ pub fn store(root: &Path, id: &str, bytes: &[u8]) -> ZResult<()> {
             .map_err(|e| bad(format!("cannot create {}: {}", dir.display(), e)))?;
     }
     // Write beside the target and rename: a crash mid-write must not leave a short file that the
-    // next run would serve as a cache hit.
-    let tmp = path.with_extension(format!("{}.part", std::process::id()));
+    // next run would serve as a cache hit. The suffix is unique per call, not per process: two NFS
+    // reads can fetch the same object at once and must not rename each other's temporary away.
+    let tmp = path.with_extension(format!(
+        "{}.{}.part",
+        std::process::id(),
+        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+    ));
     fs::write(&tmp, bytes).map_err(|e| bad(format!("cannot write {}: {}", tmp.display(), e)))?;
     fs::rename(&tmp, &path).map_err(|e| bad(format!("cannot place {}: {}", path.display(), e)))?;
     Ok(())
