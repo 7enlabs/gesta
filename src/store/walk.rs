@@ -920,27 +920,31 @@ fn scan_one_dir(
         // Only a directory is skipped. The list names directories never descended into, and
         // checking it before the type test dropped a regular file called `build` or `dist` from
         // every scan with no warning - a file the user asked to track and never could.
-        let is_convention = CONVENTION_DIRS.contains(&name.as_ref());
-        let is_vcs = SKIP_DIRS.contains(&name.as_ref()) && !is_convention;
-        // A convention directory is walked when the caller asked for everything, or when an
-        // explicit path names a file inside it. A VCS directory never is, on any call, because it
-        // is not content under any name.
-        let dir_rel = if prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{}/{}", prefix, name)
-        };
-        let named = descend_paths.iter().any(|p| {
-            let p = p.trim_start_matches("./").trim_end_matches('/');
-            p == dir_rel || p.starts_with(&(dir_rel.clone() + "/"))
-        });
-        if ftype.is_dir() && (is_vcs || (is_convention && !descend_conventions && !named)) {
-            // The VCS directories are never content, so they are not worth mentioning. The rest
-            // are named so a caller can say "I did not look in build/".
-            if is_convention {
-                batch.skipped.push(dir_rel);
+        // The directory test comes first because building `dir_rel` for every regular file was
+        // a second allocation per file and most entries in a tree are files.
+        if ftype.is_dir() {
+            let is_convention = CONVENTION_DIRS.contains(&name.as_ref());
+            let is_vcs = SKIP_DIRS.contains(&name.as_ref()) && !is_convention;
+            // A convention directory is walked when the caller asked for everything, or when an
+            // explicit path names a file inside it. A VCS directory never is, on any call, because
+            // it is not content under any name.
+            let dir_rel = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{}/{}", prefix, name)
+            };
+            let named = descend_paths.iter().any(|p| {
+                let p = p.trim_start_matches("./").trim_end_matches('/');
+                p == dir_rel || p.starts_with(&(dir_rel.clone() + "/"))
+            });
+            if is_vcs || (is_convention && !descend_conventions && !named) {
+                // The VCS directories are never content, so they are not worth mentioning. The rest
+                // are named so a caller can say "I did not look in build/".
+                if is_convention {
+                    batch.skipped.push(dir_rel);
+                }
+                continue;
             }
-            continue;
         }
         // One allocation: the prefix, a separator and the name. A `PathBuf` was built here before
         // and thrown away for every file the cache could answer for, which is most of them.
@@ -994,10 +998,7 @@ const STAT_THREADS: usize = 4;
 /// Chunked rather than queued: each thread gets one contiguous slice and touches no shared state, so
 /// there is no lock on the hot path. The queue version measured 31 ms against 24, and the lock is the
 /// difference.
-fn stat_in_parallel(
-    mut found: Vec<(String, PathBuf)>,
-    workers: usize,
-) -> Vec<(String, fs::Metadata)> {
+fn stat_in_parallel(found: Vec<(String, PathBuf)>, workers: usize) -> Vec<(String, fs::Metadata)> {
     if found.len() < 512 || workers < 2 {
         // Below this size the thread spawn costs more than the stats. A small repository, which is
         // most of them, takes the loop it always took.
@@ -1006,20 +1007,33 @@ fn stat_in_parallel(
     let n = found.len();
     let chunk = n.div_ceil(workers);
 
-    // `thread::scope` lets each thread borrow its own slice, and the handles are joined inside the
-    // scope: a handle cannot outlive the borrow it was spawned against.
+    // Split by ownership rather than borrowing slices. A slice forced `rel.clone()` for every
+    // file, which was 100,000 extra String allocations per scan just to hand each name to a
+    // thread; moving the entry into the worker keeps the one name the directory read already
+    // built. The per-thread vectors are the same shape the borrowed version had.
+    let mut parts: Vec<Vec<(String, PathBuf)>> = Vec::with_capacity(workers);
+    let mut rest = found;
+    while !rest.is_empty() {
+        let take = chunk.min(rest.len());
+        let tail = rest.split_off(take);
+        parts.push(rest);
+        rest = tail;
+    }
+
+    // `thread::scope` lets each thread own its part and the handles are joined inside the scope.
     let mut out: Vec<(String, fs::Metadata)> = Vec::with_capacity(n);
     std::thread::scope(|scope| {
-        let handles: Vec<_> = found
-            .chunks_mut(chunk)
+        let handles: Vec<_> = parts
+            .into_iter()
             .map(|part| {
+                let len = part.len();
                 scope.spawn(move || {
-                    let mut mine = Vec::with_capacity(part.len());
-                    for (rel, path) in part.iter() {
+                    let mut mine = Vec::with_capacity(len);
+                    for (rel, path) in part {
                         // Keep the link itself, including directory and dangling links.
-                        if let Ok(meta) = fs::symlink_metadata(path) {
+                        if let Ok(meta) = fs::symlink_metadata(&path) {
                             if meta.is_file() || meta.file_type().is_symlink() {
-                                mine.push((rel.clone(), meta));
+                                mine.push((rel, meta));
                             }
                         }
                     }

@@ -71,6 +71,56 @@ fn the_chain_merge_answers_the_same_rows_as_the_view() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A folded tree keeps `tree_entries` beside the last overlay's `tree_delta` rows.
+///
+/// The fold clears the parent link but does not delete the overlay it just materialised. Reading
+/// only one table returns the one overlay row and makes every other file look new; both must
+/// contribute, the overlay winning on a shared path, exactly as the view ranks them.
+#[test]
+fn a_folded_tree_reads_its_flat_rows_beside_the_leftover_overlay() {
+    let conn = mem_db();
+    let files: Vec<(String, String)> = (0..600)
+        .map(|i| (format!("f{:04}", i), format!("v{i}")))
+        .collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    commit_files(&conn, "c1", "many", &refs);
+    let tid: String = conn
+        .query_row("SELECT tree_id FROM branches WHERE name='main'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    conn.execute(
+        "INSERT INTO tree_entries(tree_id, path, hash_id)
+         SELECT tree_id, path, hash_id FROM tree_delta WHERE tree_id = ?1",
+        params![&tid],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tree_nodes SET parent = NULL, folded = 1 WHERE tree_id = ?1",
+        params![&tid],
+    )
+    .unwrap();
+
+    let fast = committed_tree_sorted(&conn, "main").unwrap();
+    assert_eq!(
+        fast.len(),
+        600,
+        "the flat rows beside the overlay were lost"
+    );
+    let mut stmt = conn
+        .prepare("SELECT path, hash FROM branch_tree WHERE branch = 'main' ORDER BY path")
+        .unwrap();
+    let view: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(fast, view, "the folded tree disagrees with the view");
+}
+
 #[test]
 fn the_mount_index_includes_a_path_the_sparse_checkout_leaves_out() {
     // P6: the mount is a view of the branch tree, not of the working tree. A sparse scope controls
