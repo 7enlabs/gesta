@@ -100,6 +100,13 @@ that is absent, zero or unparseable keeps 128. `/v1/metrics` reports the ceiling
 A thousand idle connections cost about 9 MB of resident memory and turn every request into `503` until
 they are reaped, which is the trade a fixed ceiling makes - see `bench/connection_ceiling.py`.
 
+**Per-repository rate limit.** A repository can cap requests per client-minute by placing one
+positive integer in `<repo>/.gesta/rate-limit`; the file is read at startup, and a missing file means
+no per-repository limit. The bucket starts full at that many requests and refills at the file's
+value per minute. Past the quota the server answers `429` with `Retry-After: 1` and
+`repository rate limit <N> requests per minute reached; retry in about <S> s`. `/v1/health` never
+spends quota. In `--repos` mode each mount enforces its own file.
+
 **Memory.** The server accepts bodies up to 512 MB per object and decompresses with a global ceiling of
 1 GiB across every object in flight. One 1.5 MB zlib stream that expands to 1536 MB is refused, and three
 at once peak at about 2 GB RSS rather than 3 GB:
