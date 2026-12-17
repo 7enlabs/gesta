@@ -692,6 +692,30 @@ pub(super) fn disk_paths(
     Ok(Some(paths))
 }
 
+fn materialise_files(
+    conn: &Connection,
+    root: &Path,
+    files: &[(String, String)],
+    attrs: &crate::support::attributes::Rules,
+) -> ZResult<usize> {
+    let mut written = 0usize;
+    for (path, hash) in files {
+        // Bytes, not text: a binary file is stored raw and is not valid UTF-8, and asking for
+        // it as a string refused the whole materialise with a message about encoding.
+        let content = crate::store::get_object_bytes(conn, hash)?;
+        // The line ending the working tree wants, which is not always the one the object holds.
+        let plan = crate::support::attributes::plan_for(attrs, path);
+        let content = plan.checked_out(&content);
+        let target = target_inside(root, path)?;
+        if already_holds(&target, &content) {
+            continue;
+        }
+        safe_write::write_safe(root, path, &content)?;
+        written += 1;
+    }
+    Ok(written)
+}
+
 /// Put the branch's tree on disk, and say what happened to the disk.
 ///
 /// Returns `(written, removed)`. The count used to be one number, `files.len()` - the size of the tree
@@ -762,22 +786,45 @@ pub fn materialise(conn: &Connection, root: &Path, branch: &str) -> ZResult<(usi
     // How many files actually had to be written. A checkout of a tree that is already on disk writes
     // nothing, which is what makes a `pull` with no new changes cheap; the count is what the callers
     // print, so it has to mean writes rather than tree size.
-    let mut written = 0usize;
     let attrs = crate::support::attributes::Rules::load(root);
-    for (path, hash) in &files {
-        // Bytes, not text: a binary file is stored raw and is not valid UTF-8, and asking for
-        // it as a string refused the whole materialise with a message about encoding.
-        let content = crate::store::get_object_bytes(conn, hash)?;
-        // The line ending the working tree wants, which is not always the one the object holds.
-        let plan = crate::support::attributes::plan_for(&attrs, path);
-        let content = plan.checked_out(&content);
-        let target = target_inside(root, path)?;
-        if already_holds(&target, &content) {
-            continue;
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    let written = if files.len() < 256 || workers <= 1 {
+        materialise_files(conn, root, &files, &attrs)?
+    } else {
+        // Each thread gets its own read-only connection: one SQLite connection is a serial point,
+        // and the checkout spent most of its wall time reading objects one at a time. The paths in
+        // a tree are disjoint files, so writes do not overlap.
+        let chunk = files.len().div_ceil(workers);
+        let results: Vec<Result<usize, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = files
+                .chunks(chunk)
+                .map(|part| {
+                    let attrs = &attrs;
+                    scope.spawn(move || -> Result<usize, String> {
+                        let reader =
+                            crate::store::open_db_read_only(root).map_err(|e| e.to_string())?;
+                        materialise_files(&reader, root, part, attrs).map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err("checkout worker panicked".to_string()))
+                })
+                .collect()
+        });
+        let mut total = 0usize;
+        for result in results {
+            total += result.map_err(bad)?;
         }
-        safe_write::write_safe(root, path, &content)?;
-        written += 1;
-    }
+        total
+    };
     Ok((written, removed))
 }
 

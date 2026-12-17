@@ -23,6 +23,12 @@ reading aid applied afterwards, not a claim about how the change was described a
   `Retry-After: 1` and a body naming the limit and retry wait; `/v1/health` is exempt, and each
   `--repos` mount enforces its own file.
 
+### Changed
+
+- HTTP clone of many small files is about 4x faster: restored files checkout in parallel, bundle
+  objects decode in one transaction instead of one commit per object, and cross-file delta search
+  skips bodies under 1 KiB that compression already handles.
+
 ## [0.23.0] - 2026-12-17
 
 ### Added
