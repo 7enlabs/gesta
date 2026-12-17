@@ -1,0 +1,78 @@
+name: bump
+
+# Prepare a version bump as a pull request without tagging or merging.
+# The release tag is still made on main, after the PR merges, with
+# scripts/tag-release.sh so it carries the signing key.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, for example 0.22.1 (CHANGELOG section must already exist)"
+        required: true
+        type: string
+      dry_run:
+        description: "Check the inputs and print the planned change without committing or pushing"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          # A push made with GITHUB_TOKEN does not trigger pull_request workflows. Set a
+          # fine-grained PAT in the BUMP_TOKEN secret (contents:write, pull_requests:write) to
+          # make CI run on the bump PR; otherwise the PR opens and CI has to be started by hand.
+          token: ${{ secrets.BUMP_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Install the toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Prepare the bump branch or dry run
+        env:
+          VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          # The script expects a local main branch level with origin/main; the checkout is detached.
+          git checkout -B main
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config commit.gpgsign false
+          if [ "$DRY_RUN" = "true" ]; then
+            bash scripts/bump-version.sh "$VERSION" --dry-run
+          else
+            bash scripts/bump-version.sh "$VERSION"
+          fi
+
+      - name: Open the bump pull request
+        if: inputs.dry_run == false
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ secrets.BUMP_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          branch="release/v$VERSION"
+          if [ -n "$(gh pr list --head "$branch" --state open --json number --jq '.[].number')" ]; then
+            echo "a pull request for $branch is already open"
+            exit 0
+          fi
+          gh pr create --base main --head "$branch" \
+            --title "chore: version $VERSION" \
+            --body "Version bump prepared by \`scripts/bump-version.sh $VERSION\`.
+
+          - \`Cargo.toml\` and \`Cargo.lock\` updated
+          - \`cargo build --release\` and \`cargo test --release\` passed in this workflow
+
+          Merge this pull request, then on main run \`scripts/tag-release.sh $VERSION\` and push the signed tag."

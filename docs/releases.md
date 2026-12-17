@@ -286,6 +286,13 @@ not tested             the Intel macOS archive is a cross-build from the arm64 `
 
 ## Checklist for a release
 
+The `bump` workflow (`workflow_dispatch`, dry run by default) and `scripts/bump-version.sh X.Y.Z`
+prepare a release branch for a PR: they require the changelog section `## [X.Y.Z]` first, write the
+version into `Cargo.toml` and `Cargo.lock`, run `cargo build --release` and `cargo test --release`, and
+push `release/vX.Y.Z`. They never tag or merge. After the PR merges, on `main`, run
+`scripts/tag-release.sh X.Y.Z` to create and verify the SSH-signed tag against `.github/allowed_signers`
+and print the push command.
+
 Mapped to the team release process, so this page and that process cannot disagree.
 
 | Step | Pass condition | Evidence to keep |

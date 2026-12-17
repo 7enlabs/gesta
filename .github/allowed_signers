@@ -1,0 +1,5 @@
+# Keys whose signature a release tag is allowed to carry.
+# `git verify-tag vX.Y.Z` checks the signature against this file, so a fresh clone can answer
+# "who signed this tag" without trusting a key server. The release workflow's guard job refuses
+# a tag that does not verify against this list before any build starts.
+7enlab@gmail.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL/EjN2dLF4BzDToCAJQmhnTHnthDOjt0su/EmvgWrlX 7enlabs release signing
