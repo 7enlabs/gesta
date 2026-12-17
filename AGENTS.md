@@ -5,12 +5,19 @@ rule exists. Load one reference when a task needs it; do not read `docs/` front 
 
 ## Build, test, gate
 
+Start from current `origin/main`, not a stale clone: `git fetch origin`, then branch from
+`origin/main`.
+
 ```bash
 cargo build --release
 cargo test --release
-cargo clippy --release --all-targets -- -D warnings
+cargo fmt --all -- --check
 python3 bench/gate.py            # every step; `python3 bench/gate.py git-push` runs one
 ```
+
+The gate runs clippy twice: `cargo clippy --release --all-targets` must report zero warnings, and
+`cargo clippy --release --bins -- -D warnings -W clippy::unwrap_used` guards the shipped binary.
+Do not add `-D warnings` to `--all-targets`: test code carries thousands of intentional unwraps.
 
 Gate exit codes are not two-way: `0` pass, `1` fail, `2` a step name that does not exist, `3` the
 steps that ran passed and at least one did not run. **A `3` is not a pass.**
