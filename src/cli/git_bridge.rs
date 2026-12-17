@@ -687,9 +687,31 @@ pub struct Exported {
 /// Write this repository into a git repository at `git_root`, which is created if missing.
 pub fn export(conn: &Connection, git_root: &Path, branch: Option<&str>) -> ZResult<Exported> {
     let root = git_root.to_path_buf();
+    let hash = crate::store::hash_kind(conn)?;
     std::fs::create_dir_all(root.join(".git").join("objects"))?;
     std::fs::create_dir_all(root.join(".git").join("refs").join("heads"))?;
+    let config = root.join(".git").join("config");
+    if !config.exists() && hash != crate::store::gitobj::HashKind::Sha1 {
+        std::fs::write(
+            &config,
+            format!(
+                "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = {}\n",
+                hash.as_str()
+            ),
+        )?;
+    }
     let repo = Repo::open(&root)?;
+    if repo.hash != hash {
+        return Err(Box::new(crate::support::error::Error::new(
+            crate::support::error::Code::Other,
+            format!(
+                "destination {} uses object format {} but the store uses {}",
+                root.display(),
+                repo.hash.as_str(),
+                hash.as_str()
+            ),
+        )));
+    }
     let out = export_into(conn, &repo, branch, false)?;
     // HEAD is written after the refs, from the branch that was actually written, and in the git
     // directory the repository really has. Writing it before the export meant a repository whose
@@ -765,9 +787,6 @@ impl<'a> ObjectSink<'a> {
         // keeps the loose objects it always wrote. The gate step `a sha256 repository survives a
         // round trip` is what caught this: the pack path ran for every repository and produced an
         // index git could not read.
-        if self.repo.hash != crate::store::gitobj::HashKind::Sha1 {
-            return self.repo.write_object(kind, body);
-        }
         let entry = match compressed {
             Some(z) => {
                 crate::store::gitpack::Packed::zlib(name.to_string(), kind_number, body.len(), z)
@@ -797,7 +816,7 @@ impl<'a> ObjectSink<'a> {
         packed: Option<(usize, Vec<u8>)>,
         delta: Option<(String, Vec<u8>)>,
     ) -> ZResult<String> {
-        if self.loose_only || self.repo.hash != crate::store::gitobj::HashKind::Sha1 {
+        if self.loose_only {
             return self.repo.write_object(kind, body);
         }
         let Some((size, z)) = packed else {
@@ -835,7 +854,7 @@ impl<'a> ObjectSink<'a> {
         }
         let batch = std::mem::take(&mut self.pending);
         self.packed += batch.len();
-        crate::store::gitpack::write_into(&self.repo.git_dir, &batch)?;
+        crate::store::gitpack::write_into(&self.repo.git_dir, &batch, self.repo.hash)?;
         Ok(())
     }
 }
@@ -1603,9 +1622,11 @@ pub fn push_to_git_remote(
     // an unwritable path) left `export_bare` writing into a directory that was not a repository, and
     // the failure surfaced later as a confusing error about objects rather than as the init that
     // actually went wrong.
+    let hash = crate::store::hash_kind(conn)?;
     let init = std::process::Command::new("git")
         .arg("init")
         .arg("--bare")
+        .arg(format!("--object-format={}", hash.as_str()))
         .arg("-q")
         .arg(&staging)
         .output()

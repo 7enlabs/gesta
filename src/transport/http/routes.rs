@@ -857,14 +857,15 @@ pub fn route(
                     // ref list would leave it parsing refs as capabilities and failing with a protocol
                     // error that names nothing useful.
                     if crate::transport::protocol_v2::wants_v2(req.git_protocol.as_deref()) {
-                        // `object-format=sha1` is what this server can actually serve, whatever the
-                        // store's objects were imported as. `ls-refs` and the pack stream carry this
-                        // tool's own changeset names (`cs` plus 12 hex characters), which are not git
-                        // oids at all; claiming sha256 made a real client answer `invalid ls-refs
-                        // response` because it parsed those names as 64-character object ids.
-                        let bytes = crate::transport::protocol_v2::capability_advertisement(env!(
-                            "CARGO_PKG_VERSION"
-                        ));
+                        // The advertisement reports the store's object format; served objects are
+                        // real git objects in that format, so a sha256 store must say sha256.
+                        let format = crate::store::open_db(root)
+                            .and_then(|c| crate::store::hash_kind(&c))
+                            .unwrap_or(crate::store::gitobj::HashKind::Sha1);
+                        let bytes = crate::transport::protocol_v2::capability_advertisement_with(
+                            env!("CARGO_PKG_VERSION"),
+                            format,
+                        );
                         log_access(
                             root,
                             &who,
@@ -1085,13 +1086,14 @@ pub fn route(
                             if !known.is_empty() {
                                 match crate::transport::http::open_repo_for_serve(root) {
                                     Ok(served) => {
-                                        match crate::transport::gitserver::shallow_pack_with_filter(
+                                        match crate::transport::gitserver::shallow_pack_with_filter_hash(
                                             served.objects,
                                             &wants,
                                             &haves,
                                             depth,
                                             &client_shallow,
                                             filter.as_ref(),
+                                            served.hash,
                                         ) {
                                             Ok(plan) => {
                                                 bytes.extend(
@@ -1140,13 +1142,14 @@ pub fn route(
                     if let Some(depth) = deepen {
                         return match crate::transport::http::open_repo_for_serve(root) {
                             Ok(served) => {
-                                match crate::transport::gitserver::shallow_pack_with_filter(
+                                match crate::transport::gitserver::shallow_pack_with_filter_hash(
                                     served.objects,
                                     &wants,
                                     &haves,
                                     depth,
                                     &client_shallow,
                                     filter.as_ref(),
+                                    served.hash,
                                 ) {
                                     Ok(plan) => {
                                         let mut bytes = crate::transport::protocol_v2::shallow_info(

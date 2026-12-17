@@ -191,7 +191,7 @@ fn the_empty_repository_advertisement_keeps_the_sha_and_the_name_in_their_own_fi
         .split_once('\0')
         .unwrap_or_else(|| panic!("the capabilities line has no NUL: {:?}", ref_line));
     assert_eq!(
-        caps, "report-status delete-refs",
+        caps, "report-status delete-refs object-format=sha1",
         "the capabilities are garbled: {:?}",
         caps
     );

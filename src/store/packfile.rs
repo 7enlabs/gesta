@@ -63,11 +63,10 @@ pub struct Pack {
 }
 
 impl Pack {
-    /// Open every pack a repository holds.
-    ///
-    /// More than one is normal after an incremental fetch: a new pack is written and the old ones
-    /// stay until a repack folds them together.
-    pub fn open_all(git_dir: &Path) -> ZResult<Vec<Pack>> {
+    pub fn open_all_with(
+        git_dir: &Path,
+        hash: crate::store::gitobj::HashKind,
+    ) -> ZResult<Vec<Pack>> {
         let dir = git_dir.join("objects").join("pack");
         if !dir.is_dir() {
             return Ok(Vec::new());
@@ -83,7 +82,7 @@ impl Pack {
             if !pack_path.is_file() {
                 continue;
             }
-            match Pack::open(&pack_path, &path) {
+            match Pack::open_with(&pack_path, &path, hash) {
                 Ok(p) => out.push(p),
                 Err(e) => {
                     return Err(bad(format!(
@@ -98,7 +97,17 @@ impl Pack {
     }
 
     /// Read the v2 index: names and offsets.
+    #[cfg(test)]
     pub fn open(pack_path: &Path, idx_path: &Path) -> ZResult<Pack> {
+        Self::open_with(pack_path, idx_path, crate::store::gitobj::HashKind::Sha1)
+    }
+
+    pub fn open_with(
+        pack_path: &Path,
+        idx_path: &Path,
+        hash: crate::store::gitobj::HashKind,
+    ) -> ZResult<Pack> {
+        let width = hash.hex_len() / 2;
         let idx = std::fs::read(idx_path)?;
         if idx.len() < 8 || &idx[0..4] != b"\xfftOc" {
             return Err(bad(format!(
@@ -117,7 +126,7 @@ impl Pack {
         let count = be32(&idx, fanout_at + 255 * 4)
             .ok_or_else(|| bad("index fanout is truncated"))? as usize;
         let names_at = fanout_at + 256 * 4;
-        let crc_at = names_at + count * 20;
+        let crc_at = names_at + count * width;
         let offsets_at = crc_at + count * 4;
 
         // `count` comes out of the index header before anything checks it against the file. The
@@ -125,7 +134,7 @@ impl Pack {
         // then the map has already tried to reserve room for it, and a four-byte header saying
         // 4,000,000,000 entries asks for tens of GB before the first lookup can fail. Each entry
         // costs 20 bytes of name plus an offset, so the file itself bounds the honest count.
-        let max_entries = idx.len() / 20;
+        let max_entries = idx.len() / width;
         if count > max_entries {
             return Err(bad(format!(
                 "index claims {} objects but the file can hold at most {}",
@@ -134,9 +143,9 @@ impl Pack {
         }
         let mut offsets = HashMap::with_capacity(count);
         for i in 0..count {
-            let name_at = names_at + i * 20;
+            let name_at = names_at + i * width;
             let name = hex::encode(
-                idx.get(name_at..name_at + 20)
+                idx.get(name_at..name_at + width)
                     .ok_or_else(|| bad("index names are truncated"))?,
             );
             let raw =

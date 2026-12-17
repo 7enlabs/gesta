@@ -95,7 +95,7 @@ pub struct Written {
     /// The bytes of the `.idx`, v2.
     pub index: Vec<u8>,
     /// The pack's trailing checksum, which is also the index's second checksum.
-    pub checksum: [u8; 20],
+    pub checksum: Vec<u8>,
 }
 
 /// Write `objects` into a pack and its index.
@@ -103,7 +103,12 @@ pub struct Written {
 /// The order of `objects` is the order in the pack. The index sorts by name, as git requires: its
 /// fanout table is a running count of names whose first byte is at or below each value, so the name
 /// array has to be sorted or every lookup answers nothing.
+#[cfg(test)]
 pub fn write(objects: &[Packed]) -> ZResult<Written> {
+    write_with(objects, crate::store::gitobj::HashKind::Sha1)
+}
+
+pub fn write_with(objects: &[Packed], hash: crate::store::gitobj::HashKind) -> ZResult<Written> {
     if objects.len() > u32::MAX as usize {
         return Err(bad(format!(
             "a pack cannot hold {} objects; its header counts them in 32 bits",
@@ -191,7 +196,7 @@ pub fn write(objects: &[Packed]) -> ZResult<Written> {
         pack.extend_from_slice(&compressed);
     }
 
-    let checksum = crate::store::gitobj::sha1_raw(&pack);
+    let checksum = crate::store::gitobj::digest_raw(hash, &pack);
     pack.extend_from_slice(&checksum);
 
     // The index is written in name order. Both arrays are permuted together, so entry `i` of the
@@ -199,7 +204,14 @@ pub fn write(objects: &[Packed]) -> ZResult<Written> {
     let mut order: Vec<usize> = (0..objects.len()).collect();
     order.sort_unstable_by(|a, b| objects[*a].hash.cmp(&objects[*b].hash));
 
-    let index = encode_index(&order, objects, &crcs, &offsets, &checksum)?;
+    let index = encode_index(
+        &order,
+        objects,
+        &crcs,
+        &offsets,
+        &checksum,
+        hash.hex_len() / 2,
+    )?;
 
     Ok(Written {
         pack,
@@ -217,7 +229,8 @@ fn encode_index(
     objects: &[Packed],
     crcs: &[u32],
     offsets: &[u64],
-    checksum: &[u8; 20],
+    checksum: &[u8],
+    width: usize,
 ) -> ZResult<Vec<u8>> {
     let mut index: Vec<u8> = Vec::with_capacity(objects.len() * 28 + 1024);
     index.extend_from_slice(b"\xfftOc");
@@ -228,9 +241,9 @@ fn encode_index(
     let mut fanout = [0u32; 256];
     for i in order {
         let name = &objects[*i].hash;
-        if name.len() != 40 {
+        if name.len() != width * 2 {
             return Err(bad(format!(
-                "a pack index names objects in 20 bytes, and this one is {:?}",
+                "a pack index names objects in {width} bytes, and this one is {:?}",
                 name
             )));
         }
@@ -277,7 +290,12 @@ fn encode_index(
     }
 
     index.extend_from_slice(checksum);
-    let index_checksum = crate::store::gitobj::sha1_raw(&index);
+    let kind = if width == 32 {
+        crate::store::gitobj::HashKind::Sha256
+    } else {
+        crate::store::gitobj::HashKind::Sha1
+    };
+    let index_checksum = crate::store::gitobj::digest_raw(kind, &index);
     index.extend_from_slice(&index_checksum);
 
     Ok(index)
@@ -288,8 +306,12 @@ fn encode_index(
 /// git finds a pack by scanning that directory for `pack-*.idx`; the name is the pack's checksum.
 /// Both files are written through a temporary name and renamed, so a reader never sees a half
 /// written pack.
-pub fn write_into(git_dir: &std::path::Path, objects: &[Packed]) -> ZResult<String> {
-    let written = write(objects)?;
+pub fn write_into(
+    git_dir: &std::path::Path,
+    objects: &[Packed],
+    hash: crate::store::gitobj::HashKind,
+) -> ZResult<String> {
+    let written = write_with(objects, hash)?;
     let dir = git_dir.join("objects").join("pack");
     std::fs::create_dir_all(&dir)?;
     let stem = format!("pack-{}", hex::encode(written.checksum));
@@ -342,8 +364,8 @@ mod tests {
     fn the_pack_trailer_is_the_hash_of_everything_before_it() {
         let w = write(&[blob(b"hello\n")]).unwrap();
         let body = &w.pack[..w.pack.len() - 20];
-        assert_eq!(crate::store::gitobj::sha1_raw(body), w.checksum);
-        assert_eq!(&w.pack[w.pack.len() - 20..], &w.checksum);
+        assert_eq!(crate::store::gitobj::sha1_raw(body).to_vec(), w.checksum);
+        assert_eq!(&w.pack[w.pack.len() - 20..], &w.checksum[..]);
     }
 
     #[test]
@@ -454,7 +476,7 @@ mod tests {
         let offsets = vec![0x8000_0000u64 + 9, 12u64];
         let crcs = vec![1u32, 2u32];
         let checksum = [7u8; 20];
-        let idx = encode_index(&order, &objects, &crcs, &offsets, &checksum).unwrap();
+        let idx = encode_index(&order, &objects, &crcs, &offsets, &checksum, 20).unwrap();
 
         // magic+version 8, fanout 1024, two names 40, two CRCs 8, two entries 8, one 64 bit
         // offset 8, pack checksum 20, index checksum 20.

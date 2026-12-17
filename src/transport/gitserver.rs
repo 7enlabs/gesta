@@ -254,6 +254,7 @@ pub fn read_pkt_lines(body: &[u8]) -> Vec<String> {
 pub(crate) fn reachable_from(
     entries: &[Entry],
     have: &[String],
+    hash: crate::store::gitobj::HashKind,
 ) -> std::collections::HashSet<String> {
     use std::collections::{HashMap, HashSet};
 
@@ -285,7 +286,7 @@ pub(crate) fn reachable_from(
             }
             // A tree names blobs and subtrees.
             2 => {
-                if let Ok(parsed) = crate::store::gitobj::parse_tree(&e.body) {
+                if let Ok(parsed) = crate::store::gitobj::parse_tree_with(&e.body, hash) {
                     for ent in parsed {
                         stack.push(ent.hash);
                     }
@@ -329,6 +330,7 @@ pub fn shallow_pack(
 }
 
 /// The same cut, with the objects a partial-clone filter leaves out.
+#[cfg(test)]
 pub fn shallow_pack_with_filter(
     entries: Vec<Entry>,
     wants: &[String],
@@ -337,6 +339,27 @@ pub fn shallow_pack_with_filter(
     client_shallow: &[String],
     filter: Option<&ObjectFilter>,
 ) -> ZResult<ShallowPack> {
+    shallow_pack_with_filter_hash(
+        entries,
+        wants,
+        haves,
+        depth,
+        client_shallow,
+        filter,
+        crate::store::gitobj::HashKind::Sha1,
+    )
+}
+
+/// The same cut, with the pack trailer hashed in the repository's object format.
+pub fn shallow_pack_with_filter_hash(
+    entries: Vec<Entry>,
+    wants: &[String],
+    haves: &[String],
+    depth: usize,
+    client_shallow: &[String],
+    filter: Option<&ObjectFilter>,
+    hash: crate::store::gitobj::HashKind,
+) -> ZResult<ShallowPack> {
     use std::collections::{HashMap, HashSet, VecDeque};
 
     let depth = depth.max(1);
@@ -344,7 +367,7 @@ pub fn shallow_pack_with_filter(
     let held = if haves.is_empty() {
         HashSet::new()
     } else {
-        reachable_from_respecting_shallow(&entries, haves, client_shallow)
+        reachable_from_respecting_shallow(&entries, haves, client_shallow, hash)
     };
 
     let mut by_sha: HashMap<String, Entry> =
@@ -426,7 +449,7 @@ pub fn shallow_pack_with_filter(
                 }
             }
             2 => {
-                if let Ok(ents) = crate::store::gitobj::parse_tree(&e.body) {
+                if let Ok(ents) = crate::store::gitobj::parse_tree_with(&e.body, hash) {
                     for ent in ents {
                         stack.push(ent.hash);
                     }
@@ -445,7 +468,7 @@ pub fn shallow_pack_with_filter(
             }
         }
     }
-    let pack = write_pack(&pack_entries)?;
+    let pack = write_pack_with(&pack_entries, hash)?;
     Ok(ShallowPack {
         pack,
         shallow,
@@ -462,6 +485,7 @@ fn reachable_from_respecting_shallow(
     entries: &[Entry],
     have: &[String],
     shallow: &[String],
+    hash: crate::store::gitobj::HashKind,
 ) -> std::collections::HashSet<String> {
     use std::collections::{HashMap, HashSet};
 
@@ -494,7 +518,7 @@ fn reachable_from_respecting_shallow(
                 }
             }
             2 => {
-                if let Ok(parsed) = crate::store::gitobj::parse_tree(&e.body) {
+                if let Ok(parsed) = crate::store::gitobj::parse_tree_with(&e.body, hash) {
                     for ent in parsed {
                         stack.push(ent.hash);
                     }
@@ -512,7 +536,10 @@ fn reachable_from_respecting_shallow(
 /// varint; then the zlib stream of its body; then a SHA-1 of everything before it. A pack whose
 /// trailing checksum is wrong is rejected by git with "index-pack failed", and the client does not
 /// say which object.
-pub fn write_pack(entries: &[Entry]) -> ZResult<Vec<u8>> {
+pub fn write_pack_with(
+    entries: &[Entry],
+    hash: crate::store::gitobj::HashKind,
+) -> ZResult<Vec<u8>> {
     // Blobs are grouped by the size they started from and deltas are tried within a group. Two blobs
     // of very different sizes are rarely worth comparing, and the cost of trying is a scan of the
     // base per candidate.
@@ -572,9 +599,14 @@ pub fn write_pack(entries: &[Entry]) -> ZResult<Vec<u8>> {
         out.extend_from_slice(&packed);
     }
 
-    let digest = sha1(&out);
+    let digest = crate::store::gitobj::digest_raw(hash, &out);
     out.extend_from_slice(&digest);
     Ok(out)
+}
+
+/// Write a pack with SHA-1 object names, matching the original single-format callers.
+pub fn write_pack(entries: &[Entry]) -> ZResult<Vec<u8>> {
+    write_pack_with(entries, crate::store::gitobj::HashKind::Sha1)
 }
 
 /// Which entries are sent as a delta against an earlier entry, and against which.
@@ -641,17 +673,14 @@ fn pick_delta_bases(entries: &[Entry]) -> std::collections::HashMap<usize, (usiz
     out
 }
 
-/// SHA-1, which git names objects by. This is the only place a pack needs it.
-fn sha1(data: &[u8]) -> [u8; 20] {
-    crate::store::gitobj::sha1_raw(data)
-}
-
 /// What the server has, for a client that is about to ask for it.
 ///
 /// The first line needs the service banner: a client reads it to decide the protocol version, and
 /// without it `git clone` reports "not a git repository" on a URL that answered 200.
 pub fn advertise(root: &std::path::Path) -> ZResult<Vec<u8>> {
     let served = crate::transport::http::open_repo_for_serve(root)?;
+    let format_capability = format!("object-format={}", served.hash.as_str());
+    let zero_id = "0".repeat(served.hash.hex_len());
     let refs = served.refs;
 
     let mut out = pkt_line(b"# service=git-upload-pack\n");
@@ -666,8 +695,9 @@ pub fn advertise(root: &std::path::Path) -> ZResult<Vec<u8>> {
     if lines.is_empty() {
         // A client needs at least one ref to ask for. An empty repository advertises the
         // capabilities line with no refs, which git reads as "nothing to clone".
-        let mut empty =
-            pkt_line(b"0000000000000000000000000000000000000000 capabilities^{}\0agent=gesta\n");
+        let mut empty = pkt_line(
+            format!("{zero_id} capabilities^{{}}\0agent=gesta {format_capability}\n").as_bytes(),
+        );
         empty.extend_from_slice(&flush());
         out.extend_from_slice(&empty);
         return Ok(out);
@@ -698,7 +728,13 @@ pub fn advertise(root: &std::path::Path) -> ZResult<Vec<u8>> {
     // ACK lines that never come and stall until its own timeout.
     out.extend_from_slice(&ref_advertisement(
         &advert,
-        &["ofs-delta", "side-band-64k", "multi_ack_detailed", &symref],
+        &[
+            "ofs-delta",
+            "side-band-64k",
+            "multi_ack_detailed",
+            &format_capability,
+            &symref,
+        ],
     ));
     Ok(out)
 }
@@ -746,7 +782,7 @@ pub fn upload_pack_with_filter(
 
     // Only what the wants reach. This is also the whole answer for a partial-clone client that asks
     // for one blob by name: sending every object in the repository would make the filter pointless.
-    let reachable = reachable_from(&entries, &wanted);
+    let reachable = reachable_from(&entries, &wanted, served.hash);
     let entries: Vec<Entry> = entries
         .into_iter()
         .filter(|e| reachable.contains(&e.sha))
@@ -766,7 +802,7 @@ pub fn upload_pack_with_filter(
     // server already has, so they are written here and discarded by a client that did not ask.
     let mut negotiation_acks: Vec<u8> = Vec::new();
     if !have.is_empty() {
-        let held = reachable_from(&entries, &have);
+        let held = reachable_from(&entries, &have, served.hash);
         for h in &have {
             if held.contains(h) {
                 // The last one in the list is the one the server is ready to serve from.
@@ -783,7 +819,7 @@ pub fn upload_pack_with_filter(
     let entries = if have.is_empty() {
         entries
     } else {
-        let held = reachable_from(&entries, &have);
+        let held = reachable_from(&entries, &have, served.hash);
         let before = entries.len();
         let kept: Vec<Entry> = entries
             .into_iter()
@@ -814,7 +850,7 @@ pub fn upload_pack_with_filter(
         .into_iter()
         .filter(|e| filter_keeps(e, filter, &wanted))
         .collect();
-    let pack = write_pack(&entries)?;
+    let pack = write_pack_with(&entries, served.hash)?;
 
     // Side-band 1 carries the pack. Each chunk is a pkt-line whose first byte is the band number,
     // and a payload above 65515 bytes overflows the four hex digits that hold the length.
@@ -1635,6 +1671,8 @@ pub fn receive_pack_scoped(
 /// What the server accepts, for a client that is about to push.
 pub fn advertise_receive(root: &std::path::Path) -> ZResult<Vec<u8>> {
     let served = crate::transport::http::open_repo_for_serve(root)?;
+    let format_capability = format!("object-format={}", served.hash.as_str());
+    let zero_id = "0".repeat(served.hash.hex_len());
     let mut out = pkt_line(b"# service=git-receive-pack\n");
     out.extend_from_slice(&flush());
 
@@ -1649,15 +1687,14 @@ pub fn advertise_receive(root: &std::path::Path) -> ZResult<Vec<u8>> {
         // order: the name is the literal `capabilities^{}` and the sha is the zero id. Handing them
         // over swapped put a NUL inside the sha field and made the client parse a ref called
         // `capabilities^{}` with no capabilities at all (#172).
-        let zero = "0".repeat(40);
-        lines.push(("capabilities^{}".to_string(), zero));
+        lines.push(("capabilities^{}".to_string(), zero_id));
     }
     // `delete-refs` is advertised because a push whose new id is all zeroes is a deletion and this
     // server now performs it. Advertising a capability the code does not honour is worse than not
     // advertising it: a client would send a deletion and be told the push succeeded.
     out.extend_from_slice(&ref_advertisement(
         &lines,
-        &["report-status", "delete-refs"],
+        &["report-status", "delete-refs", &format_capability],
     ));
     Ok(out)
 }

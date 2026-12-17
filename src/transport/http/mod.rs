@@ -1422,6 +1422,8 @@ pub struct ServedRepository {
     pub refs: Vec<(String, String)>,
     /// Every object those refs reach.
     pub objects: Vec<crate::transport::gitserver::Entry>,
+    /// Object format the served objects were hashed with.
+    pub hash: crate::store::gitobj::HashKind,
 }
 
 /// Pull the pack out of a v0 upload-pack response.
@@ -1459,6 +1461,7 @@ pub(crate) fn strip_v0_framing(raw: &[u8]) -> Vec<u8> {
 
 pub fn open_repo_for_serve(root: &Path) -> ZResult<ServedRepository> {
     let conn = crate::store::open_db(root)?;
+    let hash = crate::store::hash_kind(&conn)?;
     let names: Vec<String> = {
         let mut stmt =
             conn.prepare("SELECT name FROM branches WHERE head IS NOT NULL ORDER BY name")?;
@@ -1469,6 +1472,7 @@ pub fn open_repo_for_serve(root: &Path) -> ZResult<ServedRepository> {
         return Ok(ServedRepository {
             refs: Vec::new(),
             objects: Vec::new(),
+            hash,
         });
     }
 
@@ -1496,7 +1500,11 @@ pub fn open_repo_for_serve(root: &Path) -> ZResult<ServedRepository> {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
-    Ok(ServedRepository { refs, objects })
+    Ok(ServedRepository {
+        refs,
+        objects,
+        hash,
+    })
 }
 
 #[cfg(test)]

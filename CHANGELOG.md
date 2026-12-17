@@ -18,6 +18,10 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Added
 
+- `gesta serve` serves SHA-256 repositories over the git protocol: the v0 and v2 capability
+  advertisements report the store's `object-format`, zero ids and refs use the 64-character width,
+  and pack/index checksums and tree traversal follow the format, so real `git clone` works over v0
+  and v2.
 - Per-repository rate limits: place a positive integer in `<repo>/.gesta/rate-limit` to allow that
   many requests per minute for that repository. Past the quota the server answers `429` with
   `Retry-After: 1` and a body naming the limit and retry wait; `/v1/health` is exempt, and each

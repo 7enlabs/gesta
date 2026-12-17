@@ -178,6 +178,19 @@ pub fn object_hash_with(kind: Kind, body: &[u8], hash: HashKind) -> String {
     }
 }
 
+/// Raw bytes of a digest under `hash`, for pack and index trailers.
+pub fn digest_raw(hash: HashKind, data: &[u8]) -> Vec<u8> {
+    match hash {
+        HashKind::Sha1 => sha1_raw(data).to_vec(),
+        HashKind::Sha256 => {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(data);
+            h.finalize().to_vec()
+        }
+    }
+}
+
 fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -464,7 +477,8 @@ impl Repo {
         if let Some(p) = self.packs.get() {
             return p;
         }
-        let opened = crate::store::packfile::Pack::open_all(&self.git_dir).unwrap_or_default();
+        let opened = crate::store::packfile::Pack::open_all_with(&self.git_dir, self.hash)
+            .unwrap_or_default();
         let _ = self.packs.set(opened);
         self.packs.get().map(|v| v.as_slice()).unwrap_or(&[])
     }
@@ -480,7 +494,8 @@ impl Repo {
         if let Ok(Some(found)) = cached {
             return Ok(found);
         }
-        let refreshed = crate::store::packfile::Pack::open_all(&self.git_dir).unwrap_or_default();
+        let refreshed = crate::store::packfile::Pack::open_all_with(&self.git_dir, self.hash)
+            .unwrap_or_default();
         if let Ok(Some(found)) = self.read_from_packs(&refreshed, hash) {
             return Ok(found);
         }
@@ -811,6 +826,7 @@ fn collect_refs(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> 
 
 /// Parse a tree body into its entries. Git sorts entries by name with directories treated as
 /// ending in a slash, and the order matters because it is part of the hash.
+#[cfg(test)]
 pub fn parse_tree(body: &[u8]) -> ZResult<Vec<Entry>> {
     parse_tree_with(body, HashKind::Sha1)
 }

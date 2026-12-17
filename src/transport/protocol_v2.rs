@@ -69,7 +69,16 @@ pub fn wants_v2(protocol_header: Option<&str>) -> bool {
 ///
 /// No refs appear here. A client that reads this and expects the v0 ref list would find nothing, so
 /// the response is only correct for a request that said `version=2`.
+#[cfg(test)]
 pub fn capability_advertisement(version: &str) -> Vec<u8> {
+    capability_advertisement_with(version, crate::store::gitobj::HashKind::Sha1)
+}
+
+/// Capability advertisement naming the object format this repository actually uses.
+pub fn capability_advertisement_with(
+    version: &str,
+    hash: crate::store::gitobj::HashKind,
+) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&pkt_line(b"version 2\n"));
     out.extend_from_slice(&pkt_line(format!("agent=gesta/{}\n", version).as_bytes()));
@@ -84,7 +93,9 @@ pub fn capability_advertisement(version: &str) -> Vec<u8> {
     // `done`. A client told otherwise would wait for a pack that never comes, or look for objects the
     // server silently kept.
     out.extend_from_slice(&pkt_line(b"fetch=shallow filter wait-for-done\n"));
-    out.extend_from_slice(&pkt_line(b"object-format=sha1\n"));
+    out.extend_from_slice(&pkt_line(
+        format!("object-format={}\n", hash.as_str()).as_bytes(),
+    ));
     out.extend_from_slice(&crate::transport::gitserver::flush());
     out
 }
@@ -199,6 +210,10 @@ pub fn ls_refs(
 /// The command section comes first, then a flush, then the arguments, then a flush, then the
 /// `have`/`done` section for a negotiation. Only the arguments matter here: the shas to send and the
 /// ones the client already has.
+fn is_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 pub fn parse_fetch(body: &[u8]) -> (Vec<String>, Vec<String>, bool) {
     let lines = read_pkt_lines(body);
     let mut wants = Vec::new();
@@ -212,13 +227,13 @@ pub fn parse_fetch(body: &[u8]) -> (Vec<String>, Vec<String>, bool) {
         }
         if let Some(rest) = line.strip_prefix("want ") {
             if let Some(sha) = rest.split_whitespace().next() {
-                if sha.len() == 40 {
+                if is_oid(sha) {
                     wants.push(sha.to_string());
                 }
             }
         } else if let Some(rest) = line.strip_prefix("have ") {
             if let Some(sha) = rest.split_whitespace().next() {
-                if sha.len() == 40 {
+                if is_oid(sha) {
                     haves.push(sha.to_string());
                 }
             }
@@ -248,7 +263,7 @@ pub fn parse_shallow_request(body: &[u8]) -> (Option<usize>, Vec<String>, Option
             }
         } else if let Some(rest) = line.strip_prefix("shallow ") {
             let sha = rest.trim();
-            if sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            if is_oid(sha) {
                 shallow.push(sha.to_string());
             }
         } else if let Some(name) = ["deepen-since", "deepen-not", "deepen-relative"]
@@ -558,6 +573,31 @@ mod tests {
         assert_eq!(wants, vec!["a".repeat(40)]);
         assert_eq!(haves, vec!["b".repeat(40)]);
         assert!(done);
+    }
+
+    #[test]
+    fn fetch_arguments_accept_sha256_object_ids() {
+        let sha = "a".repeat(64);
+        let body = [
+            pkt_line(b"command=fetch\n"),
+            crate::transport::gitserver::flush(),
+            pkt_line(format!("want {sha}\n").as_bytes()),
+            pkt_line(format!("have {}\n", "b".repeat(64)).as_bytes()),
+            pkt_line(b"done\n"),
+            crate::transport::gitserver::flush(),
+        ]
+        .concat();
+        let (wants, haves, done) = parse_fetch(&body);
+        assert_eq!(wants, vec![sha]);
+        assert_eq!(haves, vec!["b".repeat(64)]);
+        assert!(done);
+    }
+
+    #[test]
+    fn the_v2_advertisement_names_the_store_format() {
+        let out = capability_advertisement_with("0.9.0", crate::store::gitobj::HashKind::Sha256);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("object-format=sha256"), "{text}");
     }
 
     #[test]

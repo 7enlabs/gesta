@@ -77,9 +77,13 @@ fn serve_upload(root: &Path) -> ZResult<()> {
     let mut out = stdout.lock();
 
     if wants_v2() {
-        out.write_all(&protocol_v2::capability_advertisement(env!(
-            "CARGO_PKG_VERSION"
-        )))?;
+        let format = crate::store::open_db(root)
+            .and_then(|c| crate::store::hash_kind(&c))
+            .unwrap_or(crate::store::gitobj::HashKind::Sha1);
+        out.write_all(&protocol_v2::capability_advertisement_with(
+            env!("CARGO_PKG_VERSION"),
+            format,
+        ))?;
         out.flush()?;
         // v2 over ssh is a sequence of complete requests on one connection: `ls-refs` then one or
         // more `fetch` rounds. Each request ends with a flush, and the client closes the channel
@@ -302,13 +306,14 @@ fn fetch_v2(root: &Path, body: &[u8]) -> ZResult<Vec<u8>> {
         };
         if let Some(depth) = deepen {
             if !known.is_empty() {
-                let plan = gitserver::shallow_pack_with_filter(
+                let plan = gitserver::shallow_pack_with_filter_hash(
                     served.objects,
                     &wants,
                     &haves,
                     depth,
                     &client_shallow,
                     filter.as_ref(),
+                    served.hash,
                 )?;
                 out.extend(protocol_v2::shallow_info(&plan.shallow, &plan.unshallow));
                 out.extend(protocol_v2::fetch_response(&plan.pack));
@@ -318,13 +323,14 @@ fn fetch_v2(root: &Path, body: &[u8]) -> ZResult<Vec<u8>> {
     }
 
     if let Some(depth) = deepen {
-        let plan = gitserver::shallow_pack_with_filter(
+        let plan = gitserver::shallow_pack_with_filter_hash(
             served.objects,
             &wants,
             &haves,
             depth,
             &client_shallow,
             filter.as_ref(),
+            served.hash,
         )?;
         let mut out = protocol_v2::shallow_info(&plan.shallow, &plan.unshallow);
         out.extend(protocol_v2::fetch_response(&plan.pack));

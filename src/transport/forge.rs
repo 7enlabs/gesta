@@ -371,9 +371,15 @@ pub fn objects_to_send(all: Vec<Entry>, have_remote: &HashSet<String>) -> Vec<En
     // The set the remote can reach, computed over the objects we are also about to send. A tip we have
     // never seen is simply not in `all` and contributes nothing, which is the right answer: an object we
     // do not hold cannot be subtracted from what we send.
+    let hash = if all.first().is_some_and(|e| e.sha.len() == 64) {
+        crate::store::gitobj::HashKind::Sha256
+    } else {
+        crate::store::gitobj::HashKind::Sha1
+    };
     let seen = crate::transport::gitserver::reachable_from(
         &all,
         &have_remote.iter().cloned().collect::<Vec<_>>(),
+        hash,
     );
     all.into_iter().filter(|e| !seen.contains(&e.sha)).collect()
 }
