@@ -87,7 +87,10 @@ lossless and leaves the missing object visible; inventing bytes for it would be 
 - **`expires_at` is not enforced on read.** The value is emitted because a strict client rejects a
   response without it, and the object route does not check it afterwards. A leaked href works until
   the process stops, which is the same lifetime as a plain clone URL.
-- **No transfer adapters beyond `basic`.** A client offering only `ssh` or `custom` is not served.
+- **No `custom` adapter.** `serve --stdio` serves `git-lfs-transfer <path> upload|download`
+  through `SSH_ORIGINAL_COMMAND` on the same pkt-line channel as the git services, and advertises
+  protocol version 1 for the pure SSH adapter. Locking is not advertised. A client configured to use
+  an external `custom` adapter command is not launched by this server.
 
 ## Measured
 
@@ -95,6 +98,11 @@ lossless and leaves the missing object visible; inventing bytes for it would be 
 git repository, reads the blob back through `git cat-file` to prove it is three lines of text, then
 starts a real server and drives the batch API over HTTP - including a missing oid beside the held one,
 and a byte-for-byte comparison of what the download link serves against what was committed.
+
+The pure SSH transfer protocol is covered by unit tests in `src/transport/lfs_ssh.rs`: version
+negotiation, upload batch, `put-object`, `verify-object`, download batch, `get-object` and rejection
+of a mismatched hash. This box has no `git-lfs` binary, so the real-client SSH round trip is not
+exercised here; the HTTP path below was run with git-lfs 3.4.1.
 
 ```
 10/10 lfs checks pass

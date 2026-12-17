@@ -8,6 +8,7 @@ pub mod gitserver;
 pub mod http;
 pub mod keyring;
 pub mod lfs;
+pub mod lfs_ssh;
 pub mod mcp;
 pub mod protocol_v2;
 pub mod remote;
