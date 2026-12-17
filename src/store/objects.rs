@@ -491,6 +491,92 @@ pub fn put_object_whole(conn: &Connection, content: &str) -> ZResult<String> {
     put_object_inner(conn, content, None, false)
 }
 
+/// Store a batch of whole objects, compressing them on every available core.
+///
+/// The bundle decoder gets objects one line at a time on one core; the Linux kernel clone spent
+/// 36 s of user CPU there, almost all of it zlib after the base search was removed (#840). Batching
+/// is bounded by the caller so the memory ceiling that streaming protected stays intact.
+pub fn put_objects_whole_batch(conn: &Connection, contents: &[String]) -> ZResult<()> {
+    let mut todo: Vec<(String, &str)> = Vec::new();
+    for content in contents {
+        let h = hash_content(content);
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
+                params![h],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            todo.push((h, content.as_str()));
+        }
+    }
+    if todo.is_empty() {
+        return Ok(());
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(todo.len());
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); workers];
+    let mut loads = vec![0usize; workers];
+    for (i, (_, content)) in todo.iter().enumerate() {
+        let w = loads
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, l)| **l)
+            .map(|(w, _)| w)
+            .unwrap_or(0);
+        loads[w] += content.len();
+        buckets[w].push(i);
+    }
+
+    type Prepared = Result<Vec<(usize, Vec<u8>, i64)>, String>;
+    let todo_ref = &todo;
+    let prepared: Vec<Prepared> = std::thread::scope(|s| {
+        let handles: Vec<_> = buckets
+            .into_iter()
+            .map(|bucket| {
+                s.spawn(move || -> Prepared {
+                    let mut out = Vec::with_capacity(bucket.len());
+                    for i in bucket {
+                        let content = todo_ref[i].1;
+                        let raw = content.as_bytes();
+                        let packed = compress(content).map_err(|e| e.to_string())?;
+                        let (blob, compressed) = if packed.len() < raw.len() {
+                            (packed, 1i64)
+                        } else {
+                            (raw.to_vec(), 0i64)
+                        };
+                        out.push((i, blob, compressed));
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| "object compression worker panicked".to_string())?
+            })
+            .collect()
+    });
+
+    for group in prepared {
+        for (i, blob, compressed) in group.map_err(bad)? {
+            let (h, content) = &todo[i];
+            conn.execute(
+                "INSERT OR IGNORE INTO objects(hash, content, size, compressed, created_at, base_id)
+                 VALUES(?1, ?2, ?3, ?4, ?5, NULL)",
+                params![h, blob, content.len() as i64, compressed, now()],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn put_object_inner(
     conn: &Connection,
     content: &str,

@@ -817,6 +817,27 @@ fn object_store_roundtrip_is_compressed_and_deduped() {
 }
 
 #[test]
+fn whole_object_batch_matches_single_object_store() {
+    let conn = mem_db();
+    let items: Vec<String> = (0..150)
+        .map(|i| format!("file {i}\n{}", "shared body line\n".repeat(40)))
+        .collect();
+    put_objects_whole_batch(&conn, &items).unwrap();
+    for item in &items {
+        assert_eq!(get_object(&conn, &hash_content(item)).unwrap(), *item);
+    }
+    put_objects_whole_batch(&conn, &items).unwrap();
+    let n: i64 = conn
+        .query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        n,
+        items.len() as i64,
+        "repeating the batch must deduplicate"
+    );
+}
+
+#[test]
 fn tiny_objects_are_stored_uncompressed_when_zlib_would_grow_them() {
     let conn = mem_db();
     let tiny = "a\n";
