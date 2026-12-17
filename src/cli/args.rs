@@ -1482,6 +1482,9 @@ pub enum RemoteCmd {
         /// Without it the replica serves only the tracking ref, which no plain clone asks for.
         #[arg(long)]
         as_branch: Option<String>,
+        /// Also push local commits the remote lacks, so two writable servers follow each other
+        #[arg(long)]
+        bidirectional: bool,
     },
     /// Fetch a remote branch and merge it into the current branch
     Pull {

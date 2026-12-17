@@ -3684,6 +3684,13 @@ def main():
         record("a read-only replica refuses writes and serves a clone", rc == 0,
                out[-500:] if rc != 0 else "403 on write, clone ok")
 
+    if want("active-active"):
+        # Two writable stores each run replicate --bidirectional against the other. A commit on
+        # either side must reach the other, and two isolated commits must both survive.
+        rc, out = sh("bash -lc 'cd $(pwd) && python3 bench/active_active.py'")
+        record("two writable stores converge and keep diverged heads", rc == 0,
+               out[-500:] if rc != 0 else "both heads intact")
+
     if want("git-push"):
         # A push is a real git client sending a thin pack to our server. Only a real client can
         # produce one, and a thin pack is the part that goes wrong: it leaves out the objects the

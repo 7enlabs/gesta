@@ -226,24 +226,29 @@ the yanked version survived until something looked at the audit output rather th
 - The process is the unit of failure. If it exits, clients retry; SQLite recovery applies.
 - A backup is the unit of disaster recovery. Test the restore, not only the backup.
 - A repository is the unit of isolation. There is no shared object namespace.
-- High availability and active-active **writers** are not implemented, and are not a small flag: two
-  hosts accepting writes into their own SQLite files need a conflict protocol to decide whose history
-  wins, which changes the storage model rather than adding an option.
-- A **read replica** is implemented, and is the half of replication that does not need one.
-  `gesta remote replicate <remote> --branch main` follows a branch forever, bringing each new head
-  into this store through the same path `gesta remote fetch` uses, and publishes it under the branch
-  name the origin serves so a client can clone the replica with no `--branch`. Point the server at the
-  replica and it answers reads from its own copy.
+- Automatic leader election is not implemented. Two writable stores are supported by
+  `remote replicate --bidirectional`: each side fetches, fast-forwards when behind, pushes when ahead,
+  and reports a diverged pair without overwriting either head. A divergence still needs a person to
+  merge one side; there is no last-writer-wins and no automatic conflict resolution.
+- A **read replica** is implemented as a special case of the same command. `gesta remote replicate
+  <remote> --branch main` follows a branch forever, bringing each new head into this store through
+  the same path `gesta remote fetch` uses, and publishes it under the branch name the origin serves
+  so a client can clone the replica with no `--branch`. Point the server at the replica and it
+  answers reads from its own copy. Add `--bidirectional` to let both stores take writes and follow
+  each other.
 
       # on the replica
       gesta remote add origin https://origin.example
       gesta remote replicate origin --branch main            # loop, 30s between rounds when idle
       gesta remote replicate origin --branch main --once     # or let a timer drive it
+      gesta remote replicate origin --branch main --bidirectional --once  # two writable stores
       gesta serve --port 8080
 
-  Measured by `bench/replicate.py`: a plain `remote clone` of the replica works, follows a second
-  origin commit, and a round with nothing new reports `unchanged` rather than a fresh head. The
-  replica never writes upstream: every write path is still the origin's.
+  Measured by `bench/replicate.py` and `bench/active_active.py`: a plain `remote clone` of the
+  replica works, follows a second origin commit, and a round with nothing new reports `unchanged`
+  rather than a fresh head. In bidirectional mode a commit on either store reaches the other, a
+  converged round says `unchanged`, and two commits made while isolated leave both heads intact with
+  `diverged` reported on both sides.
 
 ## 9. Checklist for a new deployment
 
