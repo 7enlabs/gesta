@@ -114,7 +114,8 @@ pub struct BatchObject {
 /// is what the spec says a client should see for an unsupported operation rather than a batch that
 /// is silently empty and reads as "the server has nothing". A `transfers` list without `basic` is
 /// refused too: the response may only name an adapter the client offered, and this server serves
-/// none of the others.
+/// none of the others. A JSON `null` is treated like an omitted field, and an empty array is
+/// refused because it offers no adapter.
 pub fn parse_batch(body: &[u8]) -> Result<(String, Vec<BatchObject>), &'static str> {
     const MALFORMED: &str = "a batch body must name an operation and its objects";
     let text = std::str::from_utf8(body).map_err(|_| MALFORMED)?;
@@ -122,7 +123,7 @@ pub fn parse_batch(body: &[u8]) -> Result<(String, Vec<BatchObject>), &'static s
     let op = json::as_str(json::field(&v, "operation").ok_or(MALFORMED)?)
         .ok_or(MALFORMED)?
         .to_string();
-    if let Some(transfers) = json::field(&v, "transfers") {
+    if let Some(transfers) = json::field(&v, "transfers").filter(|t| !matches!(t, Json::Null)) {
         let Json::Arr(names) = transfers else {
             return Err("transfers must be an array of strings");
         };
@@ -645,6 +646,18 @@ mod tests {
         assert!(parse_batch(with_basic).is_ok());
         let omitted = br#"{"operation":"download","objects":[{"oid":"aa","size":1}]}"#;
         assert!(parse_batch(omitted).is_ok(), "omitted transfers mean basic");
+        let null_transfers =
+            br#"{"operation":"download","transfers":null,"objects":[{"oid":"aa","size":1}]}"#;
+        assert!(
+            parse_batch(null_transfers).is_ok(),
+            "a null transfers field is treated like an omitted one"
+        );
+        let empty = br#"{"operation":"download","transfers":[],
+                        "objects":[{"oid":"aa","size":1}]}"#;
+        assert_eq!(
+            parse_batch(empty).unwrap_err(),
+            "this server only serves the basic transfer adapter"
+        );
         let only_ssh = br#"{"operation":"download","transfers":["ssh"],
                             "objects":[{"oid":"aa","size":1}]}"#;
         assert_eq!(
