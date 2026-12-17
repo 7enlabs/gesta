@@ -35,6 +35,66 @@ fn bundle_write_to_round_trips_a_large_bundle() {
 }
 
 #[test]
+fn parallel_bundle_reads_every_object_in_order() {
+    let dir =
+        crate::support::scratch::scratch("gesta-parallel-bundle").expect("a scratch directory");
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    let conn = crate::store::open_db(&dir).unwrap();
+    crate::store::init_schema(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO changesets(id,message,author,created_at,status,parent,branch)
+             VALUES('cs1','m','a',1,'committed',NULL,'main')",
+        [],
+    )
+    .unwrap();
+    let mut expected = Vec::new();
+    for i in 0..600 {
+        let content = format!("file {i}\n");
+        let h = put_object(&conn, &content).unwrap();
+        let path = format!("f{i}.txt");
+        conn.execute(
+            "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash)
+                 VALUES('cs1',?1,NULL,?2)",
+            params![path, h],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO file_versions(path,version,hash,changeset_id,created_at)
+                 VALUES(?1,1,?2,'cs1',1)",
+            params![path, h],
+        )
+        .unwrap();
+        expected.push((h, content));
+    }
+    conn.execute(
+        "INSERT INTO branches(name,head,created_at) VALUES('main','cs1',1)",
+        [],
+    )
+    .unwrap();
+    expected.sort();
+    let bundle = build_bundle(&conn, "main", &HashSet::new()).unwrap();
+    assert_eq!(bundle.objects, expected);
+
+    // Force the parallel path even on a single-core runner: four workers and enough
+    // hashes that a test which silently used the serial branch would not cover it.
+    let hashes: Vec<String> = expected.iter().map(|(h, _)| h.clone()).collect();
+    let parallel = collect_bundle_objects_parallel(&conn, &hashes, &HashSet::new(), 4).unwrap();
+    let got: Vec<(String, String)> = parallel
+        .into_iter()
+        .map(|item| match item {
+            BundledObject::Text(hash, content) => (hash, content),
+            BundledObject::Delta(..) | BundledObject::Binary(..) => {
+                panic!("this fixture has no deltas or binaries")
+            }
+        })
+        .collect();
+    assert_eq!(got, expected);
+
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn apply_refuses_a_branch_name_the_wire_made_carryable() {
     // #439. `branch_create` is documented as "the one door every writer goes through", and it is
     // not: `apply_bundle_opts` writes `branches.name` straight from a decoded bundle. `decode`

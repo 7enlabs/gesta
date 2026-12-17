@@ -348,6 +348,11 @@ which have existed since #335: the plan becomes `SEARCH cf USING COVERING INDEX 
 command goes to 0.9 s. The two `NOT EXISTS` subqueries replace one `new_id = ? OR old_id = ?`, because
 an `OR` across two columns cannot be served by a single index either.
 
+**Preparing a bundle spent 11.4 s of its 15.5 s reading 96,728 objects through one SQLite connection.**
+Workers now each open their own read-only connection (up to 8, only for on-disk stores with at least
+512 objects) and append results in hash order, which cut the object pass to 5.3 s and preparation to
+6.0 s on 17/12. Small bundles and in-memory stores stay on the caller's connection.
+
 ### The wall, and its two names
 
 This section was measured before the streaming read route landed. The route now writes the bundle to a
