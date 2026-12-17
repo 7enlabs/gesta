@@ -38,6 +38,9 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Fixed
 
+- `pull` and `clone` (local, HTTP, S3, hardlink) record blame as pending instead of rebuilding every
+  path on arrival; blame ranges are built the first time a path is read. On the 100,000-file fixture
+  warm `remote clone` dropped from 20.8 s to 12.8 s (user 14.5 s to 7.6 s, same directory tree).
 - `gesta ls` reads a branch head from the packed tree instead of walking the changeset chain.
   Measured on the 100,000-file fixture, `ls` went from 95.6 ms median against git's 13.4 ms
   (7.12x) to 24.5 ms against 14.8 ms (1.65x, 11 interleaved rounds, 16/12/2026).

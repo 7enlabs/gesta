@@ -282,9 +282,9 @@ fn pull_s3(
     // Reported, not returned: the history is already in place and the head has already moved, so
     // failing here would describe a successful transfer as a failed one. That is the shape #330
     // fixed and this is the same defect one layer down.
-    // Blame rebuild runs in the background so the transfer returns immediately (P4.4).
-    if let Err(e) = crate::repo::rebuild_all_blame(conn) {
-        eprintln!("blame rebuild after this transfer failed: {}", e);
+    // Blame is recorded as owed and built when a path is first read.
+    if let Err(e) = crate::repo::blame::mark_blame_pending(conn) {
+        eprintln!("recording pending blame after this transfer failed: {}", e);
     }
     crate::store::refresh_branch_tree(conn, branch)?;
 
@@ -331,9 +331,9 @@ pub fn cmd_pull(remote_name: &str, branch: &str, author: &str) -> ZResult<()> {
     // over the history, derived from it, so a pull has to derive them the same way a clone does.
     // Without this a pulled file answered "never committed" on the side that received it.
     // Reported, not returned: see the note on the S3 pull path above.
-    // Blame rebuild runs in the background so the transfer returns immediately (P4.4).
-    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
-        eprintln!("blame rebuild after this transfer failed: {}", e);
+    // Blame is recorded as owed and built when a path is first read.
+    if let Err(e) = crate::repo::blame::mark_blame_pending(&conn) {
+        eprintln!("recording pending blame after this transfer failed: {}", e);
     }
 
     // The branch tree is the other derived table a bundle does not carry. A pull moves the head but
@@ -454,9 +454,9 @@ pub fn cmd_clone(
     // git import path learned this first (`git_bridge.rs` calls the same function), and the two
     // remote paths were still answering "never committed" for every file a clone brought in.
     // Deriving them once here costs a pass over the newest version of each path.
-    // Blame rebuild runs in the background so the transfer returns immediately (P4.4).
-    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
-        eprintln!("blame rebuild after this transfer failed: {}", e);
+    // Blame is recorded as owed and built when a path is first read.
+    if let Err(e) = crate::repo::blame::mark_blame_pending(&conn) {
+        eprintln!("recording pending blame after this transfer failed: {}", e);
     }
 
     println!(
@@ -567,9 +567,9 @@ fn clone_local(url: &str, target: &Path, branch: Option<&str>, pin: Option<&str>
     // in the database, so restore_worktree will find them).
     let written = repo::restore_worktree(&conn, target, &branch)?.0;
 
-    // Blame rebuild in the background (P4.4).
-    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
-        eprintln!("blame rebuild after this transfer failed: {}", e);
+    // Blame is recorded as owed and built when a path is first read.
+    if let Err(e) = crate::repo::blame::mark_blame_pending(&conn) {
+        eprintln!("recording pending blame after this transfer failed: {}", e);
     }
 
     println!(
@@ -637,9 +637,9 @@ fn clone_s3(url: &str, target: &Path, branch: Option<&str>, depth: Option<usize>
 
     // Same reason as the bundle path above: blame ranges are this store's index, not part of what
     // the transfer carries, so they have to be derived on arrival.
-    // Blame rebuild runs in the background so the clone returns immediately (P4.4).
-    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
-        eprintln!("blame rebuild after this transfer failed: {}", e);
+    // Blame is recorded as owed and built when a path is first read.
+    if let Err(e) = crate::repo::blame::mark_blame_pending(&conn) {
+        eprintln!("recording pending blame after this transfer failed: {}", e);
     }
 
     println!(

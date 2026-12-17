@@ -1359,9 +1359,9 @@ pub(super) fn pull_http(
     // rebuilds them. Blame ranges are this store's index over the history, and the branch tree is
     // what `status` and `fsck` read; skipping them left an HTTP pull answering "never committed" for
     // every arrived file and reporting the branch tree as stale.
-    // Blame rebuild runs in the background so the pull returns immediately (P4.4).
-    if let Err(e) = crate::repo::rebuild_all_blame(conn) {
-        eprintln!("blame rebuild after this transfer failed: {}", e);
+    // Blame is recorded as owed and built when a path is first read.
+    if let Err(e) = crate::repo::blame::mark_blame_pending(conn) {
+        eprintln!("recording pending blame after this transfer failed: {}", e);
     }
     crate::store::refresh_branch_tree(conn, branch)?;
     // The tracking branch the merge came through, not just the branch that received it. `fsck` reads
@@ -1702,9 +1702,9 @@ pub(super) fn clone_http(
     // so blame has to be derived on arrival. This is the function `remote clone` actually reaches
     // over HTTP, and it was the third of three clone paths, which is why fixing the first two left
     // the bench still reading zeros.
-    // Blame rebuild runs in the background so the clone returns immediately (P4.4).
-    if let Err(e) = crate::repo::rebuild_all_blame(&conn) {
-        eprintln!("blame rebuild after this transfer failed: {}", e);
+    // Blame is recorded as owed and built when a path is first read.
+    if let Err(e) = crate::repo::blame::mark_blame_pending(&conn) {
+        eprintln!("recording pending blame after this transfer failed: {}", e);
     }
 
     println!(
