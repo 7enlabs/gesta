@@ -313,21 +313,25 @@ working tree, 301 MB of `.git`, one commit.
 git clone --depth 1 https://github.com/torvalds/linux   24.2 s   301 MB .git, 97,293 files
 gesta git import into a new store                      130.0 s   476 MB store, 96,728 objects
 gesta fsck                                               0.9 s   consistency, 0 orphan(s)
-gesta remote clone over http                            78.4 s   2.2 GB working tree, 97,399 files
+gesta remote clone over http, cold bundle       86.4 s   2.2 GB working tree, 97,399 files
+gesta remote clone over http, cached bundle     37.0 s   same store, 96,728 objects
 ```
 
 `git import` reads the whole tree once and writes one changeset with 97,399 path changes. The store is
 476 MB - most files are small enough to stay in the database, which is why the sidecar directory is
 smaller than the tree it holds.
 
-The `remote clone` row was re-measured on 17/12 after the bundle writer stopped holding a second
-base64 copy of every object. That copy pushed a kernel-sized server past its memory limit and got it
-killed while writing the bundle; encoding one object at a time leaves the clone at 78.4 s end to end,
-exit 0. The clone's own `fsck` reports `96,728 object(s), 0 orphan(s)`, and `Makefile` from the clone
-starts with the same two lines as the original. The `git clone` row was also re-measured on 17/12, at
-24.2 s and 97,293 files besides `.git`, down from 82.4 s on 09/12 with the same tree; the network is
-the difference. The other rows are from 09/12, re-measured then after the tree became a chain of
-overlays; the `git import` row in particular has improved since.
+The clone rows were re-measured on 17/12 after the bundle writer stopped holding a second base64 copy
+of every object. That copy pushed a kernel-sized server past its memory limit and got it killed while
+writing the bundle; encoding one object at a time fixed that. The clone now also stores bundle objects
+whole instead of running the cross-file base search on every one: that search found 20 bases across
+96,728 objects while all 96,728 paid its queries, so the cached clone went from 75.8 s to 37.0 s and
+the cold clone (which still spends about 49 s building the server's bundle) from 140.9 s to 86.4 s,
+all exit 0. The clone's own `fsck` reports `96,728 object(s), 0 orphan(s)`, and `Makefile` from the
+clone starts with the same two lines as the original. The `git clone` row was also re-measured on
+17/12, at 24.2 s and 97,293 files besides `.git`, down from 82.4 s on 09/12 with the same tree; the
+network is the difference. The other rows are from 09/12, re-measured then after the tree became a
+chain of overlays; the `git import` row in particular has improved since.
 
 **The `fsck` row was 3,085 s before this measurement, and the cause was one query.** The orphan sweep
 asked its reachability question in hash terms (`changeset_files` and `file_versions` are views over
@@ -344,9 +348,9 @@ This section was measured before the streaming read route landed. The route now 
 temporary file instead of holding the response in memory, so the 512 MB body cap and the 1 GiB
 in-flight budget do not apply to `clone`, `pull` or `fetch`. The per-object inflation ceiling still
 applies while the bundle is applied: a single object near the per-object ceiling can still need
-`GESTA_MAX_INFLATED_BYTES` raised. The kernel clone was re-measured on 17/12 at 78.4 s without
-raising either ceiling, and the 11 GB clone below needed neither raised; the old 141 s figure is no
-longer quoted as current.
+`GESTA_MAX_INFLATED_BYTES` raised. The kernel clone was re-measured on 17/12 at 37.0 s with a cached
+bundle (86.4 s cold) without raising either ceiling, and the 11 GB clone below needed neither raised;
+the old 141 s figure is no longer quoted as current.
 
 Both are now readable from the environment and named in the message:
 

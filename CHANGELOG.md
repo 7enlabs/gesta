@@ -45,8 +45,11 @@ reading aid applied afterwards, not a claim about how the change was described a
   skips bodies under 1 KiB that compression already handles.
 - HTTP bundle streaming encodes objects one at a time instead of buffering base64 copies of the
   whole bundle in parallel, which kept every object twice and caused a Linux-sized clone to exceed
-  the server's memory limit. End-to-end kernel clone on 17/12: 78.4 s (was 201.5 s), exit 0,
-  `fsck` reports 96,728 objects and 0 orphans.
+  the server's memory limit.
+- HTTP clone and pull store incoming bundle objects whole instead of rerunning the cross-file delta
+  base search for every object. On the Linux kernel's 96,728 objects that search found 20 bases
+  while the clone spent 36 s on it; the kernel clone on 17/12 went from 78.4 s to 37.0 s with a
+  cached bundle (86.4 s cold), exit 0, `fsck` reports 96,728 objects and 0 orphans.
 
 ## [0.23.0] - 2026-12-17
 
