@@ -284,6 +284,11 @@ not tested             the Intel macOS archive is a cross-build from the arm64 `
                        built, not mounted
 ```
 
+The release workflow runs a guard job before any build. It refuses a tag that is not signed by a
+key in `.github/allowed_signers`, is not on `main`, does not match `Cargo.toml`, or has no completed
+successful `gate` run on that commit. `workflow_dispatch` on `main` skips the guard steps because it
+cannot publish.
+
 ## Checklist for a release
 
 Mapped to the team release process, so this page and that process cannot disagree.

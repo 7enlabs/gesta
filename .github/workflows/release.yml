@@ -26,7 +26,76 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  # A tag is a claim that this commit is what ships. Verify who signed it, that it is on main,
+  # that Cargo.toml names the same version, and that the gate passed on this exact commit
+  # before any build starts. `workflow_dispatch` on main skips these steps by design: it builds
+  # for a dry run and the publish job refuses to create a release from a branch.
+  guard:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          fetch-depth: 0
+
+      - name: the tag is signed by a key this repository carries
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global gpg.format ssh
+          git config --global gpg.ssh.allowedSignersFile "$GITHUB_WORKSPACE/.github/allowed_signers"
+          # A checkout names the tag's commit, not the tag object, so the signed object is fetched here.
+          git fetch -q --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          if ! git verify-tag "$GITHUB_REF_NAME"; then
+            echo "tag $GITHUB_REF_NAME is not signed by a key in .github/allowed_signers" >&2
+            exit 1
+          fi
+
+      - name: Cargo.toml version matches the tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          manifest=$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])")
+          if [ "$tag" != "$manifest" ]; then
+            echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $manifest" >&2
+            exit 1
+          fi
+          echo "version $manifest matches the tag"
+
+      - name: the tag is on main and the gate passed there
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git fetch -q --force origin "+refs/heads/main:refs/remotes/origin/main"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main" >&2
+            git log --oneline -1 "$GITHUB_SHA" >&2
+            exit 1
+          fi
+          read -r status conclusion <<<"$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/gate.yml/runs?head_sha=$GITHUB_SHA&per_page=1" \
+            --jq '.workflow_runs[0] | "\(.status) \(.conclusion // "none")"')"
+          if [ "$status" != "completed" ]; then
+            echo "gate on $GITHUB_SHA is '$status'; wait for it to finish before tagging" >&2
+            exit 1
+          fi
+          if [ "$conclusion" != "success" ]; then
+            echo "gate on $GITHUB_SHA concluded '$conclusion', not 'success'; refusing to publish" >&2
+            exit 1
+          fi
+          echo "tag $GITHUB_REF_NAME is on main and the gate passed on $GITHUB_SHA"
+
   build:
+    needs: guard
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
