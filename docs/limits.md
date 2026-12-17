@@ -313,18 +313,19 @@ working tree, 301 MB of `.git`, one commit.
 git clone --depth 1 https://github.com/torvalds/linux   82.4 s   301 MB .git, 97,293 files
 gesta git import into a new store                      130.0 s   476 MB store, 96,728 objects
 gesta fsck                                               0.9 s   consistency, 0 orphan(s)
-gesta remote clone over http                           201.5 s   2.2 GB working tree, 97,399 files
+gesta remote clone over http                            78.4 s   2.2 GB working tree, 97,399 files
 ```
 
 `git import` reads the whole tree once and writes one changeset with 97,399 path changes. The store is
 476 MB - most files are small enough to stay in the database, which is why the sidecar directory is
 smaller than the tree it holds.
 
-These four numbers were re-measured on 09/12 after the tree became a chain of overlays, because the
-ones this page carried were taken before that change and two of them had drifted by more than 60%.
-The `remote clone` row is the one the page used to say was never measured after the streaming route
-landed: 201.5 s end to end, exit 0, the clone's own `fsck` reports `96,728 object(s), 0 orphan(s)`,
-and `Makefile` from the clone has the same first two lines as the original.
+The `remote clone` row was re-measured on 17/12 after the bundle writer stopped holding a second
+base64 copy of every object. That copy pushed a kernel-sized server past its memory limit and got it
+killed while writing the bundle; encoding one object at a time leaves the clone at 78.4 s end to end,
+exit 0. The clone's own `fsck` reports `96,728 object(s), 0 orphan(s)`, and `Makefile` from the clone
+starts with the same two lines as the original. The other rows are from 09/12, re-measured then after
+the tree became a chain of overlays; the `git import` row in particular has improved since.
 
 **The `fsck` row was 3,085 s before this measurement, and the cause was one query.** The orphan sweep
 asked its reachability question in hash terms (`changeset_files` and `file_versions` are views over

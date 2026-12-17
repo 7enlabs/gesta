@@ -247,107 +247,18 @@ impl Bundle {
         for (path, hash) in &self.snapshot {
             writeln!(enc_stream, "sn	{}	{}", enc(path), hash)?;
         }
-        // Encode objects, binaries, and deltas in parallel for large bundles.
-        // Each entry is independent, so we can use all cores via std::thread.
-        let object_count = self.objects.len() + self.binaries.len() + self.deltas.len();
-        if object_count > 1000 {
-            let num_cpus = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1);
-
-            let encode_objects = |objs: &[(String, String)]| -> Vec<(String, String)> {
-                objs.iter()
-                    .map(|(hash, content)| (hash.clone(), enc_base64(content.as_bytes())))
-                    .collect()
-            };
-            let encode_binaries = |bins: &[(String, Vec<u8>)]| -> Vec<(String, String)> {
-                bins.iter()
-                    .map(|(hash, bytes)| (hash.clone(), enc_base64(bytes)))
-                    .collect()
-            };
-            let encode_deltas = |dels: &[(String, String, Vec<crate::store::delta::Op>)]| -> Vec<(String, String, String)> {
-                dels.iter().map(|(hash, base, ops)| {
-                    let packed = enc_base64(&crate::store::delta::to_bytes(ops));
-                    (hash.clone(), base.clone(), packed)
-                }).collect()
-            };
-
-            let objects_slice: &[(String, String)] = &self.objects;
-            let binaries_slice: &[(String, Vec<u8>)] = &self.binaries;
-            let deltas_slice: &[(String, String, Vec<crate::store::delta::Op>)] = &self.deltas;
-
-            let (objects, binaries, deltas) = std::thread::scope(|s| {
-                let mut handles = vec![];
-                let chunk = objects_slice.len().div_ceil(num_cpus);
-                for i in 0..num_cpus {
-                    let start = i * chunk;
-                    let end = ((i + 1) * chunk).min(objects_slice.len());
-                    if start < end {
-                        let objs = &objects_slice[start..end];
-                        handles.push(s.spawn(move || encode_objects(objs)));
-                    }
-                }
-                let objects: Vec<(String, String)> = handles
-                    .into_iter()
-                    .filter_map(|h| h.join().ok())
-                    .flatten()
-                    .collect();
-
-                let mut handles = vec![];
-                let chunk = binaries_slice.len().div_ceil(num_cpus);
-                for i in 0..num_cpus {
-                    let start = i * chunk;
-                    let end = ((i + 1) * chunk).min(binaries_slice.len());
-                    if start < end {
-                        let bins = &binaries_slice[start..end];
-                        handles.push(s.spawn(move || encode_binaries(bins)));
-                    }
-                }
-                let binaries: Vec<(String, String)> = handles
-                    .into_iter()
-                    .filter_map(|h| h.join().ok())
-                    .flatten()
-                    .collect();
-
-                let mut handles = vec![];
-                let chunk = deltas_slice.len().div_ceil(num_cpus);
-                for i in 0..num_cpus {
-                    let start = i * chunk;
-                    let end = ((i + 1) * chunk).min(deltas_slice.len());
-                    if start < end {
-                        let dels = &deltas_slice[start..end];
-                        handles.push(s.spawn(move || encode_deltas(dels)));
-                    }
-                }
-                let deltas: Vec<(String, String, String)> = handles
-                    .into_iter()
-                    .filter_map(|h| h.join().ok())
-                    .flatten()
-                    .collect();
-
-                (objects, binaries, deltas)
-            });
-
-            for (hash, encoded) in &objects {
-                writeln!(enc_stream, "ob	{}	{}", hash, encoded)?;
-            }
-            for (hash, encoded) in &binaries {
-                writeln!(enc_stream, "bn	{}	{}", hash, encoded)?;
-            }
-            for (hash, base, packed) in &deltas {
-                writeln!(enc_stream, "dl	{}	{}	{}", hash, base, packed)?;
-            }
-        } else {
-            for (hash, content) in &self.objects {
-                writeln!(enc_stream, "ob	{}	{}", hash, enc_base64(content.as_bytes()))?;
-            }
-            for (hash, bytes) in &self.binaries {
-                writeln!(enc_stream, "bn	{}	{}", hash, enc_base64(bytes))?;
-            }
-            for (hash, base, ops) in &self.deltas {
-                let packed = enc_base64(&crate::store::delta::to_bytes(ops));
-                writeln!(enc_stream, "dl	{}	{}	{}", hash, base, packed)?;
-            }
+        // Encode one object at a time. Encoding the whole bundle into a second Vec held every
+        // object twice (raw plus base64), which pushed a Linux-sized clone past the process
+        // memory limit and got the server killed mid-response.
+        for (hash, content) in &self.objects {
+            writeln!(enc_stream, "ob	{}	{}", hash, enc_base64(content.as_bytes()))?;
+        }
+        for (hash, bytes) in &self.binaries {
+            writeln!(enc_stream, "bn	{}	{}", hash, enc_base64(bytes))?;
+        }
+        for (hash, base, ops) in &self.deltas {
+            let packed = enc_base64(&crate::store::delta::to_bytes(ops));
+            writeln!(enc_stream, "dl	{}	{}	{}", hash, base, packed)?;
         }
         writeln!(enc_stream, "end")?;
 
