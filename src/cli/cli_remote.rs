@@ -1333,11 +1333,13 @@ pub(super) fn pull_http(
         pin.as_deref(),
         &bundle_tmp,
     )?;
+    let tx = conn.unchecked_transaction()?;
     let bundle = remote::Bundle::decode_stream(
         std::fs::File::open(&bundle_tmp)
             .map_err(|e| bad(format!("cannot open bundle temp file: {e}")))?,
-        conn,
+        &tx,
     )?;
+    tx.commit()?;
     let _ = std::fs::remove_file(&bundle_tmp);
     let remote_head = bundle.head.clone().ok_or_else(|| {
         bad(format!(
@@ -1458,11 +1460,13 @@ pub(super) fn fetch_into(
         pin.as_deref(),
         &bundle_tmp,
     )?;
+    let tx = conn.unchecked_transaction()?;
     let bundle = remote::Bundle::decode_stream(
         std::fs::File::open(&bundle_tmp)
             .map_err(|e| bad(format!("cannot open bundle temp file: {e}")))?,
-        conn,
+        &tx,
     )?;
+    tx.commit()?;
     let _ = std::fs::remove_file(&bundle_tmp);
     let remote_head = bundle.head.clone().ok_or_else(|| {
         bad(format!(
@@ -1647,11 +1651,13 @@ pub(super) fn clone_http(
     fs::create_dir_all(&zf)?;
     let conn = open_db(target)?;
     init_schema(&conn)?;
+    let tx = conn.unchecked_transaction()?;
     let bundle = remote::Bundle::decode_stream(
         std::fs::File::open(&bundle_tmp)
             .map_err(|e| bad(format!("cannot open bundle temp file: {e}")))?,
-        &conn,
+        &tx,
     )?;
+    tx.commit()?;
     let _ = std::fs::remove_file(&bundle_tmp);
     remote::apply_bundle(&conn, &bundle)?;
     set_state(&conn, "current_branch", &branch)?;

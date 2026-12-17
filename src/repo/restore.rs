@@ -1,30 +1,15 @@
 use super::*;
 
-/// Restore every tracked file of `branch` to its committed content, and remove
-/// tracked files that should not exist. Untracked files are left alone.
-///
-/// When `branch` has no head (empty branch), the working tree must be emptied of everything
-/// tracked by the CURRENT checkout. Otherwise switching from a populated branch to an empty one
-/// leaves the old files behind as "untracked", and a later merge into the empty branch sees them
-/// as uncommitted edits and refuses.
-pub fn restore_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<(usize, usize)> {
-    // An empty branch is a tree with no paths, not a reason to return before the removal loop.
-    // The early return left every tracked file on disk when a checkout moved to an empty branch,
-    // and `status` then reported them as new files.
-    //
-    // The tree at `head` is the newest version of every path reachable from it, not just the paths
-    // that `head` itself touched. Reading file_versions for the head changeset alone loses every
-    // file added by an earlier changeset.
-    let files = match branch_head(conn, branch)? {
-        Some(head) => crate::store::tree_at_with_mode(conn, &head)?,
-        None => Vec::new(),
-    };
-
-    let attrs = crate::support::attributes::Rules::load(root);
+fn restore_files(
+    conn: &Connection,
+    root: &Path,
+    files: &[(String, String, String)],
+    attrs: &crate::support::attributes::Rules,
+) -> ZResult<usize> {
     let mut written = 0usize;
-    for (path, hash, mode) in &files {
+    for (path, hash, mode) in files {
         let content = crate::store::get_object_bytes(conn, hash)?;
-        let plan = crate::support::attributes::plan_for(&attrs, path);
+        let plan = crate::support::attributes::plan_for(attrs, path);
         let content = plan.checked_out(&content);
         let target = target_inside(root, path)?;
         if let Some(parent) = target.parent() {
@@ -83,6 +68,67 @@ pub fn restore_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult
         crate::support::safe_write::write_safe(root, path, &content)?;
         written += 1;
     }
+    Ok(written)
+}
+
+/// Restore every tracked file of `branch` to its committed content, and remove
+/// tracked files that should not exist. Untracked files are left alone.
+///
+/// When `branch` has no head (empty branch), the working tree must be emptied of everything
+/// tracked by the CURRENT checkout. Otherwise switching from a populated branch to an empty one
+/// leaves the old files behind as "untracked", and a later merge into the empty branch sees them
+/// as uncommitted edits and refuses.
+pub fn restore_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<(usize, usize)> {
+    // An empty branch is a tree with no paths, not a reason to return before the removal loop.
+    // The early return left every tracked file on disk when a checkout moved to an empty branch,
+    // and `status` then reported them as new files.
+    //
+    // The tree at `head` is the newest version of every path reachable from it, not just the paths
+    // that `head` itself touched. Reading file_versions for the head changeset alone loses every
+    // file added by an earlier changeset.
+    let files = match branch_head(conn, branch)? {
+        Some(head) => crate::store::tree_at_with_mode(conn, &head)?,
+        None => Vec::new(),
+    };
+
+    let attrs = crate::support::attributes::Rules::load(root);
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    let written = if files.len() < 256 || workers <= 1 {
+        restore_files(conn, root, &files, &attrs)?
+    } else {
+        // Each worker gets its own read-only connection: reading objects through one connection
+        // serialised the checkout, and a tree's paths are disjoint files.
+        let chunk = files.len().div_ceil(workers);
+        let results: Vec<Result<usize, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = files
+                .chunks(chunk)
+                .map(|part| {
+                    let attrs = &attrs;
+                    scope.spawn(move || -> Result<usize, String> {
+                        let reader =
+                            crate::store::open_db_read_only(root).map_err(|e| e.to_string())?;
+                        restore_files(&reader, root, part, attrs).map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err("checkout worker panicked".to_string()))
+                })
+                .collect()
+        });
+        let mut total = 0usize;
+        for result in results {
+            total += result.map_err(bad)?;
+        }
+        total
+    };
 
     // Tracked on an older changeset but gone from this one: delete it.
     let present: std::collections::HashSet<&String> = files.iter().map(|(p, _, _)| p).collect();

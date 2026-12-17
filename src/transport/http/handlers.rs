@@ -492,8 +492,11 @@ pub(super) fn receive_bundle_stream<R: std::io::Read + Send>(
     check_expect_head(branch, previous.as_deref(), expect_head)?;
 
     // Stream-decode the bundle: decompress incrementally, store objects to DB immediately.
-    // Avoids holding the entire decompressed bundle in memory at once.
-    let bundle = Bundle::decode_stream(reader, &conn)?;
+    // Avoids holding the entire decompressed bundle in memory at once. One transaction for the
+    // whole stream: a commit per object dominated clone time on tens of thousands of objects.
+    let tx = conn.unchecked_transaction()?;
+    let bundle = Bundle::decode_stream(reader, &tx)?;
+    tx.commit()?;
 
     if bundle.branch != branch {
         return Err(ApplyError::Rejected(format!(

@@ -618,8 +618,11 @@ pub fn put_object_against(conn: &Connection, content: &str, base: Option<&str>) 
 /// the base is also large.
 pub(super) fn find_delta_base(conn: &Connection, content: &str) -> ZResult<Option<String>> {
     let target_len = content.len();
-    if target_len < 256 {
-        return Ok(None); // too small to benefit from a delta
+    if target_len < 1024 {
+        // Too small for a cross-file delta to repay the probe queries and the pointer row. Cloning
+        // ten thousand ~500-byte files spent 3.2 s here: six prefix queries per object bought
+        // nothing zlib had not already squeezed.
+        return Ok(None);
     }
 
     // Candidates: objects of similar size, not at max delta depth, not the same content.
