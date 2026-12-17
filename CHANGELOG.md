@@ -54,6 +54,9 @@ reading aid applied afterwards, not a claim about how the change was described a
   32 MiB) and decodes base64 straight from the line without a filtering copy. The same Linux clone
   went from 37.0 s to 25.8 s cached and 86.4 s to 73.5 s cold, `fsck` still 96,728 objects / 0
   orphans, and the remaining cold time is mostly the server building its bundle.
+- Bundle compression uses zlib level 3 instead of the default 6. On the same kernel clone the
+  server's bundle write went from 32.4 s to 18.4 s and the cold clone from 73.5 s to 54.9 s, while
+  the cached bundle grew from 462 MiB to 483 MiB (4.5%); the cached clone was 26.9 s.
 
 ## [0.23.0] - 2026-12-17
 
