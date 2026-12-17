@@ -55,6 +55,21 @@ fn too_large(what: &str, limit: usize) -> std::io::Error {
 /// Answer the command sshd was asked to run, reading and writing the git protocol on stdio.
 pub fn serve_stdio(root: &Path) -> ZResult<()> {
     let (service, requested) = original_command();
+    // `git-lfs-transfer <path> <operation>` carries two arguments, not one, and the operation is
+    // spelled separately. Parse it before the path check so the repository argument stays the only
+    // path that reaches the comparison.
+    if service == "git-lfs-transfer" {
+        let raw = requested.as_deref().unwrap_or("");
+        let (path, operation) = raw.rsplit_once(char::is_whitespace).ok_or_else(|| {
+            Box::new(Error::new(
+                Code::Usage,
+                "git-lfs-transfer needs a repository path and an operation".to_string(),
+            )) as Box<dyn std::error::Error>
+        })?;
+        let path = unquote(path.trim());
+        check_requested_path(root, Some(&path))?;
+        return crate::transport::lfs_ssh::serve(root, operation.trim());
+    }
     check_requested_path(root, requested.as_deref())?;
     match service.as_str() {
         "git-upload-pack" => serve_upload(root),
@@ -63,7 +78,7 @@ pub fn serve_stdio(root: &Path) -> ZResult<()> {
             Code::Usage,
             format!(
                 "sshd asked for {other}, which is not a service this server speaks: use \
-                 git-upload-pack or git-receive-pack"
+                 git-upload-pack, git-receive-pack or git-lfs-transfer"
             ),
         ))),
     }
