@@ -43,6 +43,10 @@ reading aid applied afterwards, not a claim about how the change was described a
 - HTTP clone of many small files is about 4x faster: restored files checkout in parallel, bundle
   objects decode in one transaction instead of one commit per object, and cross-file delta search
   skips bodies under 1 KiB that compression already handles.
+- HTTP bundle streaming encodes objects one at a time instead of buffering base64 copies of the
+  whole bundle in parallel, which kept every object twice and caused a Linux-sized clone to exceed
+  the server's memory limit. End-to-end kernel clone on 17/12: 78.4 s (was 201.5 s), exit 0,
+  `fsck` reports 96,728 objects and 0 orphans.
 
 ## [0.23.0] - 2026-12-17
 

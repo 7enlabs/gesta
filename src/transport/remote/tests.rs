@@ -22,6 +22,19 @@ fn empty_bundle_with_branch(branch: &str) -> Bundle {
 }
 
 #[test]
+fn bundle_write_to_round_trips_a_large_bundle() {
+    let mut b = empty_bundle_with_branch("main");
+    for i in 0..1500 {
+        b.objects
+            .push((format!("{i:064x}"), format!("object body {i}\n")));
+    }
+    let mut wire = Vec::new();
+    b.write_to(&mut wire).unwrap();
+    let back = Bundle::decode(&wire).unwrap();
+    assert_eq!(back.objects, b.objects);
+}
+
+#[test]
 fn apply_refuses_a_branch_name_the_wire_made_carryable() {
     // #439. `branch_create` is documented as "the one door every writer goes through", and it is
     // not: `apply_bundle_opts` writes `branches.name` straight from a decoded bundle. `decode`
