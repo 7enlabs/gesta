@@ -2220,7 +2220,7 @@ fn mounted_repositories_keep_their_own_tokens_and_paths() {
             forward: None,
         });
     }
-    let states = mounted_states(mounts);
+    let states = mounted_states(mounts).expect("test repos are valid");
     let req = |method: &str, path: &str, token: Option<&str>| Request {
         method: method.to_string(),
         path: path.to_string(),
@@ -2264,5 +2264,84 @@ fn mounted_repositories_keep_their_own_tokens_and_paths() {
         serve_mounted(&states, req("GET", "/missing/v1/ready", None)).status,
         404
     );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn repository_rate_limit_is_enforced_per_mount_and_skips_health() {
+    let base = std::env::temp_dir().join(format!("gesta-quota-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut mounts = Vec::new();
+    for name in ["limited", "open"] {
+        let root = base.join(name);
+        std::fs::create_dir_all(root.join(".gesta")).unwrap();
+        let conn = crate::store::open_db(&root).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        if name == "limited" {
+            std::fs::write(root.join(".gesta").join("rate-limit"), "2\n").unwrap();
+        }
+        mounts.push(MountedRepo {
+            name: name.to_string(),
+            root: std::fs::canonicalize(&root).unwrap(),
+            auth: Auth::from_entries(&[]),
+            forward: None,
+        });
+    }
+    let states = mounted_states(mounts).expect("valid rate-limit files");
+    let req = |path: &str| Request {
+        method: "GET".to_string(),
+        path: path.to_string(),
+        query: Vec::new(),
+        body: Vec::new(),
+        host: None,
+        authorization: None,
+        git_protocol: None,
+        expect_head: None,
+        body_file: None,
+        _body_budget: None,
+    };
+    assert_eq!(serve_mounted(&states, req("/open/v1/ready")).status, 200);
+    assert_eq!(serve_mounted(&states, req("/limited/v1/ready")).status, 200);
+    assert_eq!(serve_mounted(&states, req("/limited/v1/ready")).status, 200);
+    let refused = serve_mounted(&states, req("/limited/v1/ready"));
+    assert_eq!(refused.status, 429);
+    let wire = String::from_utf8_lossy(&refused.to_bytes()).to_string();
+    assert!(wire.contains("Retry-After: 1\r\n"), "{}", wire);
+    assert!(
+        wire.contains("rate limit of 2 requests per minute"),
+        "{}",
+        wire
+    );
+    assert_eq!(
+        serve_mounted(&states, req("/limited/v1/health")).status,
+        200,
+        "health must not consume quota"
+    );
+    assert_eq!(
+        serve_mounted(&states, req("/open/v1/ready")).status,
+        200,
+        "quota belongs to one mount, not the whole server"
+    );
+
+    let limiter = RateLimiter::with_limit(2);
+    assert_eq!(
+        (
+            limiter.check_at(0.0),
+            limiter.check_at(0.0),
+            limiter.check_at(0.0)
+        ),
+        (None, None, Some(30)),
+        "two-request burst, third waits half a minute"
+    );
+    assert_eq!(limiter.check_at(29.0), Some(1));
+    assert_eq!(
+        limiter.check_at(30.0),
+        None,
+        "one token refills after 30 seconds"
+    );
+
+    let bad_root = base.join("limited");
+    std::fs::write(bad_root.join(".gesta").join("rate-limit"), "lots\n").unwrap();
+    assert!(RateLimiter::from_repo(&bad_root).is_err());
     let _ = std::fs::remove_dir_all(&base);
 }

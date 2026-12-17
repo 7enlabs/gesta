@@ -241,6 +241,96 @@ fn reserve_body_bytes(bytes: usize) -> Option<BodyReservation> {
     }
 }
 
+/// Per-repository request quota, read once at startup from `.gesta/rate-limit`.
+///
+/// The file holds one positive integer: requests allowed per minute for that repository. Missing file
+/// means no quota. Burst capacity equals the minute allowance, so an idle repository can spend its
+/// full quota at once and then refills at `limit / 60` requests per second.
+pub struct RateLimiter {
+    per_minute: u32,
+    token_per_sec: f64,
+    bucket: std::sync::Mutex<(f64, f64)>,
+    started: std::time::Instant,
+}
+
+impl RateLimiter {
+    pub fn from_repo(root: &Path) -> ZResult<Self> {
+        let path = crate::repo_dir(root).join("rate-limit");
+        let text = match fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::unlimited()),
+            Err(e) => return Err(bad(format!("cannot read {}: {}", path.display(), e))),
+        };
+        let line = text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .unwrap_or("");
+        let per_minute: u32 = line.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
+            bad(format!(
+                "{} must contain a positive number of requests per minute, got {:?}",
+                path.display(),
+                line
+            ))
+        })?;
+        Ok(Self::with_limit(per_minute))
+    }
+
+    fn unlimited() -> Self {
+        Self::with_limit(0)
+    }
+
+    fn with_limit(per_minute: u32) -> Self {
+        Self {
+            per_minute,
+            token_per_sec: per_minute as f64 / 60.0,
+            bucket: std::sync::Mutex::new((per_minute as f64, 0.0)),
+            started: std::time::Instant::now(),
+        }
+    }
+
+    /// `None` when allowed, otherwise whole seconds until one token is available.
+    fn check(&self) -> Option<u32> {
+        let now = self.started.elapsed().as_secs_f64();
+        self.check_at(now)
+    }
+
+    fn check_at(&self, now: f64) -> Option<u32> {
+        if self.per_minute == 0 {
+            return None;
+        }
+        let mut b = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+        let elapsed = (now - b.1).max(0.0);
+        b.0 = (b.0 + elapsed * self.token_per_sec).min(self.per_minute as f64);
+        b.1 = now;
+        if b.0 >= 1.0 {
+            b.0 -= 1.0;
+            None
+        } else {
+            Some(((1.0 - b.0) / self.token_per_sec).ceil().max(1.0) as u32)
+        }
+    }
+
+    fn refusal(&self, wait: u32) -> Response {
+        Response::error(
+            429,
+            "Too Many Requests",
+            format!(
+                "repository rate limit of {} requests per minute reached; retry in about {} s\n",
+                self.per_minute, wait
+            ),
+        )
+    }
+}
+
+/// Health stays exempt so a monitor does not spend the quota it is meant to observe.
+fn over_quota(limiter: &RateLimiter, path: &str) -> Option<Response> {
+    if path.trim_end_matches('/') == "/v1/health" {
+        return None;
+    }
+    limiter.check().map(|wait| limiter.refusal(wait))
+}
+
 /// Returns its bytes to the in-flight budget when it goes out of scope.
 ///
 /// Held by the `Request`, not by the reader: the reader returns while the body is still in memory, and
@@ -351,6 +441,7 @@ pub fn serve_tls(
         )));
     }
 
+    let limiter = Arc::new(RateLimiter::from_repo(&root)?);
     let cfg = crate::transport::tls::server_config(cert, key)?;
     let listener = TcpListener::bind((bind.as_str(), port))
         .map_err(|e| bad(format!("cannot bind {}:{}: {}", bind, port, e)))?;
@@ -378,6 +469,7 @@ pub fn serve_tls(
         let auth = Arc::clone(&auth);
         let auth_path = Arc::clone(&auth_path);
         let cfg = Arc::clone(&cfg);
+        let limiter = Arc::clone(&limiter);
         // Claimed on this thread, so a refusal still owns the socket to answer it.
         let Some(slot) = take_slot(&slots) else {
             refuse_over_ceiling(stream);
@@ -393,7 +485,7 @@ pub fn serve_tls(
                 Ok(tls) => {
                     // TLS serving does not forward audit lines yet: the collector is reached over plain HTTP
                     // on a private network, and a TLS listener is a different deployment.
-                    let _ = handle_tls_connection(tls, &root, &auth, &auth_path, None);
+                    let _ = handle_tls_connection(tls, &root, &auth, &auth_path, None, &limiter);
                 }
                 Err(e) => eprintln!("tls handshake failed: {}", e),
             }
@@ -409,23 +501,28 @@ fn handle_tls_connection(
     auth: &std::sync::Mutex<Auth>,
     auth_path: &Path,
     forward: Option<&crate::support::audit_forward::Forwarder>,
+    limiter: &RateLimiter,
 ) -> ZResult<()> {
     let resp = match read_request_generic(&mut stream) {
         Ok(req) => {
-            // Reloaded in place, under the lock: a copy that reloads itself and is then dropped
-            // forgets what it learned, and the next request starts from the table read at startup.
-            let snapshot = match auth.lock() {
-                Ok(mut g) => {
-                    g.reload_if_changed(auth_path);
-                    g.clone()
-                }
-                Err(poisoned) => {
-                    let mut g = poisoned.into_inner();
-                    g.reload_if_changed(auth_path);
-                    g.clone()
-                }
-            };
-            route(root, &req, &snapshot, forward)
+            if let Some(resp) = over_quota(limiter, &req.path) {
+                resp
+            } else {
+                // Reloaded in place, under the lock: a copy that reloads itself and is then dropped
+                // forgets what it learned, and the next request starts from the table read at startup.
+                let snapshot = match auth.lock() {
+                    Ok(mut g) => {
+                        g.reload_if_changed(auth_path);
+                        g.clone()
+                    }
+                    Err(poisoned) => {
+                        let mut g = poisoned.into_inner();
+                        g.reload_if_changed(auth_path);
+                        g.clone()
+                    }
+                };
+                route(root, &req, &snapshot, forward)
+            }
         }
         Err(e) => Response::error(400, "Bad Request", e.to_string()),
     };
@@ -472,6 +569,7 @@ pub fn serve(
         )));
     }
 
+    let limiter = Arc::new(RateLimiter::from_repo(&root)?);
     let listener = TcpListener::bind((bind.as_str(), port))
         .map_err(|e| bad(format!("cannot bind {}:{}: {}", bind, port, e)))?;
     let local = listener.local_addr()?;
@@ -525,14 +623,21 @@ pub fn serve(
             let auth = Arc::clone(&accept_auth);
             let auth_path = Arc::clone(&accept_auth_path);
             let forward = Arc::clone(&accept_forward);
+            let limiter = Arc::clone(&limiter);
             // Claimed on this thread, so a refusal still owns the socket to answer it.
             let Some(slot) = take_slot(&accept_slots) else {
                 refuse_over_ceiling(stream);
                 continue;
             };
             spawn_bounded(slot, move || {
-                let _ =
-                    handle_connection(stream, &root, &auth, &auth_path, forward.as_ref().as_ref());
+                let _ = handle_connection(
+                    stream,
+                    &root,
+                    &auth,
+                    &auth_path,
+                    forward.as_ref().as_ref(),
+                    &limiter,
+                );
             });
         }
     });
@@ -560,12 +665,14 @@ struct ServedRepo {
     auth_path: PathBuf,
     auth: std::sync::Mutex<Auth>,
     forward: Option<crate::support::audit_forward::Forwarder>,
+    limiter: RateLimiter,
 }
 
-fn mounted_states(mounts: Vec<MountedRepo>) -> HashMap<String, Arc<ServedRepo>> {
+fn mounted_states(mounts: Vec<MountedRepo>) -> ZResult<HashMap<String, Arc<ServedRepo>>> {
     let mut states = HashMap::new();
     for mount in mounts {
         let auth_path = crate::repo_dir(&mount.root).join("auth");
+        let limiter = RateLimiter::from_repo(&mount.root)?;
         states.insert(
             mount.name,
             Arc::new(ServedRepo {
@@ -573,10 +680,11 @@ fn mounted_states(mounts: Vec<MountedRepo>) -> HashMap<String, Arc<ServedRepo>> 
                 auth_path,
                 auth: std::sync::Mutex::new(mount.auth),
                 forward: mount.forward,
+                limiter,
             }),
         );
     }
-    states
+    Ok(states)
 }
 
 /// Serve several repositories from one port, each at `/<name>/`.
@@ -604,6 +712,8 @@ pub fn serve_repos(bind: String, port: u16, mounts: Vec<MountedRepo>) -> ZResult
         total_tokens += mount.auth.token_count();
     }
     let count = mounts.len();
+    let any_forward = mounts.iter().any(|m| m.forward.is_some());
+    let states = Arc::new(mounted_states(mounts)?);
     let listener = TcpListener::bind((bind.as_str(), port))
         .map_err(|e| bad(format!("cannot bind {}:{}: {}", bind, port, e)))?;
     let local = listener.local_addr()?;
@@ -621,12 +731,11 @@ pub fn serve_repos(bind: String, port: u16, mounts: Vec<MountedRepo>) -> ZResult
             total_tokens, count
         );
     }
-    if mounts.iter().any(|m| m.forward.is_some()) {
+    if any_forward {
         println!("audit: forwarding configured per repository");
     }
     println!("press Ctrl-C to stop");
 
-    let states = Arc::new(mounted_states(mounts));
     crate::transport::signal::install();
     let accept_states = Arc::clone(&states);
     let accept_slots = Arc::new(std::sync::Mutex::new(0usize));
@@ -675,6 +784,9 @@ fn serve_mounted(states: &HashMap<String, Arc<ServedRepo>>, mut req: Request) ->
         } else {
             format!("/{}", rest)
         };
+    }
+    if let Some(resp) = over_quota(&state.limiter, &req.path) {
+        return resp;
     }
     let snapshot = {
         let mut guard = match state.auth.lock() {
@@ -766,24 +878,29 @@ fn handle_connection(
     auth: &std::sync::Mutex<Auth>,
     auth_path: &Path,
     forward: Option<&crate::support::audit_forward::Forwarder>,
+    limiter: &RateLimiter,
 ) -> ZResult<()> {
     stream.set_read_timeout(Some(Duration::from_secs(60)))?;
     let mut resp = match read_request(&mut stream) {
         Ok(req) => {
-            // The lock is held only to take a copy. Reloading under the lock and routing under it
-            // would serialise every request behind a file read for no reason.
-            let snapshot = match auth.lock() {
-                Ok(mut g) => {
-                    g.reload_if_changed(auth_path);
-                    g.clone()
-                }
-                Err(poisoned) => {
-                    let mut g = poisoned.into_inner();
-                    g.reload_if_changed(auth_path);
-                    g.clone()
-                }
-            };
-            route(root, &req, &snapshot, forward)
+            if let Some(resp) = over_quota(limiter, &req.path) {
+                resp
+            } else {
+                // The lock is held only to take a copy. Reloading under the lock and routing under it
+                // would serialise every request behind a file read for no reason.
+                let snapshot = match auth.lock() {
+                    Ok(mut g) => {
+                        g.reload_if_changed(auth_path);
+                        g.clone()
+                    }
+                    Err(poisoned) => {
+                        let mut g = poisoned.into_inner();
+                        g.reload_if_changed(auth_path);
+                        g.clone()
+                    }
+                };
+                route(root, &req, &snapshot, forward)
+            }
         }
         Err(e) => Response::error(400, "Bad Request", e.to_string()),
     };

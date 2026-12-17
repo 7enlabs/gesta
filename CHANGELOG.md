@@ -14,6 +14,15 @@ Sections before 0.10.0 were written as freeform prose headings. They are present
 the six standard categories, with the original text of every entry unchanged: the grouping is a
 reading aid applied afterwards, not a claim about how the change was described at the time.
 
+## [Unreleased]
+
+### Added
+
+- Per-repository rate limits: place a positive integer in `<repo>/.gesta/rate-limit` to allow that
+  many requests per minute for that repository. Past the quota the server answers `429` with
+  `Retry-After: 1` and a body naming the limit and retry wait; `/v1/health` is exempt, and each
+  `--repos` mount enforces its own file.
+
 ## [0.23.0] - 2026-12-17
 
 ### Added
