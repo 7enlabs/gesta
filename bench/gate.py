@@ -2771,9 +2771,7 @@ def main():
         )
 
     if want("protocol-format"):
-        # The store records which digest its objects use, and `stats` reports it. This is separate
-        # from what the HTTP protocol advertises: the wire carries this tool's own changeset names,
-        # so the advertisement stays sha1 and that is the honest answer, not a limitation to fix here.
+        # The store records which digest its objects use, and `stats` reports it.
         r = sh(
             f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'protocol_format.py')}",
             cwd=ZF_DIR,

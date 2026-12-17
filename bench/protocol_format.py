@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
 """Does the store remember which digest its objects use, and does it say so truthfully?
 
-The trap here is subtle, and the first version of this bench fell into it. It is tempting to make the
-capability advertisement report the store's format, so a SHA-256 repository says `object-format=sha256`.
-That is a lie: this server puts its own changeset names on the wire (`cs` plus twelve hex characters),
-not git object ids, so a client told sha256 parses those names as 64-character ids and rejects the whole
-response with `invalid ls-refs response`. Measured, on a real client.
-
-So the advertisement stays `sha1`, because that is what is served, and the store records the format for
-the thing that does depend on it: what a name written by import actually is. `stats` reports it.
+The store records the format import read, and `stats` reports it. Serving a SHA-256 store over the
+git protocol now advertises `object-format=sha256` and sends git object ids, so real git clients can
+clone it; the wire format is covered by the repository's integration tests.
 
   import records the format it read            a sha256 git repository imports as sha256
   a sha1 repository records sha1               the default did not move
   stats says what the length means             not only the name of the format
-  the advertisement still says sha1            because that is what the wire actually carries
+  the two stores report different formats      the value is per repository
 """
 import os
 import re
