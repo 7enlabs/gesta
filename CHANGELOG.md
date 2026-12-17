@@ -20,6 +20,9 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 - `gesta git pull` imports fetched packfiles directly instead of unpacking them to loose objects
   first. README and the git object module no longer claim packfiles are unsupported.
+- The LFS batch endpoint checks the client's `transfers` list: omitting it still means `basic`, and
+  any list without `basic` gets `422` instead of a response naming an adapter the client never
+  offered.
 
 ### Added
 

@@ -110,27 +110,50 @@ pub struct BatchObject {
 
 /// Parse a `POST objects/batch` body.
 ///
-/// An operation this server does not serve returns `None`, and the caller answers `422`, which is
-/// what the spec says a client should see for an unsupported operation rather than a batch that is
-/// silently empty and reads as "the server has nothing".
-pub fn parse_batch(body: &[u8]) -> Option<(String, Vec<BatchObject>)> {
-    let text = std::str::from_utf8(body).ok()?;
-    let v = json::parse(text).ok()?;
-    let op = json::as_str(json::field(&v, "operation")?)?.to_string();
-    let objs = match json::field(&v, "objects")? {
+/// An operation this server does not serve returns an error, and the caller answers `422`, which
+/// is what the spec says a client should see for an unsupported operation rather than a batch that
+/// is silently empty and reads as "the server has nothing". A `transfers` list without `basic` is
+/// refused too: the response may only name an adapter the client offered, and this server serves
+/// none of the others.
+pub fn parse_batch(body: &[u8]) -> Result<(String, Vec<BatchObject>), &'static str> {
+    const MALFORMED: &str = "a batch body must name an operation and its objects";
+    let text = std::str::from_utf8(body).map_err(|_| MALFORMED)?;
+    let v = json::parse(text).map_err(|_| MALFORMED)?;
+    let op = json::as_str(json::field(&v, "operation").ok_or(MALFORMED)?)
+        .ok_or(MALFORMED)?
+        .to_string();
+    if let Some(transfers) = json::field(&v, "transfers") {
+        let Json::Arr(names) = transfers else {
+            return Err("transfers must be an array of strings");
+        };
+        let mut basic = false;
+        for name in names {
+            match json::as_str(name) {
+                Some("basic") => basic = true,
+                Some(_) => {}
+                None => return Err("transfers must be an array of strings"),
+            }
+        }
+        if !basic {
+            return Err("this server only serves the basic transfer adapter");
+        }
+    }
+    let objs = match json::field(&v, "objects").ok_or(MALFORMED)? {
         Json::Arr(a) => a,
-        _ => return None,
+        _ => return Err(MALFORMED),
     };
     let mut out = Vec::new();
     for o in objs {
-        let oid = json::as_str(json::field(o, "oid")?)?.to_string();
+        let oid = json::as_str(json::field(o, "oid").ok_or(MALFORMED)?)
+            .ok_or(MALFORMED)?
+            .to_string();
         let size = json::field(o, "size")
             .and_then(json::as_i64)
             .unwrap_or(0)
             .max(0) as u64;
         out.push(BatchObject { oid, size });
     }
-    Some((op, out))
+    Ok((op, out))
 }
 
 /// What the server knows about one requested object.
@@ -608,10 +631,31 @@ mod tests {
 
     #[test]
     fn a_batch_body_that_is_not_json_is_refused_rather_than_guessed() {
-        assert!(parse_batch(b"not json").is_none());
+        assert!(parse_batch(b"not json").is_err());
         assert!(
-            parse_batch(br#"{"operation":"download"}"#).is_none(),
+            parse_batch(br#"{"operation":"download"}"#).is_err(),
             "no objects key"
+        );
+    }
+
+    #[test]
+    fn a_batch_that_offers_another_transfer_adapter_without_basic_is_refused() {
+        let with_basic = br#"{"operation":"download","transfers":["ssh","basic"],
+                              "objects":[{"oid":"aa","size":1}]}"#;
+        assert!(parse_batch(with_basic).is_ok());
+        let omitted = br#"{"operation":"download","objects":[{"oid":"aa","size":1}]}"#;
+        assert!(parse_batch(omitted).is_ok(), "omitted transfers mean basic");
+        let only_ssh = br#"{"operation":"download","transfers":["ssh"],
+                            "objects":[{"oid":"aa","size":1}]}"#;
+        assert_eq!(
+            parse_batch(only_ssh).unwrap_err(),
+            "this server only serves the basic transfer adapter"
+        );
+        let wrong_shape =
+            br#"{"operation":"download","transfers":"basic","objects":[{"oid":"aa","size":1}]}"#;
+        assert_eq!(
+            parse_batch(wrong_shape).unwrap_err(),
+            "transfers must be an array of strings"
         );
     }
 

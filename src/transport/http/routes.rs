@@ -663,14 +663,8 @@ pub fn route(
         }
         ("POST", p) if p.ends_with("/info/lfs/objects/batch") => {
             let (op, wanted) = match crate::transport::lfs::parse_batch(&req.body) {
-                Some(v) => v,
-                None => {
-                    return Response::error(
-                        422,
-                        "Unprocessable Entity",
-                        "a batch body must name an operation and its objects".to_string(),
-                    )
-                }
+                Ok(v) => v,
+                Err(msg) => return Response::error(422, "Unprocessable Entity", msg.to_string()),
             };
             if op != "download" && op != "upload" {
                 return Response::error(
