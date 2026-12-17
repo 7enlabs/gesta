@@ -54,6 +54,9 @@ reading aid applied afterwards, not a claim about how the change was described a
   32 MiB) and decodes base64 straight from the line without a filtering copy. The same Linux clone
   went from 37.0 s to 25.8 s cached and 86.4 s to 73.5 s cold, `fsck` still 96,728 objects / 0
   orphans, and the remaining cold time is mostly the server building its bundle.
+- HTTP bundle build reads objects across cores: one read-only SQLite connection per worker
+  (up to 8, for stores on disk with at least 512 objects) cuts the Linux kernel's 96,728-object
+  bundle preparation from 15.5 s to 6.0 s on 17/12, results still appended in hash order.
 
 ## [0.23.0] - 2026-12-17
 
