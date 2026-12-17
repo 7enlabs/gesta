@@ -378,10 +378,9 @@ pub fn cmd_clone(
         return clone_http(url, target, token, pin, branch, depth, sparse);
     }
 
-    // Local clone: copy the SQLite database and hardlink sidecar objects instead of
-    // exporting/importing through a bundle, which would duplicate every large object
-    // on disk (1 GB binary -> 2 GB). Depth is not supported on this path; fall
-    // through to the bundle path when --depth is given. (P4.6)
+    // Local clone copies the SQLite database and hardlinks sidecar objects, which keeps the
+    // per-file definition of the scope (and its blobs) available without a bundle. Depth and
+    // sparse both narrow a bundle, so those go through the path below. (P4.6)
     if depth.is_none() && sparse.is_empty() {
         return clone_local(url, target, branch, pin);
     }

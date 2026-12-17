@@ -102,11 +102,10 @@ fn bundle_url_with(
         url.push_str(&format!("&depth={}", d));
     }
     if !sparse.is_empty() {
-        // Comma is the separator the server splits on; percent-encode any comma inside a pattern.
-        let joined: Vec<String> = sparse
-            .iter()
-            .map(|p| url_encode(p).replace("%2C", "%252C"))
-            .collect();
+        // Commas separate patterns in this one query value, and the server URL-decodes the value
+        // before splitting it. A pattern with a comma cannot be expressed; spaces and percent signs
+        // decode back to the path text.
+        let joined: Vec<String> = sparse.iter().map(|p| url_encode(p)).collect();
         url.push_str("&path=");
         url.push_str(&joined.join(","));
     }

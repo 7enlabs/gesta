@@ -1154,6 +1154,27 @@ fn bundle_url_encodes_branch_and_have_list() {
 }
 
 #[test]
+fn sparse_patterns_survive_the_url_query() {
+    let u = bundle_stream_url_sparse(
+        "http://localhost:8787",
+        "main",
+        &[],
+        None,
+        &["docs/a b.md".into(), "crates/100%.rs".into()],
+    );
+    let query = u.split_once('?').expect("bundle URL has a query").1;
+    let value = proto::parse_query(query)
+        .into_iter()
+        .find(|(k, _)| k == "path")
+        .expect("sparse request names its patterns")
+        .1;
+    assert_eq!(
+        value.split(',').collect::<Vec<_>>(),
+        ["docs/a b.md", "crates/100%.rs"]
+    );
+}
+
+#[test]
 fn response_has_content_length_and_connection_close() {
     let r = Response::ok_text("hello");
     let bytes = r.to_bytes();
