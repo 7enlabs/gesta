@@ -1666,61 +1666,6 @@ pub fn push_to_git_remote(
     Ok(written)
 }
 
-/// Hand each pack file in `<staging>/objects/pack` to `git unpack-objects`, one process per pack.
-///
-/// The pack is streamed from the file into the child's stdin, never held. It used to be
-/// `std::fs::read(&path)` and then written to stdin, so a pull held the whole pack in memory on
-/// top of whatever the import needed. A remote chooses that size: a hostile or careless one can
-/// serve a pack of any size, and the pull has no reason to keep it.
-fn unpack_each_pack(staging: &Path) -> ZResult<()> {
-    use std::io::Write;
-    let pack_dir = staging.join("objects").join("pack");
-    let Ok(entries) = std::fs::read_dir(&pack_dir) else {
-        return Ok(());
-    };
-    for entry in entries.filter_map(|e| e.ok()) {
-        let path = entry.path();
-        if path.extension().is_none_or(|x| x != "pack") {
-            continue;
-        }
-        let file = match std::fs::File::open(&path) {
-            Ok(f) => f,
-            Err(_) => continue,
-        };
-        let child = std::process::Command::new("git")
-            .arg("--git-dir")
-            .arg(staging)
-            .args(["unpack-objects", "-q"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn();
-        let Ok(mut child) = child else {
-            continue;
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            // A copy, not a read: the file's bytes pass through an 8 KB buffer on their way to the
-            // child. `io::copy` returning early is not silent: the child then sees a short pack and
-            // says so on stderr, which is the error reported below.
-            let _ = std::io::copy(&mut std::io::BufReader::new(file), &mut stdin);
-            let _ = stdin.flush();
-            // Dropping stdin closes the pipe, which is what tells the child the pack is complete.
-        }
-        let out = child.wait_with_output();
-        if let Ok(o) = out {
-            if !o.status.success() {
-                let err = String::from_utf8_lossy(&o.stderr);
-                return Err(bad(format!(
-                    "unpacking {} failed: {}",
-                    path.display(),
-                    err.trim()
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Fetch branches from a git remote into a bare staging repository, then import them.
 pub fn pull_from_git_remote(
     conn: &Connection,
@@ -1774,17 +1719,6 @@ pub fn pull_from_git_remote(
 
     if pulls > 0 {
         fetch_pull_refs(&staging, remote, pulls)?;
-    }
-
-    // `fetch` writes packfiles and an import reads loose objects, so the packs are taken apart
-    // first. `git unpack-objects` reads one pack per invocation from stdin, and a repository
-    // fetched with several refs can hold more than one, so each pack gets its own run. Piping
-    // them all into one process produced "fatal: early EOF" and unpacked only the first.
-    if let Err(e) = unpack_each_pack(&staging) {
-        // The staging directory holds the packs the remote sent. A failed unpack still leaves it
-        // behind, and the earlier shape removed it on the error path too.
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(e);
     }
 
     let got = import_with(conn, &staging, prefix, MoveBranches::FollowRemote, 0);

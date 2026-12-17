@@ -16,6 +16,11 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ## [Unreleased]
 
+### Changed
+
+- `gesta git pull` imports fetched packfiles directly instead of unpacking them to loose objects
+  first. README and the git object module no longer claim packfiles are unsupported.
+
 ### Added
 
 - Per-repository rate limits: place a positive integer in `<repo>/.gesta/rate-limit` to allow that
