@@ -7,9 +7,8 @@
 //! shells out cannot run where git is not installed, and that is exactly the machine an agent
 //! works on.
 //!
-//! What this does not do: packfiles. Loose objects are readable and writable, and `git gc`
-//! gives a repository that only has packs back its loose form. A pack reader is a different
-//! piece of work and is not pretended to be here.
+//! Loose objects and packfiles are both readable; pack access lives in `packfile.rs` and is opened
+//! lazily when a loose object is absent.
 
 use crate::bad;
 use crate::ZResult;

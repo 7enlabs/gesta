@@ -16,6 +16,11 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ## [Unreleased]
 
+### Changed
+
+- `gesta git pull` imports fetched packfiles directly instead of unpacking them to loose objects
+  first. README and the git object module no longer claim packfiles are unsupported.
+
 ### Added
 
 - `gesta serve` serves SHA-256 repositories over the git protocol: the v0 and v2 capability

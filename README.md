@@ -404,9 +404,8 @@ Those ids are the same as the repository that was imported, and `git fsck` accep
 
 Importing twice adds nothing: each changeset records the git commit it came from.
 
-What is missing: packfiles. A repository whose objects are all in a pack has no loose objects to
-read, so `git gc` (or `git repack -a -d`) gives them back first. Writing a pack reader is a
-different piece of work and is not pretended to be here.
+A repository whose objects are all in a pack reads the same way: the bridge reads packs directly,
+so `git gc` (or `git repack -a -d`) is not a prerequisite.
 
 ## Remote over HTTP
 
