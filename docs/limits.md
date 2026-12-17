@@ -310,7 +310,7 @@ The largest repository available here is a shallow clone of the Linux kernel: 97
 working tree, 301 MB of `.git`, one commit.
 
 ```
-git clone --depth 1 https://github.com/torvalds/linux   82.4 s   301 MB .git, 97,293 files
+git clone --depth 1 https://github.com/torvalds/linux   24.2 s   301 MB .git, 97,293 files
 gesta git import into a new store                      130.0 s   476 MB store, 96,728 objects
 gesta fsck                                               0.9 s   consistency, 0 orphan(s)
 gesta remote clone over http                            78.4 s   2.2 GB working tree, 97,399 files
@@ -324,8 +324,10 @@ The `remote clone` row was re-measured on 17/12 after the bundle writer stopped 
 base64 copy of every object. That copy pushed a kernel-sized server past its memory limit and got it
 killed while writing the bundle; encoding one object at a time leaves the clone at 78.4 s end to end,
 exit 0. The clone's own `fsck` reports `96,728 object(s), 0 orphan(s)`, and `Makefile` from the clone
-starts with the same two lines as the original. The other rows are from 09/12, re-measured then after
-the tree became a chain of overlays; the `git import` row in particular has improved since.
+starts with the same two lines as the original. The `git clone` row was also re-measured on 17/12, at
+24.2 s and 97,293 files besides `.git`, down from 82.4 s on 09/12 with the same tree; the network is
+the difference. The other rows are from 09/12, re-measured then after the tree became a chain of
+overlays; the `git import` row in particular has improved since.
 
 **The `fsck` row was 3,085 s before this measurement, and the cause was one query.** The orphan sweep
 asked its reachability question in hash terms (`changeset_files` and `file_versions` are views over
@@ -341,10 +343,10 @@ an `OR` across two columns cannot be served by a single index either.
 This section was measured before the streaming read route landed. The route now writes the bundle to a
 temporary file instead of holding the response in memory, so the 512 MB body cap and the 1 GiB
 in-flight budget do not apply to `clone`, `pull` or `fetch`. The per-object inflation ceiling still
-applies while the bundle is applied: a repository much past two gigabytes can still need
-`GESTA_MAX_INFLATED_BYTES` and `GESTA_MAX_INFLATED_TOTAL_BYTES` raised. The end-to-end clone of the
-kernel store has not been re-measured after that change, so the old 141 s figure is no longer quoted as
-current.
+applies while the bundle is applied: a single object near the per-object ceiling can still need
+`GESTA_MAX_INFLATED_BYTES` raised. The kernel clone was re-measured on 17/12 at 78.4 s without
+raising either ceiling, and the 11 GB clone below needed neither raised; the old 141 s figure is no
+longer quoted as current.
 
 Both are now readable from the environment and named in the message:
 
