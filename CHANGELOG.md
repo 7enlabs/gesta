@@ -50,6 +50,10 @@ reading aid applied afterwards, not a claim about how the change was described a
   base search for every object. On the Linux kernel's 96,728 objects that search found 20 bases
   while the clone spent 36 s on it; the kernel clone on 17/12 went from 78.4 s to 37.0 s with a
   cached bundle (86.4 s cold), exit 0, `fsck` reports 96,728 objects and 0 orphans.
+- HTTP bundle decode compresses whole objects in bounded parallel batches (at most 128 objects or
+  32 MiB) and decodes base64 straight from the line without a filtering copy. The same Linux clone
+  went from 37.0 s to 25.8 s cached and 86.4 s to 73.5 s cold, `fsck` still 96,728 objects / 0
+  orphans, and the remaining cold time is mostly the server building its bundle.
 
 ## [0.23.0] - 2026-12-17
 

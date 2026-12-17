@@ -16,7 +16,10 @@ use std::path::Path;
 
 #[cfg(test)]
 use crate::store::put_object;
-use crate::store::{branch_head, get_object, hash_content, init_schema, open_db, put_object_whole};
+use crate::store::{
+    branch_head, get_object, hash_content, init_schema, open_db, put_object_whole,
+    put_objects_whole_batch,
+};
 use crate::{bad, now, repo_dir, ZResult};
 
 /// Everything a peer needs to catch up on one branch.
@@ -483,6 +486,10 @@ impl Bundle {
         let mut branch_seen = false;
         let mut head_seen = false;
         let mut lines = BufReader::new(ZlibDecoder::new(reader)).lines();
+        // Whole objects wait for one bounded batch so their zlib work can use every core. Both
+        // caps matter: a few huge blobs and many small files cost different amounts per line.
+        let mut pending: Vec<String> = Vec::new();
+        let mut pending_bytes = 0usize;
 
         // First line must be the bundle header
         let first = lines.next().ok_or_else(|| bad("bundle is empty"))??;
@@ -591,9 +598,15 @@ impl Bundle {
                     let s = String::from_utf8(bytes)
                         .map_err(|e| bad(format!("object {} is not UTF-8: {}", hash, e)))?;
                     b.hashes.push(hash.to_string());
-                    // Store immediately, the same way binaries are, so a large bundle is not
-                    // held whole in memory waiting for apply_bundle to write it.
-                    crate::store::put_object_whole(conn, &s)?;
+                    pending_bytes += s.len();
+                    pending.push(s);
+                    // Flush in bounded batches: streaming still keeps memory flat, while the
+                    // compression of each batch runs on all cores instead of one.
+                    if pending.len() >= 128 || pending_bytes >= 32 * 1024 * 1024 {
+                        put_objects_whole_batch(conn, &pending)?;
+                        pending.clear();
+                        pending_bytes = 0;
+                    }
                 }
                 ["bn", hash, content] => {
                     let bytes = dec_base64(content)
@@ -605,6 +618,10 @@ impl Bundle {
                 ["end"] => break,
                 _ => {} // forward compatibility: ignore unknown records
             }
+        }
+
+        if !pending.is_empty() {
+            put_objects_whole_batch(conn, &pending)?;
         }
 
         // Objects and binaries were stored to DB during streaming.
@@ -678,29 +695,41 @@ pub fn dec_base64(s: &str) -> Option<Vec<u8>> {
     for (i, c) in T.iter().enumerate() {
         lut[*c as usize] = i as u8;
     }
-    let mut out = Vec::new();
-    let bytes: Vec<u8> = s.bytes().filter(|b| *b != b'=' && *b != b'\n').collect();
-    for chunk in bytes.chunks(4) {
-        if chunk.len() < 2 {
+    let src = s.as_bytes();
+    let mut out = Vec::with_capacity(src.len() / 4 * 3 + 3);
+    let mut n = 0u32;
+    let mut rem = 0u32;
+    for &b in src {
+        if b == b'=' || b == b'\n' {
+            continue;
+        }
+        let v = lut[b as usize];
+        if v == 255 {
             return None;
         }
-        let mut n = 0u32;
-        for (i, b) in chunk.iter().enumerate() {
-            let v = lut[*b as usize];
-            if v == 255 {
-                return None;
-            }
-            n |= (v as u32) << (18 - 6 * i);
-        }
-        out.push((n >> 16) as u8);
-        if chunk.len() > 2 {
+        n = (n << 6) | v as u32;
+        rem += 1;
+        if rem == 4 {
+            out.push((n >> 16) as u8);
             out.push((n >> 8) as u8);
-        }
-        if chunk.len() > 3 {
             out.push(n as u8);
+            n = 0;
+            rem = 0;
         }
     }
-    Some(out)
+    match rem {
+        0 => Some(out),
+        2 => {
+            out.push((n >> 4) as u8);
+            Some(out)
+        }
+        3 => {
+            out.push((n >> 10) as u8);
+            out.push((n >> 2) as u8);
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 /// Collect everything needed to bring a peer up to date on `branch`, given the
