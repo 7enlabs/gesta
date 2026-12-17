@@ -267,8 +267,9 @@ pub(super) fn fetch_bundle_cached(
     branch: &str,
     have: &HashSet<String>,
     depth: Option<usize>,
+    patterns: &[String],
 ) -> ZResult<Option<Vec<u8>>> {
-    let Some(path) = ensure_bundle_file(root, branch, have, depth)? else {
+    let Some(path) = ensure_bundle_file(root, branch, have, depth, patterns)? else {
         return Ok(None);
     };
     Ok(Some(std::fs::read(path)?))
@@ -282,6 +283,7 @@ fn bundle_cache_path(
     head: Option<&str>,
     have: &HashSet<String>,
     depth: Option<usize>,
+    patterns: &[String],
 ) -> ZResult<std::path::PathBuf> {
     use sha2::{Digest, Sha256};
     let mut key = format!(
@@ -295,6 +297,13 @@ fn bundle_cache_path(
     for name in names {
         key.push_str(name);
         key.push('\0');
+    }
+    if !patterns.is_empty() {
+        key.push_str("sparse\0");
+        for pattern in patterns {
+            key.push_str(pattern);
+            key.push('\0');
+        }
     }
     let digest = Sha256::digest(key.as_bytes());
     let dir = crate::repo_dir(root).join("bundles");
@@ -310,12 +319,13 @@ fn ensure_bundle_file(
     branch: &str,
     have: &HashSet<String>,
     depth: Option<usize>,
+    patterns: &[String],
 ) -> ZResult<Option<std::path::PathBuf>> {
     let head = branch_head(&open_db(root)?, branch)?;
     let Some(head) = head else {
         return Ok(None);
     };
-    let path = bundle_cache_path(root, branch, Some(&head), have, depth)?;
+    let path = bundle_cache_path(root, branch, Some(&head), have, depth, patterns)?;
     // One build per cache key, not one per caller. Four concurrent clones of one branch used to
     // build and compress the same history four times; on a small runner that is a queue with extra
     // steps. The lock is per file, so different branches still build in parallel.
@@ -325,7 +335,11 @@ fn ensure_bundle_file(
     }
     let conn = open_db(root)?;
     init_schema(&conn)?;
-    let bundle = remote::build_bundle_with_depth(&conn, branch, have, depth)?;
+    let bundle = if patterns.is_empty() {
+        remote::build_bundle_with_depth(&conn, branch, have, depth)?
+    } else {
+        remote::build_bundle_sparse(&conn, branch, have, depth, patterns)?
+    };
     if branch_head(&conn, branch)?.as_deref() != Some(head.as_str()) {
         return Err(bad(
             "the branch moved while its bundle was being built; retry the clone".to_string(),
@@ -385,17 +399,19 @@ fn lock_bundle(path: &Path) -> ZResult<std::fs::File> {
     Ok(file)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn fetch_bundle_stream<W: std::io::Write + ?Sized>(
     root: &Path,
     branch: &str,
     have: &HashSet<String>,
     depth: Option<usize>,
+    patterns: &[String],
     offset: u64,
     limit: Option<u64>,
     writer: &mut W,
 ) -> ZResult<Option<()>> {
     use std::io::{Seek, SeekFrom};
-    let Some(path) = ensure_bundle_file(root, branch, have, depth)? else {
+    let Some(path) = ensure_bundle_file(root, branch, have, depth, patterns)? else {
         return Ok(None);
     };
     let mut file = std::fs::File::open(&path)?;

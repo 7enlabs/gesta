@@ -347,7 +347,17 @@ pub fn route(
             let depth = req
                 .param("depth")
                 .and_then(|d| d.trim().parse::<usize>().ok());
-            match fetch_bundle_cached(root, branch, &have, depth) {
+            let patterns: Vec<String> = req
+                .param("path")
+                .map(|p| {
+                    p.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            match fetch_bundle_cached(root, branch, &have, depth, &patterns) {
                 Ok(Some(bytes)) => {
                     log_access(
                         root,
@@ -399,6 +409,16 @@ pub fn route(
             let depth = req
                 .param("depth")
                 .and_then(|d| d.trim().parse::<usize>().ok());
+            let patterns: Vec<String> = req
+                .param("path")
+                .map(|p| {
+                    p.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
             let offset = req
                 .param("offset")
                 .and_then(|d| d.trim().parse::<u64>().ok())
@@ -432,9 +452,18 @@ pub fn route(
             // Stream the bundle using chunked transfer encoding
             let root_owned = root.to_path_buf();
             Response::ok_binary_streaming(move |writer| {
-                fetch_bundle_stream(&root_owned, &branch, &have, depth, offset, limit, writer)
-                    .map(|_| ())
-                    .map_err(|e| std::io::Error::other(e.to_string()))
+                fetch_bundle_stream(
+                    &root_owned,
+                    &branch,
+                    &have,
+                    depth,
+                    &patterns,
+                    offset,
+                    limit,
+                    writer,
+                )
+                .map(|_| ())
+                .map_err(|e| std::io::Error::other(e.to_string()))
             })
         }
         // ---- git-lfs ----

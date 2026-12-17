@@ -25,7 +25,7 @@ pub fn bundle_url(base: &str, branch: &str, have: &[String]) -> String {
 
 /// The bundle URL, optionally asking the server to cut the history to `depth` changesets.
 pub fn bundle_url_depth(base: &str, branch: &str, have: &[String], depth: Option<usize>) -> String {
-    bundle_url_with(base, branch, have, depth, false)
+    bundle_url_with(base, branch, have, depth, false, &[])
 }
 
 /// The streaming bundle URL, for a caller that writes the answer to a file.
@@ -43,7 +43,20 @@ pub fn bundle_stream_url_depth(
     have: &[String],
     depth: Option<usize>,
 ) -> String {
-    bundle_url_with(base, branch, have, depth, true)
+    bundle_url_with(base, branch, have, depth, true, &[])
+}
+
+/// Streaming bundle URL restricted to comma-joined sparse patterns.
+///
+/// Patterns are part of the cache key server-side; the bundle omits every path outside them.
+pub fn bundle_stream_url_sparse(
+    base: &str,
+    branch: &str,
+    have: &[String],
+    depth: Option<usize>,
+    sparse: &[String],
+) -> String {
+    bundle_url_with(base, branch, have, depth, true, sparse)
 }
 
 fn bundle_url_with(
@@ -52,6 +65,7 @@ fn bundle_url_with(
     have: &[String],
     depth: Option<usize>,
     stream: bool,
+    sparse: &[String],
 ) -> String {
     let endpoint = if stream {
         "/v1/bundle/stream"
@@ -86,6 +100,15 @@ fn bundle_url_with(
     }
     if let Some(d) = depth {
         url.push_str(&format!("&depth={}", d));
+    }
+    if !sparse.is_empty() {
+        // Comma is the separator the server splits on; percent-encode any comma inside a pattern.
+        let joined: Vec<String> = sparse
+            .iter()
+            .map(|p| url_encode(p).replace("%2C", "%252C"))
+            .collect();
+        url.push_str("&path=");
+        url.push_str(&joined.join(","));
     }
     url
 }

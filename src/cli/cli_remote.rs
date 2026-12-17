@@ -1583,6 +1583,7 @@ pub(super) fn clone_http(
     pin: Option<&str>,
     branch: Option<&str>,
     depth: Option<usize>,
+    sparse: &[String],
 ) -> ZResult<()> {
     let base = url.trim_end_matches('/');
 
@@ -1626,7 +1627,7 @@ pub(super) fn clone_http(
     let bundle_tmp = std::env::temp_dir().join(bundle_temp_name(&branch));
     let _ = std::fs::remove_file(&bundle_tmp);
     http::download_bundle_to_file(
-        &http::bundle_stream_url_depth(base, &branch, &[], depth),
+        &http::bundle_stream_url_sparse(base, &branch, &[], depth, sparse),
         token,
         pin,
         &bundle_tmp,
@@ -1654,6 +1655,12 @@ pub(super) fn clone_http(
     let _ = std::fs::remove_file(&bundle_tmp);
     remote::apply_bundle(&conn, &bundle)?;
     set_state(&conn, "current_branch", &branch)?;
+    if !sparse.is_empty() {
+        crate::store::sparse::SparseScope {
+            patterns: sparse.to_vec(),
+        }
+        .save(&conn)?;
+    }
     // `clone --token` is the second door into the same defect (#201): it wrote the credential to
     // `remotes.token`, so a clone made with a token carried it in clear and the bench went red on
     // three steps at once - the push that followed found no token, because nothing reads the column
@@ -1740,6 +1747,78 @@ pub fn cmd_watch() -> ZResult<()> {
     Ok(())
 }
 
+fn forward_for(root: &Path) -> Option<crate::support::audit_forward::Forwarder> {
+    // The audit collector is configured by two entries in `.gesta/audit-url` and
+    // `.gesta/audit-token`, so a collector that moves is a file edit rather than a flag on every
+    // command. The token lives in its own file so the URL, which proxies log, never carries it.
+    let url_path = crate::repo_dir(root).join("audit-url");
+    match std::fs::read_to_string(&url_path) {
+        Ok(url) if !url.trim().is_empty() => {
+            let token = std::fs::read_to_string(crate::repo_dir(root).join("audit-token"))
+                .ok()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty());
+            Some(crate::support::audit_forward::Forwarder::start(
+                url.trim().to_string(),
+                token,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn mounted_repos(dir: &Path) -> ZResult<Vec<crate::transport::http::MountedRepo>> {
+    let mut repos = Vec::new();
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| bad(format!("cannot read --repos {}: {}", dir.display(), e)))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| bad(format!("cannot read --repos entry: {}", e)))?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if !crate::repo_dir(&path).join("gesta.db").is_file() {
+            if crate::repo_dir(&path).exists() {
+                return Err(bad(format!(
+                    "{} has a repo directory but no gesta.db",
+                    path.display()
+                )));
+            }
+            continue;
+        }
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err(bad(format!(
+                "repository name {:?} must use ASCII letters, digits, '.', '_' or '-'",
+                name
+            )));
+        }
+        let auth = auth::Auth::from_entries(&read_auth_file(&path)?);
+        let forward = forward_for(&path);
+        repos.push(crate::transport::http::MountedRepo {
+            name,
+            root: path,
+            auth,
+            forward,
+        });
+    }
+    repos.sort_by(|a, b| a.name.cmp(&b.name));
+    if repos.is_empty() {
+        return Err(bad(format!(
+            "--repos {} contains no repositories",
+            dir.display()
+        )));
+    }
+    Ok(repos)
+}
+
 pub fn cmd_serve(
     bind: &str,
     port: u16,
@@ -1747,13 +1826,26 @@ pub fn cmd_serve(
     read_only: bool,
     tls: Option<&str>,
     #[allow(unused_variables)] key: Option<&str>,
+    repos: Option<&str>,
 ) -> ZResult<()> {
+    crate::transport::http::set_read_only(read_only);
+    if let Some(dir) = repos {
+        if stdio {
+            return Err(bad("--repos cannot be combined with --stdio"));
+        }
+        if tls.is_some() {
+            return Err(bad(
+                "--repos serves plain HTTP; --tls is not supported with it",
+            ));
+        }
+        let mounts = mounted_repos(Path::new(dir))?;
+        return http::serve_repos(bind.to_string(), port, mounts);
+    }
     // Open once to validate the store, then let go: a Connection kept for the life of the server
     // keeps the WAL-index mapping of a -shm that another writer checkpointed and unlinked, and
     // every request that opens its own connection then fails with SQLITE_IOERR_SHORT_READ.
     let (root, conn) = open_repo()?;
     drop(conn);
-    crate::transport::http::set_read_only(read_only);
 
     // An sshd forced command runs one process for one connection. The protocol is on stdin and
     // stdout; binding a port here would open a second server the operator did not ask for.
@@ -1761,26 +1853,7 @@ pub fn cmd_serve(
         return crate::transport::stdio::serve_stdio(&root);
     }
     let auth = auth::Auth::from_entries(&read_auth_file(&root)?);
-
-    // The audit collector is configured by two entries in `.gesta/audit-url` and
-    // `.gesta/audit-token`, so a collector that moves is a file edit rather than a flag on every
-    // command. The token lives in its own file so the URL, which proxies log, never carries it.
-    let forward = {
-        let url_path = crate::repo_dir(&root).join("audit-url");
-        match std::fs::read_to_string(&url_path) {
-            Ok(url) if !url.trim().is_empty() => {
-                let token = std::fs::read_to_string(crate::repo_dir(&root).join("audit-token"))
-                    .ok()
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty());
-                Some(crate::support::audit_forward::Forwarder::start(
-                    url.trim().to_string(),
-                    token,
-                ))
-            }
-            _ => None,
-        }
-    };
+    let forward = forward_for(&root);
 
     // Without the tls feature the flags still parse, so the error names the
     // cause. A build that silently ignores --tls would be the worst outcome: the

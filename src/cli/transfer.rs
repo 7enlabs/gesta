@@ -357,6 +357,7 @@ pub fn cmd_clone(
     pin: Option<&str>,
     branch: Option<&str>,
     depth: Option<usize>,
+    sparse: &[String],
 ) -> ZResult<()> {
     let target = Path::new(dir);
     if crate::repo_dir(target).is_dir() {
@@ -365,18 +366,23 @@ pub fn cmd_clone(
     fs::create_dir_all(target)?;
 
     if url.starts_with("s3://") {
+        if !sparse.is_empty() {
+            return Err(bad(
+                "sparse clone is not supported on s3://; use an http:// remote".to_string(),
+            ));
+        }
         return clone_s3(url, target, branch, depth);
     }
 
     if http::is_http_url(url) {
-        return clone_http(url, target, token, pin, branch, depth);
+        return clone_http(url, target, token, pin, branch, depth, sparse);
     }
 
     // Local clone: copy the SQLite database and hardlink sidecar objects instead of
     // exporting/importing through a bundle, which would duplicate every large object
     // on disk (1 GB binary -> 2 GB). Depth is not supported on this path; fall
     // through to the bundle path when --depth is given. (P4.6)
-    if depth.is_none() {
+    if depth.is_none() && sparse.is_empty() {
         return clone_local(url, target, branch, pin);
     }
 
@@ -409,7 +415,11 @@ pub fn cmd_clone(
     //
     // `git clone --depth 1` keeps the whole tree and truncates only the history; the snapshot is
     // what makes that possible here, so the depth has to reach the builder.
-    let received = remote::build_bundle_with_depth(&remote_conn, &branch, &HashSet::new(), depth)?;
+    let received = if sparse.is_empty() {
+        remote::build_bundle_with_depth(&remote_conn, &branch, &HashSet::new(), depth)?
+    } else {
+        remote::build_bundle_sparse(&remote_conn, &branch, &HashSet::new(), depth, sparse)?
+    };
 
     let zf = repo_dir(target);
     fs::create_dir_all(&zf)?;
@@ -417,6 +427,12 @@ pub fn cmd_clone(
     init_schema(&conn)?;
     remote::apply_bundle(&conn, &received)?;
     set_state(&conn, "current_branch", &branch)?;
+    if !sparse.is_empty() {
+        crate::store::sparse::SparseScope {
+            patterns: sparse.to_vec(),
+        }
+        .save(&conn)?;
+    }
     conn.execute(
         "INSERT INTO remotes(name, url, pin) VALUES('origin', ?1, ?2)
          ON CONFLICT(name) DO UPDATE SET url = excluded.url, pin = excluded.pin",

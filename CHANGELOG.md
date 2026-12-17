@@ -18,6 +18,13 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Added
 
+- `gesta remote clone --sparse <patterns>` fetches only matching paths: the server filters
+  versions, files and snapshot before compressing the bundle, so transfer shrinks with checkout.
+  Works over HTTP and local paths, records the sparse scope, and refuses `s3://` remotes. Pushes
+  from a sparse clone are not supported.
+- `gesta serve --repos <dir>` serves every immediate subdirectory as `/<name>/`, each with its own
+  `.gesta/auth`, access log and audit forwarder. Root repository is unused in this mode; plain
+  HTTP only.
 - `gesta serve` proxies git smart-HTTP endpoints of configured submodule child repositories.
   List `<url> <path>` pairs in `<repo>/.gesta/submodules`; a request whose git endpoint base ends
   in a listed url is answered by that child repository with the same tokens and audit rules, so a

@@ -727,6 +727,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
                 pin,
                 branch,
                 depth,
+                sparse,
             } => {
                 // No `--token` means "no token", so the environment variable is consulted directly.
                 // The warning `secret_not_in_argv` prints tells the user to put the value in
@@ -751,6 +752,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
                     pin.as_deref(),
                     branch.as_deref(),
                     depth,
+                    &sparse,
                 )
             }
         },
@@ -837,6 +839,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             read_only,
             tls,
             key,
+            repos,
         } => cli_remote::cmd_serve(
             &bind,
             port,
@@ -844,6 +847,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             read_only,
             tls.as_deref(),
             key.as_deref(),
+            repos.as_deref(),
         ),
         Cmd::Watch => cli_remote::cmd_watch(),
         Cmd::Fsck {

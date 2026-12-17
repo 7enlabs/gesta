@@ -1619,7 +1619,7 @@ fn a_second_bundle_request_is_served_from_the_file_the_first_one_built() {
         crate::repo::commit_one(&conn, &cs.id).unwrap();
     }
     let have = std::collections::HashSet::new();
-    let first = fetch_bundle_cached(&dir, "main", &have, None)
+    let first = fetch_bundle_cached(&dir, "main", &have, None, &[])
         .expect("a bundle")
         .expect("a branch");
     let cache = std::fs::read_dir(dir.join(".gesta/bundles"))
@@ -1630,7 +1630,7 @@ fn a_second_bundle_request_is_served_from_the_file_the_first_one_built() {
         })
         .unwrap_or(0);
     assert_eq!(cache, 1, "the first request must leave one cached bundle");
-    let second = fetch_bundle_cached(&dir, "main", &have, None)
+    let second = fetch_bundle_cached(&dir, "main", &have, None, &[])
         .expect("a bundle")
         .expect("a branch");
     assert_eq!(first, second, "the repeat request must send the same bytes");
@@ -2180,4 +2180,68 @@ fn the_read_api_answers_every_query_the_cli_answers() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mounted_repositories_keep_their_own_tokens_and_paths() {
+    let base = std::env::temp_dir().join(format!("gesta-multi-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut mounts = Vec::new();
+    for (name, token) in [("alpha", "alpha-token"), ("beta", "beta-token")] {
+        let root = base.join(name);
+        std::fs::create_dir_all(root.join(".gesta")).unwrap();
+        let conn = crate::store::open_db(&root).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        mounts.push(MountedRepo {
+            name: name.to_string(),
+            root: std::fs::canonicalize(&root).unwrap(),
+            auth: Auth::from_entries(&[format!("{}:read:alice", token)]),
+            forward: None,
+        });
+    }
+    let states = mounted_states(mounts);
+    let req = |method: &str, path: &str, token: Option<&str>| Request {
+        method: method.to_string(),
+        path: path.to_string(),
+        query: Vec::new(),
+        body: Vec::new(),
+        host: None,
+        authorization: token.map(|t| format!("Bearer {}", t)),
+        git_protocol: None,
+        expect_head: None,
+        body_file: None,
+        _body_budget: None,
+    };
+
+    assert_eq!(
+        serve_mounted(&states, req("GET", "/v1/health", None)).status,
+        200
+    );
+    assert_eq!(
+        serve_mounted(&states, req("GET", "/alpha/v1/ready", Some("alpha-token"))).status,
+        200
+    );
+    assert_eq!(
+        serve_mounted(&states, req("GET", "/alpha/v1/ready", Some("beta-token"))).status,
+        401,
+        "beta's token must not open alpha"
+    );
+    assert_eq!(
+        serve_mounted(&states, req("GET", "/beta/v1/ready", Some("beta-token"))).status,
+        200
+    );
+    assert_eq!(
+        serve_mounted(
+            &states,
+            req("GET", "/alpha.git/v1/ready", Some("alpha-token"))
+        )
+        .status,
+        200,
+        "the .git suffix maps to the same mount"
+    );
+    assert_eq!(
+        serve_mounted(&states, req("GET", "/missing/v1/ready", None)).status,
+        404
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }
