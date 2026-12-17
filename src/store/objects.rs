@@ -478,6 +478,25 @@ const DELTA_PROBE_WINDOW: usize = 4096;
 const MAX_PROBE_ATTEMPTS: usize = 6;
 
 pub fn put_object_against(conn: &Connection, content: &str, base: Option<&str>) -> ZResult<String> {
+    put_object_inner(conn, content, base, true)
+}
+
+/// Store a bundle object without running the cross-file base search.
+///
+/// A clone brings its own deltas: the sender already chose the bases it wants to ship, and the
+/// receiver's search only invents extra ones. On the Linux kernel's 96,728 objects that search
+/// found 20 bases while every object paid the candidate query and prefix probes; the clone spent
+/// 75.8 s and 70.9 s of user CPU. Objects that arrived whole stay whole here.
+pub fn put_object_whole(conn: &Connection, content: &str) -> ZResult<String> {
+    put_object_inner(conn, content, None, false)
+}
+
+fn put_object_inner(
+    conn: &Connection,
+    content: &str,
+    base: Option<&str>,
+    search_base: bool,
+) -> ZResult<String> {
     let h = hash_content(content);
     let exists: Option<i64> = conn
         .query_row(
@@ -507,7 +526,8 @@ pub fn put_object_against(conn: &Connection, content: &str, base: Option<&str>) 
     // scan objects of similar size and pick the one with the longest common prefix.
     let base_hash = match base {
         Some(b) => Some(b.to_string()),
-        None => find_delta_base(conn, content)?,
+        None if search_base => find_delta_base(conn, content)?,
+        None => None,
     };
     // Track if this is a cross-file delta (auto-found base) vs same-file delta (provided base).
     let is_cross_file = base.is_none() && base_hash.is_some();

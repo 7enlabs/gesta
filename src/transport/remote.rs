@@ -14,7 +14,9 @@ use std::fs;
 use std::io::{BufReader, Write};
 use std::path::Path;
 
-use crate::store::{branch_head, get_object, hash_content, init_schema, open_db, put_object};
+#[cfg(test)]
+use crate::store::put_object;
+use crate::store::{branch_head, get_object, hash_content, init_schema, open_db, put_object_whole};
 use crate::{bad, now, repo_dir, ZResult};
 
 /// Everything a peer needs to catch up on one branch.
@@ -591,7 +593,7 @@ impl Bundle {
                     b.hashes.push(hash.to_string());
                     // Store immediately, the same way binaries are, so a large bundle is not
                     // held whole in memory waiting for apply_bundle to write it.
-                    crate::store::put_object(conn, &s)?;
+                    crate::store::put_object_whole(conn, &s)?;
                 }
                 ["bn", hash, content] => {
                     let bytes = dec_base64(content)
@@ -1116,7 +1118,7 @@ fn apply_bundle_guarded(
                 hash, expect
             )));
         }
-        put_object(&tx, content)?;
+        put_object_whole(&tx, content)?;
     }
 
     // Binary objects, checked the same way: the hash is the contract and a payload that does not
@@ -1162,7 +1164,7 @@ fn apply_bundle_guarded(
                     hash, expect
                 )));
             }
-            put_object(&tx, &content)?;
+            put_object_whole(&tx, &content)?;
             progressed = true;
         }
         if !progressed {
