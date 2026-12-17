@@ -56,7 +56,8 @@ reading aid applied afterwards, not a claim about how the change was described a
   orphans, and the remaining cold time is mostly the server building its bundle.
 - Bundle compression uses zlib level 3 instead of the default 6. On the same kernel clone the
   server's bundle write went from 32.4 s to 18.4 s and the cold clone from 73.5 s to 54.9 s, while
-  the cached bundle grew from 462 MiB to 483 MiB (4.5%); the cached clone was 26.9 s.
+  the cached bundle grew from 462 MiB to 483 MiB (4.5%) and the cached clone went from 25.8 s to
+  26.9 s.
 
 ## [0.23.0] - 2026-12-17
 
