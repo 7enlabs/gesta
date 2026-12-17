@@ -804,7 +804,7 @@ that could not tell its result from its starting state.
 - **Secret scanning refuses a commit rather than warning.** Rules, entropy floors and an allowlist; no network validation, because a tool that makes a key authenticate has sent the key somewhere.
 - **`.gitattributes` covers line endings and the LFS filter.** `text`, `-text`/`binary`, `eol=lf`, `eol=crlf` and `filter=lfs` are honoured; other filter programs, diff drivers and merge drivers are recorded, not executed, because a cloned rule is attacker-controlled.
 - **Conflicts are resolved by editing files**, then committing the result. There is no interactive resolver.
-- **Large histories are measured to 100,000 files, not past it.** Behaviour up to 100,000 files is measured (`docs/limits.md`): a one file commit costs 1.03x more in a repository 100x larger, against 14.34x for git. A commit of 100,000 new files in one changeset took 5,754 ms. What is still lightly measured is history *depth*: 200 changesets is the deepest tree measured, and a repository with a year of daily commits is not.
+- **Large histories are measured to 100,000 files, not past it.** Behaviour up to 100,000 files is measured (`docs/limits.md`): a one file commit costs 1.03x more in a repository 100x larger, against 14.34x for git. A commit of 100,000 new files in one changeset took 5,754 ms. History *depth* is measured to 1,000 changesets (`bench/long_history.py --max 1000`, 2026-12-17): a fixed twenty line commit costs 5.2 ms at 100 and 6.2 ms at 1,000 (1.19x for 10x history, database 0.2 to 1.0 MB), still flat; a repository with many years of daily commits is not measured.
 
 ## Layout
 
