@@ -34,6 +34,9 @@ reading aid applied afterwards, not a claim about how the change was described a
 - `gesta remote replicate --bidirectional` lets two writable stores follow each other: each side
   fast-forwards when behind, pushes commits the other lacks, and leaves diverged heads untouched
   while reporting `diverged`.
+- `gesta serve --stdio` answers `git-lfs-transfer <path> upload|download` through
+  `SSH_ORIGINAL_COMMAND`, serving LFS objects over the pure SSH pkt-line protocol (version 1);
+  locking is not advertised.
 
 ### Changed
 
