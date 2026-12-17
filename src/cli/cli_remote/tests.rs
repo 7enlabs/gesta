@@ -666,14 +666,17 @@ fn a_failed_blame_rebuild_after_a_transfer_is_reported_not_swallowed() {
         swallowed, 0,
         "every blame rebuild must handle its error, got {swallowed} site(s) discarding it"
     );
-    let handled_needle = format!("if let {} = crate::repo::blame::mark_blame_pending", "Err(e)");
+    let handled_needle = format!(
+        "if let {} = crate::repo::blame::mark_blame_pending",
+        "Err(e)"
+    );
     let handled = src.matches(&handled_needle).count();
     assert_eq!(
         handled, 7,
         "the seven transfer sites (s3 pull, local pull, clone, s3 clone, http pull, http clone, local hardlink clone) \
              must each report the failure, got {handled}"
     );
-    let rebuild_needle = format!("crate::repo::rebuild_all_blame");
+    let rebuild_needle = "crate::repo::rebuild_all_blame";
     assert_eq!(
         src.matches(&rebuild_needle).count(),
         0,

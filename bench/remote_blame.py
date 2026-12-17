@@ -84,6 +84,21 @@ def blame_rows(repo):
         c.close()
 
 
+def pending_blame(repo):
+    db = os.path.join(repo, ".gesta", "gesta.db")
+    if not os.path.exists(db):
+        return -1
+    import sqlite3
+
+    c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        return c.execute(
+            "SELECT COUNT(*) FROM repo_state WHERE key LIKE 'blame_pending:%'"
+        ).fetchone()[0]
+    finally:
+        c.close()
+
+
 def blame_says_never(repo):
     r = sh([ZF, "blame", "f.txt"], repo)
     return "never committed" in (r.stdout + r.stderr)
@@ -136,14 +151,19 @@ def main() -> int:
         r = sh([ZF, "remote", "clone", url, clone_dir], base, timeout=300)
         record("clone succeeds", r.returncode == 0, r.stdout + r.stderr)
         record(
-            "a clone derives the blame rows it needs",
-            blame_rows(clone_dir) == want,
-            f"{blame_rows(clone_dir)} of {want}",
+            "a clone marks the blame it owes as pending",
+            pending_blame(clone_dir) > 0,
+            f"{pending_blame(clone_dir)} pending paths",
         )
         record(
             "blame answers after a clone",
             not blame_says_never(clone_dir),
             sh([ZF, "blame", "f.txt"], clone_dir).stdout,
+        )
+        record(
+            "reading blame derives its rows",
+            blame_rows(clone_dir) == want,
+            f"{blame_rows(clone_dir)} of {want}",
         )
 
         # A push to the served repository. The server had the rows already, so the check is that
@@ -165,14 +185,19 @@ def main() -> int:
         r = sh([ZF, "remote", "clone", url, second], base, timeout=300)
         record("a second clone succeeds", r.returncode == 0, r.stdout + r.stderr)
         record(
-            "a pull-shaped clone derives blame",
-            blame_rows(second) > 0,
-            f"{blame_rows(second)} rows",
+            "a pull-shaped clone marks the blame it owes as pending",
+            pending_blame(second) > 0,
+            f"{pending_blame(second)} pending paths",
         )
         record(
             "blame answers in the second clone",
             not blame_says_never(second),
             sh([ZF, "blame", "f.txt"], second).stdout,
+        )
+        record(
+            "reading blame in the second clone derives its rows",
+            blame_rows(second) > 0,
+            f"{blame_rows(second)} rows",
         )
 
         # Issue #65 shares the cause: a derived table a bundle does not carry. A pull moves the head
