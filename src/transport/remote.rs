@@ -821,6 +821,9 @@ fn collect_bundle_objects(
     collect_bundle_objects_parallel(conn, all, in_bundle, workers)
 }
 
+/// Each worker opens its own connection, so workers can see different SQLite snapshots if a
+/// writer commits while the bundle is being built. That is harmless here: every object is read by
+/// content hash, and the assembled list still follows the order of `all`.
 fn collect_bundle_objects_parallel(
     conn: &Connection,
     all: &[String],
