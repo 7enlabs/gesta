@@ -101,12 +101,15 @@ like a security defect, read `SECURITY.md` first and do not open a public issue.
 
 ## Sending the change
 
-1. Fork the repository and branch from `main`. One change per branch: `fix/<what is wrong>` or
-   `feat/<what is added>`.
-2. Get the checks green locally. `cargo fmt --all --check`, `cargo clippy --release --all-targets --
-   -D warnings`, `cargo test --release`. `bench/gate.py` is the full run and it needs `cargo-audit`,
-   `cargo-llvm-cov` and `sqlite3` installed; CI runs it on Linux and on Windows, so a red gate there
-   is the answer even if the step cannot run on your machine.
+1. Fork the repository and branch from current `main`: `git fetch origin && git switch -c
+   fix/<what is wrong> origin/main` (or `feat/<what is added>`). One change per branch. Do not start
+   from a stale local `main`.
+2. Get the checks green locally. `cargo fmt --all -- --check`, `cargo test --release`, and
+   `python3 bench/gate.py` for the full run. The gate runs clippy twice: all targets with zero
+   warnings, and `--bins` with `-D warnings -W clippy::unwrap_used`; do not add `-D warnings` to
+   `--all-targets`, because test code carries thousands of intentional unwraps. `bench/gate.py`
+   needs `cargo-audit`, `cargo-llvm-cov` and `sqlite3` installed; CI runs it on Linux and on
+   Windows, so a red gate there is the answer even if the step cannot run on your machine.
 3. Open the pull request against `main` and say in the description **which check fails without your
    change**. A reviewer will ask for it before anything else.
 4. Keep the branch current with `main` while the checks run, since a green run on an old base does not
