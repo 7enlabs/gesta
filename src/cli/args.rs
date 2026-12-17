@@ -706,6 +706,12 @@ pub enum Cmd {
         /// path. Ignored for `self-signed`.
         #[arg(long)]
         key: Option<String>,
+        /// Directory whose immediate subdirectories are repositories to serve under `/<name>/`
+        ///
+        /// Each repository keeps its own `.gesta/auth`, audit log and audit forwarder. The root
+        /// repository in the current directory is not used in this mode. Plain HTTP only.
+        #[arg(long)]
+        repos: Option<String>,
     },
     /// Watch the working tree and record changed paths, so `status` can skip the walk
     ///
@@ -1505,6 +1511,13 @@ pub enum RemoteCmd {
         /// third meaning for a flag that already had two.
         #[arg(long, value_parser = depth_at_least_one)]
         depth: Option<usize>,
+        /// Fetch only files matching these comma-separated sparse patterns
+        ///
+        /// The server leaves out every other path before compressing the bundle, so this cuts
+        /// transfer as well as checkout. The clone keeps the branch history of the selected paths.
+        /// Pushes from a sparse clone are not supported; clone wide enough for the work you push.
+        #[arg(long, value_delimiter = ',')]
+        sparse: Vec<String>,
     },
 }
 

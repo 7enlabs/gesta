@@ -876,6 +876,39 @@ pub fn build_bundle_with_depth(
     have: &HashSet<String>,
     depth: Option<usize>,
 ) -> ZResult<Bundle> {
+    build_bundle_filtered(conn, branch, have, depth, None)
+}
+
+/// A bundle restricted to the files a sparse scope names.
+///
+/// This is what makes a sparse clone a partial clone rather than a full download followed by a
+/// selective checkout: rows outside the scope are never selected, so their objects never enter the
+/// bundle. The receiver holds the same changeset ids with a smaller tree, which is the same shape
+/// `--depth` produces. A push from such a clone is not supported; fetch the missing paths first by
+/// cloning without `--sparse` or with a wider scope.
+pub fn build_bundle_sparse(
+    conn: &Connection,
+    branch: &str,
+    have: &HashSet<String>,
+    depth: Option<usize>,
+    patterns: &[String],
+) -> ZResult<Bundle> {
+    build_bundle_filtered(conn, branch, have, depth, Some(patterns))
+}
+
+fn build_bundle_filtered(
+    conn: &Connection,
+    branch: &str,
+    have: &HashSet<String>,
+    depth: Option<usize>,
+    patterns: Option<&[String]>,
+) -> ZResult<Bundle> {
+    let scope = patterns
+        .filter(|p| !p.is_empty())
+        .map(|p| crate::store::sparse::SparseScope {
+            patterns: p.to_vec(),
+        });
+    let keep = |path: &str| scope.as_ref().map(|s| s.contains(path)).unwrap_or(true);
     let head = branch_head(conn, branch)?;
     let mut b = Bundle {
         branch: branch.to_string(),
@@ -975,6 +1008,9 @@ pub fn build_bundle_with_depth(
         })?;
         for r in rows {
             let (path, ver, hash, cs, cts) = r?;
+            if !keep(&path) {
+                continue;
+            }
             object_hashes.insert(hash.clone());
             b.versions.push((path, ver, hash, cs, cts));
         }
@@ -991,6 +1027,9 @@ pub fn build_bundle_with_depth(
         })?;
         for r in rows2 {
             let (path, old, new) = r?;
+            if !keep(&path) {
+                continue;
+            }
             if let Some(h) = &new {
                 object_hashes.insert(h.clone());
             }
@@ -1047,7 +1086,10 @@ pub fn build_bundle_with_depth(
     if shallow.is_some() {
         if let Some(head) = b.head.clone() {
             let tree = crate::store::tree_at(conn, &head)?;
-            for (_, hash) in &tree {
+            for (path, hash) in &tree {
+                if !keep(path) {
+                    continue;
+                }
                 if b.hashes.iter().any(|h| h == hash) {
                     continue;
                 }
@@ -1066,7 +1108,7 @@ pub fn build_bundle_with_depth(
                 }
                 b.hashes.push(hash.clone());
             }
-            b.snapshot = tree;
+            b.snapshot = tree.into_iter().filter(|(path, _)| keep(path)).collect();
         }
     }
     Ok(b)

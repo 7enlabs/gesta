@@ -12,7 +12,7 @@
 //!   POST /v1/bundle?branch=X            -> body is a zlib bundle; 409 if it
 //!                                          would move the branch backwards
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -544,6 +544,177 @@ pub fn serve(
     // waiting a day or a minute.
     crate::transport::signal::wait_until_stopped(crate::transport::signal::wait_for_stop);
     println!("stopping: a stop signal was received");
+    Ok(())
+}
+
+/// One repository in a multi-repository server, already validated and with its auth entries read.
+pub struct MountedRepo {
+    pub name: String,
+    pub root: PathBuf,
+    pub auth: Auth,
+    pub forward: Option<crate::support::audit_forward::Forwarder>,
+}
+
+struct ServedRepo {
+    root: PathBuf,
+    auth_path: PathBuf,
+    auth: std::sync::Mutex<Auth>,
+    forward: Option<crate::support::audit_forward::Forwarder>,
+}
+
+fn mounted_states(mounts: Vec<MountedRepo>) -> HashMap<String, Arc<ServedRepo>> {
+    let mut states = HashMap::new();
+    for mount in mounts {
+        let auth_path = crate::repo_dir(&mount.root).join("auth");
+        states.insert(
+            mount.name,
+            Arc::new(ServedRepo {
+                root: mount.root,
+                auth_path,
+                auth: std::sync::Mutex::new(mount.auth),
+                forward: mount.forward,
+            }),
+        );
+    }
+    states
+}
+
+/// Serve several repositories from one port, each at `/<name>/`.
+///
+/// Authentication, audit logs and audit forwarders are per repository: a token in one repository's
+/// `.gesta/auth` opens nothing in another. `/v1/health` answers for the process itself.
+pub fn serve_repos(bind: String, port: u16, mounts: Vec<MountedRepo>) -> ZResult<()> {
+    if mounts.is_empty() {
+        return Err(bad("no repositories to serve"));
+    }
+    let loopback = is_loopback(&bind);
+    let mut total_tokens = 0usize;
+    let mut open = 0usize;
+    for mount in &mounts {
+        if !mount.auth.required {
+            if !loopback {
+                return Err(bad(format!(
+                    "refusing to serve {} without tokens: add entries to {}, or bind 127.0.0.1",
+                    mount.name,
+                    crate::repo_dir(&mount.root).join("auth").display()
+                )));
+            }
+            open += 1;
+        }
+        total_tokens += mount.auth.token_count();
+    }
+    let count = mounts.len();
+    let listener = TcpListener::bind((bind.as_str(), port))
+        .map_err(|e| bad(format!("cannot bind {}:{}: {}", bind, port, e)))?;
+    let local = listener.local_addr()?;
+    println!("gesta listening on http://{}", local);
+    println!("repositories: {} at /<name>/", count);
+    if open > 0 {
+        println!(
+            "access: {} open (loopback only), {} with tokens",
+            open,
+            count - open
+        );
+    } else {
+        println!(
+            "access: {} token(s) across {} repositories",
+            total_tokens, count
+        );
+    }
+    if mounts.iter().any(|m| m.forward.is_some()) {
+        println!("audit: forwarding configured per repository");
+    }
+    println!("press Ctrl-C to stop");
+
+    let states = Arc::new(mounted_states(mounts));
+    crate::transport::signal::install();
+    let accept_states = Arc::clone(&states);
+    let accept_slots = Arc::new(std::sync::Mutex::new(0usize));
+    std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let stream = match incoming {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let states = Arc::clone(&accept_states);
+            let Some(slot) = take_slot(&accept_slots) else {
+                refuse_over_ceiling(stream);
+                continue;
+            };
+            spawn_bounded(slot, move || {
+                let _ = handle_multi_connection(stream, &states);
+            });
+        }
+    });
+    crate::transport::signal::wait_until_stopped(crate::transport::signal::wait_for_stop);
+    println!("stopping: a stop signal was received");
+    Ok(())
+}
+
+fn serve_mounted(states: &HashMap<String, Arc<ServedRepo>>, mut req: Request) -> Response {
+    let trimmed = req.path.trim_end_matches('/');
+    if trimmed == "/v1/health" {
+        return Response::ok_text("ok");
+    }
+    let trimmed = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    let (segment, rest) = match trimmed.split_once('/') {
+        Some((segment, rest)) => (segment, rest),
+        None => (trimmed, ""),
+    };
+    let state = states
+        .get(segment)
+        .or_else(|| segment.strip_suffix(".git").and_then(|n| states.get(n)));
+    let Some(state) = state else {
+        return Response::error(404, "Not Found", format!("unknown repository: {}", segment));
+    };
+    // LFS links are built from the request path, so keep the mount prefix there. Every other
+    // route resolves against the repository root and gets the path with the prefix removed.
+    if !req.path.contains("/info/lfs/") {
+        req.path = if rest.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", rest)
+        };
+    }
+    let snapshot = {
+        let mut guard = match state.auth.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.reload_if_changed(&state.auth_path);
+        guard.clone()
+    };
+    route(&state.root, &req, &snapshot, state.forward.as_ref())
+}
+
+fn handle_multi_connection(
+    mut stream: TcpStream,
+    states: &Arc<HashMap<String, Arc<ServedRepo>>>,
+) -> ZResult<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    let resp = match read_request(&mut stream) {
+        Ok(req) => serve_mounted(states, req),
+        Err(e) => Response::error(400, "Bad Request", e.to_string()),
+    };
+    write_response(&mut stream, resp)
+}
+
+fn write_response(stream: &mut TcpStream, mut resp: Response) -> ZResult<()> {
+    if resp.chunked {
+        let headers = resp.to_bytes();
+        stream.write_all(&headers)?;
+        stream.flush()?;
+        if let Some(stream_fn) = resp.stream_body.take() {
+            let mut chunked_stream =
+                crate::transport::http::proto::ChunkedWriter::new(&mut *stream);
+            stream_fn(&mut chunked_stream)?;
+            chunked_stream.finish()?;
+        }
+        stream.flush()?;
+    } else {
+        stream.write_all(&resp.to_bytes())?;
+        stream.flush()?;
+    }
     Ok(())
 }
 
