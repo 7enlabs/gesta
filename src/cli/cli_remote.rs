@@ -1497,14 +1497,10 @@ pub(super) fn fetch_into(
 
 /// Keep this store current from one remote branch, forever.
 ///
-/// This is the read-only half of replication, and the half that does not need a different storage
-/// model. A replica is a full store that follows another store's branch: it holds the same objects,
-/// answers `/v1/branches` and serves reads, and it never writes upstream. Pointing a client at it is
-/// the same act as pointing a client at the origin.
-///
-/// What it is not: an active-active pair. Two replicas both writing would need a conflict protocol
-/// SQLite cannot offer, which is why `docs/operations.md` says high availability needs a different
-/// storage model rather than a flag. One direction, many readers, is what this delivers.
+/// A replica is a full store that follows another store's branch: it holds the same objects,
+/// answers `/v1/branches` and serves reads. `--bidirectional` makes the pair symmetric: each side
+/// fast-forwards when it is behind, pushes when it is ahead, and reports a diverged pair without
+/// touching either head. Divergence is resolved by a person, not by last-writer-wins.
 ///
 /// The loop is `fetch_into` - the function behind `gesta remote fetch` - so a replica inherits the
 /// resumable download, the `have` list that stops a re-fetch of history it already holds, and the
@@ -1518,8 +1514,16 @@ pub fn cmd_replicate(
     retry_secs: u64,
     once: bool,
     serve_as: Option<&str>,
+    bidirectional: bool,
 ) -> ZResult<()> {
-    let (_root, conn) = open_repo()?;
+    let local_name = serve_as.unwrap_or(branch);
+    if bidirectional && local_name != branch {
+        return Err(bad(
+            "--bidirectional requires --as-branch to name the same branch the remote serves"
+                .to_string(),
+        ));
+    }
+    let (root, conn) = open_repo()?;
     let interval = std::time::Duration::from_secs(interval_secs.max(1));
     let retry = std::time::Duration::from_secs(retry_secs.max(1));
     let mut rounds: u64 = 0;
@@ -1529,7 +1533,7 @@ pub fn cmd_replicate(
         // every time by design (a timer drives it), so a variable carried across rounds could never
         // see a previous value and every round reported "is now" whether or not anything moved. The
         // comparison that survives both shapes is the one against what this store already holds.
-        let before = crate::store::branch_head(&conn, serve_as.unwrap_or(branch))?;
+        let before = crate::store::branch_head(&conn, local_name)?;
         match fetch_into(&conn, remote_name, branch) {
             Ok((_sent, head)) => {
                 // The count `fetch_into` returns is objects *sent*, not objects new: the traversal
@@ -1537,31 +1541,87 @@ pub fn cmd_replicate(
                 // one. Printing it beside "unchanged" would read as a contradiction, so the number is
                 // only shown on the round that actually advanced the head.
                 let short = &head[..head.len().min(12)];
-                // The tracking ref is `origin/main`; a client that points at this replica expects
-                // `main`, because that is what the origin serves. Without this the replica answered
-                // `/v1/branches` with `origin/main` and an empty `main`, so a plain
-                // `remote clone <replica>` picked nothing and a `--branch origin/main` was needed -
-                // a replica that is not a drop-in is not a replica.
+                let mut action = None;
                 if let Some(local) = serve_as {
                     conn.execute(
                         "INSERT INTO branches(name, head, created_at, from_branch) VALUES(?1, NULL, 0, NULL)
                          ON CONFLICT(name) DO NOTHING",
                         rusqlite::params![local],
                     )?;
-                    crate::store::set_branch_head(&conn, local, &head)?;
-                    crate::store::refresh_branch_tree(&conn, local)?;
+                    if bidirectional {
+                        // Two writable stores each follow the other. Move this branch only when the
+                        // peer is ahead; push when this side is ahead; a diverged pair is reported
+                        // and left alone because choosing a winner here would lose a commit.
+                        match before.as_deref() {
+                            None => {
+                                crate::store::set_branch_head(&conn, local, &head)?;
+                                crate::store::refresh_branch_tree(&conn, local)?;
+                                action = Some(format!(
+                                    "{local} is now {short} (from {remote_name}/{branch})"
+                                ));
+                            }
+                            Some(l) if l == head => {}
+                            Some(l) => {
+                                let remote_anc = ancestors(&conn, &head).unwrap_or_default();
+                                if remote_anc.iter().any(|id| id == l) {
+                                    crate::store::set_branch_head(&conn, local, &head)?;
+                                    crate::store::refresh_branch_tree(&conn, local)?;
+                                    action = Some(format!(
+                                        "{local} fast-forwarded to {short} (from {remote_name}/{branch})"
+                                    ));
+                                } else if ancestors(&conn, l)
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .any(|id| id == &head)
+                                {
+                                    let url = remote_url(&conn, remote_name)?;
+                                    match push_http(&conn, &root, remote_name, &url, branch) {
+                                        Ok(()) => {
+                                            let local_short = &l[..l.len().min(12)];
+                                            action = Some(format!(
+                                                "pushed {local} {local_short} to {remote_name}/{branch}"
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            eprintln!("round {rounds}: {e}");
+                                            if once {
+                                                return Err(e);
+                                            }
+                                            std::thread::sleep(retry);
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    let local_short = &l[..l.len().min(12)];
+                                    action = Some(format!(
+                                        "diverged: {local} {local_short} vs {remote_name}/{branch} {short}; merge one side, nothing overwritten"
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        // The tracking ref is `origin/main`; a client that points at this replica expects
+                        // `main`, because that is what the origin serves. Without this the replica answered
+                        // `/v1/branches` with `origin/main` and an empty `main`, so a plain
+                        // `remote clone <replica>` picked nothing and a `--branch origin/main` was needed -
+                        // a replica that is not a drop-in is not a replica.
+                        crate::store::set_branch_head(&conn, local, &head)?;
+                        crate::store::refresh_branch_tree(&conn, local)?;
+                    }
                 }
-                if before.as_deref() == Some(head.as_str()) {
-                    println!("round {rounds}: unchanged at {short}");
-                } else {
-                    match serve_as {
+                match action {
+                    Some(what) => println!("round {rounds}: {what}"),
+                    None if before.as_deref() == Some(head.as_str()) => {
+                        println!("round {rounds}: unchanged at {short}")
+                    }
+                    None => match serve_as {
                         Some(local) => println!(
                             "round {rounds}: {local} is now {short} (from {remote_name}/{branch})"
                         ),
                         None => {
                             println!("round {rounds}: head is now {short} ({remote_name}/{branch})")
                         }
-                    }
+                    },
                 }
                 if once {
                     return Ok(());

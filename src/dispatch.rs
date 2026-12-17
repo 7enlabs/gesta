@@ -711,9 +711,18 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
                 retry,
                 once,
                 as_branch,
+                bidirectional,
             } => {
                 let local = as_branch.unwrap_or_else(|| branch.clone());
-                cli_remote::cmd_replicate(&remote, &branch, interval, retry, once, Some(&local))
+                cli_remote::cmd_replicate(
+                    &remote,
+                    &branch,
+                    interval,
+                    retry,
+                    once,
+                    Some(&local),
+                    bidirectional,
+                )
             }
             RemoteCmd::Pull {
                 remote,
