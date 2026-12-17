@@ -75,6 +75,21 @@ fn parallel_bundle_reads_every_object_in_order() {
     let bundle = build_bundle(&conn, "main", &HashSet::new()).unwrap();
     assert_eq!(bundle.objects, expected);
 
+    // Force the parallel path even on a single-core runner: four workers and enough
+    // hashes that a test which silently used the serial branch would not cover it.
+    let hashes: Vec<String> = expected.iter().map(|(h, _)| h.clone()).collect();
+    let parallel = collect_bundle_objects_parallel(&conn, &hashes, &HashSet::new(), 4).unwrap();
+    let got: Vec<(String, String)> = parallel
+        .into_iter()
+        .map(|item| match item {
+            BundledObject::Text(hash, content) => (hash, content),
+            BundledObject::Delta(..) | BundledObject::Binary(..) => {
+                panic!("this fixture has no deltas or binaries")
+            }
+        })
+        .collect();
+    assert_eq!(got, expected);
+
     drop(conn);
     let _ = std::fs::remove_dir_all(&dir);
 }

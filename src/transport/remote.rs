@@ -818,6 +818,15 @@ fn collect_bundle_objects(
         .map(|n| n.get())
         .unwrap_or(1)
         .min(8);
+    collect_bundle_objects_parallel(conn, all, in_bundle, workers)
+}
+
+fn collect_bundle_objects_parallel(
+    conn: &Connection,
+    all: &[String],
+    in_bundle: &HashSet<&str>,
+    workers: usize,
+) -> ZResult<Vec<BundledObject>> {
     let root = crate::store::db_root(conn);
     if workers > 1 && all.len() >= 512 {
         if let Some(root) = root {
