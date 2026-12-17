@@ -32,6 +32,15 @@ pub fn cmd_push(remote_name: &str, branch: Option<&str>) -> ZResult<()> {
         None => current_branch(&conn)?,
     };
     let branch = named.as_str();
+    // A sparse clone's local history omits every path outside its scope. Pushing it would
+    // advertise a branch tree missing those paths, so refuse before a hook or the network runs.
+    if !crate::store::sparse::SparseScope::load(&conn)?.is_empty() {
+        return Err(bad(
+            "cannot push from a sparse clone: local history omits paths outside its sparse \
+             scope; clone without --sparse or with a wider scope before pushing"
+                .to_string(),
+        ));
+    }
     // Before anything leaves the machine. A pre-push hook is the last place a repository can refuse
     // to publish, and unlike a server-side check it can look at the whole local history.
     let push_root = crate::repo_root()?;
