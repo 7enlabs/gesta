@@ -2635,6 +2635,93 @@ fn objects_are_found_through_a_short_hash_prefix() {
     assert_eq!(index, 1, "the 16-byte prefix index is part of the schema");
 }
 
+/// Reading one changeset's file list must use that changeset, not the whole path index.
+///
+/// `detect_renames_raw` and `detect_copies_raw` - the rename and copy detection behind `show`,
+/// `log --follow` and the MCP history tool - both ask `SELECT path, old_hash, new_hash FROM
+/// changeset_files WHERE changeset_id = ?1 ORDER BY path`. Without an index leading with
+/// `changeset_id`, `EXPLAIN QUERY PLAN` answered `SCAN cf USING INDEX idx_cf_path`: every call read
+/// one entry per file in the repository, so detecting renames in a 1000-file project cost the same
+/// as scanning 1000 files per commit. The composite index also supplies the `ORDER BY path`, which
+/// stops the six-way object join from feeding a temp B-tree sort.
+#[test]
+fn one_changeset_file_list_reads_through_its_own_index() {
+    let conn = mem_db();
+    let query = "SELECT path, old_hash, new_hash FROM changeset_files
+                 WHERE changeset_id = ?1 ORDER BY path";
+    let plan: Vec<String> = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+        .unwrap()
+        .query_map(["cs1"], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let joined = plan.join(" | ");
+    assert!(
+        joined.contains("idx_cf_changeset"),
+        "a per-changeset read must reach idx_cf_changeset; plan was: {joined}"
+    );
+    assert!(
+        !joined.contains("idx_cf_path") && !joined.contains("TEMP B-TREE"),
+        "a per-changeset read must not scan by path or sort; plan was: {joined}"
+    );
+    let index: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_cf_changeset'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(index, 1, "the index has to be in the schema for new stores");
+}
+
+/// A store written before `idx_cf_changeset` gains it on the next open.
+///
+/// `init_schema` is skipped for a store already at the current version, so an index added only
+/// there would never reach repositories that existed first. The migration path is the only one an
+/// upgrade takes, and the stamp is what closes it.
+#[test]
+fn a_store_from_before_the_changeset_index_gains_it() {
+    let d = std::env::temp_dir().join(format!(
+        "gesta-changeset-index-migrate-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join(".gesta")).unwrap();
+    let conn = open_db(&d).unwrap();
+    init_schema(&conn).unwrap();
+    conn.execute_batch(
+        "DROP INDEX idx_cf_changeset;
+         INSERT INTO changeset_files_bin(changeset_id, path, old_id, new_id, mode)
+             VALUES('cs1', 'a.txt', NULL, 1, NULL);",
+    )
+    .unwrap();
+    conn.pragma_update(None, "user_version", 16i64).unwrap();
+    // The connection's schema cache would otherwise answer from memory; `migrate` invalidates it
+    // through `init_schema`, but the test's own check uses `sqlite_master` directly.
+    assert!(
+        migrate(&conn).unwrap(),
+        "a schema 16 store must take the migration"
+    );
+    let index: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_cf_changeset'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(index, 1, "the index must arrive with the migration");
+    let rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM changeset_files WHERE changeset_id = 'cs1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 1, "the existing row must survive the migration");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A store created before tags could be signed opens with the new columns and keeps its rows.
 ///
 /// SQLite has no `ADD COLUMN IF NOT EXISTS`, so the only way an old repository gains a column is the

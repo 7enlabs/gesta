@@ -305,6 +305,12 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
         CREATE INDEX IF NOT EXISTS idx_cf_path ON changeset_files_bin(path);
         CREATE INDEX IF NOT EXISTS idx_cf_new ON changeset_files_bin(new_id);
         CREATE INDEX IF NOT EXISTS idx_cf_old ON changeset_files_bin(old_id) WHERE old_id IS NOT NULL;
+        -- One changeset's file list. Without it every per-changeset reader (rename and copy
+        -- detection, the "deleted here" probe in blame) scans the whole path index: `EXPLAIN QUERY
+        -- PLAN` said `SCAN cf USING INDEX idx_cf_path` for `WHERE changeset_id = ?1 ORDER BY path`.
+        -- `(changeset_id, path)` also answers the view triggers' `WHERE changeset_id = ? AND path = ?`
+        -- and makes the order come from the index instead of a temp B-tree. Added in schema 17.
+        CREATE INDEX IF NOT EXISTS idx_cf_changeset ON changeset_files_bin(changeset_id, path);
         CREATE VIEW IF NOT EXISTS changeset_files AS
             SELECT cf.rowid AS rowid, cf.changeset_id AS changeset_id, cf.path AS path,
                    COALESCE(old.hash, oldt.hash, oldd.hash) AS old_hash,
