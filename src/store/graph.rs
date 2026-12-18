@@ -124,6 +124,7 @@ pub fn walk_reaches(parents: &ParentMap, desc: &str, anc: &str) -> bool {
 /// it as a hang instead.
 pub fn first_parent_chain(conn: &Connection, id: &str) -> ZResult<Vec<String>> {
     const CAP: usize = 1_000_000;
+    let parents = parent_map(conn)?;
     let mut out = Vec::new();
     let mut cur = Some(id.to_string());
     let mut seen = std::collections::HashSet::new();
@@ -133,7 +134,7 @@ pub fn first_parent_chain(conn: &Connection, id: &str) -> ZResult<Vec<String>> {
         if !seen.insert(at.clone()) || out.len() >= CAP {
             break;
         }
-        let (p1, _p2) = parents_of(conn, &at)?;
+        let p1 = parents.get(&at).and_then(|(p1, _p2)| p1.clone());
         out.push(at);
         cur = p1;
     }
