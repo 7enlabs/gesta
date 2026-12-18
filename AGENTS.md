@@ -78,6 +78,7 @@ linked, so a new page is added to this table in the same commit.
 | Store layout, object identity, what a row costs | `docs/store.md`, `docs/objects.md`, `docs/model.md` |
 | Where a change came from: provenance and attestation of history | `docs/provenance.md` |
 | The automated reviewer's configuration and what it may comment on | `docs/pr-agent.md` |
+| Who must approve a landing, and which paths need an owner | `docs/policy.md` |
 
 ## Traps that cost a day
 
