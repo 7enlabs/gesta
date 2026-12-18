@@ -482,6 +482,29 @@ fn a_chunked_object_compresses_its_chunks_and_still_reads_back() {
 }
 
 #[test]
+fn a_chunked_object_has_an_empty_row_and_an_empty_object_has_no_chunks() {
+    // get_object_bytes skips the file_chunks lookup unless the objects row is empty. That is only
+    // sound while every chunked object is stored with an empty row and an empty body has no chunks.
+    let conn = mem_db();
+    let body: Vec<u8> = (0..(200 * 1024)).map(|i| (i * 17 + 3) as u8).collect();
+    let hash = put_object_bytes(&conn, &body).unwrap();
+    assert!(object_is_chunked(&conn, &hash));
+    let row: Vec<u8> = conn
+        .query_row(
+            "SELECT content FROM objects WHERE hash = ?1",
+            params![hash],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(row.is_empty(), "a chunked object must keep its row empty");
+    assert_eq!(get_object_bytes(&conn, &hash).unwrap(), body);
+
+    let empty = put_object_bytes(&conn, b"").unwrap();
+    assert!(!object_is_chunked(&conn, &empty));
+    assert_eq!(get_object_bytes(&conn, &empty).unwrap(), Vec::<u8>::new());
+}
+
+#[test]
 fn a_chunked_object_keeps_its_chunks_in_files_beside_the_database() {
     // The bytes used to live in `chunks.chunk_data`, which made a local clone copy them again with
     // the database: a 64 MB binary came out as 136 MB. A file per chunk is what a hardlink can share.
