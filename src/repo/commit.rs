@@ -388,24 +388,37 @@ pub fn commit_one(conn: &Connection, id: &str) -> ZResult<usize> {
 
     let mut written = 0usize;
     let mut touched: Vec<(String, String, Option<bool>)> = Vec::new();
+    // Prepared once: a changeset that deletes many files asked the same question per file, and
+    // re-preparing the statement each time was pure overhead.
+    let mut renamed_stmt = tx.prepare(
+        "SELECT 1 FROM changeset_files
+         WHERE changeset_id = ?1 AND old_hash IS NULL AND new_hash = ?2 AND path <> ?3
+         LIMIT 1",
+    )?;
+    let t_loop = std::time::Instant::now();
     for (path, old, new) in &files {
         match new {
             Some(hash) => {
-                let latest: Option<String> = tx
+                // One query answers both questions the loop asks: the current hash (did this path
+                // already hold this content) and the next version number. Ordering by the primary
+                // key backwards answers it without a sort, and the newest row's hash is the one
+                // that belongs with its version; a bare `MAX(version)` column pairing is a SQLite
+                // extension and not standard SQL.
+                // `hash` stays an Option because the view COALESCEs three tables and a dangling id
+                // yields NULL. Deletions write no file_versions row at all.
+                let latest: Option<(Option<String>, i64)> = tx
                     .query_row(
-                        "SELECT hash FROM file_versions WHERE path = ?1
-                         ORDER BY version DESC LIMIT 1",
+                        "SELECT hash, version FROM file_versions WHERE path = ?1 ORDER BY version DESC LIMIT 1",
                         params![path],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
+                let (latest_hash, next_ver) = match latest {
+                    Some((h, v)) => (h, v + 1),
+                    None => (None, 1),
+                };
 
-                if latest.as_deref() != Some(hash.as_str()) {
-                    let next_ver: i64 = tx.query_row(
-                        "SELECT COALESCE(MAX(version), 0) + 1 FROM file_versions WHERE path = ?1",
-                        params![path],
-                        |r| r.get(0),
-                    )?;
+                if latest_hash.as_deref() != Some(hash.as_str()) {
                     tx.execute(
                         "INSERT INTO file_versions(path, version, hash, changeset_id, created_at)
                          VALUES(?1, ?2, ?3, ?4, ?5)",
@@ -419,7 +432,7 @@ pub fn commit_one(conn: &Connection, id: &str) -> ZResult<usize> {
                 // repositories and nothing ever read it back.
                 // `latest` is the answer to "did this path exist before", read before the insert.
                 // Asking the store again inside blame would see the row written a few lines up.
-                touched.push((path.clone(), hash.clone(), Some(latest.is_some())));
+                touched.push((path.clone(), hash.clone(), Some(latest_hash.is_some())));
             }
             None => {
                 // Deletion: record it as a version with no hash so history can still answer "which
@@ -433,17 +446,10 @@ pub fn commit_one(conn: &Connection, id: &str) -> ZResult<usize> {
                 //
                 // A real deletion drops them, so `blame_ranges` does not grow a permanent row set
                 // for every path that ever existed.
-                let renamed = {
-                    let mut stmt = tx.prepare(
-                        "SELECT 1 FROM changeset_files
-                         WHERE changeset_id = ?1 AND old_hash IS NULL AND new_hash = ?2 AND path <> ?3
-                         LIMIT 1",
-                    )?;
-                    let found: Option<i64> = stmt
-                        .query_row(params![id, old, path], |r| r.get(0))
-                        .optional()?;
-                    found.is_some()
-                };
+                let found: Option<i64> = renamed_stmt
+                    .query_row(params![id, old, path], |r| r.get(0))
+                    .optional()?;
+                let renamed = found.is_some();
                 if !renamed {
                     tx.execute("DELETE FROM blame_ranges WHERE path = ?1", params![path])?;
                 }
@@ -451,6 +457,9 @@ pub fn commit_one(conn: &Connection, id: &str) -> ZResult<usize> {
             }
         }
     }
+
+    // The statement borrows the transaction; release it before the commit consumes it.
+    drop(renamed_stmt);
 
     // Record how far this changeset is from a root. A commit is one more than its highest parent,
     // which is the number git calls `generation` and every history walk in git, Jujutsu, Sapling and
@@ -534,8 +543,18 @@ pub fn commit_one(conn: &Connection, id: &str) -> ZResult<usize> {
         crate::store::set_state(&tx, &format!("checkout_head:{branch}"), id)?;
     }
 
+    let t_blame = std::time::Instant::now();
     recompute_blame(&tx, &touched)?;
+    let blame_ms = t_blame.elapsed().as_secs_f64() * 1000.0;
     tx.commit()?;
+    if std::env::var_os("GESTA_PROFILE").is_some() {
+        eprintln!(
+            "commit: {} file(s) loop {:.1}ms blame {:.1}ms",
+            files.len(),
+            t_loop.elapsed().as_secs_f64() * 1000.0 - blame_ms,
+            blame_ms
+        );
+    }
     Ok(written)
 }
 

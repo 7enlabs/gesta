@@ -828,9 +828,19 @@ src/delta.rs       line delta encode, apply, serialise
 src/tls.rs         TLS server and client, certificate pinning
 ```
 
-Build environment: Docker container `hermes-workspace`, Rust 1.100.0, image `hermes-workspace-rust:latest`.
+Build environment: Rust 1.100.0. `Dockerfile` builds the same binary in two stages and ships it on
+`gcr.io/distroless/cc-debian12:nonroot`, which carries glibc and nothing else: no shell, no package
+manager, no CA bundle (TLS roots are compiled in).
 
-The source lives on the host at `D:/Hermes/gesta/` and is mounted into the container at `/work/gesta`, so recreating the container does not lose it.
+```sh
+docker build -t gesta .
+docker run --rm -v "$PWD:/repo" gesta status
+```
+
+The binary links only `libc`, `libm` and `libgcc_s`, so the runtime stage needs no other library.
+The image runs as the `nonroot` user and owns `/repo`; a bind-mounted repository must be writable
+by that user, so a host directory owned by a different account needs its permissions adjusted
+before the container can write into it.
 
 ## Correctness guarantees
 

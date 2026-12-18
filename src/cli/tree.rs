@@ -412,16 +412,16 @@ pub fn cmd_revert(id: &str, reason: Option<&str>, author: &str) -> ZResult<()> {
 /// guess. Printing one path per line is also what makes the output pipeable.
 pub fn cmd_ls(rev: Option<&str>, prefix: Option<&str>, long: bool) -> ZResult<()> {
     let (_root, conn) = open_repo()?;
-    let entries = ls_entries(&conn, rev, prefix)?;
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
-    for (path, hash) in entries {
+    ls_walk(&conn, rev, prefix, |path, hash| {
         if long {
             writeln!(out, "{} {}", &hash[..hash.len().min(12)], path)?;
         } else {
             writeln!(out, "{}", path)?;
         }
-    }
+        Ok(())
+    })?;
     out.flush()?;
     Ok(())
 }
@@ -432,26 +432,18 @@ pub fn ls_json_value(
     rev: Option<&str>,
     prefix: Option<&str>,
 ) -> ZResult<crate::support::json::Json> {
-    let entries = ls_entries(conn, rev, prefix)?;
+    let mut files = Vec::new();
+    ls_walk(conn, rev, prefix, |path, hash| {
+        files.push(crate::support::json::Json::obj(vec![
+            ("path", crate::support::json::Json::str(path.to_string())),
+            ("hash", crate::support::json::Json::str(hash.to_string())),
+        ]));
+        Ok(())
+    })?;
+    let count = files.len() as i64;
     Ok(crate::support::json::Json::obj(vec![
-        (
-            "files",
-            crate::support::json::Json::arr(
-                entries
-                    .iter()
-                    .map(|(p, h)| {
-                        crate::support::json::Json::obj(vec![
-                            ("path", crate::support::json::Json::str(p.clone())),
-                            ("hash", crate::support::json::Json::str(h.clone())),
-                        ])
-                    })
-                    .collect(),
-            ),
-        ),
-        (
-            "count",
-            crate::support::json::Json::int(entries.len() as i64),
-        ),
+        ("files", crate::support::json::Json::arr(files)),
+        ("count", crate::support::json::Json::int(count)),
     ]))
 }
 
@@ -464,27 +456,25 @@ pub fn ls_json_sized_value(
     rev: Option<&str>,
     prefix: Option<&str>,
 ) -> ZResult<crate::support::json::Json> {
-    let entries = ls_entries(conn, rev, prefix)?;
     let mut stmt = conn.prepare_cached("SELECT size FROM objects WHERE hash = ?1")?;
-    let mut files = Vec::with_capacity(entries.len());
-    for (path, hash) in &entries {
+    let mut files = Vec::new();
+    ls_walk(conn, rev, prefix, |path, hash| {
         let size: i64 = stmt
             .query_row(rusqlite::params![hash], |r| r.get(0))
             .optional()?
             .unwrap_or(0)
             .max(0);
         files.push(crate::support::json::Json::obj(vec![
-            ("path", crate::support::json::Json::str(path.clone())),
-            ("hash", crate::support::json::Json::str(hash.clone())),
+            ("path", crate::support::json::Json::str(path.to_string())),
+            ("hash", crate::support::json::Json::str(hash.to_string())),
             ("size", crate::support::json::Json::int(size)),
         ]));
-    }
+        Ok(())
+    })?;
+    let count = files.len() as i64;
     Ok(crate::support::json::Json::obj(vec![
         ("files", crate::support::json::Json::arr(files)),
-        (
-            "count",
-            crate::support::json::Json::int(entries.len() as i64),
-        ),
+        ("count", crate::support::json::Json::int(count)),
     ]))
 }
 
@@ -496,12 +486,21 @@ pub fn cmd_ls_json(rev: Option<&str>, prefix: Option<&str>) -> ZResult<()> {
     Ok(())
 }
 
-/// Resolve the revision, then hand back its tree sorted by path.
-fn ls_entries(
+/// Walk a revision's tree and its submodules in path order, handing each entry to `sink`.
+///
+/// One walk, three shapes of answer: a line per path, a JSON array, a JSON array with sizes. The
+/// tree arrives sorted from the store and the submodule list is sorted here, so the two are
+/// merge-joined and no entry is copied into an intermediate vector. On 100,000 files that copy was
+/// 100,000 allocations of a path string the caller printed and dropped.
+fn ls_walk<F>(
     conn: &rusqlite::Connection,
     rev: Option<&str>,
     prefix: Option<&str>,
-) -> ZResult<Vec<(String, String)>> {
+    mut sink: F,
+) -> ZResult<()>
+where
+    F: FnMut(&str, &str) -> ZResult<()>,
+{
     let (head, branch) = match rev {
         Some(r) => (
             crate::store::resolve_rev(conn, r)?.ok_or_else(|| {
@@ -536,31 +535,65 @@ fn ls_entries(
             )
             .ok(),
     };
-    let mut tree: Vec<(String, String)> = match branch {
-        Some(b) => {
-            let view = crate::repo::committed_tree_view(conn, &b)?;
-            (0..view.len())
-                .map(|i| (view.path(i).to_string(), view.hash(i).to_string()))
-                .collect()
-        }
-        None => crate::store::tree_at(conn, &head)?,
-    };
     // A gitlink is a tree entry in git, but this store keeps it in `subrepos` rather than in the
     // object tree. `ls` is the command a reader uses to discover paths, so a submodule must appear
     // there; its hash is the pinned changeset, the same value `git ls-tree` prints for mode 160000.
-    for (path, pinned) in crate::repo::subrepo::visible_at(conn, &head)? {
-        if !tree.iter().any(|(p, _)| p == &path) {
-            tree.push((path, pinned));
+    let mut subs = crate::repo::subrepo::visible_at(conn, &head)?;
+    subs.sort_by(|a, b| a.0.cmp(&b.0));
+    let prefix = prefix.map(crate::normalise);
+    let under = prefix
+        .as_ref()
+        .map(|p| format!("{}/", p.trim_end_matches('/')));
+    let keep = |path: &str| match (&prefix, &under) {
+        (Some(p), Some(u)) => path == p.as_str() || path.starts_with(u.as_str()),
+        _ => true,
+    };
+    let mut next_sub = 0usize;
+    match branch {
+        Some(b) => {
+            let view = crate::repo::committed_tree_view(conn, &b)?;
+            for i in 0..view.len() {
+                let path = view.path(i);
+                while next_sub < subs.len() && subs[next_sub].0.as_str() < path {
+                    if keep(&subs[next_sub].0) {
+                        sink(&subs[next_sub].0, &subs[next_sub].1)?;
+                    }
+                    next_sub += 1;
+                }
+                // A path in both the tree and the submodule list is the tree's: the same rule the
+                // sorted-vector version applied when it skipped the duplicate.
+                if next_sub < subs.len() && subs[next_sub].0 == path {
+                    next_sub += 1;
+                }
+                if keep(path) {
+                    sink(path, view.hash(i))?;
+                }
+            }
+        }
+        None => {
+            for (path, hash) in crate::store::tree_at(conn, &head)? {
+                while next_sub < subs.len() && subs[next_sub].0.as_str() < path.as_str() {
+                    if keep(&subs[next_sub].0) {
+                        sink(&subs[next_sub].0, &subs[next_sub].1)?;
+                    }
+                    next_sub += 1;
+                }
+                if next_sub < subs.len() && subs[next_sub].0 == path {
+                    next_sub += 1;
+                }
+                if keep(&path) {
+                    sink(&path, &hash)?;
+                }
+            }
         }
     }
-    tree.sort_by(|a, b| a.0.cmp(&b.0));
-    if let Some(p) = prefix {
-        let p = crate::normalise(p);
-        tree.retain(|(path, _)| {
-            path == &p || path.starts_with(&format!("{}/", p.trim_end_matches('/')))
-        });
+    while next_sub < subs.len() {
+        if keep(&subs[next_sub].0) {
+            sink(&subs[next_sub].0, &subs[next_sub].1)?;
+        }
+        next_sub += 1;
     }
-    Ok(tree)
+    Ok(())
 }
 
 pub fn cmd_show(spec: &str, json: bool) -> ZResult<()> {

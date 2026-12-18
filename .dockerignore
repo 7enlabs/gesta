@@ -1,0 +1,9 @@
+# The build stage copies the tree and runs cargo, so anything cargo regenerates is dead weight in
+# the context and a cache miss on every edit.
+target/
+.git/
+.gitignore
+.githooks/
+.github/
+bench/__pycache__/
+*.pyc

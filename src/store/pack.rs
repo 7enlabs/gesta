@@ -36,7 +36,9 @@ pub const GROUP_OBJECTS: usize = 50;
 /// for a mechanism it does not need.
 pub const MIN_GROUP_BYTES: usize = 64 * 1024;
 
-/// Where one object lives.
+/// Where one object lives. Test-only: the read path asks the object's own row instead of a second
+/// query, so nothing outside these tests needs the answer.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Placement {
     /// Its own row in `objects`, as before.
@@ -130,6 +132,7 @@ pub fn read(conn: &Connection, group: i64, offset: u64, length: u64) -> ZResult<
 }
 
 /// Where an object is, or `Loose` when it has no group.
+#[cfg(test)]
 pub fn placement(conn: &Connection, hash: &str) -> ZResult<Placement> {
     let row: Option<(Option<i64>, Option<i64>, Option<i64>)> = conn
         .query_row(

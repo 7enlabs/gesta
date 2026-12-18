@@ -90,3 +90,32 @@ jobs:
 
       - name: Lint
         run: cargo clippy --release --all-targets -- -D warnings
+
+  docker:
+    name: image (docker)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # A Dockerfile nothing builds rots: the base image moves, a dependency stops compiling against
+      # the pinned toolchain, and nobody finds out until a user tries it. Building it here is the
+      # only place the image is ever exercised.
+      - name: Build the image
+        run: docker build --tag gesta:ci .
+
+      - name: Run it
+        # The runtime stage has no shell, so every check is the binary itself. A repository has to
+        # survive init, commit and read inside the container, not just print a version.
+        run: |
+          docker run --rm gesta:ci --version
+          work="$RUNNER_TEMP/repo"
+          mkdir -p "$work"
+          printf 'def f():\n    return 1\n' > "$work/a.py"
+          docker run --rm --user "$(id -u):$(id -g)" --volume "$work:/repo" gesta:ci init
+          docker run --rm --user "$(id -u):$(id -g)" --volume "$work:/repo" gesta:ci changeset create one --author ci
+          cs=$(docker run --rm --user "$(id -u):$(id -g)" --volume "$work:/repo" gesta:ci status --json \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["pending_changesets"][0]["id"])')
+          docker run --rm --user "$(id -u):$(id -g)" --volume "$work:/repo" gesta:ci changeset commit "$cs"
+          docker run --rm --user "$(id -u):$(id -g)" --volume "$work:/repo" gesta:ci ls
+          docker run --rm --user "$(id -u):$(id -g)" --volume "$work:/repo" gesta:ci status
