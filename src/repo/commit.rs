@@ -404,8 +404,8 @@ pub fn commit_one(conn: &Connection, id: &str) -> ZResult<usize> {
                 // key backwards answers it without a sort, and the newest row's hash is the one
                 // that belongs with its version; a bare `MAX(version)` column pairing is a SQLite
                 // extension and not standard SQL.
-                // `hash` is nullable: a deletion is recorded as a version with no hash, so the
-                // newest row for a path can legitimately be a tombstone.
+                // `hash` stays an Option because the view COALESCEs three tables and a dangling id
+                // yields NULL. Deletions write no file_versions row at all.
                 let latest: Option<(Option<String>, i64)> = tx
                     .query_row(
                         "SELECT hash, version FROM file_versions WHERE path = ?1 ORDER BY version DESC LIMIT 1",
