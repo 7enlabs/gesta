@@ -110,7 +110,7 @@ pub fn check_push(
     from: Option<&str>,
 ) -> ZResult<()> {
     if let Some(root) = root {
-        crate::support::policy::check_repo(conn, root, from, changeset, changeset, pusher)?;
+        crate::support::policy::check_repo(conn, root, from, changeset, pusher)?;
     }
     if !is_protected(conn, branch)? {
         return Ok(());

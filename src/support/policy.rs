@@ -96,15 +96,16 @@ fn denied(msg: impl Into<String>) -> Box<dyn StdError> {
 
 /// Read `<root>/.gesta/policy.json` and enforce it for the change `from..to`.
 ///
-/// `changeset` names the sign-offs; `actor` is the person pushing or landing, whose
-/// own sign-off never counts. `from` is the old tip of the target; `None` means the
-/// change has no known base, so every path in `to` is treated as changed.
+/// `to` names the change as a revision (a changeset id, a git commit, or a
+/// branch head); the sign-offs are looked up under the changeset id it
+/// resolves to. `actor` is the person pushing or landing, whose own sign-off
+/// never counts. `from` is the old tip of the target; `None` means the change
+/// has no known base, so every path in `to` is treated as changed.
 pub fn check_repo(
     conn: &Connection,
     root: &Path,
     from: Option<&str>,
     to: &str,
-    changeset: &str,
     actor: &str,
 ) -> ZResult<()> {
     let Some(policy) = load(root)? else {
@@ -119,7 +120,13 @@ pub fn check_repo(
     };
     let diffs = crate::repo::diff_revs(conn, base.as_deref(), Some(to))?;
     let changed: Vec<String> = diffs.into_iter().map(|(p, _, _)| p).collect();
-    let signers = crate::support::approval::approvers(conn, changeset)?;
+    // `to` may name the change by a git commit (a branch head after `git import`)
+    // while approvals name the gesta changeset id, so resolve the rev first;
+    // passing the head straight to `approvers` found nothing and refused a
+    // correctly approved landing forever.
+    let to_id = crate::store::resolve_rev(conn, to)?
+        .ok_or_else(|| crate::bad(format!("no such revision: {to}")))?;
+    let signers = crate::support::approval::approvers(conn, &to_id)?;
     policy.check(&changed, &signers, actor)
 }
 
