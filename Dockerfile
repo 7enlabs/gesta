@@ -15,7 +15,7 @@ WORKDIR /src
 COPY . .
 
 # `--locked` so the image builds the dependency set the lockfile names, not whatever resolves today.
-RUN cargo build --release --locked --bin gesta
+RUN cargo build --release --locked --bin gesta && mkdir -p /repo
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 
@@ -24,7 +24,9 @@ COPY --from=build /src/target/release/gesta /usr/local/bin/gesta
 # A repository is mounted here; the image itself holds no state. The directory is owned by the
 # nonroot user: a mounted repository has to be writable by the process, and a bind mount keeps the
 # host directory's ownership, so CI mounts a runner-owned directory into this nonroot container.
-RUN mkdir -p /repo && chown nonroot:nonroot /repo
+# The distroless runtime has no shell, so the directory is created in the build stage and copied
+# across with its owner instead of being made here.
+COPY --from=build --chown=nonroot:nonroot /repo /repo
 WORKDIR /repo
 
 ENTRYPOINT ["/usr/local/bin/gesta"]
