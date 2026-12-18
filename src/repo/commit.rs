@@ -400,14 +400,15 @@ pub fn commit_one(conn: &Connection, id: &str) -> ZResult<usize> {
         match new {
             Some(hash) => {
                 // One query answers both questions the loop asks: the current hash (did this path
-                // already hold this content) and the next version number. `MAX(version)` with a
-                // bare `hash` column returns the hash from that same row, so the two statements
-                // this used to run per file collapse into one.
+                // already hold this content) and the next version number. Ordering by the primary
+                // key backwards answers it without a sort, and the newest row's hash is the one
+                // that belongs with its version; a bare `MAX(version)` column pairing is a SQLite
+                // extension and not standard SQL.
                 // `hash` is nullable: a deletion is recorded as a version with no hash, so the
                 // newest row for a path can legitimately be a tombstone.
                 let latest: Option<(Option<String>, i64)> = tx
                     .query_row(
-                        "SELECT hash, MAX(version) FROM file_versions WHERE path = ?1 GROUP BY path",
+                        "SELECT hash, version FROM file_versions WHERE path = ?1 ORDER BY version DESC LIMIT 1",
                         params![path],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
