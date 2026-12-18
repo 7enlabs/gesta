@@ -776,9 +776,9 @@ that could not tell its result from its starting state.
 - **TLS needs a certificate you supply or pin.** `serve --tls self-signed` works on a private network once a client pins the fingerprint; a public deployment needs a real certificate from a CA.
 - **A token is revoked by name and the running server honours it on the next request.** `remote token remove <name|last-four>` and `remote token rotate <name>` both write `.gesta/auth`, and `gesta serve` reads that file on every request rather than caching it at start, so neither needs a restart. Measured on a real socket: a `GET /v1/branches` with a valid token answered 200, `token remove` ran, and the same token answered 401 with no server restart and no other change.
 - **SSH works through the system `ssh`; `serve` is not an SSH server.** `forge pull` and `forge push` run `git-upload-pack` / `git-receive-pack` over the user's own `ssh`, so `ssh://` and `git@host:path` remotes work and inherit keys, config and agent. `serve --stdio` speaks the protocol an sshd runs as a forced command, taking `git-upload-pack` or `git-receive-pack` from `SSH_ORIGINAL_COMMAND`; `serve` itself does not accept an SSH connection.
-- **Small files cost more than git, and how much depends on what they share.** Between 2.28x and 2.75x
-  for 1000 files, both stores compacted, measured on 10/12 by `bench/storage_real.py`: 2.28x when nothing
-  is shared, 2.75x when every file carries the same 200-line prologue, 2.48x for small JSON of the same
+- **Small files cost more than git, and how much depends on what they share.** Between 2.40x and 2.92x
+  for 1000 files, both stores compacted, measured on 18/12 by `bench/storage_real.py`: 2.40x when nothing
+  is shared, 2.92x when every file carries the same 200-line prologue, 2.61x for small JSON of the same
   shape. The shared case is the worst because git stores one delta per file against the previous one and
   this tool stores each body whole. Earlier versions of this line said 5.6x, 14.91x, and then 4.0x to
   8.1x; all three are stale, and the 14.91x did not follow from the numbers printed beside it. On a real tree the ratio is far better: a markdown vault of 10,669 files costs 1.36x, down from 10.16x, because blame held one row per line and ranges replaced it. Packing several objects into one row was built and measured and made the file larger, because a pointer into a segment is a hash, two integers and a row header.
