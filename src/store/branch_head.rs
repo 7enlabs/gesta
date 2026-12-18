@@ -362,6 +362,16 @@ pub fn branch_modes(
 /// which of two changesets is newer needs this order instead, because the only
 /// other candidate is the clock and commits made in one burst share a timestamp.
 pub fn ancestors_bfs(conn: &Connection, id: &str) -> ZResult<Vec<String>> {
+    let parents = parent_map(conn)?;
+    Ok(walk_bfs(&parents, id))
+}
+
+/// The BFS walk over a parent map the caller already holds.
+///
+/// Reading the table once beats one `SELECT parent, parent2` per visited changeset; on a linear
+/// history of n the old shape was n queries. Same shape as `walk_ancestors`, breadth first so the
+/// index of an id is its distance from the start.
+pub fn walk_bfs(parents: &ParentMap, id: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut queue = std::collections::VecDeque::new();
@@ -371,15 +381,16 @@ pub fn ancestors_bfs(conn: &Connection, id: &str) -> ZResult<Vec<String>> {
             continue;
         }
         out.push(cur.clone());
-        let (p1, p2) = parents_of(conn, &cur)?;
-        if let Some(p) = p1 {
-            queue.push_back(p);
-        }
-        if let Some(p) = p2 {
-            queue.push_back(p);
+        if let Some((p1, p2)) = parents.get(&cur) {
+            if let Some(p) = p1 {
+                queue.push_back(p.clone());
+            }
+            if let Some(p) = p2 {
+                queue.push_back(p.clone());
+            }
         }
     }
-    Ok(out)
+    out
 }
 
 /// Reachable changesets with every parent before its children: a topological order.

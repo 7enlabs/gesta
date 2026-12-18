@@ -1417,6 +1417,59 @@ fn answering_a_merge_base_reads_the_parent_table_once_whatever_the_history_lengt
 }
 
 #[test]
+fn reading_the_bfs_and_first_parent_chain_does_not_grow_with_the_history() {
+    // `ancestors_bfs` and `first_parent_chain` used to ask the database for one row per visited
+    // changeset, so a linear history of n cost n statements. Same property as the merge-base test
+    // above: one read of the parent table answers all of it, whatever the length.
+    fn count_for(n: usize, f: impl Fn(&Connection)) -> usize {
+        let mut conn = mem_db();
+        for i in 0..n {
+            let id = format!("c{i}");
+            let parent = if i == 0 {
+                None
+            } else {
+                Some(format!("c{}", i - 1))
+            };
+            add_cs(&conn, &id, parent.as_deref(), None);
+        }
+        statements_during(&mut conn, |c| f(c))
+    }
+
+    let bfs_small = count_for(8, |c| {
+        let _ = ancestors_bfs(c, "c7").unwrap();
+    });
+    let bfs_large = count_for(400, |c| {
+        let _ = ancestors_bfs(c, "c399").unwrap();
+    });
+    assert_eq!(
+        bfs_small, bfs_large,
+        "ancestors_bfs read the table per changeset: {bfs_small} statements over 8 changesets, \
+         {bfs_large} over 400"
+    );
+    assert!(
+        bfs_large <= 2,
+        "a 400-changeset BFS took {bfs_large} statements; the parent table should be read once"
+    );
+
+    let chain_small = count_for(8, |c| {
+        let _ = first_parent_chain(c, "c7").unwrap();
+    });
+    let chain_large = count_for(400, |c| {
+        let _ = first_parent_chain(c, "c399").unwrap();
+    });
+    assert_eq!(
+        chain_small, chain_large,
+        "first_parent_chain read the table per changeset: {chain_small} statements over 8 \
+         changesets, {chain_large} over 400"
+    );
+    assert!(
+        chain_large <= 2,
+        "a 400-changeset first-parent chain took {chain_large} statements; the parent table \
+         should be read once"
+    );
+}
+
+#[test]
 fn merge_bases_returns_one_for_an_ordinary_fork() {
     // The common case must not start returning two: one base is what a three-way merge needs, and
     // a list of one is the honest shape of that.
