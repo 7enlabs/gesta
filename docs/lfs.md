@@ -51,7 +51,9 @@ Three decisions are worth recording because each one is a way the same feature g
 - **The batch response's `transfer` must be one the request offered.** The server answers with
   `"transfer":"basic"` only after checking the request's `transfers` list: omitting the list means
   `basic` per the spec, a list that includes `basic` is served, and a list without it gets a `422`
-  naming the only adapter this server serves. Returning `basic` to a client that offered only
+  naming the only adapter this server serves. A JSON `null` for `transfers` is treated like an
+  omitted field, and an empty list gets the same `422` because it offers no adapter at all.
+  Returning `basic` to a client that offered only
   another adapter violates the spec's MUST and leaves the client with a transfer it did not ask for.
 - **An `upload` for an object the store already holds gets no actions block at all.** That answer is
   distinct from `Missing`: a client reading `Missing` for an upload retries forever, while an empty
