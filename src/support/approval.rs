@@ -99,7 +99,19 @@ pub fn approved_by_another(conn: &Connection, changeset: &str, pusher: &str) -> 
 ///
 /// `pusher` is the name behind the token that is writing. The error names what is missing, because a
 /// refusal that says "denied" sends somebody to read the source to find out which rule fired.
-pub fn check_push(conn: &Connection, branch: &str, changeset: &str, pusher: &str) -> ZResult<()> {
+/// When `root` is given, `.gesta/policy.json` also applies, protected branch or not; `from` is the
+/// branch's old tip so the policy sees the paths this push actually changed.
+pub fn check_push(
+    conn: &Connection,
+    branch: &str,
+    changeset: &str,
+    pusher: &str,
+    root: Option<&std::path::Path>,
+    from: Option<&str>,
+) -> ZResult<()> {
+    if let Some(root) = root {
+        crate::support::policy::check_repo(conn, root, from, changeset, pusher)?;
+    }
     if !is_protected(conn, branch)? {
         return Ok(());
     }

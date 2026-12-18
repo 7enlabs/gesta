@@ -1463,7 +1463,18 @@ pub fn receive_pack_scoped(
             // changeset only exists once the objects have landed. A refusal leaves the branch where
             // it was: the row is reported `ng` and the history is not moved.
             if let Some(cs) = &changeset {
-                if let Err(e) = crate::support::approval::check_push(&conn, &branch, cs, pusher) {
+                let old = before
+                    .iter()
+                    .find(|(b, _, _)| b == &branch)
+                    .and_then(|(_, _, id)| id.clone());
+                if let Err(e) = crate::support::approval::check_push(
+                    &conn,
+                    &branch,
+                    cs,
+                    pusher,
+                    Some(root),
+                    old.as_deref(),
+                ) {
                     // The import already moved the branch. Putting it back is what makes the refusal
                     // true: git prints `! [remote rejected]` and the branch is where it was.
                     let had = before

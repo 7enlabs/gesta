@@ -35,5 +35,8 @@ pub fn land_branch(
             ),
         )));
     }
+    if let Some(source_head) = branch_head(conn, source)? {
+        crate::support::policy::check_repo(conn, root, current.as_deref(), &source_head, author)?;
+    }
     merge_branch(conn, root, source, target, author)
 }
