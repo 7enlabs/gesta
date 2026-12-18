@@ -18,6 +18,11 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Changed
 
+- `gesta merge-base` answers in one pass over the parents it already read: the set of best common
+  ancestors is the common ancestors nobody reaches directly, so the whole-ancestry walk per common
+  candidate is gone (402 ancestor walks over a 400-commit shared line, 2 now). On a 1,000-commit
+  history `merge-base main main` goes from 96.0 ms to 2.9 ms and `merge-base side side` from
+  91.8 ms to 2.3 ms median; a branch point pair is unchanged at 3.3 ms.
 - `gesta bisect` reads the parent table once for the whole range instead of asking for one row
   per step plus two full ancestry walks: a 500-candidate range over a 1,000-commit history answers
   in 6.3 ms vs 7.5 ms median over four interleaved rounds, and the cost no longer grows with the

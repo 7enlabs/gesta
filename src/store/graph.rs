@@ -1,5 +1,19 @@
 use super::*;
 
+// How many ancestry walks this thread has run, for the statement-counting tests. Counted per
+// thread so two tests running in parallel do not share the number.
+#[cfg(test)]
+thread_local! {
+    pub(super) static WALK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn walk_calls_during_for_test(f: impl FnOnce()) -> usize {
+    WALK_CALLS.with(|c| c.set(0));
+    f();
+    WALK_CALLS.with(|c| c.get())
+}
+
 /// Parents of a changeset. Public so a history walk outside this module can
 /// follow the chain without duplicating the query.
 pub fn parents_of_public(conn: &Connection, id: &str) -> ZResult<(Option<String>, Option<String>)> {
@@ -48,6 +62,8 @@ pub fn ancestors(conn: &Connection, id: &str) -> ZResult<Vec<String>> {
 /// Split out so `merge_bases` can walk several roots without re-reading the table each time; the
 /// public `ancestors` is the one-shot form with the read included.
 pub(super) fn walk_ancestors(parents: &ParentMap, id: &str) -> Vec<String> {
+    #[cfg(test)]
+    WALK_CALLS.with(|c| c.set(c.get() + 1));
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut stack = vec![id.to_string()];
@@ -196,10 +212,16 @@ pub fn is_ancestor(conn: &Connection, anc: &str, desc: &str) -> ZResult<bool> {
 /// Returning the set is the honest shape. `merge_base` is the single-answer form, for callers that can
 /// only use one, and it says which it picked by being a different function.
 pub fn merge_bases(conn: &Connection, a: &str, b: &str) -> ZResult<Vec<String>> {
+    // A changeset is its own best common ancestor with itself. Answering it before the map matters:
+    // `merge-base HEAD HEAD` is how a tool asks the question, and without this guard it fell through
+    // to the full walk because the generation shortcut below only runs for two different ids.
+    if a == b {
+        return Ok(vec![a.to_string()]);
+    }
     // The common case is one side already containing the other: a push that fast-forwards, a
     // branch that has not moved. The answer is the ancestor itself, and generations settle it
     // without building a map. Answered here because the map below is the expensive part.
-    if a != b {
+    {
         let gen = |id: &str| -> i64 {
             conn.query_row(
                 "SELECT COALESCE(generation, 0) FROM changesets WHERE id = ?1",
@@ -238,17 +260,26 @@ pub fn merge_bases(conn: &Connection, a: &str, b: &str) -> ZResult<Vec<String>> 
         return Ok(common);
     }
 
-    let cache: std::collections::HashMap<String, HashSet<String>> = common
-        .iter()
-        .map(|c| (c.clone(), walk_ancestors(&parents, c).into_iter().collect()))
-        .collect();
+    // `common` is closed under ancestry: every ancestor of a common ancestor is one too. So a
+    // candidate is best exactly when no other common ancestor has it as a direct parent - a path of
+    // two or more steps passes through a common node, whose parent is marked here as well.
+    // The shape this replaces walked from every common candidate to every other, which on a history
+    // where both sides share most of it is n walks over n rows per candidate.
+    let is_common: HashSet<&str> = common.iter().map(|s| s.as_str()).collect();
+    let mut reached_by_child: HashSet<&str> = HashSet::new();
+    for c in &common {
+        if let Some((p1, p2)) = parents.get(c) {
+            for p in [p1, p2].into_iter().flatten() {
+                if is_common.contains(p.as_str()) {
+                    reached_by_child.insert(p.as_str());
+                }
+            }
+        }
+    }
 
     let mut best: Vec<(String, i64)> = Vec::new();
     for cand in &common {
-        let reached_by_another = common
-            .iter()
-            .any(|other| other != cand && cache[other].contains(cand));
-        if reached_by_another {
+        if reached_by_child.contains(cand.as_str()) {
             continue;
         }
         let ts: i64 = conn
