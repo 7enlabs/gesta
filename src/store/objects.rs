@@ -1117,70 +1117,90 @@ fn get_object_at_depth(conn: &Connection, hash: &str, depth: usize) -> ZResult<S
 /// refuse them with a message about encoding. A caller that is about to write bytes to a file
 /// wants them as bytes.
 pub fn get_object_bytes(conn: &Connection, hash: &str) -> ZResult<Vec<u8>> {
-    // A delta is always line deltas over text; a binary object never has one.
-    let delta: Option<i64> = conn
+    // One row read answers every placement question. A delta, a packed group, a sidecar file and a
+    // chunked body are all columns on the same row, and asking each in its own query cost three
+    // lookups per object plus a failed `open` for every inline object - the common case. The row is
+    // the authority; the branches below only act on what it says.
+    struct Row {
+        content: Vec<u8>,
+        compressed: i64,
+        sidecar: i64,
+        group: Option<i64>,
+        offset: Option<i64>,
+        length: Option<i64>,
+        base_id: Option<i64>,
+        in_deltas: bool,
+    }
+    let row: Option<Row> = conn
         .query_row(
-            "SELECT 1 FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1 AND base_id IS NOT NULL
-             UNION ALL SELECT 1 FROM deltas WHERE hash = ?1 LIMIT 1",
+            "SELECT content, compressed, sidecar, group_id, offset, length, base_id,
+                    EXISTS(SELECT 1 FROM deltas WHERE hash = ?1)
+               FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
             params![hash],
-            |r| r.get(0),
+            |r| {
+                Ok(Row {
+                    content: r.get(0)?,
+                    compressed: r.get(1)?,
+                    sidecar: r.get(2)?,
+                    group: r.get(3)?,
+                    offset: r.get(4)?,
+                    length: r.get(5)?,
+                    base_id: r.get(6)?,
+                    in_deltas: r.get(7)?,
+                })
+            },
         )
         .optional()?;
-    if delta.is_some() {
+    // A delta is always line deltas over text; a binary object never has one.
+    if row
+        .as_ref()
+        .is_some_and(|r| r.base_id.is_some() || r.in_deltas)
+    {
         let bytes = get_object(conn, hash)?.into_bytes();
         the_name_matches_the_bytes(hash, &bytes)?;
         return Ok(bytes);
     }
-    // A grouped object keeps its body in a shared stream. Asking for the group first is one column
-    // read, and it keeps every caller on one path: nothing outside this function needs to know
-    // whether an object is packed.
-    if let Ok(crate::store::pack::Placement::Packed {
-        group,
-        offset,
-        length,
-    }) = crate::store::pack::placement(conn, hash)
+    // A grouped object keeps its body in a shared stream. Nothing outside this function needs to
+    // know whether an object is packed.
+    if let Some(Row {
+        group: Some(group),
+        offset: Some(offset),
+        length: Some(length),
+        ..
+    }) = row.as_ref()
     {
-        if let Some(body) = crate::store::pack::read(conn, group, offset, length)? {
+        if let Some(body) = crate::store::pack::read(conn, *group, *offset as u64, *length as u64)?
+        {
             the_name_matches_the_bytes(hash, &body)?;
             return Ok(body);
         }
     }
-    // A chunked object has no body in its row; its body is in `chunks` + `file_chunks`.
-    if is_chunked_object(conn, hash)? {
-        return read_chunked_object(conn, hash);
-    }
-    // A sidecar object has no body in its row. Asked before the row, because the row is present with
-    // an empty body and reading it would answer "empty object" for a large one.
-    if let Some(root) = db_root(conn) {
-        if let Some(bytes) = crate::store::sidecar::read(&root, hash)? {
-            the_name_matches_the_bytes(hash, &bytes)?;
-            return Ok(bytes);
+    let Some(Row {
+        content: blob,
+        compressed,
+        sidecar,
+        ..
+    }) = row
+    else {
+        return Err(bad(format!(
+            "object {} not found (store may be corrupted)",
+            hash
+        )));
+    };
+    // A sidecar object has no body in its row, and the row's `sidecar` column is the only evidence
+    // that matters. An absent file is not evidence on its own: every inline object on a file-backed
+    // store has no sidecar file, and treating "no file" as "the file is missing" refused every
+    // object in the repository. That was the first version of this fix, and nine tests across pack,
+    // gitserver and http said so. A row that says sidecar with no file is damage, not an empty
+    // object (#95): falling through used to return zero bytes and every reader - `show`, checkout,
+    // status hashing - then worked on wrong content instead of reporting that the object is gone.
+    if sidecar != 0 {
+        if let Some(root) = db_root(conn) {
+            if let Some(bytes) = crate::store::sidecar::read(&root, hash)? {
+                the_name_matches_the_bytes(hash, &bytes)?;
+                return Ok(bytes);
+            }
         }
-    }
-    let row: Option<(Vec<u8>, i64, i64)> = conn
-        .query_row(
-            "SELECT content, compressed, sidecar FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
-            params![hash],
-            |r| {
-                Ok((
-                    r.get::<_, Vec<u8>>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            },
-        )
-        .optional()?;
-    // The row says its body is in a sidecar file and the file is not there. Falling through used to
-    // return the row's empty body (#95), so a deleted, moved or never-written sidecar turned a large
-    // object into zero bytes with no error, and every reader - `show`, checkout, status hashing -
-    // then worked on wrong content instead of reporting that the object is gone. A grouped object
-    // whose group row is missing already fails closed, because `decompress_bytes(x'')` errors; this
-    // is the same case and now answers the same way.
-    // The row's own `sidecar` column is the only evidence that matters. An absent file is not
-    // evidence on its own: every inline object on a file-backed store has no sidecar file, and
-    // treating "no file" as "the file is missing" refused every object in the repository. That was
-    // the first version of this fix, and nine tests across pack, gitserver and http said so.
-    if row.as_ref().is_some_and(|(_, _, s)| *s != 0) {
         return Err(Box::new(crate::support::error::Error::new(
             crate::support::error::Code::Corrupt,
             format!(
@@ -1189,12 +1209,11 @@ pub fn get_object_bytes(conn: &Connection, hash: &str) -> ZResult<Vec<u8>> {
             ),
         )));
     }
-    let (blob, compressed, _) = row.ok_or_else(|| {
-        bad(format!(
-            "object {} not found (store may be corrupted)",
-            hash
-        ))
-    })?;
+    // A chunked object has no body in its row; its body is in `chunks` + `file_chunks`. Probed only
+    // when the row is empty, because an empty body is the only shape a chunked object has.
+    if blob.is_empty() && is_chunked_object(conn, hash)? {
+        return read_chunked_object(conn, hash);
+    }
     // An LFS pointer is stored as the object content: three text lines naming the sha256 oid
     // and size. The real bytes live in the sidecar, keyed by the same hash.
     if blob.starts_with(b"version https://git-lfs.github.com/spec/v1") {
