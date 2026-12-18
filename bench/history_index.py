@@ -41,10 +41,12 @@ def sh(args, cwd, timeout=600):
     return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
 
 
-def timed(fn, repeat=3):
-    """Median of `repeat` runs, in milliseconds."""
+def timed(fn, repeat=3, before=None):
+    """Median of `repeat` runs, in milliseconds. `before` runs unmeasured."""
     runs = []
     for _ in range(repeat):
+        if before is not None:
+            before()
         t = time.perf_counter()
         fn()
         runs.append((time.perf_counter() - t) * 1000.0)
@@ -139,16 +141,14 @@ def main() -> int:
         #    subtracts them, which is exactly the walk under test, and it is a
         #    command an agent runs rather than an internal function.
         def gesta_range():
-            made = sh([ZF, "bisect", "start", z_side, z_head], z)
-            if made.returncode != 0 and "no changeset between" not in (made.stdout + made.stderr):
-                # A leftover session from the previous run is the normal case; clear and retry.
-                sh([ZF, "bisect", "clear"], z)
-                sh([ZF, "bisect", "start", z_side, z_head], z)
+            sh([ZF, "bisect", "start", z_side, z_head], z)
 
         record(
             "range (side -> head)",
             timed(lambda: sh(["git", "rev-list", "--count", f"side..HEAD"], g)),
-            timed(gesta_range),
+            # A session from the previous timed run is the normal case; clearing it is not part
+            # of answering the question, so it runs unmeasured before each start.
+            timed(gesta_range, before=lambda: sh([ZF, "bisect", "cancel"], z)),
         )
 
         # 2. History of one path. git reads a tree per commit it walks; a store with
