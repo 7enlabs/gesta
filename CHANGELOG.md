@@ -18,6 +18,13 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Changed
 
+- `gesta bisect` reads the parent table once for the whole range instead of asking for one row
+  per step plus two full ancestry walks: a 500-candidate range over a 1,000-commit history answers
+  in 6.3 ms vs 7.5 ms median over four interleaved rounds, and the cost no longer grows with the
+  length of the history (1 candidate 10.5 ms, 500 candidates 6.2 ms, 999 candidates 5.9 ms).
+- `bench/history_index.py` clears a leftover bisect with `bisect cancel` (the subcommand that
+  exists) outside the timed region; it called a `bisect clear` that was never a command, so every
+  timed run after the first measured a failed start.
 - Object reads ask the `objects` row once for delta, group, sidecar and chunk placement instead
   of four queries plus a sidecar `open` that usually fails. On a 2,000-file commit: 222 ms to 177 ms
   (8,000 files 875 ms to 700 ms); strace `openat` 6,019 to 2,019, `fstat` 14,027 to 8,027,

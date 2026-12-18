@@ -65,8 +65,12 @@ fn init_schema(conn: &Connection) -> ZResult<()> {
 /// the main line and appends what the second parent contributes after it. That
 /// keeps one deterministic sequence, which is what a bisect needs.
 fn range(conn: &Connection, good: &str, bad_point: &str) -> ZResult<Vec<String>> {
-    let good_set: std::collections::HashSet<String> =
-        crate::store::ancestors(conn, good)?.into_iter().collect();
+    // Read the parent table once for both ancestry walks and the chain below. The chain used to
+    // ask for one row per step, so a range across a long history cost one statement per commit.
+    let parents = crate::store::parent_map_for(conn)?;
+    let good_set: std::collections::HashSet<String> = crate::store::walk_from(&parents, good)
+        .into_iter()
+        .collect();
 
     // Walk the first-parent chain from the bad point back to the good one.
     let mut chain: Vec<String> = Vec::new();
@@ -83,8 +87,7 @@ fn range(conn: &Connection, good: &str, bad_point: &str) -> ZResult<Vec<String>>
                 "history walk did not end: the parent chain contains a cycle".to_string(),
             ));
         }
-        let (p1, _p2) = crate::store::parents_of_public(conn, &id)?;
-        cur = p1;
+        cur = parents.get(&id).and_then(|(p1, _p2)| p1.clone());
     }
     chain.reverse();
 
@@ -92,7 +95,7 @@ fn range(conn: &Connection, good: &str, bad_point: &str) -> ZResult<Vec<String>>
     // side branch. It is appended after the main line so a bisect still visits
     // it, in a stable order.
     let mut extras: Vec<String> = Vec::new();
-    for id in crate::store::ancestors(conn, bad_point)? {
+    for id in crate::store::walk_from(&parents, bad_point) {
         if good_set.contains(&id) || chain.contains(&id) {
             continue;
         }
@@ -816,6 +819,42 @@ mod tests {
         assert!(ended, "the search must terminate, one way or the other");
         let _ = std::fs::remove_dir_all(&d);
     }
+    #[test]
+    fn the_range_reads_the_parent_table_once_whatever_the_history_length() {
+        fn count_for(n: usize) -> (Vec<String>, usize) {
+            let mut conn = crate::store::tests::mem_db();
+            commit_files(&conn, "c00", "base", &[("f", "0\n")]);
+            for i in 1..n {
+                commit_files(
+                    &conn,
+                    &format!("c{:02}", i),
+                    "s",
+                    &[("f", &format!("{}\n", i))],
+                );
+            }
+            let bad_id = format!("c{:02}", n - 1);
+            let mut range_ids = Vec::new();
+            let count = crate::store::statements_during_for_test(&mut conn, |c| {
+                range_ids = range(c, "c00", &bad_id).unwrap();
+            });
+            (range_ids, count)
+        }
+
+        let (small_ids, small) = count_for(8);
+        let (large_ids, large) = count_for(400);
+        assert_eq!(large_ids.len(), 399, "the range must keep every step");
+        assert_eq!(small_ids.len(), 7);
+        assert_eq!(
+            small, large,
+            "reading the parent table must not be repeated per changeset: {small} statements over a \
+             short history, {large} over one fifty times longer"
+        );
+        assert!(
+            large <= 8,
+            "a range over 400 changesets took {large} statements; the parent table should be read once"
+        );
+    }
+
     #[test]
     fn a_run_needs_a_session_and_says_so_plainly() {
         // Without a session there is no range, and the command would otherwise be run once against

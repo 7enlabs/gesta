@@ -80,6 +80,15 @@ pub fn parent_map_for(conn: &Connection) -> ZResult<ParentMap> {
     parent_map(conn)
 }
 
+/// `id` plus all its ancestors, walking a map the caller already holds.
+///
+/// `ancestors` is the one-shot form that reads the table first. A caller that walks twice over
+/// the same history - `bisect` subtracts the good ancestry from the bad one - holds the map across
+/// both walks instead of reading the table per call.
+pub fn walk_from(parents: &ParentMap, id: &str) -> Vec<String> {
+    walk_ancestors(parents, id)
+}
+
 /// Does walking parents from `desc` reach `anc`?
 ///
 /// The map is the caller's, so a loop over candidates reads the table once rather than once per
