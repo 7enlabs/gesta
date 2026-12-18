@@ -234,6 +234,7 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                 CREATE INDEX idx_cf_path ON changeset_files_bin(path);
                 CREATE INDEX idx_cf_new ON changeset_files_bin(new_id);
                 CREATE INDEX idx_cf_old ON changeset_files_bin(old_id) WHERE old_id IS NOT NULL;
+                CREATE INDEX idx_cf_changeset ON changeset_files_bin(changeset_id, path);
                 CREATE VIEW changeset_files AS
                     SELECT cf.rowid AS rowid, cf.changeset_id AS changeset_id, cf.path AS path,
                            COALESCE(old.hash, oldt.hash, oldd.hash) AS old_hash,
@@ -419,6 +420,7 @@ pub fn compact_changeset_files(conn: &Connection) -> ZResult<bool> {
             CREATE INDEX idx_cf_path ON changeset_files_bin(path);
             CREATE INDEX idx_cf_new ON changeset_files_bin(new_id);
             CREATE INDEX idx_cf_old ON changeset_files_bin(old_id) WHERE old_id IS NOT NULL;
+            CREATE INDEX idx_cf_changeset ON changeset_files_bin(changeset_id, path);
             CREATE VIEW changeset_files AS
                 SELECT cf.rowid AS rowid, cf.changeset_id AS changeset_id, cf.path AS path,
                        COALESCE(old.hash, oldt.hash, oldd.hash) AS old_hash,

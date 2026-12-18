@@ -6265,11 +6265,11 @@ def main():
         )
         # Each shape recorded, so the documented range cannot drift from the build in either direction.
         # The recorded figures after 512-byte pages, WITHOUT ROWID keys, base ids, the removed
-        # changeset_files autoindex and the 16-byte object hash prefix: distinct 2.17x, shared 2.60x,
-        # json 2.36x. A shape that climbs past the ceiling means the schema changed shape; one that
-        # falls means the document is stale.
+        # changeset_files autoindex, the 16-byte object hash prefix and the (changeset_id, path)
+        # index: distinct 2.40x, shared 2.92x, json 2.61x. A shape that climbs past the ceiling
+        # means the schema changed shape; one that falls means the document is stale.
         found = dict(re.findall(r"^(distinct|shared|json)\s+[\d,]+\s+[\d,]+\s+([\d.]+)x", r[1], re.M))
-        ceil = {"distinct": 2.4, "shared": 2.8, "json": 2.6}
+        ceil = {"distinct": 2.6, "shared": 3.1, "json": 2.8}
         ok = r[0] == 0 and len(found) == 3
         detail = []
         for shape, limit in ceil.items():
