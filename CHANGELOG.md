@@ -18,6 +18,11 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Changed
 
+- `gesta ls` walks the tree and the submodule list in one merge-join and writes each entry
+  straight to stdout, instead of building a vector of `(path, hash)` pairs first. A plain `ls`
+  no longer formats a hash it will not print, and `--path` no longer rebuilds the prefix string
+  per entry. On 100,000 files: `ls` 24.4 ms to 18.4 ms, `ls --long` 25.9 ms to 19.9 ms,
+  `ls --path d0` 25.6 ms to 16.6 ms, output byte-identical.
 - `gesta git pull` imports fetched packfiles directly instead of unpacking them to loose objects
   first. README and the git object module no longer claim packfiles are unsupported.
 - The LFS batch endpoint checks the client's `transfers` list: omitting it still means `basic`, a
