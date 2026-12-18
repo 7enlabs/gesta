@@ -18,6 +18,13 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Changed
 
+- Object reads ask the `objects` row once for delta, group, sidecar and chunk placement instead
+  of four queries plus a sidecar `open` that usually fails. On a 2,000-file commit: 222 ms to 177 ms
+  (8,000 files 875 ms to 700 ms); strace `openat` 6,019 to 2,019, `fstat` 14,027 to 8,027,
+  `fcntl` 28,062 to 16,062.
+- Commit reads each file's current hash and next version in one query and prepares the rename
+  check once per changeset instead of once per file; the newest-version query orders by version
+  instead of relying on SQLite's bare-column `MAX(version)` pairing.
 - `gesta ls` walks the tree and the submodule list in one merge-join and writes each entry
   straight to stdout, instead of building a vector of `(path, hash)` pairs first. A plain `ls`
   no longer formats a hash it will not print, and `--path` no longer rebuilds the prefix string
@@ -31,6 +38,9 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Added
 
+- Container image: a two-stage `Dockerfile` builds the release binary and ships it on
+  `gcr.io/distroless/cc-debian12:nonroot`; CI builds the image and runs its smoke test on a mounted
+  repository.
 - Approval policy in `<repo>/.gesta/policy.json`: `required_approvals`, `sensitive` globs and path
   `owners` are enforced for `gesta land` and for pushes on protected or unprotected branches; a
   malformed policy is refused instead of ignored.
