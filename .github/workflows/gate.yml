@@ -112,10 +112,10 @@ jobs:
           work="$RUNNER_TEMP/repo"
           mkdir -p "$work"
           printf 'def f():\n    return 1\n' > "$work/a.py"
-          docker run --rm --volume "$work:/repo" gesta:ci init
-          docker run --rm --volume "$work:/repo" gesta:ci changeset create one --author ci
-          cs=$(docker run --rm --volume "$work:/repo" gesta:ci status --json \
+          docker run --rm --user "$(id -u):$(id -g)" --volume "$work:/repo" gesta:ci init
+          docker run --rm --user "$(id -u):$(id -g)" --volume "$work:/repo" gesta:ci changeset create one --author ci
+          cs=$(docker run --rm --user "$(id -u):$(id -g)" --volume "$work:/repo" gesta:ci status --json \
             | python3 -c 'import json,sys; print(json.load(sys.stdin)["pending_changesets"][0]["id"])')
-          docker run --rm --volume "$work:/repo" gesta:ci changeset commit "$cs"
-          docker run --rm --volume "$work:/repo" gesta:ci ls
-          docker run --rm --volume "$work:/repo" gesta:ci status
+          docker run --rm --user "$(id -u):$(id -g)" --volume "$work:/repo" gesta:ci changeset commit "$cs"
+          docker run --rm --user "$(id -u):$(id -g)" --volume "$work:/repo" gesta:ci ls
+          docker run --rm --user "$(id -u):$(id -g)" --volume "$work:/repo" gesta:ci status

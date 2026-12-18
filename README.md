@@ -838,6 +838,9 @@ docker run --rm -v "$PWD:/repo" gesta status
 ```
 
 The binary links only `libc`, `libm` and `libgcc_s`, so the runtime stage needs no other library.
+The image runs as the `nonroot` user and owns `/repo`; a bind-mounted repository must be writable
+by that user, so a host directory owned by a different account needs its permissions adjusted
+before the container can write into it.
 
 ## Correctness guarantees
 
