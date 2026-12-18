@@ -15,6 +15,7 @@ pub mod json;
 pub mod leak;
 pub mod ops;
 pub mod paths;
+pub mod policy;
 pub mod privacy;
 pub mod private_file;
 pub mod quiet;

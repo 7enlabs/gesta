@@ -26,6 +26,9 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Added
 
+- Approval policy in `<repo>/.gesta/policy.json`: `required_approvals`, `sensitive` globs and path
+  `owners` are enforced for `gesta land` and for pushes on protected or unprotected branches; a
+  malformed policy is refused instead of ignored.
 - `gesta serve` serves SHA-256 repositories over the git protocol: the v0 and v2 capability
   advertisements report the store's `object-format`, zero ids and refs use the 64-character width,
   and pack/index checksums and tree traversal follow the format, so real `git clone` works over v0

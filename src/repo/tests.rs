@@ -2387,6 +2387,64 @@ fn landing_is_refused_when_the_target_moved() {
     let _ = std::fs::remove_dir_all(&root);
 }
 #[test]
+fn land_refuses_changes_missing_policy_approval() {
+    let conn = mem_db();
+    let root = std::env::temp_dir().join(format!("gesta-policy-land-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".gesta")).unwrap();
+    std::fs::write(root.join("f.txt"), "base\n").unwrap();
+    commit_files(&conn, "L0", "base", &[("f.txt", "base\n")]);
+
+    conn.execute(
+        "INSERT INTO branches(name, head, created_at, from_branch)
+             VALUES('topic','L0',1,'main')",
+        [],
+    )
+    .unwrap();
+    crate::store::refresh_branch_tree(&conn, "topic").unwrap();
+    conn.execute(
+        "INSERT INTO changesets(id,message,author,created_at,status,parent,branch)
+             VALUES('P1','policy','bob',2,'pending','L0','topic')",
+        [],
+    )
+    .unwrap();
+    let hash = crate::store::put_object(&conn, "secret\n").unwrap();
+    conn.execute(
+        "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash)
+             VALUES('P1','src/key.rs',NULL,?1)",
+        rusqlite::params![hash],
+    )
+    .unwrap();
+    commit_one(&conn, "P1").unwrap();
+    std::fs::write(
+        root.join(".gesta/policy.json"),
+        r#"{"owners":{"src/**":["alice"]}}"#,
+    )
+    .unwrap();
+
+    let read = crate::store::branch_head(&conn, "main").unwrap();
+    let err = land_branch(&conn, &root, "topic", "main", read.as_deref(), "bob").unwrap_err();
+    assert!(
+        err.to_string().contains("approval policy") && err.to_string().contains("alice"),
+        "got: {}",
+        err
+    );
+    assert_eq!(
+        crate::store::branch_head(&conn, "main").unwrap(),
+        read,
+        "a policy refusal must not move the target"
+    );
+
+    crate::support::approval::approve(&conn, "P1", "topic", "alice").unwrap();
+    land_branch(&conn, &root, "topic", "main", read.as_deref(), "bob").unwrap();
+    assert_ne!(
+        crate::store::branch_head(&conn, "main").unwrap(),
+        read,
+        "the approved landing must move main"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+#[test]
 fn committing_one_edit_reads_the_parent_table_once_whatever_the_tree_size() {
     // The gate step `write-flat` timed `changeset commit` at 200 and 2000 files and failed about
     // one run in three on 52 -> 184 ms, which is the host: the same probe measured 36 to 148 ms
