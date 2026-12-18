@@ -1330,6 +1330,44 @@ fn two_threads_counting_statements_do_not_see_each_others_work() {
 }
 
 #[test]
+fn merge_bases_walks_each_side_once_whatever_the_shared_history_length() {
+    // The defect this guards: `merge_bases` walked the whole ancestry of every common ancestor
+    // to decide which ones were best. Two branches that forked at the tip share the whole lineage
+    // below the fork, so that was n walks over n rows: n^2 for a fork at the top of a long line.
+    // The statement count could not see it - the parent map was read once either way - so this
+    // counts the walks.
+    fn walks_for(n: usize) -> usize {
+        let conn = mem_db();
+        for i in 0..n {
+            let id = format!("c{i}");
+            let parent = if i == 0 {
+                None
+            } else {
+                Some(format!("c{}", i - 1))
+            };
+            add_cs(&conn, &id, parent.as_deref(), None);
+        }
+        add_cs(&conn, "left", Some(&format!("c{}", n - 1)), None);
+        add_cs(&conn, "right", Some(&format!("c{}", n - 1)), None);
+        super::graph::walk_calls_during_for_test(|| {
+            let _ = merge_bases(&conn, "left", "right").unwrap();
+        })
+    }
+
+    let small = walks_for(8);
+    let large = walks_for(400);
+    assert_eq!(
+        small, large,
+        "walking common ancestors must not repeat per ancestor: {small} walks over a short \
+         history, {large} over one fifty times longer"
+    );
+    assert!(
+        large <= 2,
+        "a merge base over 400 shared ancestors took {large} walks; one per side is enough"
+    );
+}
+
+#[test]
 fn answering_a_merge_base_reads_the_parent_table_once_whatever_the_history_length() {
     // The defect this guards: `merge_bases` used to call `ancestors` once per input and then once
     // per common ancestor, and `ancestors` read the parent row of every changeset it visited.
@@ -1446,6 +1484,27 @@ fn a_null_generation_still_answers_correctly() {
     add_cs(&conn, "cs2", Some("cs1"), None);
     assert!(is_ancestor(&conn, "cs1", "cs2").unwrap());
     assert!(!is_ancestor(&conn, "cs2", "cs1").unwrap());
+}
+
+#[test]
+fn merge_bases_of_a_changeset_with_itself_is_itself_without_any_walk() {
+    // `merge-base HEAD HEAD` is how a tool asks the question, and the fast-forward shortcut below
+    // only covers two different ids. Without this guard it built the parent map and walked both
+    // sides to conclude the obvious.
+    let conn = mem_db();
+    add_cs(&conn, "cs1", None, None);
+    add_cs(&conn, "cs2", Some("cs1"), None);
+    add_cs(&conn, "cs3", Some("cs2"), None);
+    let walks = super::graph::walk_calls_during_for_test(|| {
+        assert_eq!(
+            merge_bases(&conn, "cs3", "cs3").unwrap(),
+            vec!["cs3".to_string()]
+        );
+    });
+    assert_eq!(
+        walks, 0,
+        "a changeset against itself needs no ancestry walk"
+    );
 }
 
 #[test]
