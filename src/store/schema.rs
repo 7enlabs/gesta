@@ -303,6 +303,11 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             mode         TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_cf_path ON changeset_files_bin(path);
+        -- Rename history first finds every changeset that touched a path, then filters those
+        -- changesets by ancestry. The path-only index had to visit every duplicate path entry and
+        -- carry the changeset id from the table; this covering order makes the lookup an index-only
+        -- scan of just the versions of that path. Added in schema 18.
+        CREATE INDEX IF NOT EXISTS idx_cf_path_changeset ON changeset_files_bin(path, changeset_id);
         CREATE INDEX IF NOT EXISTS idx_cf_new ON changeset_files_bin(new_id);
         CREATE INDEX IF NOT EXISTS idx_cf_old ON changeset_files_bin(old_id) WHERE old_id IS NOT NULL;
         -- One changeset's file list. Without it every per-changeset reader (rename and copy

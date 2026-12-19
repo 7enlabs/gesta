@@ -10,6 +10,45 @@ use super::*;
 /// literal path. Adding a module here means adding a line, and forgetting to means the new file is
 /// the one that gets the cycle - which is why the test also checks the count against the declarations
 /// in mod.rs.
+///
+/// A lookup from path to changesets uses a covering index, not a table lookup per version.
+#[test]
+fn path_history_lookup_uses_the_covering_path_changeset_index() {
+    let conn = mem_db();
+    let query = "SELECT changeset_id FROM changeset_files_bin WHERE path = ?1 GROUP BY changeset_id ORDER BY MAX(rowid) DESC";
+    let plan: Vec<String> = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+        .unwrap()
+        .query_map(["src/lib.rs"], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let joined = plan.join(" | ");
+    assert!(joined.contains("idx_cf_path_changeset"), "plan: {joined}");
+    assert!(
+        !joined.contains("SCAN changeset_files_bin"),
+        "plan: {joined}"
+    );
+}
+
+#[test]
+fn a_store_from_schema_17_gains_the_path_history_index() {
+    let dir = std::env::temp_dir().join(format!("gesta-path-history-index-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    let conn = open_db(&dir).unwrap();
+    init_schema(&conn).unwrap();
+    conn.execute_batch("DROP INDEX idx_cf_path_changeset;")
+        .unwrap();
+    conn.pragma_update(None, "user_version", 17i64).unwrap();
+    assert!(migrate(&conn).unwrap(), "schema 17 must migrate");
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_cf_path_changeset'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(count, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 #[test]
 fn integrity_problems_reports_an_object_whose_bytes_no_longer_hash_to_its_name() {

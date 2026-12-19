@@ -400,8 +400,8 @@ pub fn rename_history(conn: &Connection, path: &str, max_depth: usize) -> ZResul
     // stopped after one hop, which is not what this function's name promises.
     while chain.len() <= max_depth {
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT changeset_id FROM changeset_files WHERE path = ?1
-             ORDER BY rowid DESC",
+            "SELECT changeset_id FROM changeset_files_bin WHERE path = ?1
+             GROUP BY changeset_id ORDER BY MAX(rowid) DESC",
         )?;
         let changesets: Vec<String> = stmt
             .query_map(params![current.clone()], |r| r.get::<_, String>(0))?
