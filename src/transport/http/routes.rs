@@ -109,6 +109,69 @@ pub(crate) fn is_read_only_request(method: &str, path: &str) -> bool {
     }
 }
 
+fn read_audit_target(req: &Request, route: &str) -> String {
+    let mut query = req.query.clone();
+    let defaults: &[(&str, &str)] = match route {
+        "/v1/log" => &[("limit", "20")],
+        "/v1/blame" => &[("ignore_rev", "<repo-ignore-list>")],
+        "/v1/tree" => &[("path", "<all>"), ("rev", "<current-branch>")],
+        "/v1/file" => &[("rev", "<current-branch-and-pending>")],
+        "/v1/grep" => &[
+            ("files_with_matches", "false"),
+            ("history", "false"),
+            ("ignore_case", "false"),
+            ("limit", "5000"),
+            ("max_line", "0"),
+            ("regex", "false"),
+            ("word", "false"),
+        ],
+        "/v1/diff" => &[("name_only", "false")],
+        _ => &[],
+    };
+    match route {
+        "/v1/merge-base" => {
+            if req.param("a").is_none() {
+                query.push(("a".to_string(), "<missing>".to_string()));
+            }
+            if req.param("b").is_none() {
+                query.push(("b".to_string(), "<missing>".to_string()));
+            }
+        }
+        "/v1/diff"
+            if !query
+                .iter()
+                .any(|(k, _)| ["changeset", "from", "to"].contains(&k.as_str())) =>
+        {
+            query.push(("from".to_string(), "<current-checkout-base>".to_string()));
+            query.push(("to".to_string(), "<working-tree>".to_string()));
+        }
+        _ => {}
+    }
+    for (key, value) in defaults {
+        if !query.iter().any(|(k, _)| k == key) {
+            query.push(((*key).to_string(), (*value).to_string()));
+        }
+    }
+    query.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let query = query
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "{}={}",
+                super::proto::url_encode(k),
+                super::proto::url_encode(v)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    if query.is_empty() {
+        format!("{} {}", req.method, route)
+    } else {
+        format!("{} {}?{}", req.method, route, query)
+    }
+}
+
+/// One structured allowed event per successful authenticated read, with canonical full request target.
 pub fn route(
     root: &Path,
     req: &Request,
@@ -246,7 +309,7 @@ pub fn route(
 
     // Written after the auth decision and before the work, so a request that is about to run appears
     // in the record even if it then fails part way.
-    if record_allowed {
+    if record_allowed && !(req.method == "GET" && needed == Some(Role::Read)) {
         crate::support::audit::record_with(
             root,
             &crate::support::audit::Event {
@@ -261,7 +324,7 @@ pub fn route(
         );
     }
 
-    match (req.method.as_str(), path) {
+    let response = match (req.method.as_str(), path) {
         // Two questions, and they are not the same one.
         //
         // `/v1/health` is liveness: is this process up and answering HTTP. It must not touch the
@@ -1400,5 +1463,25 @@ pub fn route(
             Response::error(404, "Not Found", format!("unknown path {}", p))
         }
         (m, p) => Response::error(405, "Method Not Allowed", format!("{} {}", m, p)),
+    };
+    if req.method == "GET"
+        && needed == Some(Role::Read)
+        && (200..300).contains(&response.status)
+        && path != "/v1/file"
+    {
+        let target = read_audit_target(req, path);
+        crate::support::audit::record_with(
+            root,
+            &crate::support::audit::Event {
+                who: &who,
+                decision: crate::support::audit::Decision::Allowed,
+                action: req.method.as_str(),
+                target: &target,
+                reason: "response returned",
+                remote: None,
+            },
+            forward,
+        );
     }
+    response
 }

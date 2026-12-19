@@ -1370,9 +1370,6 @@ fn read_file_at(
                     &path,
                     &format!("{} bytes", content.len()),
                 );
-                // `access.log` is a legacy text log and is not part of the structured audit
-                // decisions. Record the exact path in `audit.log` too, so an operator can answer
-                // which protected file a credential read, not only which HTTP route it called.
                 crate::support::audit::record(
                     root,
                     &crate::support::audit::Event {
