@@ -9,8 +9,11 @@ The policy is a JSON file in the store, at `<repo>/.gesta/policy.json`. It is lo
 not a tracked file. If it is absent there is no policy. A file that exists and does not parse is
 refused instead of ignored, so a typo cannot silently remove the gate.
 
+An optional `"version": 1` pins the schema. A policy without a version is read as version 1 so existing repositories keep working, and an unsupported version is refused instead of being interpreted under rules it did not declare.
+
 ```json
 {
+  "version": 1,
   "required_approvals": 1,
   "sensitive": ["src/crypto/**", "deploy/**"],
   "owners": {

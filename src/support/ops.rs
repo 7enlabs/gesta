@@ -185,11 +185,12 @@ impl RepoSnapshot {
             )?;
         }
         crate::store::set_state(conn, "current_branch", &self.current_branch)?;
-        crate::store::set_state(
-            conn,
-            "sparse_patterns",
-            self.sparse_patterns.as_deref().unwrap_or(""),
-        )?;
+        // A V2/V3 snapshot predates sparse patterns. Writing an empty value for it would
+        // silently clear a scope the user set after that operation was recorded.
+        if let Some(patterns) = &self.sparse_patterns {
+            crate::store::sparse::SparseScope::parse(patterns)?;
+            crate::store::set_state(conn, "sparse_patterns", patterns)?;
+        }
         Ok(())
     }
 
@@ -309,6 +310,20 @@ impl RepoSnapshot {
             ));
         }
         Ok(snap)
+    }
+}
+
+/// Materialise saved ref state while respecting the sparse scope recorded in that snapshot.
+fn materialise_snapshot(
+    conn: &Connection,
+    root: &std::path::Path,
+    branch: &str,
+) -> ZResult<(usize, usize)> {
+    let scope = crate::store::sparse::SparseScope::load(conn)?;
+    if scope.is_empty() || crate::store::branch_head(conn, branch)?.is_none() {
+        crate::repo::materialise(conn, root, branch)
+    } else {
+        scope.checkout_sparse(conn, root, branch, false)
     }
 }
 
@@ -603,7 +618,7 @@ pub fn undo_with(
         // work that was deliberately skipped.
         (0usize, 0usize)
     } else {
-        match crate::repo::materialise(conn, root, &branch) {
+        match materialise_snapshot(conn, root, &branch) {
             Ok(n) => n,
             Err(e) => {
                 return Err(bad(format!(
@@ -691,7 +706,7 @@ pub fn redo(conn: &Connection, root: &std::path::Path) -> ZResult<String> {
     let branch: String = crate::store::current_branch(conn)?;
     // Reported for the same reason as in `undo` (#88): the redo is already committed, so a silent
     // failure here leaves the head ahead of the disk and calls it a success.
-    let written = crate::repo::materialise(conn, root, &branch).map_err(|e| {
+    let written = materialise_snapshot(conn, root, &branch).map_err(|e| {
         bad(format!(
             "operation {} was redone in the log, but the working tree could not be brought back to \
              branch '{}' and the files on disk no longer match the head: {}",
@@ -823,6 +838,29 @@ mod tests {
             Some("src/**")
         );
         redo(&conn, &dir).unwrap();
+        assert_eq!(
+            crate::store::get_state(&conn, "sparse_patterns")
+                .unwrap()
+                .as_deref(),
+            Some("docs/**")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_snapshot_does_not_clear_a_sparse_scope_it_never_carried() {
+        let conn = mem_db();
+        let dir = std::env::temp_dir().join(format!("gesta-old-sparse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::store::set_state(&conn, "sparse_patterns", "docs/**").unwrap();
+        let old = RepoSnapshot {
+            branches: vec![("main".to_string(), None, None)],
+            current_branch: "main".to_string(),
+            tags: Vec::new(),
+            sparse_patterns: None,
+        };
+        old.restore(&conn).unwrap();
         assert_eq!(
             crate::store::get_state(&conn, "sparse_patterns")
                 .unwrap()
