@@ -22,6 +22,8 @@ pub struct RepoSnapshot {
     /// The message is carried for the same reason: `restore` wrote NULL, so undoing anything
     /// discarded every tag's message (#291).
     pub tags: Vec<(String, String, Option<String>)>,
+    /// Sparse patterns are repository state too: undoing `sparse set` must restore them.
+    pub sparse_patterns: Option<String>,
 }
 
 /// Escape a snapshot field so a tab or a newline in a name survives the round trip (#89).
@@ -106,10 +108,12 @@ impl RepoSnapshot {
             rows
         };
         let current_branch = crate::store::current_branch(conn)?;
+        let sparse_patterns = crate::store::get_state(conn, "sparse_patterns")?;
         Ok(RepoSnapshot {
             branches,
             current_branch,
             tags,
+            sparse_patterns,
         })
     }
 
@@ -181,6 +185,11 @@ impl RepoSnapshot {
             )?;
         }
         crate::store::set_state(conn, "current_branch", &self.current_branch)?;
+        crate::store::set_state(
+            conn,
+            "sparse_patterns",
+            self.sparse_patterns.as_deref().unwrap_or(""),
+        )?;
         Ok(())
     }
 
@@ -195,7 +204,7 @@ impl RepoSnapshot {
         // it lives inside the `operations` row that the same command wrote - so bumping the marker
         // cannot strand an old snapshot; the reader accepts both anyway, because a rollback to an
         // older gesta must not make its own log unreadable.
-        let mut s = String::from("V3\n");
+        let mut s = String::from("V4\n");
         s.push_str(&format!("B\t{}\n", escape(&self.current_branch)));
         for (n, h, from) in &self.branches {
             s.push_str(&format!(
@@ -213,6 +222,9 @@ impl RepoSnapshot {
                 m.as_deref().map(escape).unwrap_or_else(|| "-".into())
             ));
         }
+        if let Some(patterns) = &self.sparse_patterns {
+            s.push_str(&format!("S\t{}\n", escape(patterns)));
+        }
         s
     }
 
@@ -228,7 +240,7 @@ impl RepoSnapshot {
         // `V3` carries the branch origin and the tag message; in `V2` those columns are absent, so
         // the arms below take the short form and leave both `None` - which is what a snapshot written
         // before #291 held anyway (#291).
-        let escaped = first == "V2" || first == "V3";
+        let escaped = first == "V2" || first == "V3" || first == "V4";
         if !escaped && !first.starts_with('B') {
             return Err(bad(format!(
                 "the operation snapshot does not start with a branch line or a V2 marker; the first \
@@ -241,6 +253,7 @@ impl RepoSnapshot {
             branches: Vec::new(),
             current_branch: String::new(),
             tags: Vec::new(),
+            sparse_patterns: None,
         };
         let mut saw_branch = false;
         let all = if escaped {
@@ -275,6 +288,9 @@ impl RepoSnapshot {
                 ["T", n, c, m] => {
                     snap.tags
                         .push((un(n)?, un(c)?, if *m == "-" { None } else { Some(un(m)?) }))
+                }
+                ["S", patterns] if first == "V4" => {
+                    snap.sparse_patterns = Some(un(patterns)?);
                 }
                 other => {
                     return Err(bad(format!(
@@ -560,6 +576,7 @@ pub fn undo_with(
             branches: vec![("main".into(), None, None)],
             current_branch: "main".into(),
             tags: Vec::new(),
+            sparse_patterns: None,
         }
         .restore(&tx)?,
     }
@@ -730,10 +747,12 @@ mod tests {
             ],
             current_branch: "dev".into(),
             tags: vec![("v1.0".into(), "cs1".into(), Some("release".into()))],
+            sparse_patterns: Some("src/**".into()),
         };
         let back = RepoSnapshot::decode(&snap.encode()).unwrap();
         assert_eq!(back.current_branch, "dev");
         assert_eq!(back.branches.len(), 2);
+        assert_eq!(back.sparse_patterns.as_deref(), Some("src/**"));
         assert_eq!(
             back.tags,
             vec![(
@@ -787,6 +806,33 @@ mod tests {
     }
 
     #[test]
+    fn undo_restores_the_sparse_scope_and_redo_puts_it_back() {
+        let conn = mem_db();
+        let dir = std::env::temp_dir().join(format!("gesta-undo-sparse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::store::set_state(&conn, "sparse_patterns", "src/**").unwrap();
+        record(&conn, "sparse set", None, Some("docs/**")).unwrap();
+        crate::store::set_state(&conn, "sparse_patterns", "docs/**").unwrap();
+        record(&conn, "sparse set", None, Some("docs/**")).unwrap();
+        undo_with(&conn, &dir, false).unwrap();
+        assert_eq!(
+            crate::store::get_state(&conn, "sparse_patterns")
+                .unwrap()
+                .as_deref(),
+            Some("src/**")
+        );
+        redo(&conn, &dir).unwrap();
+        assert_eq!(
+            crate::store::get_state(&conn, "sparse_patterns")
+                .unwrap()
+                .as_deref(),
+            Some("docs/**")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn restore_refuses_a_branch_whose_history_was_reclaimed() {
         // A branch delete reclaims the commits the branch alone held. Undo used to write the old
         // head anyway, producing a branch that pointed at no changeset; this refuses instead.
@@ -795,6 +841,7 @@ mod tests {
             branches: vec![("feat".to_string(), Some("gone".to_string()), None)],
             current_branch: "main".to_string(),
             tags: Vec::new(),
+            sparse_patterns: None,
         };
         let err = snapshot
             .restore(&conn)
@@ -1349,6 +1396,7 @@ mod tests {
                     .collect(),
                 current_branch: "main".to_string(),
                 tags: Vec::new(),
+                sparse_patterns: None,
             };
             s.branches.sort();
             s.encode()

@@ -33,17 +33,34 @@ impl SparseScope {
     /// Read the scope from repository state.
     pub fn load(conn: &Connection) -> ZResult<SparseScope> {
         let raw = get_state(conn, "sparse_patterns")?.unwrap_or_default();
-        Ok(SparseScope {
-            patterns: raw
-                .split(',')
-                .map(|p| p.trim())
-                .filter(|p| !p.is_empty())
-                .map(|p| p.to_string())
-                .collect(),
-        })
+        Self::parse(&raw)
+    }
+
+    /// Parse existing comma-separated sparse state. Commas cannot occur in a repository path.
+    pub fn parse(raw: &str) -> ZResult<SparseScope> {
+        let mut patterns = Vec::new();
+        for part in raw.split(',') {
+            let pattern = part.trim();
+            if pattern.is_empty() {
+                continue;
+            }
+            if pattern.starts_with('/')
+                || pattern.contains('\\')
+                || pattern.split('/').any(|component| component == "..")
+            {
+                return Err(bad(format!("invalid sparse pattern {:?}: use repository-relative paths without '..' or backslash", pattern)));
+            }
+            patterns.push(pattern.to_string());
+        }
+        Ok(SparseScope { patterns })
+    }
+
+    pub fn validate(&self) -> ZResult<()> {
+        Self::parse(&self.patterns.join(",")).map(|_| ())
     }
 
     pub fn save(&self, conn: &Connection) -> ZResult<()> {
+        self.validate()?;
         set_state(conn, "sparse_patterns", &self.patterns.join(","))
     }
 
@@ -337,6 +354,16 @@ fn remove_out_of_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sparse_patterns_reject_paths_that_escape_the_repository() {
+        for invalid in ["../secret", "/etc/passwd", "docs/../secret", "src\\file"] {
+            assert!(SparseScope::parse(invalid).is_err(), "accepted {invalid:?}");
+        }
+        assert_eq!(
+            SparseScope::parse("src/**,docs").unwrap().patterns,
+            vec!["src/**", "docs"]
+        );
+    }
 
     #[test]
     fn a_tree_entry_that_is_not_a_repo_path_is_refused_before_the_join() {
