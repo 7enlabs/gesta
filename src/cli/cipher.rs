@@ -73,5 +73,43 @@ pub fn cmd_store(sub: StoreCmd) -> ZResult<()> {
             );
             Ok(())
         }
+        StoreCmd::Profile { name } => store_profile(&root, name.as_deref()),
     }
+}
+
+/// Read or write the profile that decides how much maintenance a command may do inline.
+///
+/// The setting lives in `repo_state` rather than a new table: it is one value, it has to survive a
+/// schema change, and `get_state`/`set_state` already do both. An unknown name is refused instead of
+/// silently stored, because a typo would otherwise look like the profile had been applied.
+fn store_profile(root: &std::path::Path, name: Option<&str>) -> ZResult<()> {
+    let conn = crate::open_db(root)?;
+    let current = crate::store::get_state(&conn, crate::store::PROFILE_KEY)?
+        .unwrap_or_else(|| crate::store::PROFILE_DEFAULT.to_string());
+    let Some(name) = name else {
+        println!("{current}");
+        return Ok(());
+    };
+    let wanted = name.trim().to_ascii_lowercase();
+    if wanted != crate::store::PROFILE_DEFAULT && wanted != crate::store::PROFILE_LARGE {
+        return Err(bad(format!(
+            "no such profile: {name}. Use `{}` or `{}`",
+            crate::store::PROFILE_DEFAULT,
+            crate::store::PROFILE_LARGE
+        )));
+    }
+    if current == wanted {
+        println!("store is already on the {wanted} profile");
+        return Ok(());
+    }
+    crate::store::set_state(&conn, crate::store::PROFILE_KEY, &wanted)?;
+    println!(
+        "store is on the {wanted} profile{}",
+        if wanted == crate::store::PROFILE_LARGE {
+            "; `gc` no longer packs loose objects inline"
+        } else {
+            ""
+        }
+    );
+    Ok(())
 }

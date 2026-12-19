@@ -754,7 +754,11 @@ pub enum Cmd {
         sub: SparseCmd,
     },
     /// Remove unreachable objects and vacuum the database
-    Gc,
+    Gc {
+        /// Pack and vacuum even when the store is on the `large` profile
+        #[arg(long)]
+        inline: bool,
+    },
     /// Manage the key that signs changesets
     Key {
         #[command(subcommand)]
@@ -928,6 +932,15 @@ pub enum StoreCmd {
     Decrypt,
     /// Print whether the store is encrypted
     Status,
+    /// Turn the large-repository profile on or off. Without an argument, print the current profile
+    ///
+    /// One switch instead of ten settings: `large` keeps heavy maintenance out of the foreground,
+    /// packs loose objects at the end of `gc`, and leaves glob patterns off the hot path. `default`
+    /// puts a store back to the plain behaviour.
+    Profile {
+        /// `large` or `default`
+        name: Option<String>,
+    },
 }
 
 /// Moving an encrypted backup off the machine the repository lives on.
