@@ -32,6 +32,23 @@ fn failed(e: Box<dyn std::error::Error>) -> Response {
     Response::error(400, "Bad Request", e.to_string())
 }
 
+/// Record path-addressable successful reads in the structured audit, not only in access.log.
+/// Route-level audit identifies `/v1/history` or `/v1/blame`; this event identifies the protected
+/// path whose content or history was returned.
+fn audit_path_read(root: &Path, who: &str, path: &str, action: &str) {
+    crate::support::audit::record(
+        root,
+        &crate::support::audit::Event {
+            who,
+            decision: crate::support::audit::Decision::Allowed,
+            action,
+            target: path,
+            reason: "",
+            remote: None,
+        },
+    );
+}
+
 /// A repository-relative path, checked before it is joined to the working tree.
 ///
 /// The CLI runs as the person who owns the checkout, so `gesta blame ../secret` only reads what
@@ -131,6 +148,7 @@ pub(super) fn history(
         match crate::cli::history_json(&conn, &path) {
             Ok(v) => {
                 log_access(root, who, "history", &path, "");
+                audit_path_read(root, who, &path, "history");
                 Response::ok_json(crate::cli::jsonutil::with_schema(v))
             }
             Err(e) => failed(e),
@@ -162,6 +180,9 @@ pub(super) fn tree(
                     prefix.as_deref().unwrap_or("-"),
                     rev.unwrap_or("HEAD"),
                 );
+                if let Some(path) = prefix.as_deref() {
+                    audit_path_read(root, who, path, "tree");
+                }
                 Response::ok_json(crate::cli::jsonutil::with_schema(v))
             }
             Err(e) => failed(e),
@@ -198,6 +219,7 @@ pub(super) fn blame(
         match crate::cli::blame_json_value(&conn, &rel, &content, ignore) {
             Ok(v) => {
                 log_access(root, who, "blame", &rel, "");
+                audit_path_read(root, who, &rel, "blame");
                 Response::ok_json(crate::cli::jsonutil::with_schema(v))
             }
             Err(e) => failed(e),

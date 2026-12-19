@@ -1980,6 +1980,58 @@ fn read_api_req(path: &str, query: &[(&str, &str)]) -> Request {
 }
 
 #[test]
+fn history_and_blame_reads_are_written_to_structured_audit_with_the_exact_path() {
+    let dir = std::env::temp_dir().join(format!("gesta-read-path-audit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    {
+        let conn = crate::store::open_db(&dir).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        crate::store::migrate(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        std::fs::write(dir.join("a.txt"), "line one\n").unwrap();
+        let cs = crate::repo::create_changeset(&conn, &dir, "seed", "alice")
+            .unwrap()
+            .expect("one file is a changeset");
+        crate::repo::commit_one(&conn, &cs.id).unwrap();
+    }
+    let mut grant = grant_to(&[]);
+    grant.role = crate::transport::auth::Role::Read;
+    let history = read_api::history(
+        &dir,
+        &read_api_req("/v1/history", &[("path", "a.txt")]),
+        "alice",
+        Some(&grant),
+    );
+    assert_eq!(history.status, 200);
+    let blame = read_api::blame(
+        &dir,
+        &read_api_req("/v1/blame", &[("path", "a.txt")]),
+        "alice",
+        Some(&grant),
+    );
+    assert_eq!(blame.status, 200);
+    let entries = crate::support::audit::read(&dir, false, None).unwrap();
+    for action in ["history", "blame"] {
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.action == action && e.target == "a.txt" && e.who == "alice"),
+            "missing structured {action} audit entry naming a.txt: {:?}",
+            entries
+                .iter()
+                .map(|e| (&e.action, &e.target, &e.who))
+                .collect::<Vec<_>>()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_read_api_answers_every_query_the_cli_answers() {
     let dir = std::env::temp_dir().join(format!("gesta-read-api-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
