@@ -21,6 +21,8 @@ struct Policy {
     sensitive: Vec<String>,
 }
 
+const POLICY_VERSION: i64 = 1;
+
 impl Policy {
     fn active(&self) -> bool {
         self.required_approvals > 0 || !self.owners.is_empty() || !self.sensitive.is_empty()
@@ -144,6 +146,17 @@ fn load(root: &Path) -> ZResult<Option<Policy>> {
             path.display()
         )));
     };
+    if let Some(v) = map.get("version") {
+        let Json::Int(version) = v else {
+            return Err(crate::bad("policy version must be integer 1"));
+        };
+        if *version != POLICY_VERSION {
+            return Err(crate::bad(format!(
+                "unsupported policy version {}; binary supports {}",
+                version, POLICY_VERSION
+            )));
+        }
+    }
     let mut policy = Policy::default();
     if let Some(v) = map.get("required_approvals") {
         let Json::Int(n) = v else {
@@ -264,6 +277,33 @@ mod tests {
         assert!(p
             .check(&["a".into()], &["bob".into()], "anonymous")
             .is_err());
+    }
+
+    #[test]
+    fn policy_version_accepts_legacy_and_current_but_rejects_unknown() {
+        assert!(load_policy_text_for_test(r#"{"required_approvals":1}"#).is_ok());
+        assert!(load_policy_text_for_test(r#"{"version":1,"required_approvals":1}"#).is_ok());
+        let err = load_policy_text_for_test(r#"{"version":2}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unsupported policy version"), "{err}");
+        assert!(load_policy_text_for_test(r#"{"version":"1"}"#).is_err());
+    }
+
+    fn load_policy_text_for_test(text: &str) -> ZResult<Option<Policy>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "gesta-policy-version-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".gesta"))?;
+        std::fs::write(root.join(".gesta/policy.json"), text)?;
+        let result = load(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        result
     }
 
     #[test]

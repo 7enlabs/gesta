@@ -29,10 +29,12 @@ pub fn cmd_sparse(sub: crate::SparseCmd) -> ZResult<()> {
             if scope.is_empty() {
                 return Err(bad("give at least one pattern, or use 'sparse clear'"));
             }
+            scope.validate()?;
             let branch = current_branch(&conn)?;
             let (written, kept) =
                 store::with_retry(|| scope.checkout_sparse(&conn, &root, &branch, prune))?;
             scope.save(&conn)?;
+            ops::record(&conn, "sparse set", None, Some(&scope.patterns.join(",")))?;
             println!(
                 "working set: {} pattern(s). {} file(s) written, {} left in the branch but not checked out.",
                 scope.patterns.len(),
@@ -54,6 +56,7 @@ pub fn cmd_sparse(sub: crate::SparseCmd) -> ZResult<()> {
         crate::SparseCmd::Clear => {
             let (root, conn) = open_repo()?;
             crate::store::sparse::SparseScope::clear(&conn)?;
+            ops::record(&conn, "sparse clear", None, None)?;
             let branch = current_branch(&conn)?;
             let n = repo::materialise(&conn, &root, &branch)?.0;
             println!("working set: everything. {} file(s) restored.", n);
