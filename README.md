@@ -489,7 +489,7 @@ A token may carry a third field with a comma separated list of path globs. A wri
 <token>:write:docbot:docs/**,README.md
 ```
 
-An empty scope means every path. A pattern without a slash matches the file name at any depth, so `*.md` covers `docs/install.md` as well as `a.md`.
+An empty scope means every path. A pattern without a slash matches the file name at any depth, so `*.md` covers `docs/install.md` as well as `a.md`. A pattern starting with `!` is a deny rule and wins over any allow, so `docs/**,!docs/private/**` grants the tree except that directory; a scope made only of deny rules grants everything else.
 
 ## Checkpoints
 
