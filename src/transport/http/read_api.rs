@@ -103,6 +103,7 @@ pub(super) fn log(
             req.param("author"),
             req.param("grep"),
             req.param("revset"),
+            req.param("path"),
         ) {
             Ok(v) => {
                 log_access(root, who, "log", "-", &format!("limit={}", limit));

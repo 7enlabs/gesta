@@ -23,7 +23,11 @@ fn revset_ids(
 /// because a person types `--author alice` and not `--author ALICE` or a regex.
 ///
 /// The values go in as bound parameters: an author named `x' OR 1=1 --` is a name, not a query.
-fn log_filters(author: Option<&str>, grep: Option<&str>) -> (String, Vec<String>) {
+fn log_filters(
+    author: Option<&str>,
+    grep: Option<&str>,
+    path: Option<&str>,
+) -> (String, Vec<String>) {
     let mut clauses: Vec<String> = Vec::new();
     let mut args: Vec<String> = Vec::new();
     if let Some(a) = author.filter(|a| !a.is_empty()) {
@@ -33,6 +37,16 @@ fn log_filters(author: Option<&str>, grep: Option<&str>) -> (String, Vec<String>
     if let Some(g) = grep.filter(|g| !g.is_empty()) {
         clauses.push("instr(lower(message), lower(?)) > 0".to_string());
         args.push(g.to_string());
+    }
+    if let Some(p) = path.filter(|p| !p.is_empty()) {
+        // The covering `(path, changeset_id)` index answers this EXISTS without reading the
+        // changeset's file rows one by one, which is the same index path history already uses.
+        clauses.push(
+            "EXISTS (SELECT 1 FROM changeset_files_bin cf \
+             WHERE cf.changeset_id = changesets.id AND cf.path = ?)"
+                .to_string(),
+        );
+        args.push(p.to_string());
     }
     let where_clause = if clauses.is_empty() {
         String::new()
@@ -48,6 +62,7 @@ pub fn cmd_log(
     author: Option<&str>,
     grep: Option<&str>,
     revset: Option<&str>,
+    path: Option<&str>,
 ) -> ZResult<()> {
     let (_root, conn) = open_repo()?;
     // One row of the log: id, message, author, time, status, parent, session, intent.
@@ -62,7 +77,7 @@ pub fn cmd_log(
         Option<String>,
     );
     let all: Vec<LogRow> = {
-        let (filter, fargs) = log_filters(author, grep);
+        let (filter, fargs) = log_filters(author, grep, path);
         let sql = format!(
             "SELECT id, message, author, created_at, status, parent, session, intent
              FROM changesets{} ORDER BY created_at DESC, rowid DESC LIMIT ?{}",
@@ -430,8 +445,9 @@ pub fn log_json_value(
     author: Option<&str>,
     grep: Option<&str>,
     revset: Option<&str>,
+    path: Option<&str>,
 ) -> ZResult<Json> {
-    let (filter, fargs) = log_filters(author, grep);
+    let (filter, fargs) = log_filters(author, grep, path);
     let sql = format!(
         "SELECT id, message, author, created_at, status, parent, session, intent FROM changesets{} \
          ORDER BY created_at DESC, rowid DESC LIMIT ?{}",
@@ -498,10 +514,11 @@ pub fn cmd_log_json(
     author: Option<&str>,
     grep: Option<&str>,
     revset: Option<&str>,
+    path: Option<&str>,
 ) -> ZResult<()> {
     let (_root, conn) = open_repo()?;
     emit(log_json_value(
-        &conn, limit, envelope, author, grep, revset,
+        &conn, limit, envelope, author, grep, revset, path,
     )?);
     Ok(())
 }
@@ -1001,10 +1018,10 @@ mod log_filter_tests {
     ///  - both filters together are ANDed, which is what asking two questions means.
     #[test]
     fn log_filters_build_clauses_and_bind_their_values() {
-        assert_eq!(log_filters(None, None), (String::new(), vec![]));
-        assert_eq!(log_filters(Some(""), None), (String::new(), vec![]));
+        assert_eq!(log_filters(None, None, None), (String::new(), vec![]));
+        assert_eq!(log_filters(Some(""), None, None), (String::new(), vec![]));
 
-        let (clause, args) = log_filters(Some("alice"), None);
+        let (clause, args) = log_filters(Some("alice"), None, None);
         assert!(
             clause.contains("instr(lower(author), lower(?))"),
             "{clause}"
@@ -1017,18 +1034,69 @@ mod log_filter_tests {
             "the value must not be inlined: {clause}"
         );
 
-        let (clause, args) = log_filters(Some("alice"), Some("login"));
+        let (clause, args) = log_filters(Some("alice"), Some("login"), None);
         assert_eq!(args, vec!["alice".to_string(), "login".to_string()]);
         assert!(clause.contains(" AND "), "two filters are ANDed: {clause}");
         assert!(clause.starts_with(" WHERE "), "{clause}");
 
         // The injection shape stays a value.
-        let (clause, args) = log_filters(Some("x' OR 1=1 --"), None);
+        let (clause, args) = log_filters(Some("x' OR 1=1 --"), None, None);
         assert!(
             !clause.contains("OR 1=1"),
             "the value leaked into SQL: {clause}"
         );
         assert_eq!(args, vec!["x' OR 1=1 --".to_string()]);
+
+        // A path filter is a bound value too, and it narrows through the changeset, not the
+        // changeset's message.
+        let (clause, args) = log_filters(None, None, Some("src/lib.rs"));
+        assert!(clause.contains("changeset_files_bin"), "{clause}");
+        assert!(
+            !clause.contains("src/lib.rs"),
+            "the path must be bound: {clause}"
+        );
+        assert_eq!(args, vec!["src/lib.rs".to_string()]);
+    }
+
+    /// The path filter answers the question `git log -- <path>` answers: only changesets whose own
+    /// file rows name that path. A changeset that merely mentions it in a message is not one.
+    #[test]
+    fn a_path_filter_keeps_only_changesets_that_touched_the_path() {
+        let conn = crate::store::tests::mem_db();
+        for (id, ts) in [("cs1", 1i64), ("cs2", 2i64), ("cs3", 3i64)] {
+            conn.execute(
+                "INSERT INTO changesets(id,message,author,created_at,status,parent,branch)
+                 VALUES(?1,'m','a',?2,'committed',NULL,'main')",
+                rusqlite::params![id, ts],
+            )
+            .unwrap();
+        }
+        let h = crate::store::put_object(&conn, "x\n").unwrap();
+        for (cs, path) in [("cs1", "a.txt"), ("cs2", "b.txt"), ("cs3", "a.txt")] {
+            conn.execute(
+                "INSERT INTO changeset_files(changeset_id, path, old_hash, new_hash)
+                 VALUES(?1, ?2, NULL, ?3)",
+                rusqlite::params![cs, path, h],
+            )
+            .unwrap();
+        }
+        // No envelope means a bare array, which is the shape `gesta log --json` prints by default.
+        let doc = log_json_value(&conn, 10, false, None, None, None, Some("a.txt")).unwrap();
+        let Json::Arr(items) = doc else {
+            panic!("log --json is an array without --envelope: {doc:?}")
+        };
+        let ids: Vec<String> = items
+            .iter()
+            .filter_map(|i| match crate::support::json::field(i, "id") {
+                Some(Json::Str(id)) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["cs3".to_string(), "cs1".to_string()],
+            "path history, newest first"
+        );
     }
 }
 

@@ -83,6 +83,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             author,
             grep,
             revset,
+            path,
             ..
         } if json => cli::cmd_log_json(
             limit,
@@ -90,6 +91,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             author.as_deref(),
             grep.as_deref(),
             revset.as_deref(),
+            path.as_deref(),
         ),
         Cmd::Derived { kind, changeset } if json => {
             let kind = kind.ok_or_else(|| {
@@ -263,6 +265,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             author,
             grep,
             revset,
+            path,
             ..
         } => cli::cmd_log(
             limit,
@@ -270,6 +273,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             author.as_deref(),
             grep.as_deref(),
             revset.as_deref(),
+            path.as_deref(),
         ),
         Cmd::Changeset { sub } => match sub {
             ChangesetCmd::Sign { id, key } => cli::cmd_sign(&id, key.as_deref()),
