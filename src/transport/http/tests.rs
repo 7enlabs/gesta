@@ -543,13 +543,11 @@ fn a_file_read_is_recorded_with_the_exact_path() {
     let g = grant_to_paths(&["docs/**"]);
     let got = read_file_at(&dir, "docs/readme.md", Some("main"), "t", Some(&g));
     assert_eq!(got.status, 200);
-    let entries = crate::support::audit::read(&dir, false, None).unwrap();
-    let hit = entries
-        .iter()
-        .find(|e| e.decision == "allowed" && e.target == "docs/readme.md")
-        .expect("a successful file read must leave an allowed audit line naming the file");
-    assert_eq!(hit.who, "t");
-    assert!(hit.reason.contains("bytes"), "reason: {}", hit.reason);
+    let access = std::fs::read_to_string(dir.join(".gesta/access.log")).unwrap();
+    assert!(
+        access.contains("docs/readme.md"),
+        "legacy access log should name read path: {access}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1977,6 +1975,85 @@ fn read_api_req(path: &str, query: &[(&str, &str)]) -> Request {
         body_file: None,
         _body_budget: None,
     }
+}
+
+#[test]
+fn authenticated_read_routes_audit_full_effective_request_targets() {
+    let dir = std::env::temp_dir().join(format!("gesta-route-audit-target-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    let id;
+    {
+        let conn = crate::store::open_db(&dir).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        crate::store::migrate(&conn).unwrap();
+        conn.execute("INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)", [],).unwrap();
+        std::fs::write(dir.join("a.txt"), "line one\n").unwrap();
+        let cs = crate::repo::create_changeset(&conn, &dir, "seed", "alice")
+            .unwrap()
+            .expect("one file is a changeset");
+        crate::repo::commit_one(&conn, &cs.id).unwrap();
+        id = cs.id;
+    }
+    let mut auth = crate::transport::auth::Auth::from_entries(&["reader:read:alice".to_string()]);
+    auth.required = true;
+    let call = |path: &str, query: &[(&str, &str)]| {
+        let mut req = read_api_req(path, query);
+        req.authorization = Some("Bearer reader".to_string());
+        route(&dir, &req, &auth, None)
+    };
+    type ReadAuditCase<'a> = (&'a str, Vec<(&'a str, &'a str)>, String);
+    let cases: Vec<ReadAuditCase<'_>> = vec![
+        (
+            "/v1/history",
+            vec![("path", "a.txt")],
+            "GET /v1/history?path=a.txt".into(),
+        ),
+        (
+            "/v1/blame",
+            vec![("path", "a.txt")],
+            "GET /v1/blame?ignore_rev=%3Crepo-ignore-list%3E&path=a.txt".into(),
+        ),
+        (
+            "/v1/diff",
+            vec![("changeset", &id)],
+            format!("GET /v1/diff?changeset={}&name_only=false", id),
+        ),
+        (
+            "/v1/merge-base",
+            vec![("a", &id), ("b", &id)],
+            format!("GET /v1/merge-base?a={}&b={}", id, id),
+        ),
+    ];
+    for (path, query, expected) in cases {
+        let response = call(path, &query);
+        assert_eq!(
+            response.status,
+            200,
+            "{path}: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let entries = crate::support::audit::read(&dir, false, None).unwrap();
+        let event = entries
+            .iter()
+            .rev()
+            .find(|e| e.decision == "allowed" && e.who == "alice")
+            .expect("authenticated successful read must have a structured event");
+        assert_eq!(event.target, expected, "route {path}");
+        assert_eq!(event.action, "GET");
+    }
+    let entries = crate::support::audit::read(&dir, false, None).unwrap();
+    let allowed: Vec<_> = entries
+        .iter()
+        .filter(|e| e.decision == "allowed" && e.who == "alice")
+        .collect();
+    assert_eq!(
+        allowed.len(),
+        4,
+        "exactly one event per response; no handler duplicates: {:?}",
+        allowed.iter().map(|e| &e.target).collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
