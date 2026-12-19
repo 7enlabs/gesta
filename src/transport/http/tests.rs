@@ -517,6 +517,43 @@ fn a_read_outside_the_path_scope_is_refused() {
 }
 
 #[test]
+fn a_file_read_is_recorded_with_the_exact_path() {
+    // The route-level record already names `/v1/file`, which is enough to prove the request was
+    // allowed but not which file was read. A read audit has to answer "who read this path".
+    let dir = std::env::temp_dir().join(format!("gesta-read-audit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    {
+        let conn = crate::store::open_db(&dir).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        crate::store::migrate(&conn).unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("docs/readme.md"), "public\n").unwrap();
+        let cs = crate::repo::create_changeset(&conn, &dir, "seed", "t")
+            .unwrap()
+            .expect("one file is a changeset");
+        crate::repo::commit_one(&conn, &cs.id).unwrap();
+    }
+
+    let g = grant_to_paths(&["docs/**"]);
+    let got = read_file_at(&dir, "docs/readme.md", Some("main"), "t", Some(&g));
+    assert_eq!(got.status, 200);
+    let entries = crate::support::audit::read(&dir, false, None).unwrap();
+    let hit = entries
+        .iter()
+        .find(|e| e.decision == "allowed" && e.target == "docs/readme.md")
+        .expect("a successful file read must leave an allowed audit line naming the file");
+    assert_eq!(hit.who, "t");
+    assert!(hit.reason.contains("bytes"), "reason: {}", hit.reason);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_read_outside_the_branch_scope_is_refused() {
     // The mirror of #159 for the other axis: `permits_branch` returned `true` for every read token,
     // so a scope naming `agent/*` confined nothing and `main` stayed readable. Checked in the
