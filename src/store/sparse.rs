@@ -60,7 +60,25 @@ impl SparseScope {
         if self.patterns.is_empty() {
             return true;
         }
-        self.patterns.iter().any(|pat| matches_pattern(pat, path))
+        self.patterns.iter().any(|pat| {
+            let trimmed = pat.trim_start_matches("./").trim_end_matches('/');
+            // Hot path: a pattern with no wildcard is an exact path, a directory prefix, or a bare
+            // file name. Checking those directly avoids the glob engine's per-pair allocations and
+            // memo table, which is what makes a large scope O(paths * patterns) in practice.
+            if !trimmed.contains(['*', '?']) {
+                if trimmed.is_empty() {
+                    return true;
+                }
+                if path == trimmed {
+                    return true;
+                }
+                if path.starts_with(trimmed) && path.as_bytes().get(trimmed.len()) == Some(&b'/') {
+                    return true;
+                }
+                return !trimmed.contains('/') && path.rsplit('/').next() == Some(trimmed);
+            }
+            matches_pattern(pat, path)
+        })
     }
 
     /// Materialise this scope for `branch`. Wrapper so callers do not have to
@@ -434,6 +452,44 @@ mod tests {
         assert_eq!(SparseScope::load(&conn).unwrap(), s);
         SparseScope::clear(&conn).unwrap();
         assert!(SparseScope::load(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_scope_that_matches_nothing_matches_no_path() {
+        let s = SparseScope {
+            patterns: vec!["no-such-dir".into(), "missing/**".into()],
+        };
+        assert!(!s.contains("src/main.rs"));
+        assert!(!s.contains("docs/guide.md"));
+        assert!(!s.contains("no-such-dir-2/x"));
+        // The name itself matches exactly; a sibling sharing the prefix does not.
+        assert!(s.contains("no-such-dir"));
+        assert!(!s.contains("other/no-such-dir-3"));
+    }
+
+    #[test]
+    fn an_empty_pattern_matches_everything() {
+        // A saved scope of [""] - what old state writes - must not hide the whole repository.
+        let s = SparseScope {
+            patterns: vec![String::new()],
+        };
+        assert!(!s.is_empty());
+        assert!(s.contains("anything/at/all.txt"));
+    }
+
+    #[test]
+    fn a_pattern_without_a_wildcard_matches_the_same_as_the_glob_engine() {
+        let s = SparseScope {
+            patterns: vec!["crates/api".into(), "./docs/".into(), "README.md".into()],
+        };
+        assert!(s.contains("crates/api"));
+        assert!(s.contains("crates/api/src/main.rs"));
+        assert!(!s.contains("crates/api2/src/main.rs"));
+        assert!(s.contains("docs/guide.md"));
+        assert!(!s.contains("docs-old/guide.md"));
+        assert!(s.contains("README.md"));
+        assert!(s.contains("deep/README.md"));
+        assert!(!s.contains("src/main.rs"));
     }
 
     #[test]
