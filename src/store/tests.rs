@@ -11,7 +11,7 @@ use super::*;
 /// the one that gets the cycle - which is why the test also checks the count against the declarations
 /// in mod.rs.
 ///
-/// A lookup from path to changesets uses a covering index, not a table lookup per version.
+/// A lookup from path to changesets uses the path-leading covering index, not table rows.
 #[test]
 fn path_history_lookup_uses_the_covering_path_changeset_index() {
     let conn = mem_db();
@@ -24,7 +24,7 @@ fn path_history_lookup_uses_the_covering_path_changeset_index() {
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
     let joined = plan.join(" | ");
-    assert!(joined.contains("idx_cf_path_changeset"), "plan: {joined}");
+    assert!(joined.contains("idx_cf_path"), "plan: {joined}");
     assert!(
         !joined.contains("SCAN changeset_files_bin"),
         "plan: {joined}"
@@ -38,15 +38,37 @@ fn a_store_from_schema_17_gains_the_path_history_index() {
     std::fs::create_dir_all(dir.join(".gesta")).unwrap();
     let conn = open_db(&dir).unwrap();
     init_schema(&conn).unwrap();
-    conn.execute_batch("DROP INDEX idx_cf_path_changeset;")
-        .unwrap();
+    conn.execute_batch("DROP INDEX idx_cf_path;").unwrap();
     conn.pragma_update(None, "user_version", 17i64).unwrap();
     assert!(migrate(&conn).unwrap(), "schema 17 must migrate");
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_cf_path_changeset'",
-        [], |row| row.get(0),
-    ).unwrap();
-    assert_eq!(count, 1);
+    let sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_cf_path'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        sql.contains("(path, changeset_id)"),
+        "migrated index definition: {sql}"
+    );
+    // Re-opening an already stamped v18 store must preserve the covering definition, not
+    // recreate or replace it with the old path-only index.
+    assert!(
+        !migrate(&conn).unwrap(),
+        "a second open must not rerun migration"
+    );
+    let sql_after: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_cf_path'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        sql_after.contains("(path, changeset_id)"),
+        "index after reopen: {sql_after}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
