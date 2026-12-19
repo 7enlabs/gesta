@@ -597,7 +597,9 @@ pub fn undo_with(
             branches: vec![("main".into(), None, None)],
             current_branch: "main".into(),
             tags: Vec::new(),
-            sparse_patterns: None,
+            // The initial state has no sparse scope. Leaving this None would make undo of the
+            // first sparse set do nothing to the scope, because restore only writes a Some value.
+            sparse_patterns: Some(String::new()),
         }
         .restore(&tx)?,
     }
@@ -849,6 +851,26 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("docs/**")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_of_the_first_operation_clears_its_sparse_scope_without_a_baseline() {
+        let conn = mem_db();
+        let dir =
+            std::env::temp_dir().join(format!("gesta-first-op-sparse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::store::set_state(&conn, "sparse_patterns", "docs/**").unwrap();
+        record(&conn, "sparse set", None, Some("docs/**")).unwrap();
+        undo_with(&conn, &dir, false).unwrap();
+        assert_eq!(
+            crate::store::get_state(&conn, "sparse_patterns")
+                .unwrap()
+                .as_deref(),
+            Some(""),
+            "undoing the only operation must restore the initial empty scope"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
