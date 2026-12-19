@@ -245,6 +245,9 @@ pub enum Cmd {
         /// Only changesets whose message contains this text
         #[arg(long)]
         grep: Option<String>,
+        /// Only changesets that touched this path, the way `git log -- <path>` asks
+        #[arg(long)]
+        path: Option<String>,
         /// A revset: a set expression over the history, for example `main..feature` or
         /// `branch:agent/* and not author:bot`
         #[arg(long)]
