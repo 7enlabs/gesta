@@ -1,8 +1,12 @@
 # Revsets
 
-`log` prints the newest N. `history` prints the changesets that touched a path. `grep --history` finds
-text. None of them answers the question that comes next before a merge: **what does this branch have
-that main does not**.
+`log` prints the newest N. `history` prints every version of one file. `grep --history` finds text in
+the history. None of them answers the question that comes next before a merge: **what does this branch
+have that main does not**.
+
+(`log --path <path>` is the narrower question - which changesets touched this path - and it does not
+need a revset. `history` is one file's versions; `log --path` is the same subset of the log, with the
+log's formatting and filters. Both read the covering `(path, changeset_id)` index.)
 
 ```
 gesta log --revset "main..feature"                 the two commits feature adds
