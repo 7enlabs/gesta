@@ -128,6 +128,8 @@ The auth file entry gains two optional fields at the end:
 Each field may be empty, and an entry written before the branch field existed grants every branch,
 which is why an existing `.gesta/auth` keeps working unchanged.
 
+A path or branch pattern starting with `!` is a deny rule. Deny rules win over allows regardless of order: `docs/**,!docs/private/**` grants `docs` except `docs/private`, and `release-*,!release-final` grants matching release branches except `release-final`. A scope containing only deny rules grants everything else.
+
 ## Keying the digests
 
 A plain `sha256:` digest is `SHA-256(token)` with no secret in it, so a copy of the auth file is an

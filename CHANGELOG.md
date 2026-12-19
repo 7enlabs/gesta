@@ -50,6 +50,7 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Added
 
+- Path and branch token scopes accept `!pattern` deny rules; denials win over allows regardless of order.
 - Container image: a two-stage `Dockerfile` builds the release binary and ships it on
   `gcr.io/distroless/cc-debian12:nonroot`; CI builds the image and runs its smoke test on a mounted
   repository.

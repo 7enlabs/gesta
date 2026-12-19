@@ -96,19 +96,51 @@ impl Grant {
         if self.branches.is_empty() {
             return true;
         }
+        let matches = |pat: &str| {
+            let p = pat.strip_prefix('!').unwrap_or(pat);
+            glob_match(p, branch) || p == branch
+        };
+        if self
+            .branches
+            .iter()
+            .any(|pat| pat.starts_with('!') && matches(pat))
+        {
+            return false;
+        }
+        if self.branches.iter().all(|pat| pat.starts_with('!')) {
+            return true;
+        }
         self.branches
             .iter()
-            .any(|pat| glob_match(pat, branch) || pat == branch)
+            .any(|pat| !pat.starts_with('!') && matches(pat))
     }
 
+    /// A pattern starting with `!` is a deny rule: it removes a path the positive patterns would
+    /// otherwise grant, and a scope made only of deny rules grants every path except those. A deny
+    /// wins over an allow whichever order the comma list has, because a broad allow plus one
+    /// exception is the shape a protections table is written in (#848 item 12).
     pub fn permits(&self, path: &str) -> bool {
         if self.scope.is_empty() {
             return true;
         }
         let name = path.rsplit('/').next().unwrap_or(path);
+        let hits = |pat: &str| {
+            let p = pat.strip_prefix('!').unwrap_or(pat);
+            glob_match(p, path) || (!p.contains('/') && glob_match(p, name))
+        };
+        if self
+            .scope
+            .iter()
+            .any(|pat| pat.starts_with('!') && hits(pat))
+        {
+            return false;
+        }
+        if self.scope.iter().all(|pat| pat.starts_with('!')) {
+            return true;
+        }
         self.scope
             .iter()
-            .any(|pat| glob_match(pat, path) || (!pat.contains('/') && glob_match(pat, name)))
+            .any(|pat| !pat.starts_with('!') && hits(pat))
     }
 }
 
@@ -899,6 +931,80 @@ mod tests {
     }
 
     #[test]
+    fn a_deny_rule_removes_a_path_the_positive_patterns_grant() {
+        // #848 item 12: a protections table grants a tree and names exceptions. Before this
+        // existed a token with `docs/**,!docs/private/**` treated the second pattern as a literal
+        // path that matched nothing, so the exception was silently not an exception.
+        let g = Grant {
+            name: "x".into(),
+            role: Role::Write,
+            scope: vec!["docs/**".into(), "!docs/private/**".into()],
+            expires_at: None,
+            branches: Vec::new(),
+        };
+        assert!(g.permits("docs/a.md"), "the allow still grants the rest");
+        assert!(
+            !g.permits("docs/private/key.txt"),
+            "the exception is not granted"
+        );
+        assert!(!g.permits("docs/private/nested/key.txt"));
+        assert!(
+            !g.permits("src/main.rs"),
+            "outside the allow is still outside"
+        );
+
+        // Order must not matter: a deny written first still denies.
+        let reversed = Grant {
+            name: "y".into(),
+            role: Role::Write,
+            scope: vec!["!docs/private/**".into(), "docs/**".into()],
+            expires_at: None,
+            branches: Vec::new(),
+        };
+        assert!(reversed.permits("docs/a.md"));
+        assert!(!reversed.permits("docs/private/key.txt"));
+
+        // A bare-name deny matches at any depth, the way a bare-name allow does.
+        let bare = Grant {
+            name: "z".into(),
+            role: Role::Write,
+            scope: vec!["src/**".into(), "!*.key".into()],
+            expires_at: None,
+            branches: Vec::new(),
+        };
+        assert!(bare.permits("src/a.rs"));
+        assert!(!bare.permits("src/deep/server.key"));
+    }
+
+    #[test]
+    fn a_scope_of_only_deny_rules_grants_everything_else() {
+        // The common read-audit shape: one token for a tree except one directory. No positive
+        // pattern was written, so the allow is the whole repository and the deny carves out.
+        let g = Grant {
+            name: "reader".into(),
+            role: Role::Read,
+            scope: vec!["!secrets/**".into()],
+            expires_at: None,
+            branches: Vec::new(),
+        };
+        assert!(g.permits("src/main.rs"));
+        assert!(g.permits("README.md"));
+        assert!(!g.permits("secrets/prod.env"));
+    }
+
+    #[test]
+    fn a_deny_rule_parses_out_of_the_auth_line() {
+        let a = Auth::from_entries(&["t:write:agent:docs/**,!docs/private/**".to_string()]);
+        let g = a.authenticate("t").unwrap();
+        assert_eq!(
+            g.scope,
+            vec!["docs/**".to_string(), "!docs/private/**".to_string()]
+        );
+        assert!(!g.permits("docs/private/a.md"));
+        assert!(g.permits("docs/a.md"));
+    }
+
+    #[test]
     fn removing_the_last_token_closes_the_server_rather_than_opening_it() {
         // Rebuilding from an emptied file cleared `required`, so a server that had been checking
         // every request stopped checking them. Removing a leaked token then made the server open to
@@ -946,6 +1052,26 @@ mod tests {
         assert!(g.permits_branch("main"));
         assert!(!g.permits_branch("release"));
         assert!(!g.permits_branch("other"));
+    }
+
+    #[test]
+    fn a_deny_rule_on_the_branch_list_refuses_the_exception() {
+        let a = Auth::from_entries(&["t:write:agent:::release-*,!release-final".to_string()]);
+        let g = a.authenticate("t").unwrap();
+        assert!(g.permits_branch("release-1"));
+        assert!(
+            !g.permits_branch("release-final"),
+            "the deny wins over the wildcard"
+        );
+        assert!(!g.permits_branch("main"));
+
+        let b = Auth::from_entries(&["t:write:agent:::!main".to_string()]);
+        let g = b.authenticate("t").unwrap();
+        assert!(g.permits_branch("feature/x"));
+        assert!(
+            !g.permits_branch("main"),
+            "a deny-only branch scope grants the rest"
+        );
     }
 
     #[test]
