@@ -32,6 +32,46 @@ fn path_history_lookup_uses_the_covering_path_changeset_index() {
 }
 
 #[test]
+fn generation_created_at_index_exists_on_fresh_stores() {
+    let conn = mem_db();
+    let sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_cs_generation'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        sql.contains("(generation, created_at)"),
+        "index definition: {sql}"
+    );
+}
+
+#[test]
+fn a_store_from_schema_18_gains_the_generation_created_at_index() {
+    let dir = std::env::temp_dir().join(format!("gesta-generation-index-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    let conn = open_db(&dir).unwrap();
+    init_schema(&conn).unwrap();
+    conn.execute_batch("DROP INDEX idx_cs_generation;").unwrap();
+    conn.pragma_update(None, "user_version", 18i64).unwrap();
+    assert!(migrate(&conn).unwrap(), "schema 18 must migrate");
+    let sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_cs_generation'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        sql.contains("(generation, created_at)"),
+        "migrated index definition: {sql}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_store_from_schema_17_gains_the_path_history_index() {
     let dir = std::env::temp_dir().join(format!("gesta-path-history-index-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
