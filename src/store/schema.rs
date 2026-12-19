@@ -302,7 +302,7 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             -- 100644.
             mode         TEXT
         );
-        CREATE INDEX IF NOT EXISTS idx_cf_path ON changeset_files_bin(path);
+        CREATE INDEX IF NOT EXISTS idx_cf_path ON changeset_files_bin(path, changeset_id);
         CREATE INDEX IF NOT EXISTS idx_cf_new ON changeset_files_bin(new_id);
         CREATE INDEX IF NOT EXISTS idx_cf_old ON changeset_files_bin(old_id) WHERE old_id IS NOT NULL;
         -- One changeset's file list. Without it every per-changeset reader (rename and copy
@@ -822,6 +822,8 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
         -- 10015 rows read, for the one row the caller asked for.
         CREATE INDEX IF NOT EXISTS idx_cs_status ON changesets(status, created_at);
         CREATE INDEX IF NOT EXISTS idx_cs_parent ON changesets(parent);
+        -- Supports generation-bounded ancestry scans in the commit graph without a table walk.
+        CREATE INDEX IF NOT EXISTS idx_cs_generation ON changesets(generation, created_at);
         -- Choosing a delta base asks for the objects closest in size to a new one, so the
         -- range has to be an index lookup. Without this the query scans every object in the
         -- repository, which made the cost of a commit grow with the size of the store:
@@ -1159,6 +1161,10 @@ fn migrate_body(conn: &Connection) -> ZResult<bool> {
     super::object_ids::upgrade(conn)?;
     super::object_ids::compact_changeset_files(conn)?;
     super::object_ids::upgrade_hash_prefix(conn)?;
+    // Schema 19 adds the generation-leading index; schema 18 added the covering path index.
+    // Drop the old definition before init_schema's IF NOT EXISTS, otherwise the name collision
+    // would leave existing stores on the old plan forever.
+    conn.execute_batch("DROP INDEX IF EXISTS idx_cf_path")?;
     init_schema(conn)?;
     // Stamped last: a database reaching this line has the full shape, so the next open can skip the
     // body. Writing it before init_schema would leave a database that claims the current shape while

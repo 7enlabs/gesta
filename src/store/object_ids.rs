@@ -231,7 +231,7 @@ pub fn upgrade(conn: &Connection) -> ZResult<bool> {
                            CASE WHEN {mode_select} = '100644' THEN NULL ELSE {mode_select} END
                     FROM changeset_files_old cf;
                 DROP TABLE changeset_files_old;
-                CREATE INDEX idx_cf_path ON changeset_files_bin(path);
+                CREATE INDEX idx_cf_path ON changeset_files_bin(path, changeset_id);
                 CREATE INDEX idx_cf_new ON changeset_files_bin(new_id);
                 CREATE INDEX idx_cf_old ON changeset_files_bin(old_id) WHERE old_id IS NOT NULL;
                 CREATE INDEX idx_cf_changeset ON changeset_files_bin(changeset_id, path);
@@ -417,7 +417,7 @@ pub fn compact_changeset_files(conn: &Connection) -> ZResult<bool> {
             INSERT INTO changeset_files_bin(changeset_id, path, old_id, new_id, mode)
                 SELECT changeset_id, path, old_id, new_id, mode FROM changeset_files_old;
             DROP TABLE changeset_files_old;
-            CREATE INDEX idx_cf_path ON changeset_files_bin(path);
+            CREATE INDEX idx_cf_path ON changeset_files_bin(path, changeset_id);
             CREATE INDEX idx_cf_new ON changeset_files_bin(new_id);
             CREATE INDEX idx_cf_old ON changeset_files_bin(old_id) WHERE old_id IS NOT NULL;
             CREATE INDEX idx_cf_changeset ON changeset_files_bin(changeset_id, path);

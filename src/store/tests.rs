@@ -10,6 +10,107 @@ use super::*;
 /// literal path. Adding a module here means adding a line, and forgetting to means the new file is
 /// the one that gets the cycle - which is why the test also checks the count against the declarations
 /// in mod.rs.
+///
+/// A lookup from path to changesets uses the path-leading covering index, not table rows.
+#[test]
+fn path_history_lookup_uses_the_covering_path_changeset_index() {
+    let conn = mem_db();
+    let query = "SELECT changeset_id FROM changeset_files_bin WHERE path = ?1 GROUP BY changeset_id ORDER BY MAX(rowid) DESC";
+    let plan: Vec<String> = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+        .unwrap()
+        .query_map(["src/lib.rs"], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let joined = plan.join(" | ");
+    assert!(joined.contains("idx_cf_path"), "plan: {joined}");
+    assert!(
+        !joined.contains("SCAN changeset_files_bin"),
+        "plan: {joined}"
+    );
+}
+
+#[test]
+fn generation_created_at_index_exists_on_fresh_stores() {
+    let conn = mem_db();
+    let sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_cs_generation'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        sql.contains("(generation, created_at)"),
+        "index definition: {sql}"
+    );
+}
+
+#[test]
+fn a_store_from_schema_18_gains_the_generation_created_at_index() {
+    let dir = std::env::temp_dir().join(format!("gesta-generation-index-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    let conn = open_db(&dir).unwrap();
+    init_schema(&conn).unwrap();
+    conn.execute_batch("DROP INDEX idx_cs_generation;").unwrap();
+    conn.pragma_update(None, "user_version", 18i64).unwrap();
+    assert!(migrate(&conn).unwrap(), "schema 18 must migrate");
+    let sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_cs_generation'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        sql.contains("(generation, created_at)"),
+        "migrated index definition: {sql}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_store_from_schema_17_gains_the_path_history_index() {
+    let dir = std::env::temp_dir().join(format!("gesta-path-history-index-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    let conn = open_db(&dir).unwrap();
+    init_schema(&conn).unwrap();
+    conn.execute_batch("DROP INDEX idx_cf_path;").unwrap();
+    conn.pragma_update(None, "user_version", 17i64).unwrap();
+    assert!(migrate(&conn).unwrap(), "schema 17 must migrate");
+    let sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_cf_path'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        sql.contains("(path, changeset_id)"),
+        "migrated index definition: {sql}"
+    );
+    // Re-opening an already stamped v18 store must preserve the covering definition, not
+    // recreate or replace it with the old path-only index.
+    assert!(
+        !migrate(&conn).unwrap(),
+        "a second open must not rerun migration"
+    );
+    let sql_after: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_cf_path'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        sql_after.contains("(path, changeset_id)"),
+        "index after reopen: {sql_after}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 #[test]
 fn integrity_problems_reports_an_object_whose_bytes_no_longer_hash_to_its_name() {
