@@ -1483,6 +1483,84 @@ fn merge_bases_returns_one_for_an_ordinary_fork() {
     );
 }
 
+/// The generation floor has to be a measurement, not a claim: the same question answered by the
+/// plain walk and by the pruned walk must expand different numbers of nodes, and the pruned answer
+/// must be the same. A shortcut that expands the same set is a shortcut that does nothing.
+#[test]
+fn generation_floor_prunes_the_ancestry_walk() {
+    let conn = mem_db();
+    // A linear history of 60 changesets with generations recorded, which is what `commit_one`
+    // writes on a real store. The root is cs1 and each child is one more than its parent.
+    for i in 1..=60 {
+        let id = format!("cs{i}");
+        let parent = if i == 1 {
+            None
+        } else {
+            Some(format!("cs{}", i - 1))
+        };
+        conn.execute(
+            "INSERT INTO changesets(id,message,author,created_at,status,parent,branch,generation)
+             VALUES(?1,'m','a',?2,'committed',?3,'main',?4)",
+            params![id, i as i64, parent, i as i64],
+        )
+        .unwrap();
+    }
+
+    let index = graph_index(&conn).unwrap();
+    // Old behaviour: walk everything from the tip.
+    let plain = crate::store::graph::nodes_expanded_during_for_test(|| {
+        let _ = walk_ancestors(&index.parents, "cs60");
+    });
+    // New behaviour: ask about cs30, so the floor is generation 30 and the 30 older nodes are
+    // never expanded. The node at the floor itself is still visited, which is why the count is 31.
+    let pruned = crate::store::graph::nodes_expanded_during_for_test(|| {
+        let _ = walk_ancestors_above(&index, "cs60", Some(30));
+    });
+    assert_eq!(plain, 60, "the plain walk expands every node");
+    assert!(
+        pruned < plain,
+        "the floor must cut the walk: plain {plain}, pruned {pruned}"
+    );
+    assert_eq!(
+        pruned, 31,
+        "cs60 down to cs30 inclusive: everything below the floor is skipped"
+    );
+
+    // With the floor at the candidate's own generation the walk still answers correctly, which is
+    // the property that matters: pruning must never turn a "yes" into a "no".
+    assert!(is_ancestor(&conn, "cs1", "cs60").unwrap(), "root -> tip");
+    assert!(is_ancestor(&conn, "cs30", "cs60").unwrap(), "middle -> tip");
+    assert!(!is_ancestor(&conn, "cs60", "cs1").unwrap(), "tip -> root");
+    assert!(
+        !is_ancestor(&conn, "cs2", "cs1").unwrap(),
+        "child -> parent"
+    );
+}
+
+/// A store that predates the generation column must still answer every ancestry question. The
+/// pruning is an optimisation on data that exists, never a requirement.
+#[test]
+fn a_store_without_generations_still_walks_the_whole_history() {
+    let conn = mem_db();
+    add_cs(&conn, "cs1", None, None);
+    add_cs(&conn, "cs2", Some("cs1"), None);
+    add_cs(&conn, "cs3", Some("cs2"), None);
+    // add_cs leaves generation NULL, which is exactly the pre-backfill shape.
+    let gen: Option<i64> = conn
+        .query_row(
+            "SELECT generation FROM changesets WHERE id = 'cs1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        gen, None,
+        "this test is only meaningful on NULL generations"
+    );
+    assert!(is_ancestor(&conn, "cs1", "cs3").unwrap());
+    assert!(!is_ancestor(&conn, "cs3", "cs1").unwrap());
+}
+
 #[test]
 fn is_ancestor_answers_both_directions() {
     let conn = mem_db();
