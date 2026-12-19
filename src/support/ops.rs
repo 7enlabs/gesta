@@ -303,6 +303,12 @@ impl RepoSnapshot {
                 }
             }
         }
+        // A V4 snapshot always knows the scope, including "there was none": a missing
+        // `sparse_patterns` row encodes no S line, and undo must clear a scope set after
+        // the operation. V2/V3 predate sparse patterns, so they keep None (leave it alone).
+        if first == "V4" && snap.sparse_patterns.is_none() {
+            snap.sparse_patterns = Some(String::new());
+        }
         if !saw_branch {
             return Err(bad(
                 "the operation snapshot has no current-branch line; defaulting it would silently \
@@ -836,6 +842,33 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("src/**")
+        );
+        redo(&conn, &dir).unwrap();
+        assert_eq!(
+            crate::store::get_state(&conn, "sparse_patterns")
+                .unwrap()
+                .as_deref(),
+            Some("docs/**")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_of_the_first_sparse_set_clears_a_scope_that_never_existed() {
+        let conn = mem_db();
+        let dir = std::env::temp_dir().join(format!("gesta-first-sparse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        record(&conn, "commit", None, None).unwrap();
+        crate::store::set_state(&conn, "sparse_patterns", "docs/**").unwrap();
+        record(&conn, "sparse set", None, Some("docs/**")).unwrap();
+        undo_with(&conn, &dir, false).unwrap();
+        assert_eq!(
+            crate::store::get_state(&conn, "sparse_patterns")
+                .unwrap()
+                .as_deref(),
+            Some(""),
+            "undo must clear the scope when the snapshot predates any sparse row"
         );
         redo(&conn, &dir).unwrap();
         assert_eq!(
