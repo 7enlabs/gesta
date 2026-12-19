@@ -456,6 +456,12 @@ fn parse_scope(s: &str) -> Vec<String> {
     s.split(',')
         .map(|p| p.trim())
         .filter(|p| !p.is_empty() && *p != "*")
+        // A bare "!" has no pattern to deny. Keeping it made a scope of only "!" take the
+        // deny-only branch and grant everything, which is the opposite of what the line says.
+        .filter(|p| match p.strip_prefix('!') {
+            Some(rest) => !rest.trim().is_empty(),
+            None => true,
+        })
         .map(|p| p.trim_start_matches("./").to_string())
         .collect()
 }
@@ -990,6 +996,32 @@ mod tests {
         assert!(g.permits("src/main.rs"));
         assert!(g.permits("README.md"));
         assert!(!g.permits("secrets/prod.env"));
+    }
+
+    #[test]
+    fn a_bare_bang_never_widens_a_scope_to_everything() {
+        // A malformed deny with no pattern behind it was non-empty, so the scope took the
+        // deny-only branch and granted every path and branch.
+        let a = Auth::from_entries(&["t:write:agent:!".to_string()]);
+        let g = a.authenticate("t").unwrap();
+        assert!(
+            g.scope.is_empty(),
+            "a bare bang is not a pattern: {:?}",
+            g.scope
+        );
+        let b = Auth::from_entries(&["t:write:agent:::!".to_string()]);
+        let g = b.authenticate("t").unwrap();
+        assert!(
+            g.branches.is_empty(),
+            "a bare bang branch is not a pattern: {:?}",
+            g.branches
+        );
+
+        // Mixed with a real allow, the bare bang is dropped and the allow still governs.
+        let c = Auth::from_entries(&["t:write:agent:docs/**,!".to_string()]);
+        let g = c.authenticate("t").unwrap();
+        assert!(g.permits("docs/a.md"));
+        assert!(!g.permits("src/main.rs"));
     }
 
     #[test]

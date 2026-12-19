@@ -1549,7 +1549,7 @@ pub enum TokenCmd {
         /// Paths this token may write, comma separated globs. Empty means every path. A pattern starting with ! is a deny rule and wins over any allow
         #[arg(long)]
         scope: Option<String>,
-        /// Branches this token may write, comma separated globs. Empty means every branch
+        /// Branches this token may write, comma separated globs. Empty means every branch. A pattern starting with ! is a deny rule and wins over any allow
         #[arg(long)]
         branches: Option<String>,
         /// When the token stops working: a unix timestamp, `2027-03-01`, or `never`.
