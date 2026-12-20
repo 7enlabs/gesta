@@ -262,6 +262,42 @@ fn detect_copies_raw(conn: &Connection, changeset: &str) -> ZResult<Vec<Copy>> {
     Ok(out)
 }
 
+/// The text of `hash`, read once per changeset.
+///
+/// `None` when the store cannot answer, which the caller treats as "this pair is not a rename" -
+/// the same decision it made when the read failed inline.
+fn cached_object<'a>(
+    conn: &Connection,
+    cache: &'a mut std::collections::HashMap<String, String>,
+    hash: &str,
+) -> Option<&'a str> {
+    if !cache.contains_key(hash) {
+        let text = get_object(conn, hash).ok()?;
+        #[cfg(test)]
+        OBJECT_READS.with(|c| c.set(c.get() + 1));
+        cache.insert(hash.to_string(), text);
+    }
+    cache.get(hash).map(|s| s.as_str())
+}
+
+// How many object bodies the rename walk has actually read, so a test can assert the cache works by
+// counting reads instead of timing a run. Counting is the measurement that does not move when the
+// machine is busy, and it is exact: the whole claim is "one read per distinct hash".
+#[cfg(test)]
+thread_local! {
+    static OBJECT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn object_reads() -> usize {
+    OBJECT_READS.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn reset_object_reads() {
+    OBJECT_READS.with(|c| c.set(0));
+}
+
 fn detect_renames_raw(conn: &Connection, changeset: &str, threshold: f64) -> ZResult<Vec<Rename>> {
     let files: Vec<(String, Option<String>, Option<String>)> = {
         let mut stmt = conn.prepare(
@@ -293,6 +329,15 @@ fn detect_renames_raw(conn: &Connection, changeset: &str, threshold: f64) -> ZRe
 
     let mut out = Vec::new();
     let mut used: Vec<usize> = Vec::new();
+    // Every object this changeset touched, read at most once.
+    //
+    // The scoring loop below is deletions x additions, and it used to call `get_object` inside both
+    // loops: a changeset that rewrites a whole tree (one deletion and one addition per path) read
+    // each added object once per deletion, so a 2,000-file move was 4 million object reads of at
+    // most 4,000 distinct objects. The cache is keyed by content hash, so two paths with identical
+    // content also share one read, and the answer is identical to the uncached version because the
+    // body of an object is immutable by construction.
+    let mut texts: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
     // An exact content match is a rename with no scoring needed. git looks for this first, and the
     // reason is that content is exact evidence where a line ratio is a heuristic: a file renamed and
@@ -319,20 +364,22 @@ fn detect_renames_raw(conn: &Connection, changeset: &str, threshold: f64) -> ZRe
             // Already paired by content; scoring it again could only pair it worse.
             continue;
         }
-        let dtext = match get_object(conn, dhash) {
-            Ok(t) => t,
-            Err(_) => continue,
+        // Cloned, not borrowed: the inner loop needs the cache mutably to fill it, and the deletion
+        // side is read once per deletion rather than once per pair.
+        let dtext = match cached_object(conn, &mut texts, dhash) {
+            Some(t) => t.to_string(),
+            None => continue,
         };
         let mut best: Option<(f64, usize)> = None;
         for (i, (_, ahash)) in added.iter().enumerate() {
             if used.contains(&i) {
                 continue;
             }
-            let atext = match get_object(conn, ahash) {
-                Ok(t) => t,
-                Err(_) => continue,
+            let atext = match cached_object(conn, &mut texts, ahash) {
+                Some(t) => t,
+                None => continue,
             };
-            let score = similarity(&dtext, &atext);
+            let score = similarity(&dtext, atext);
             if best.map(|(b, _)| score > b).unwrap_or(true) {
                 best = Some((score, i));
             }
@@ -1054,6 +1101,84 @@ y = 3
                 .unwrap()
                 .is_none(),
             "deriving the lazy kind on a miss still does not walk the parent chain"
+        );
+    }
+
+    #[test]
+    fn a_whole_tree_move_reads_each_distinct_object_once() {
+        // The shape: 300 files renamed, so the changeset has 300 deletions and 300 additions, and
+        // the scoring loop is 90,000 pairs. Before the cache, each pair read one object, so the walk
+        // issued 90,000 reads of 600 distinct bodies. The count is asserted rather than a duration,
+        // because a count does not move when the machine is busy.
+        let conn = mem_db();
+        // Renamed *and* edited, so the exact-content pass cannot pair them: the walk has to score
+        // every (deletion, addition) pair, which is the loop the cache exists for.
+        let body = |i: usize, edited: bool| -> String {
+            let mut s = String::new();
+            for line in 0..40 {
+                if edited && line == 7 {
+                    s.push_str(&format!("    touched_{i} = {line}\n"));
+                } else {
+                    s.push_str(&format!("    value_{line} = {line} + {i}\n"));
+                }
+            }
+            s
+        };
+        let files: Vec<(String, String)> = (0..300)
+            .map(|i| (format!("src/m{i}.py"), body(i, false)))
+            .collect();
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        commit_files(&conn, "cs1", "base", &refs);
+
+        conn.execute(
+            "INSERT INTO changesets(id,message,author,created_at,status,parent,branch)
+             VALUES('cs2','move','a',2,'pending','cs1','main')",
+            [],
+        )
+        .unwrap();
+        for (i, (path, _)) in files.iter().enumerate() {
+            let old = put_object(&conn, &body(i, false)).unwrap();
+            let new = put_object(&conn, &body(i, true)).unwrap();
+            conn.execute(
+                "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash)
+                 VALUES('cs2',?1,NULL,?2)",
+                params![format!("dst/m{i}.py"), new],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash)
+                 VALUES('cs2',?1,?2,NULL)",
+                params![path, old],
+            )
+            .unwrap();
+        }
+
+        reset_object_reads();
+        let renames = detect_renames_raw(&conn, "cs2", 0.5).unwrap();
+        // Every file was renamed, and each one paired with its own copy rather than a same-size
+        // neighbour from another directory: the fixture gives every file the same line count, so a
+        // pairing driven by size alone would pass a count-only assertion.
+        assert_eq!(renames.len(), 300);
+        for r in &renames {
+            let i = r.from.trim_start_matches("src/m").trim_end_matches(".py");
+            assert_eq!(
+                r.to,
+                format!("dst/m{i}.py"),
+                "{} paired with the wrong file",
+                r.from
+            );
+            assert!(r.similarity > 0.9, "{} scored {}", r.from, r.similarity);
+        }
+        // The claim the cache exists for: the walk reads each distinct body once, not once per
+        // (deletion, addition) pair. 300/900/128 MiB of reads is the difference between a working
+        // `log --follow` on a moved tree and one that looks hung.
+        let reads = object_reads();
+        assert!(
+            reads <= 600,
+            "600 distinct bodies at most, so the walk read {reads}; without the cache this was 90,000"
         );
     }
 
