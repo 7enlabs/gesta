@@ -35,6 +35,28 @@ fn skipped(name: &str) -> bool {
     )
 }
 
+/// The error `inotify_add_watch` leaves behind, with the one code whose default text lies.
+///
+/// `ENOSPC` from inotify is not a full disk: the per-user watch budget is spent, and the bare
+/// "No space left on device" sends the reader to `df`. The limit is read from the kernel so the
+/// message names the number the operator has to raise.
+#[cfg(target_os = "linux")]
+fn watch_error(err: std::io::Error, abs: &Path) -> std::io::Error {
+    if err.raw_os_error() != Some(libc::ENOSPC) {
+        return err;
+    }
+    let limit = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "?".to_string());
+    std::io::Error::other(format!(
+        "the inotify watch budget is spent while watching {} (fs.inotify.max_user_watches={}): \
+         raise it with `sudo sysctl fs.inotify.max_user_watches=524288`, or let `status` fall back \
+         to the scan by not running the watcher",
+        abs.display(),
+        limit
+    ))
+}
+
 #[cfg(unix)]
 fn lock_exclusive(f: &std::fs::File) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
@@ -357,7 +379,7 @@ mod platform {
             })?;
             let wd = unsafe { libc::inotify_add_watch(self.fd, c.as_ptr(), mask) };
             if wd < 0 {
-                return Err(std::io::Error::last_os_error());
+                return Err(watch_error(std::io::Error::last_os_error(), abs));
             }
             self.watches.insert(
                 wd,
@@ -764,6 +786,27 @@ mod tests {
         }
         assert_eq!(changed_snapshot(&old, &new), vec!["!".to_string()]);
     }
+    /// `inotify_add_watch` reports a spent watch budget as `ENOSPC`, whose default text names the
+    /// disk. The message has to name the knob instead, and every other errno has to pass through
+    /// unchanged - a blanket rewrite of every watch failure would hide a real missing directory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_spent_watch_budget_names_the_sysctl_and_other_errors_pass_through() {
+        let full = watch_error(
+            std::io::Error::from_raw_os_error(libc::ENOSPC),
+            Path::new("/tmp/repo/src"),
+        );
+        let text = full.to_string();
+        assert!(text.contains("max_user_watches"), "{text}");
+        assert!(text.contains("/tmp/repo/src"), "{text}");
+        assert!(text.contains("sysctl"), "{text}");
+
+        let other = std::io::Error::from_raw_os_error(libc::EACCES);
+        let same = watch_error(other, Path::new("/tmp/repo"));
+        assert_eq!(same.raw_os_error(), Some(libc::EACCES));
+        assert_eq!(same.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
     #[test]
     fn a_polling_snapshot_sees_a_new_and_a_removed_file() {
         let dir = std::env::temp_dir().join(format!("gesta-watch-test-{}", std::process::id()));
