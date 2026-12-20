@@ -44,6 +44,18 @@ impl SparseScope {
             if pattern.is_empty() {
                 continue;
             }
+            // A token scope reads `!pattern` as a deny rule. A sparse pattern does not, and never
+            // has: the `!` stayed in the string, matched no path, and the scope silently admitted
+            // nothing. Measured: `sparse set '!src'` reported `working tree clean (0 files tracked)`
+            // over two tracked files. Refused rather than silently wrong, because a person who
+            // typed it meant an exclusion and would have got an empty repository.
+            if pattern.starts_with('!') {
+                return Err(bad(format!(
+                    "invalid sparse pattern {:?}: a sparse scope lists the paths to keep; it has \
+                     no '!' exclusion rule, so name the paths you want instead",
+                    pattern
+                )));
+            }
             if pattern.starts_with('/')
                 || pattern.contains('\\')
                 || pattern.split('/').any(|component| component == "..")
@@ -440,6 +452,31 @@ fn remove_out_of_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_negated_sparse_pattern_is_refused_rather_than_silently_matching_nothing() {
+        // A token scope reads `!pattern` as a deny rule. A sparse scope never did: the `!` stayed in
+        // the string, matched no path, and the scope silently admitted nothing. Measured by hand:
+        // `sparse set '!src'` reported `working tree clean (0 files tracked)` over two tracked
+        // files - a person asking to exclude one directory and getting an empty repository.
+        for raw in ["!src", "!docs/**", "!,src"] {
+            let err = match SparseScope::parse(raw) {
+                Ok(s) => panic!("{raw:?} was accepted as {:?}", s.patterns),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains("no '!' exclusion rule"),
+                "the refusal must say why: {err}"
+            );
+        }
+        // A deny rule mixed with an allow is refused too: the allow would be honoured and the deny
+        // silently dropped, which is the same wrong answer in a quieter shape.
+        assert!(SparseScope::parse("src,!api").is_err());
+        assert_eq!(
+            SparseScope::parse("src,api").unwrap().patterns,
+            vec!["src", "api"]
+        );
+    }
+
     #[test]
     fn sparse_patterns_reject_paths_that_escape_the_repository() {
         for invalid in ["../secret", "/etc/passwd", "docs/../secret", "src\\file"] {
