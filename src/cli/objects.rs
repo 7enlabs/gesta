@@ -214,17 +214,16 @@ pub fn cmd_fetch_tree(
                     wire += 1;
                 }
             }
-            Err(batch_error) if batch.len() == 1 => {
-                // Older servers need not have the batch route. The single-object endpoint remains
-                // the compatibility fallback for those servers, and the original error surfaces if
-                // it also fails.
-                let id = &batch[0];
-                let (bytes, from_cache) =
-                    object_bytes(dest, remote, id, token).map_err(|_| batch_error)?;
-                if !from_cache {
-                    wire += 1;
+            Err(batch_error) if batch_error.to_string().contains("no batched object route") => {
+                // Older servers need not have the batch route. Fall back to the single-object
+                // endpoint for this whole batch; an auth or malformed response stays an error.
+                for id in batch {
+                    let (bytes, from_cache) = object_bytes(dest, remote, id, token)?;
+                    if !from_cache {
+                        wire += 1;
+                    }
+                    contents.insert(id.clone(), bytes);
                 }
-                contents.insert(id.clone(), bytes);
             }
             Err(batch_error) => return Err(batch_error),
         }

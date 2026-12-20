@@ -806,11 +806,13 @@ pub fn fetch_objects_batch(
     let url = format!("{}/v1/objects", base.trim_end_matches('/'));
     let (status, response) = request_with_headers("POST", &url, &headers, Some(&body))?;
     if status != 200 {
-        return Err(crate::bad(format!(
-            "the remote answered {} for an object batch: {}",
-            status,
-            String::from_utf8_lossy(&response).trim()
-        )));
+        let detail = String::from_utf8_lossy(&response).trim().to_string();
+        let message = if status == 404 || status == 405 {
+            format!("the remote has no batched object route (status {status}): {detail}")
+        } else {
+            format!("the remote answered {status} for an object batch: {detail}")
+        };
+        return Err(crate::bad(message));
     }
     let text = std::str::from_utf8(&response)
         .map_err(|_| crate::bad("the remote returned non-UTF-8 object batch JSON".to_string()))?;
