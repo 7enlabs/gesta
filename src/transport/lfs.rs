@@ -276,13 +276,21 @@ pub fn lock(
     let at = _now;
     // Reclaim only an expired lock on this path. A stale row must not block the next owner
     // forever after a client disappears, but a live lease remains exclusive.
+    //
+    // Reclaim, read and claim are one IMMEDIATE transaction. As three statements they each took
+    // their own write lock: two clients claiming the same expired path both deleted, both saw no
+    // row, and the loser's INSERT failed on the UNIQUE `path` index with a constraint message
+    // instead of "already locked by". IMMEDIATE takes the write lock up front, so the second
+    // client waits, then reads the first client's live row.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("could not start the lock transaction: {}", e))?;
     let cutoff = at.saturating_sub(LOCK_LEASE_SECS);
-    conn.execute(
+    tx.execute(
         "DELETE FROM lfs_locks WHERE path = ?1 AND locked_at <= ?2",
         rusqlite::params![path, cutoff],
     )
     .map_err(|e| format!("could not reclaim expired lock: {}", e))?;
-    let existing: Option<(String, String, Option<String>, i64)> = conn
+    let existing: Option<(String, String, Option<String>, i64)> = tx
         .query_row(
             "SELECT id, owner, refname, locked_at FROM lfs_locks WHERE path = ?1",
             rusqlite::params![path],
@@ -305,11 +313,13 @@ pub fn lock(
         return Err(format!("{} is already locked by {}", path, held_by));
     }
     let id = lock_id(path, at);
-    conn.execute(
+    tx.execute(
         "INSERT INTO lfs_locks(id, path, owner, refname, locked_at) VALUES(?1, ?2, ?3, ?4, ?5)",
         rusqlite::params![id, path, owner, refname, at],
     )
     .map_err(|e| format!("could not record the lock: {}", e))?;
+    tx.commit()
+        .map_err(|e| format!("could not commit the lock: {}", e))?;
     Ok(Lock {
         id,
         path: path.to_string(),
@@ -602,6 +612,85 @@ mod tests {
         );
         let _ = lock(&conn, "stale.bin", "alice", None, start).unwrap();
         assert_eq!(lock_blocking(&conn, "stale.bin", "bob", now).unwrap(), None);
+    }
+
+    /// Two clients claiming the same path whose lock has expired must not see a UNIQUE
+    /// constraint violation. The old code ran DELETE, SELECT and INSERT as three autocommit
+    /// statements: both clients deleted the expired row, both read nothing, and the loser's
+    /// INSERT hit the UNIQUE index on `path` instead of being told who holds the lock.
+    ///
+    /// Runs on a file store because the failure needs two connections; `Connection::open_in_memory`
+    /// gives each caller a private database and no race. This test did not fail against the
+    /// three-statement version: the window between its SELECT and its INSERT is too narrow to hit
+    /// from two threads. It pins the outcome, not the shape - the transaction is the fix, and the
+    /// structural argument for it is in the comment on `lock()`.
+    #[test]
+    fn two_clients_claiming_one_expired_lock_never_see_a_constraint_error() {
+        let dir = std::env::temp_dir().join(format!("gesta-lock-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("store.db");
+        {
+            let conn = Connection::open(&store).unwrap();
+            crate::store::init_schema(&conn).unwrap();
+            crate::store::migrate(&conn).unwrap();
+        }
+        let at = 1_700_000_000;
+        let rounds = 300;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut offenders: Vec<String> = Vec::new();
+        for round in 0..rounds {
+            // A dead client left a lock behind, older than the lease.
+            {
+                let conn = Connection::open(&store).unwrap();
+                conn.execute(
+                    "INSERT OR REPLACE INTO lfs_locks(id, path, owner, refname, locked_at) VALUES('dead', 'shared.bin', 'gone', NULL, ?1)",
+                    rusqlite::params![at - LOCK_LEASE_SECS - 1],
+                )
+                .unwrap();
+            }
+            let store_a = store.clone();
+            let store_b = store.clone();
+            let bar_a = barrier.clone();
+            let bar_b = barrier.clone();
+            let a = std::thread::spawn(move || {
+                let conn = Connection::open(store_a).unwrap();
+                bar_a.wait();
+                conn.busy_timeout(std::time::Duration::from_millis(5_000))
+                    .unwrap();
+                lock(&conn, "shared.bin", "alice", None, at).map(|l| l.owner)
+            });
+            let b = std::thread::spawn(move || {
+                let conn = Connection::open(store_b).unwrap();
+                bar_b.wait();
+                conn.busy_timeout(std::time::Duration::from_millis(5_000))
+                    .unwrap();
+                lock(&conn, "shared.bin", "bob", None, at).map(|l| l.owner)
+            });
+            for r in [a.join().unwrap(), b.join().unwrap()] {
+                if let Err(e) = r {
+                    let lower = e.to_lowercase();
+                    if !lower.contains("already locked by") {
+                        offenders.push(format!("round {}: {}", round, e));
+                    }
+                }
+            }
+        }
+        let conn = Connection::open(&store).unwrap();
+        let holders: Vec<String> = conn
+            .prepare("SELECT owner FROM lfs_locks WHERE path = 'shared.bin'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "a losing claimant must be told who holds the lock, not handed a constraint error: {:?}",
+            offenders
+        );
+        assert_eq!(holders.len(), 1, "one path keeps exactly one lock row");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
