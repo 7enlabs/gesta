@@ -462,13 +462,16 @@ fn bundle_locked_path(
     conn: &rusqlite::Connection,
     bundle: &Bundle,
     who: &str,
-) -> Result<Option<(String, String)>, ApplyError> {
+) -> ZResult<Option<String>> {
     let now = crate::support::clock::unix_now();
     for (_, path, _, _) in &bundle.files {
-        if let Some(blocker) = crate::transport::lfs::lock_blocking(conn, path, who, now)
-            .map_err(|e| ApplyError::Other(Box::new(e)))?
+        if let Some((locked_path, holder)) =
+            crate::transport::lfs::lock_blocking(conn, path, who, now)?
         {
-            return Ok(Some(blocker));
+            return Ok(Some(format!(
+                "{} is locked by {}; unlock it or push from the owner",
+                locked_path, holder
+            )));
         }
     }
     Ok(None)
@@ -554,22 +557,19 @@ pub(super) fn receive_bundle_stream<R: std::io::Read + Send>(
         }
     }
 
-    if let Some((locked_path, holder)) = bundle_locked_path(&conn, &bundle, who)? {
-        return Err(ApplyError::Rejected(format!(
-            "{} is locked by {}; unlock it or push from the owner",
-            locked_path, holder
-        )));
-    }
-
     let applied = match remote::apply_bundle_checked(
         &conn,
         &bundle,
         remote::HeadExpect::of(previous.as_deref()),
+        &|tx, b| bundle_locked_path(tx, b, who),
     ) {
         Ok(n) => n,
         Err(e) => {
             if let Some(moved) = e.downcast_ref::<remote::HeadMoved>() {
                 return Err(ApplyError::Rejected(moved.message.clone()));
+            }
+            if let Some(locked) = e.downcast_ref::<remote::LockBlocked>() {
+                return Err(ApplyError::Rejected(locked.message.clone()));
             }
             // Not a moved head, so it is the apply itself that failed; `From` decides whether that
             // is a busy store or a real refusal.
@@ -744,13 +744,6 @@ pub(super) fn receive_bundle(
         }
     }
 
-    if let Some((locked_path, holder)) = bundle_locked_path(&conn, &bundle, who)? {
-        return Err(ApplyError::Rejected(format!(
-            "{} is locked by {}; unlock it or push from the owner",
-            locked_path, holder
-        )));
-    }
-
     let previous = branch_head(&conn, branch)?;
 
     // Apply and check in one writing transaction. The expectation is the head this request read
@@ -761,11 +754,15 @@ pub(super) fn receive_bundle(
         &conn,
         &bundle,
         remote::HeadExpect::of(previous.as_deref()),
+        &|tx, b| bundle_locked_path(tx, b, who),
     ) {
         Ok(n) => n,
         Err(e) => {
             if let Some(moved) = e.downcast_ref::<remote::HeadMoved>() {
                 return Err(ApplyError::Rejected(moved.message.clone()));
+            }
+            if let Some(locked) = e.downcast_ref::<remote::LockBlocked>() {
+                return Err(ApplyError::Rejected(locked.message.clone()));
             }
             // Not a moved head, so it is the apply itself that failed; `From` decides whether that
             // is a busy store or a real refusal.
