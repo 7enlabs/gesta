@@ -800,7 +800,15 @@ fn scan_with_cache_opts_paths(
     let descend_conventions =
         descend_conventions || crate::repo_dir(root).join("track-conventions").exists();
     let scope = crate::store::sparse::SparseScope::load(conn)?;
-    let sparse = (!scope.is_empty()).then_some(&scope);
+    // A named path wins over the scope. The scope exists to skip work nobody asked for, and
+    // `--path` is somebody asking for one file by name: applying both meant
+    // `changeset create x --path a.txt` answered "nothing to snapshot" over an edited file the
+    // caller had named, with no way forward but `sparse clear`.
+    let sparse = if descend_paths.is_empty() {
+        (!scope.is_empty()).then_some(&scope)
+    } else {
+        None
+    };
     let (walked, skipped_dirs) = if descend_conventions {
         crate::store::walk::scan_files_all(root, rules, &excluded)?
     } else if descend_paths.is_empty() {
@@ -1411,6 +1419,56 @@ mod tests {
         let known = Known::Map(load_cache(&conn).unwrap());
         prune_cache(&conn, &[], &mut { known }, None).unwrap();
         assert!(load_cache(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_named_path_is_read_even_when_the_sparse_scope_excludes_it() {
+        // The scope answers "which files may the walk read", and a named path is the caller
+        // answering that question themselves. Applying both made
+        // `changeset create x --path a.txt --commit` report "nothing to snapshot: working tree
+        // matches branch main" over a file that was edited and named, with no way forward but
+        // `sparse clear`.
+        let root = tmpdir("sparse_named_path");
+        fs::create_dir_all(root.join("api")).unwrap();
+        fs::write(root.join("api/keep.txt"), "keep\n").unwrap();
+        fs::write(root.join("outside.txt"), "edited\n").unwrap();
+        let conn = mem_db();
+        let rules = IgnoreRules::with_defaults(&[]);
+        let attrs = crate::support::attributes::Rules::default();
+        scan_with_cache(&conn, &root, &rules, &attrs).unwrap();
+        crate::store::sparse::SparseScope {
+            patterns: vec!["api".into()],
+        }
+        .save(&conn)
+        .unwrap();
+
+        // No scope change, no named path: the scope still narrows the scan.
+        let scoped = scan_with_cache(&conn, &root, &rules, &attrs).unwrap();
+        assert_eq!(
+            scoped
+                .files
+                .iter()
+                .map(|f| f.rel.as_str())
+                .collect::<Vec<_>>(),
+            vec!["api/keep.txt"],
+            "the scope must still narrow an unscoped scan"
+        );
+
+        // A named path outside the scope is read, because that is what naming it means.
+        let named =
+            scan_with_cache_paths(&conn, &root, &rules, &attrs, &["outside.txt".to_string()])
+                .unwrap();
+        // The walk may return more than the named path; the commit filters to what was named.
+        // What matters is that the named file was read at all.
+        assert!(
+            named.files.iter().any(|f| f.rel == "outside.txt"),
+            "a named path outside the sparse scope was not read: {:?}",
+            named
+                .files
+                .iter()
+                .map(|f| f.rel.as_str())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
