@@ -141,14 +141,18 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
     // between the live-set snapshot and removal of an object's external bytes.
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let root = db_root(conn);
-    let mut reachable: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 16-byte prefixes, not 64-character names: this set holds every live object, and on a
+    // million-object store the difference is the difference between a gc that fits beside the
+    // store and one that does not. See `store::liveset`.
+    let mut reachable = crate::store::liveset::LiveSet::new();
 
     // Commits and their trees.
     let mut stmt = conn.prepare("SELECT id FROM changesets WHERE status = 'committed'")?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
     for row in rows {
         let cs = row?;
-        reachable.insert(cs.clone());
+        // Changeset ids are live references the delete loop never tests: only objects are compared
+        // against the set. Keeping them here would put a non-hash in a prefix set.
         let tree = tree_at(conn, &cs)?;
         for (_, hash) in tree {
             reachable.insert(hash);
@@ -160,7 +164,8 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
     for row in rows {
         let cs = row?;
-        reachable.insert(cs.clone());
+        // Changeset ids are live references the delete loop never tests: only objects are compared
+        // against the set. Keeping them here would put a non-hash in a prefix set.
         let tree = tree_at(conn, &cs)?;
         for (_, hash) in tree {
             reachable.insert(hash);
@@ -185,14 +190,11 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
         }
     }
 
-    // Branch heads.
-    let mut stmt = conn.prepare("SELECT head FROM branches WHERE head IS NOT NULL")?;
-    let rows = stmt.query_map([], |r| r.get::<_, Option<String>>(0))?;
-    for row in rows {
-        if let Some(h) = row? {
-            reachable.insert(h);
-        }
-    }
+    // Branch heads name changesets, not objects, and every committed or pending changeset is
+    // already collected above the same way a tag is. They used to be inserted here, which put a
+    // changeset id into a set that is only ever asked about object names: an entry that could never
+    // match, carried for nothing. The delete loop below tests object hashes only, so nothing is lost.
+    let _ = "branch heads and tags name changesets, which the changeset queries above collect";
 
     // Tags point at changesets, which are already reachable through the branch walk, so there
     // is nothing extra to collect here. The table has no hash column; reading one is a mistake
@@ -221,13 +223,31 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    let mut pending: Vec<String> = reachable.iter().cloned().collect();
-    while let Some(hash) = pending.pop() {
-        if let Some(base) = bases.get(&hash) {
-            if reachable.insert(base.clone()) {
-                pending.push(base.clone());
+    // The fixed point, reached by scanning the edges rather than by a queue of names: the set holds
+    // prefixes and the map is keyed by full names, so a queue would have to carry the full name back
+    // out of the set. Scanning is one pass per chain depth, and a delta chain is short (the depth
+    // cap refuses anything past `MAX_DELTA_DEPTH`), while a queue would need the full-name mapping
+    // this set deliberately does not keep. Inserting before the next pass bounds a malformed cycle.
+    loop {
+        let mut added = false;
+        for (hash, base) in &bases {
+            if reachable.contains(hash) && reachable.insert(base.clone()) {
+                added = true;
             }
         }
+        if !added {
+            break;
+        }
+    }
+
+    // A name this code cannot turn into a prefix is not "not live": it is a row this binary does not
+    // understand, and deleting its object would be a decision made on a parse failure. Say so and
+    // stop, before anything is removed.
+    if let Some(bad_name) = reachable.unparsable().first() {
+        return Err(bad(format!(
+            "gc found an object name it cannot parse, so it will delete nothing: {:?}",
+            bad_name
+        )));
     }
 
     // Delete every object not in the reachable set.

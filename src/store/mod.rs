@@ -13,6 +13,7 @@ pub mod fuse_mount;
 // run on every platform, which is the point of keeping it unconditional.
 pub mod gitobj;
 pub mod gitpack;
+pub mod liveset;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod nfs;
 pub mod object_cache;
