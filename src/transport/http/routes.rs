@@ -709,8 +709,29 @@ pub fn route(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            match crate::transport::lfs::lock(&conn, &path, &who, refname.as_deref(), at) {
-                Ok(l) => {
+            match crate::transport::lfs::lock_audited(&conn, &path, &who, refname.as_deref(), at) {
+                Ok(outcome) => {
+                    // A lock that disappears because its holder never came back is a decision the
+                    // server made, not an accident of the clock. The holder is gone, so this line
+                    // is the only account of why the path changed hands.
+                    if let Some(dead) = &outcome.reclaimed {
+                        crate::support::audit::record_with(
+                            root,
+                            &crate::support::audit::Event {
+                                who: &who,
+                                decision: crate::support::audit::Decision::Allowed,
+                                action: "git-lfs-reclaim",
+                                target: &path,
+                                reason: &format!(
+                                    "lease expired: previous holder {} locked at {}",
+                                    dead.owner, dead.locked_at
+                                ),
+                                remote: None,
+                            },
+                            forward,
+                        );
+                    }
+                    let l = outcome.lock;
                     log_access(root, &who, "git-lfs-lock", &path, "taken");
                     let body = format!("{{\"lock\":{}}}", crate::transport::lfs::one_json(&l));
                     Response::ok_with_type(body.into_bytes(), "application/vnd.git-lfs+json")

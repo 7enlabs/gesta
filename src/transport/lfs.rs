@@ -263,6 +263,10 @@ pub fn lock_id(path: &str, at: i64) -> String {
 }
 
 /// Claim a path. Returns the lock, or the existing lock when this owner already holds it.
+///
+/// Routes call `lock_audited`, which also reports the expired lock it dropped. This wrapper stays
+/// for tests, which care about the lock and not about the audit line.
+#[cfg(test)]
 pub fn lock(
     conn: &Connection,
     path: &str,
@@ -270,6 +274,26 @@ pub fn lock(
     refname: Option<&str>,
     _now: i64,
 ) -> Result<Lock, String> {
+    lock_audited(conn, path, owner, refname, _now).map(|o| o.lock)
+}
+
+/// What a claim did to the row that was already there.
+pub struct LockOutcome {
+    pub lock: Lock,
+    /// The expired lock this claim removed, if there was one. A row disappearing without a record
+    /// is the one thing an operator cannot reconstruct later: the holder is gone, so nobody is
+    /// left to ask why the path changed hands.
+    pub reclaimed: Option<Lock>,
+}
+
+/// `lock`, and also report the expired lock it reclaimed so the caller can record it.
+pub fn lock_audited(
+    conn: &Connection,
+    path: &str,
+    owner: &str,
+    refname: Option<&str>,
+    _now: i64,
+) -> Result<LockOutcome, String> {
     if path.is_empty() {
         return Err("a lock needs a path".to_string());
     }
@@ -285,6 +309,23 @@ pub fn lock(
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| format!("could not start the lock transaction: {}", e))?;
     let cutoff = at.saturating_sub(LOCK_LEASE_SECS);
+    // Read the row before deleting it, inside the same transaction, so the audit line names the
+    // owner that was actually dropped rather than a guess made after the fact.
+    let reclaimed: Option<Lock> = tx
+        .query_row(
+            "SELECT id, owner, refname, locked_at FROM lfs_locks WHERE path = ?1 AND locked_at <= ?2",
+            rusqlite::params![path, cutoff],
+            |r| {
+                Ok(Lock {
+                    id: r.get(0)?,
+                    path: path.to_string(),
+                    owner: r.get(1)?,
+                    refname: r.get(2)?,
+                    locked_at: r.get(3)?,
+                })
+            },
+        )
+        .ok();
     tx.execute(
         "DELETE FROM lfs_locks WHERE path = ?1 AND locked_at <= ?2",
         rusqlite::params![path, cutoff],
@@ -302,12 +343,15 @@ pub fn lock(
         // timed out has no way to know whether it landed, so it asks again, and answering "someone
         // else has it" here would make the client report a conflict with itself.
         if held_by == owner {
-            return Ok(Lock {
-                id,
-                path: path.to_string(),
-                owner: held_by,
-                refname: rn,
-                locked_at: when,
+            return Ok(LockOutcome {
+                lock: Lock {
+                    id,
+                    path: path.to_string(),
+                    owner: held_by,
+                    refname: rn,
+                    locked_at: when,
+                },
+                reclaimed,
             });
         }
         return Err(format!("{} is already locked by {}", path, held_by));
@@ -320,12 +364,15 @@ pub fn lock(
     .map_err(|e| format!("could not record the lock: {}", e))?;
     tx.commit()
         .map_err(|e| format!("could not commit the lock: {}", e))?;
-    Ok(Lock {
-        id,
-        path: path.to_string(),
-        owner: owner.to_string(),
-        refname: refname.map(|s| s.to_string()),
-        locked_at: at,
+    Ok(LockOutcome {
+        lock: Lock {
+            id,
+            path: path.to_string(),
+            owner: owner.to_string(),
+            refname: refname.map(|s| s.to_string()),
+            locked_at: at,
+        },
+        reclaimed,
     })
 }
 
