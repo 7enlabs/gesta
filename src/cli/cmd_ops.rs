@@ -25,13 +25,16 @@ pub fn cmd_ops(limit: usize) -> ZResult<()> {
         return Ok(());
     }
     for o in ops {
+        // The marker is one column and it is the difference between a log that describes what
+        // happened and one that describes what is still true.
         println!(
-            "{:>5}  {}  {:<16} {}{}",
+            "{:>5}  {}  {:<16} {}{}{}",
             o.id,
             fmt_ts(o.created_at),
             o.kind,
             o.target.unwrap_or_default(),
-            o.detail.map(|d| format!(" ({})", d)).unwrap_or_default()
+            o.detail.map(|d| format!(" ({})", d)).unwrap_or_default(),
+            if o.undone { "  (undone)" } else { "" }
         );
     }
     Ok(())
@@ -49,6 +52,9 @@ pub fn cmd_ops_json(limit: usize) -> YResultAlias {
                     ("target", o.target.map(Json::str).unwrap_or(Json::Null)),
                     ("detail", o.detail.map(Json::str).unwrap_or(Json::Null)),
                     ("created_at", Json::int(o.created_at)),
+                    // A caller that filters the log for what is still in effect needs this field;
+                    // deriving it from the text marker is the kind of parse that breaks silently.
+                    ("undone", Json::Bool(o.undone)),
                 ])
             })
             .collect(),
