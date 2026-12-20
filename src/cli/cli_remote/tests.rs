@@ -1,5 +1,66 @@
 //! The tests for this module, kept beside the code rather than under it.
 
+/// The stranded-object count reads the parent table once, not once per ref.
+///
+/// It used to call `store::ancestors` per branch and per tag, and every one of those reads the whole
+/// changeset table. A store with 40 branches therefore answered one question with 40 full scans, and
+/// the answer is on the `gc` path, which already walks every object.
+///
+/// The fixture is three branches that share one root, so the shared part of the history must be read
+/// once. `tree_at` is cached per changeset for the same reason: the fork point's rows were read once
+/// per branch before.
+#[test]
+fn counting_stranded_objects_reads_the_history_once_whatever_the_branch_count() {
+    let mut conn = crate::store::tests::mem_db();
+    conn.execute(
+        "INSERT INTO changesets(id,message,author,created_at,status,parent,parent2,branch,generation)
+         VALUES('cs1','m','a',1,'committed',NULL,NULL,'main',1)",
+        [],
+    )
+    .unwrap();
+    let h = crate::store::put_object(&conn, "one\n").unwrap();
+    conn.execute(
+        "INSERT INTO changeset_files(changeset_id, path, old_hash, new_hash)
+         VALUES('cs1','a.txt',NULL,?1)",
+        rusqlite::params![h],
+    )
+    .unwrap();
+    // Three branches, each with its own child of cs1, so they share the root and its tree.
+    for (i, name) in ["main", "topic-a", "topic-b"].iter().enumerate() {
+        let id = format!("cs{}", i + 2);
+        conn.execute(
+            "INSERT INTO changesets(id,message,author,created_at,status,parent,parent2,branch,generation)
+             VALUES(?1,'m','a',?2,'committed','cs1',NULL,'main',2)",
+            rusqlite::params![id, (i + 2) as i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO changeset_files(changeset_id, path, old_hash, new_hash)
+             VALUES(?1,?2,NULL,?3)",
+            rusqlite::params![id, format!("{name}.txt"), h],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE branches SET head = ?1 WHERE name = ?2",
+            rusqlite::params![id, name],
+        )
+        .unwrap();
+    }
+
+    let statements = crate::store::statements_during_for_test(&mut conn, |c| {
+        let (count, _bytes) = unreachable_but_kept(c).unwrap();
+        assert_eq!(count, 0, "every object here is reachable from some branch");
+    });
+    // One read for the parent map, one for the branches, one for the tags, one for the objects, and
+    // one tree read per distinct changeset (cs1 is shared). A per-branch ancestry read would put the
+    // parent-table query in here three times, and the shared root's tree twice.
+    assert!(
+        statements <= 12,
+        "the stranded count ran {statements} statements for 3 branches; it must not scale with the \
+         branch count"
+    );
+}
+
 #[test]
 fn a_committed_change_is_reachable_with_no_branch_naming_it() {
     // Deleting a branch and then running `gc` reports "0 removed", which reads like a bug. It is
