@@ -458,6 +458,25 @@ fn check_expect_head(
     Ok(())
 }
 
+fn bundle_locked_path(
+    conn: &rusqlite::Connection,
+    bundle: &Bundle,
+    who: &str,
+) -> ZResult<Option<String>> {
+    let now = crate::support::clock::unix_now();
+    for (_, path, _, _) in &bundle.files {
+        if let Some((locked_path, holder)) =
+            crate::transport::lfs::lock_blocking(conn, path, who, now)?
+        {
+            return Ok(Some(format!(
+                "{} is locked by {}; unlock it or push from the owner",
+                locked_path, holder
+            )));
+        }
+    }
+    Ok(None)
+}
+
 /// Stream a bundle from a chunked request body directly into the store.
 /// Reads chunked transfer encoding, zlib-decompresses, and applies incrementally.
 /// Avoids holding the entire bundle in memory at once.
@@ -542,11 +561,15 @@ pub(super) fn receive_bundle_stream<R: std::io::Read + Send>(
         &conn,
         &bundle,
         remote::HeadExpect::of(previous.as_deref()),
+        &|tx, b| bundle_locked_path(tx, b, who),
     ) {
         Ok(n) => n,
         Err(e) => {
             if let Some(moved) = e.downcast_ref::<remote::HeadMoved>() {
                 return Err(ApplyError::Rejected(moved.message.clone()));
+            }
+            if let Some(locked) = e.downcast_ref::<remote::LockBlocked>() {
+                return Err(ApplyError::Rejected(locked.message.clone()));
             }
             // Not a moved head, so it is the apply itself that failed; `From` decides whether that
             // is a busy store or a real refusal.
@@ -731,11 +754,15 @@ pub(super) fn receive_bundle(
         &conn,
         &bundle,
         remote::HeadExpect::of(previous.as_deref()),
+        &|tx, b| bundle_locked_path(tx, b, who),
     ) {
         Ok(n) => n,
         Err(e) => {
             if let Some(moved) = e.downcast_ref::<remote::HeadMoved>() {
                 return Err(ApplyError::Rejected(moved.message.clone()));
+            }
+            if let Some(locked) = e.downcast_ref::<remote::LockBlocked>() {
+                return Err(ApplyError::Rejected(locked.message.clone()));
             }
             // Not a moved head, so it is the apply itself that failed; `From` decides whether that
             // is a busy store or a real refusal.

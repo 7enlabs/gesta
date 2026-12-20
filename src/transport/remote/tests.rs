@@ -1201,21 +1201,27 @@ fn a_push_prepared_against_a_head_the_branch_left_writes_nothing() {
     // "prepared against a1" and must be refused, with its changeset absent: the check happens
     // inside the writing transaction, so there is nothing to roll back afterwards.
     let dest = mem_db();
-    apply_bundle_checked(&dest, &bundle_of(&source_with(&["a1"])), HeadExpect::Empty).unwrap();
+    apply_bundle_checked(
+        &dest,
+        &bundle_of(&source_with(&["a1"])),
+        HeadExpect::Empty,
+        &|_, _| Ok(None),
+    )
+    .unwrap();
     assert_eq!(
         crate::store::branch_head(&dest, "main").unwrap().as_deref(),
         Some("a1")
     );
 
     let b = bundle_of(&source_with(&["a1", "b1"]));
-    apply_bundle_checked(&dest, &b, HeadExpect::At("a1")).unwrap();
+    apply_bundle_checked(&dest, &b, HeadExpect::At("a1"), &|_, _| Ok(None)).unwrap();
     assert_eq!(
         crate::store::branch_head(&dest, "main").unwrap().as_deref(),
         Some("b1")
     );
 
     let stale = bundle_of(&source_with(&["a1", "c1"]));
-    let err = apply_bundle_checked(&dest, &stale, HeadExpect::At("a1"))
+    let err = apply_bundle_checked(&dest, &stale, HeadExpect::At("a1"), &|_, _| Ok(None))
         .expect_err("a push prepared against a1 must not land once the branch is at b1");
     assert!(
         err.downcast_ref::<HeadMoved>().is_some(),
@@ -1244,16 +1250,23 @@ fn a_push_that_does_not_contain_the_branch_head_writes_nothing() {
     // in costume. The expectation matches, so only the fast-forward rule stands in the way, and it
     // has to refuse before the head moves rather than put it back afterwards.
     let dest = mem_db();
-    apply_bundle_checked(&dest, &bundle_of(&source_with(&["a1"])), HeadExpect::Empty).unwrap();
+    apply_bundle_checked(
+        &dest,
+        &bundle_of(&source_with(&["a1"])),
+        HeadExpect::Empty,
+        &|_, _| Ok(None),
+    )
+    .unwrap();
     apply_bundle_checked(
         &dest,
         &bundle_of(&source_with(&["a1", "b1"])),
         HeadExpect::At("a1"),
+        &|_, _| Ok(None),
     )
     .unwrap();
 
     let divergent = bundle_of(&source_with(&["a1", "d1"]));
-    let err = apply_bundle_checked(&dest, &divergent, HeadExpect::At("b1"))
+    let err = apply_bundle_checked(&dest, &divergent, HeadExpect::At("b1"), &|_, _| Ok(None))
         .expect_err("a head that does not contain b1 must not become the branch");
     assert!(
         format!("{err}").contains("which this push does not contain"),
@@ -1277,11 +1290,18 @@ fn a_push_onto_a_branch_that_already_has_a_head_needs_that_head() {
     // Empty expectation is a real expectation, not "no opinion": a client that read an empty
     // branch must not silently overwrite a branch that gained a head in the meantime.
     let dest = mem_db();
-    apply_bundle_checked(&dest, &bundle_of(&source_with(&["a1"])), HeadExpect::Empty).unwrap();
+    apply_bundle_checked(
+        &dest,
+        &bundle_of(&source_with(&["a1"])),
+        HeadExpect::Empty,
+        &|_, _| Ok(None),
+    )
+    .unwrap();
     let err = apply_bundle_checked(
         &dest,
         &bundle_of(&source_with(&["a1", "b1"])),
         HeadExpect::Empty,
+        &|_, _| Ok(None),
     )
     .expect_err("an empty expectation must not be treated as no expectation");
     assert!(
@@ -1292,4 +1312,38 @@ fn a_push_onto_a_branch_that_already_has_a_head_needs_that_head() {
         crate::store::branch_head(&dest, "main").unwrap().as_deref(),
         Some("a1")
     );
+}
+
+#[test]
+fn a_lock_check_runs_under_the_writing_transaction_and_refuses_before_any_write() {
+    // A lock taken between a pre-check and the apply must still refuse the bundle. The check is a
+    // closure that runs on the same transaction that writes, before any object or ref lands.
+    let dest = mem_db();
+    apply_bundle_checked(
+        &dest,
+        &bundle_of(&source_with(&["a1"])),
+        HeadExpect::Empty,
+        &|_, _| Ok(None),
+    )
+    .unwrap();
+    let b = bundle_of(&source_with(&["a1", "b1"]));
+    let err = apply_bundle_checked(&dest, &b, HeadExpect::At("a1"), &|_, _| {
+        Ok(Some("src/a.rs is locked by alice".to_string()))
+    })
+    .expect_err("a lock taken by another owner must refuse the push");
+    assert!(
+        err.downcast_ref::<LockBlocked>().is_some(),
+        "the refusal must be typed, got: {err}"
+    );
+    assert_eq!(
+        crate::store::branch_head(&dest, "main").unwrap().as_deref(),
+        Some("a1"),
+        "a refused push must not move the branch"
+    );
+    let landed: i64 = dest
+        .query_row("SELECT COUNT(*) FROM changesets WHERE id = 'b1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(landed, 0, "a refused push must write no changeset");
 }

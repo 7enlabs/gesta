@@ -37,7 +37,7 @@
 
 use crate::support::json::{self, Json};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 /// The pointer's first line. git-lfs compares this string exactly.
@@ -238,7 +238,11 @@ where
 //   unlocking someone else's lock is refused       unless `force`, which is the server-side override
 //                                                  git-lfs defines for an admin
 
+/// Locks older than this lease are considered abandoned and may be reclaimed.
+pub const LOCK_LEASE_SECS: i64 = 7 * 24 * 60 * 60;
+
 /// One lock, as the API returns it.
+#[derive(Debug)]
 pub struct Lock {
     pub id: String,
     pub path: String,
@@ -270,6 +274,14 @@ pub fn lock(
         return Err("a lock needs a path".to_string());
     }
     let at = _now;
+    // Reclaim only an expired lock on this path. A stale row must not block the next owner
+    // forever after a client disappears, but a live lease remains exclusive.
+    let cutoff = at.saturating_sub(LOCK_LEASE_SECS);
+    conn.execute(
+        "DELETE FROM lfs_locks WHERE path = ?1 AND locked_at <= ?2",
+        rusqlite::params![path, cutoff],
+    )
+    .map_err(|e| format!("could not reclaim expired lock: {}", e))?;
     let existing: Option<(String, String, Option<String>, i64)> = conn
         .query_row(
             "SELECT id, owner, refname, locked_at FROM lfs_locks WHERE path = ?1",
@@ -333,6 +345,32 @@ pub fn unlock(conn: &Connection, id: &str, owner: &str, force: bool) -> Result<L
         owner: held_by,
         refname: rn,
         locked_at: when,
+    })
+}
+
+/// A lock held by another owner that makes writing `path` at `at` unsafe.
+///
+/// The lock is ignored once it is older than the lease, since `lock()` reclaims it on the next
+/// claim and the holder has already been treated as gone.
+pub fn lock_blocking(
+    conn: &Connection,
+    path: &str,
+    owner: &str,
+    at: i64,
+) -> Result<Option<(String, String)>, rusqlite::Error> {
+    let cutoff = at.saturating_sub(LOCK_LEASE_SECS);
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT owner, locked_at FROM lfs_locks WHERE path = ?1",
+            rusqlite::params![path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((held_by, locked_at)) if held_by != owner && locked_at > cutoff => {
+            Some((path.to_string(), held_by))
+        }
+        _ => None,
     })
 }
 
@@ -524,6 +562,58 @@ mod tests {
     use super::*;
 
     const H: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn an_expired_lock_is_reclaimed_but_a_live_lock_stays_exclusive() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        crate::store::migrate(&conn).unwrap();
+        let start = 1_700_000_000;
+        let old = lock(&conn, "expired.bin", "alice", None, start).unwrap();
+        let now = start + LOCK_LEASE_SECS;
+        let _live = lock(&conn, "live.bin", "alice", None, now - 1).unwrap();
+        let reclaimed = lock(&conn, "expired.bin", "bob", None, now).unwrap();
+        assert_ne!(
+            old.id, reclaimed.id,
+            "the expired owner must not retain the path"
+        );
+        assert_eq!(reclaimed.owner, "bob");
+        assert!(
+            lock(&conn, "live.bin", "bob", None, now)
+                .unwrap_err()
+                .contains("already locked by alice"),
+            "a lock younger than the lease remains exclusive"
+        );
+        assert_eq!(list(&conn, None, Some("expired.bin"), None).len(), 1);
+        assert_eq!(list(&conn, None, Some("expired.bin"), None)[0].owner, "bob");
+        assert_eq!(list(&conn, None, Some("live.bin"), None)[0].owner, "alice");
+        assert_eq!(
+            lock_blocking(&conn, "live.bin", "bob", now).unwrap(),
+            Some(("live.bin".to_string(), "alice".to_string()))
+        );
+        assert_eq!(
+            lock_blocking(&conn, "live.bin", "alice", now).unwrap(),
+            None
+        );
+        assert_eq!(
+            lock_blocking(&conn, "expired.bin", "carol", now).unwrap(),
+            Some(("expired.bin".to_string(), "bob".to_string())),
+            "reclaimed lock now blocks other owners until its lease expires"
+        );
+        let _ = lock(&conn, "stale.bin", "alice", None, start).unwrap();
+        assert_eq!(lock_blocking(&conn, "stale.bin", "bob", now).unwrap(), None);
+    }
+
+    #[test]
+    fn an_owner_retry_keeps_the_original_lock_inside_its_lease() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        crate::store::migrate(&conn).unwrap();
+        let first = lock(&conn, "a.bin", "alice", None, 100).unwrap();
+        let retry = lock(&conn, "a.bin", "alice", None, 200).unwrap();
+        assert_eq!(first.id, retry.id);
+        assert_eq!(list(&conn, None, Some("a.bin"), None).len(), 1);
+    }
 
     #[test]
     fn a_pointer_round_trips_through_render_and_parse() {

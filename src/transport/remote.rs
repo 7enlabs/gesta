@@ -1150,7 +1150,7 @@ fn build_bundle_filtered(
 /// the fetched history into the local branch, not replace it. Overwriting the
 /// head here silently drops the local changesets from the branch.
 pub fn apply_bundle_opts(conn: &Connection, b: &Bundle, move_branch: bool) -> ZResult<usize> {
-    apply_bundle_guarded(conn, b, move_branch, HeadExpect::Any)
+    apply_bundle_guarded(conn, b, move_branch, HeadExpect::Any, None)
 }
 
 /// What a caller insists the branch head still is when the bundle lands.
@@ -1196,6 +1196,9 @@ impl<'a> HeadExpect<'a> {
     }
 }
 
+/// The check a push runs under its write lock: the blocking message for the bundle, if any.
+pub type LockCheck<'a> = &'a dyn Fn(&Connection, &Bundle) -> ZResult<Option<String>>;
+
 /// A bundle that arrived against a head the branch no longer has, or that would move a branch to a
 /// head not descended from it. Carries the sentence the client should read; the handler turns it
 /// into 409 so the CLI exits 6.
@@ -1203,6 +1206,21 @@ impl<'a> HeadExpect<'a> {
 pub struct HeadMoved {
     pub message: String,
 }
+
+/// A path in the bundle is locked by another owner. The message names both, so the handler can turn
+/// it into the same 409 a scope or head refusal produces.
+#[derive(Debug)]
+pub struct LockBlocked {
+    pub message: String,
+}
+
+impl std::fmt::Display for LockBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for LockBlocked {}
 
 impl std::fmt::Display for HeadMoved {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1217,6 +1235,7 @@ fn apply_bundle_guarded(
     b: &Bundle,
     move_branch: bool,
     expect: HeadExpect<'_>,
+    locked: Option<LockCheck<'_>>,
 ) -> ZResult<usize> {
     // IMMEDIATE, not the default DEFERRED. Under WAL a deferred transaction reads first and then
     // upgrades to a writer; if another writer committed in between, the upgrade fails with
@@ -1226,6 +1245,14 @@ fn apply_bundle_guarded(
     // hold until commit.
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let mut applied = 0usize;
+
+    // A lock taken by another owner is checked under the same write lock that the bundle lands
+    // under, before any object or ref is written.
+    if let Some(check) = locked {
+        if let Some(message) = check(&tx, b)? {
+            return Err(Box::new(LockBlocked { message }));
+        }
+    }
 
     for (hash, content) in &b.objects {
         let expect = hash_content(content);
@@ -1416,12 +1443,17 @@ pub fn apply_bundle(conn: &Connection, b: &Bundle) -> ZResult<usize> {
 /// Apply a bundle that arrived as a push. The branch head must still be what the pusher saw, and
 /// the head it brings must contain it; both are checked in the writing transaction, so a failure
 /// here left nothing behind. A refusal is a [HeadMoved] so the caller can answer 409.
+///
+/// `locked` runs inside that same transaction, before anything is written, and answers the first
+/// path a live lock held by another owner blocks. Checking outside the transaction left a window in
+/// which another owner could take the lock and the bundle still landed.
 pub fn apply_bundle_checked(
     conn: &Connection,
     b: &Bundle,
     expect: HeadExpect<'_>,
+    locked: LockCheck<'_>,
 ) -> ZResult<usize> {
-    apply_bundle_guarded(conn, b, true, expect)
+    apply_bundle_guarded(conn, b, true, expect, Some(locked))
 }
 
 /// Normalise a user supplied remote into a filesystem path.
