@@ -338,6 +338,19 @@ def main():
         record("unit tests", rc == 0 and m is not None,
                out[-600:] if rc != 0 else (m.group(0) if m else "no result line"))
 
+    if want("orphan-modules"):
+        # A file under src/ that no `mod` declares is not built and its tests never run. The check
+        # reads the source tree, so it catches a file added in a commit that forgot the declaration.
+        _rc, _out = sh(
+            f"{sys.executable} bench/orphan-modules.py src",
+            timeout=120,
+        )
+        record(
+            "every file under src is declared by a module",
+            _rc == 0,
+            _out[-400:] if _rc else "",
+        )
+
     if want("clippy"):
         rc, out = sh("bash -lc 'source $HOME/.cargo/env && cargo clippy --release --all-targets'")
         warns = len(re.findall(r"^warning: [a-z]", out, re.M))
