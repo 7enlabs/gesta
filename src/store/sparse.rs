@@ -98,6 +98,38 @@ impl SparseScope {
         })
     }
 
+    /// Whether a directory could contain any path admitted by this scope.
+    ///
+    /// `contains` answers one exact path. The walker needs the broader question so it can prune
+    /// whole subtrees. Plain prefixes and a literal `dir/**` cone can be matched directly; any
+    /// other glob or bare file-name pattern stays conservative because it may match below it.
+    pub fn may_match_subtree(&self, dir: &str) -> bool {
+        if self.patterns.is_empty() {
+            return true;
+        }
+        self.patterns.iter().any(|raw| {
+            let mut pattern = raw.trim_start_matches("./").trim_end_matches('/');
+            if pattern.is_empty() || pattern.starts_with('!') {
+                return true;
+            }
+            if let Some(prefix) = pattern.strip_suffix("/**") {
+                if prefix.contains(['*', '?', '[', ']']) {
+                    return true;
+                }
+                pattern = prefix;
+            } else if pattern.contains(['*', '?']) {
+                return true;
+            }
+            if !pattern.contains('/') {
+                return true;
+            }
+            self.contains(dir)
+                || pattern == dir
+                || pattern.starts_with(&format!("{dir}/"))
+                || dir.starts_with(&format!("{pattern}/"))
+        })
+    }
+
     /// Materialise this scope for `branch`. Wrapper so callers do not have to
     /// reach into the module function.
     /// Materialise this scope for `branch`. With `prune`, files the branch tracks outside the
@@ -479,6 +511,36 @@ mod tests {
         assert_eq!(SparseScope::load(&conn).unwrap(), s);
         SparseScope::clear(&conn).unwrap();
         assert!(SparseScope::load(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sparse_scope_prunes_only_subtrees_that_cannot_match() {
+        let scope = SparseScope {
+            patterns: vec!["pkg/api/**".into(), "docs/readme.md".into()],
+        };
+        assert!(!scope.may_match_subtree("pkg/web"));
+        assert!(!scope.may_match_subtree("vendor/other"));
+        assert!(scope.may_match_subtree("pkg"));
+        assert!(scope.may_match_subtree("pkg/api"));
+        assert!(scope.may_match_subtree("pkg/api/src"));
+        assert!(scope.may_match_subtree("docs"));
+        assert!(scope.may_match_subtree("docs/readme.md"));
+
+        let glob = SparseScope {
+            patterns: vec!["pkg/*/src/**".into()],
+        };
+        assert!(
+            glob.may_match_subtree("pkg/any"),
+            "non-cone glob must stay conservative"
+        );
+        let basename = SparseScope {
+            patterns: vec!["*.rs".into()],
+        };
+        assert!(
+            basename.may_match_subtree("vendor/lib"),
+            "basename glob can match at any depth"
+        );
+        assert!(SparseScope::default().may_match_subtree("anything"));
     }
 
     #[test]

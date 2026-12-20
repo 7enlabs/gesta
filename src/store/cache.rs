@@ -799,10 +799,22 @@ fn scan_with_cache_opts_paths(
     // command: `.gesta/track-conventions` present means the walk descends into all of them.
     let descend_conventions =
         descend_conventions || crate::repo_dir(root).join("track-conventions").exists();
+    let scope = crate::store::sparse::SparseScope::load(conn)?;
+    let sparse = (!scope.is_empty()).then_some(&scope);
     let (walked, skipped_dirs) = if descend_conventions {
         crate::store::walk::scan_files_all(root, rules, &excluded)?
     } else if descend_paths.is_empty() {
-        crate::store::walk::scan_files_counting_skips(root, rules, &excluded)?
+        match sparse {
+            Some(scope) => crate::store::walk::scan_files_inner(
+                root,
+                rules,
+                &excluded,
+                false,
+                &[],
+                Some(scope),
+            )?,
+            None => crate::store::walk::scan_files_counting_skips(root, rules, &excluded)?,
+        }
     } else {
         crate::store::walk::scan_files_counting_skips_scoped(root, rules, &excluded, descend_paths)?
     };
@@ -836,6 +848,11 @@ fn scan_with_cache_opts_paths(
             symlink,
         } = walked_file;
 
+        if sparse.is_some_and(|scope| !scope.contains(&rel)) {
+            // Out-of-scope paths may be absent in a sparse checkout. Preserve their stat-cache rows
+            // so widening or clearing the scope can reuse them; they are not scan results or stale.
+            continue;
+        }
         // Borrowed, not taken. Removing the row to hand its hash over measured 5 ms slower over 15
         // interleaved runs, because `remove` costs more than `get` plus a clone of forty bytes. The
         // clone stays.
@@ -1005,7 +1022,7 @@ fn scan_with_cache_opts_paths(
         (0, 0usize)
     } else {
         let t = std::time::Instant::now();
-        let pruned = prune_cache(conn, &files, &mut known)?;
+        let pruned = prune_cache(conn, &files, &mut known, sparse)?;
         (t.elapsed().as_millis(), pruned)
     };
     // A scan that wrote no row and pruned no live path has left the table equal to the tree, which is
@@ -1226,7 +1243,12 @@ pub(crate) fn load_cache(conn: &Connection) -> ZResult<FxHashMap<String, (i64, i
 ///
 /// Equal counts do not prove equal membership. Populate a temporary live set and
 /// delete stale rows by membership, including when the two counts are equal.
-fn prune_cache(conn: &Connection, files: &[ScannedFile], known: &mut Known) -> ZResult<usize> {
+fn prune_cache(
+    conn: &Connection,
+    files: &[ScannedFile],
+    known: &mut Known,
+    sparse: Option<&crate::store::sparse::SparseScope>,
+) -> ZResult<usize> {
     // Delete cache rows whose path is no longer on disk, by walking two sorted lists once.
     //
     // The old body created a temp table, inserted every live path into it, deleted the rows not in
@@ -1272,6 +1294,9 @@ fn prune_cache(conn: &Connection, files: &[ScannedFile], known: &mut Known) -> Z
             }
         }
         if live.peek() != Some(&path) {
+            if sparse.is_some_and(|scope| !scope.contains(path)) {
+                continue;
+            }
             stale.push(path);
         }
     }
@@ -1358,7 +1383,7 @@ mod tests {
         assert_eq!(loaded.len(), 2, "the fixture must reach the scan");
         let known = Known::Map(loaded);
         assert_eq!(
-            prune_cache(&conn, &files, &mut { known }).unwrap(),
+            prune_cache(&conn, &files, &mut { known }, None).unwrap(),
             2,
             "both rows left, and the caller needs the number to tell a whole table from a patched one"
         );
@@ -1381,11 +1406,73 @@ mod tests {
         );
 
         let known = Known::Map(load_cache(&conn).unwrap());
-        prune_cache(&conn, &[], &mut { known }).unwrap();
+        prune_cache(&conn, &[], &mut { known }, None).unwrap();
         assert!(load_cache(&conn).unwrap().is_empty());
         let known = Known::Map(load_cache(&conn).unwrap());
-        prune_cache(&conn, &[], &mut { known }).unwrap();
+        prune_cache(&conn, &[], &mut { known }, None).unwrap();
         assert!(load_cache(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_sparse_scan_walks_only_the_scope_and_keeps_out_of_scope_cache_rows() {
+        let root = tmpdir("sparse_rows");
+        fs::create_dir_all(root.join("api")).unwrap();
+        fs::create_dir_all(root.join("web")).unwrap();
+        fs::write(root.join("api/keep.txt"), "keep\n").unwrap();
+        fs::write(root.join("web/one.txt"), "one\n").unwrap();
+        fs::write(root.join("web/two.txt"), "two\n").unwrap();
+        let conn = mem_db();
+        let rules = IgnoreRules::with_defaults(&[]);
+        let attrs = crate::support::attributes::Rules::default();
+
+        // Prime the cache over the full tree; all three paths become cached rows.
+        let full = scan_with_cache(&conn, &root, &rules, &attrs).unwrap();
+        assert_eq!(full.files.len(), 3);
+
+        crate::store::sparse::SparseScope {
+            patterns: vec!["api".into()],
+        }
+        .save(&conn)
+        .unwrap();
+        let sparse = scan_with_cache(&conn, &root, &rules, &attrs).unwrap();
+        assert_eq!(
+            sparse
+                .files
+                .iter()
+                .map(|f| f.rel.as_str())
+                .collect::<Vec<_>>(),
+            vec!["api/keep.txt"],
+            "the scan returns only in-scope paths"
+        );
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM worktree_cache", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            rows, 3,
+            "out-of-scope cache rows must survive a sparse scan"
+        );
+
+        // Narrowing further to a path that matches nothing must not delete the cached rows either.
+        crate::store::sparse::SparseScope {
+            patterns: vec!["missing".into()],
+        }
+        .save(&conn)
+        .unwrap();
+        let empty = scan_with_cache(&conn, &root, &rules, &attrs).unwrap();
+        assert!(empty.files.is_empty());
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM worktree_cache", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            rows, 3,
+            "out-of-scope rows are preserved by every sparse scan"
+        );
+
+        // Clearing the scope restores the full scan from the preserved rows.
+        crate::store::sparse::SparseScope::clear(&conn).unwrap();
+        let clear = scan_with_cache(&conn, &root, &rules, &attrs).unwrap();
+        assert_eq!(clear.files.len(), 3);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
