@@ -348,6 +348,32 @@ pub fn unlock(conn: &Connection, id: &str, owner: &str, force: bool) -> Result<L
     })
 }
 
+/// A lock held by another owner that makes writing `path` at `at` unsafe.
+///
+/// The lock is ignored once it is older than the lease, since `lock()` reclaims it on the next
+/// claim and the holder has already been treated as gone.
+pub fn lock_blocking(
+    conn: &Connection,
+    path: &str,
+    owner: &str,
+    at: i64,
+) -> Option<(String, String)> {
+    let cutoff = at.saturating_sub(LOCK_LEASE_SECS);
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT owner, locked_at FROM lfs_locks WHERE path = ?1",
+            rusqlite::params![path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    match row {
+        Some((held_by, locked_at)) if held_by != owner && locked_at > cutoff => {
+            Some((path.to_string(), held_by))
+        }
+        _ => None,
+    }
+}
+
 /// Locks, newest first, narrowed by the filters the caller asked for.
 ///
 /// The spec defines three: `path`, `id` and `cursor`. They are separate columns and have to stay
@@ -561,6 +587,18 @@ mod tests {
         assert_eq!(list(&conn, None, Some("expired.bin"), None).len(), 1);
         assert_eq!(list(&conn, None, Some("expired.bin"), None)[0].owner, "bob");
         assert_eq!(list(&conn, None, Some("live.bin"), None)[0].owner, "alice");
+        assert_eq!(
+            lock_blocking(&conn, "live.bin", "bob", now),
+            Some(("live.bin".to_string(), "alice".to_string()))
+        );
+        assert_eq!(lock_blocking(&conn, "live.bin", "alice", now), None);
+        assert_eq!(
+            lock_blocking(&conn, "expired.bin", "carol", now),
+            Some(("expired.bin".to_string(), "bob".to_string())),
+            "reclaimed lock now blocks other owners until its lease expires"
+        );
+        let _ = lock(&conn, "stale.bin", "alice", None, start).unwrap();
+        assert_eq!(lock_blocking(&conn, "stale.bin", "bob", now), None);
     }
 
     #[test]

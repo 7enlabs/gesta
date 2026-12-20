@@ -88,11 +88,12 @@ lossless and leaves the missing object visible; inventing bytes for it would be 
   optional ref and a timestamp. A lock older than seven days is reclaimed when that path is next
   claimed, so a client that disappears does not block the path forever; a retry by the same owner
   inside the lease keeps the original lock. Releasing a path somebody else holds needs `force`, which is the
-  server-side override git-lfs defines. What is **not** here: the owner is whoever the request named
+  server-side override git-lfs defines. A push whose bundle changes a path held by another owner is
+  refused; the lock does not yet declare `locking` attributes, so clients are not told which paths need
+  a lock before editing, and Git smart-HTTP `receive-pack` is not covered by this bundle-path check.
+  What is **not** here: the owner is whoever the request named
   in an `Authorization` header, so on a server with auth turned off every client is `anonymous` and a
-  lock cannot tell two people apart; there is no `locking` declaration in `.gitattributes` handling, so
-  a client is never told which paths need a lock before it edits them; and a lock does not block a
-  push, because nothing in the push path reads the table.
+  lock cannot tell two people apart.
 - **`expires_at` is not enforced on read.** The value is emitted because a strict client rejects a
   response without it, and the object route does not check it afterwards. A leaked href works until
   the process stops, which is the same lifetime as a plain clone URL.
