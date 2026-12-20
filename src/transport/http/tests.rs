@@ -861,6 +861,89 @@ fn a_bundle_push_changing_a_path_locked_by_another_owner_is_refused() {
 }
 
 #[test]
+fn a_stream_push_changing_a_path_locked_by_another_owner_is_refused() {
+    // The streaming route decodes into the store before the lock check runs (see the note on
+    // `receive_bundle_stream`), so this test fixes the observable contract: the refusal names the
+    // path and holder, and the branch does not move. Objects decoded before the refusal are not
+    // reachable from any branch.
+    let src = std::env::temp_dir().join(format!("gesta-stream-lock-src-{}", std::process::id()));
+    let dst = std::env::temp_dir().join(format!("gesta-stream-lock-dst-{}", std::process::id()));
+    for d in [&src, &dst] {
+        let _ = std::fs::remove_dir_all(d);
+        std::fs::create_dir_all(d.join(".gesta")).unwrap();
+    }
+    for d in [&src, &dst] {
+        let conn = crate::store::open_db(d).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        crate::store::migrate(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+    }
+    let body = {
+        let conn = crate::store::open_db(&src).unwrap();
+        std::fs::create_dir_all(src.join("src")).unwrap();
+        std::fs::write(src.join("src/a.rs"), "fn a() {}\n").unwrap();
+        let cs = crate::repo::create_changeset(&conn, &src, "add a", "t")
+            .unwrap()
+            .expect("one file is a changeset");
+        crate::repo::commit_one(&conn, &cs.id).unwrap();
+        crate::transport::remote::build_bundle(&conn, "main", &std::collections::HashSet::new())
+            .unwrap()
+            .encode()
+            .unwrap()
+    };
+    {
+        let conn = crate::store::open_db(&dst).unwrap();
+        crate::transport::lfs::lock(
+            &conn,
+            "src/a.rs",
+            "alice",
+            None,
+            crate::support::clock::unix_now(),
+        )
+        .unwrap();
+    }
+    let g = grant_to(&[]);
+    let err = receive_bundle_stream(
+        &dst,
+        "main",
+        std::io::Cursor::new(body.clone()),
+        "bob",
+        Some(&g),
+        None,
+    )
+    .expect_err("a stream push touching another owner's lock must be refused")
+    .to_string();
+    assert!(
+        err.contains("src/a.rs") && err.contains("alice"),
+        "the stream refusal must name the path and holder: {err}"
+    );
+    let conn = crate::store::open_db(&dst).unwrap();
+    assert!(
+        crate::store::branch_head(&conn, "main").unwrap().is_none(),
+        "a refused stream push must not move the branch"
+    );
+    let out = receive_bundle_stream(
+        &dst,
+        "main",
+        std::io::Cursor::new(body),
+        "alice",
+        Some(&g),
+        None,
+    );
+    assert!(
+        out.is_ok(),
+        "the holder must still be able to stream-push: {:?}",
+        out.map_err(|e| e.to_string())
+    );
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&dst);
+}
+
+#[test]
 fn a_push_prepared_against_another_head_is_refused_without_reading_the_bundle() {
     // Scion principle 5: the push says which head it was prepared against and the server compares
     // before anything else. The body here is not a bundle at all, so reaching the decoder would
