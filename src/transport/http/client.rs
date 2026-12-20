@@ -769,6 +769,112 @@ pub(crate) fn complete_body(head_text: &str, payload: Vec<u8>) -> ZResult<Vec<u8
     }
     Ok(payload[..want].to_vec())
 }
+/// Fetch bounded object batches in one request per batch from `/v1/objects`.
+///
+/// Each response item is verified against the requested content address before it is returned;
+/// the server's JSON and base64 are untrusted input. Missing/duplicate/unrequested IDs fail closed.
+pub fn fetch_objects_batch(
+    base: &str,
+    ids: &[String],
+    token: Option<&str>,
+) -> ZResult<Vec<(String, Vec<u8>)>> {
+    use crate::support::json::{self, Json};
+    if ids.is_empty() || ids.len() > 128 {
+        return Err(crate::bad(
+            "an object batch must contain 1..=128 IDs".to_string(),
+        ));
+    }
+    let mut unique = std::collections::HashSet::with_capacity(ids.len());
+    for id in ids {
+        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(crate::bad(format!("invalid object ID in batch: {id}")));
+        }
+        if !unique.insert(id.to_ascii_lowercase()) {
+            return Err(crate::bad(format!("duplicate object ID in batch: {id}")));
+        }
+    }
+    let body = Json::obj(vec![(
+        "ids",
+        Json::arr(ids.iter().cloned().map(Json::str).collect()),
+    )])
+    .render()
+    .into_bytes();
+    let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    if let Some(token) = token {
+        headers.push(("Authorization".to_string(), format!("Bearer {token}")));
+    }
+    let url = format!("{}/v1/objects", base.trim_end_matches('/'));
+    let (status, response) = request_with_headers("POST", &url, &headers, Some(&body))?;
+    if status != 200 {
+        return Err(crate::bad(format!(
+            "the remote answered {} for an object batch: {}",
+            status,
+            String::from_utf8_lossy(&response).trim()
+        )));
+    }
+    let text = std::str::from_utf8(&response)
+        .map_err(|_| crate::bad("the remote returned non-UTF-8 object batch JSON".to_string()))?;
+    let doc = json::parse(text).map_err(|e| {
+        crate::bad(format!(
+            "the remote returned invalid object batch JSON: {e}"
+        ))
+    })?;
+    let missing = match json::field(&doc, "missing") {
+        Some(Json::Arr(values)) => values,
+        _ => {
+            return Err(crate::bad(
+                "the remote object batch omitted `missing`".to_string(),
+            ))
+        }
+    };
+    if !missing.is_empty() {
+        let names = missing
+            .iter()
+            .filter_map(json::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(crate::bad(format!("the remote has no object(s): {names}")));
+    }
+    let objects = match json::field(&doc, "objects") {
+        Some(Json::Arr(values)) if values.len() == ids.len() => values,
+        _ => {
+            return Err(crate::bad(
+                "the remote object batch returned the wrong number of objects".to_string(),
+            ))
+        }
+    };
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    let mut out = Vec::with_capacity(ids.len());
+    for object in objects {
+        let id = json::field(object, "id")
+            .and_then(json::as_str)
+            .ok_or_else(|| crate::bad("an object batch entry has no string ID".to_string()))?;
+        if !unique.contains(&id.to_ascii_lowercase()) || !seen.insert(id.to_ascii_lowercase()) {
+            return Err(crate::bad(format!(
+                "the remote returned an unrequested or duplicate object ID: {id}"
+            )));
+        }
+        let encoded = json::field(object, "content")
+            .and_then(json::as_str)
+            .ok_or_else(|| crate::bad(format!("object {id} has no base64 content")))?;
+        let bytes = crate::transport::remote::decode_base64_str(encoded)
+            .ok_or_else(|| crate::bad(format!("object {id} has invalid base64 content")))?;
+        let got = crate::store::hash_bytes(&bytes);
+        if got != id {
+            return Err(crate::bad(format!(
+                "the remote sent object {id} with content hash {got}"
+            )));
+        }
+        out.push((id.to_string(), bytes));
+    }
+    if seen.len() != ids.len() {
+        return Err(crate::bad(
+            "the remote object batch did not return every requested ID".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
 /// Fetch one object by id from a remote that serves `/v1/object`.
 ///
 /// The alternative is a bundle: a repository with a 1 GB of binaries hands over 2 GB for a reader

@@ -1978,6 +1978,88 @@ fn read_api_req(path: &str, query: &[(&str, &str)]) -> Request {
 }
 
 #[test]
+fn authenticated_object_batch_returns_requested_binary_content_and_reports_missing_ids() {
+    let dir = std::env::temp_dir().join(format!("gesta-object-batch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    let content = b"binary\0payload\xff";
+    let id;
+    {
+        let conn = crate::store::open_db(&dir).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        crate::store::migrate(&conn).unwrap();
+        id = crate::store::put_object_bytes(&conn, content).unwrap();
+    }
+    let mut auth = crate::transport::auth::Auth::from_entries(&["reader:read:alice".to_string()]);
+    auth.required = true;
+    let mut req = read_api_req("/v1/objects", &[]);
+    req.method = "POST".to_string();
+    req.body = crate::support::json::Json::obj(vec![(
+        "ids",
+        crate::support::json::Json::arr(vec![
+            crate::support::json::Json::str(id.clone()),
+            crate::support::json::Json::str("0".repeat(64)),
+        ]),
+    )])
+    .render()
+    .into_bytes();
+    req.authorization = Some("Bearer reader".to_string());
+    let response = route(&dir, &req, &auth, None);
+    assert_eq!(
+        response.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let doc = crate::support::json::parse(std::str::from_utf8(&response.body).unwrap()).unwrap();
+    let values = crate::support::json::field(&doc, "objects")
+        .and_then(|v| match v {
+            crate::support::json::Json::Arr(a) => Some(a),
+            _ => None,
+        })
+        .expect("objects array");
+    assert_eq!(values.len(), 1);
+    assert_eq!(
+        crate::support::json::field(&values[0], "id").and_then(crate::support::json::as_str),
+        Some(id.as_str())
+    );
+    let encoded = crate::support::json::field(&values[0], "content")
+        .and_then(crate::support::json::as_str)
+        .unwrap();
+    assert_eq!(
+        crate::transport::remote::decode_base64_str(encoded).unwrap(),
+        content
+    );
+    let missing = crate::support::json::field(&doc, "missing")
+        .and_then(|v| match v {
+            crate::support::json::Json::Arr(a) => Some(a),
+            _ => None,
+        })
+        .expect("missing array");
+    assert_eq!(missing.len(), 1);
+    assert_eq!(
+        crate::support::json::as_str(&missing[0]),
+        Some("0".repeat(64).as_str())
+    );
+
+    // Request limit is checked before database access / allocation.
+    let excessive = crate::support::json::Json::obj(vec![(
+        "ids",
+        crate::support::json::Json::arr(
+            (0..129)
+                .map(|_| crate::support::json::Json::str("a".repeat(64)))
+                .collect(),
+        ),
+    )])
+    .render()
+    .into_bytes();
+    let mut req2 = req;
+    req2.body = excessive;
+    assert_eq!(route(&dir, &req2, &auth, None).status, 400);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn authenticated_read_routes_audit_full_effective_request_targets() {
     let dir = std::env::temp_dir().join(format!("gesta-route-audit-target-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

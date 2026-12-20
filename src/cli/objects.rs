@@ -11,7 +11,7 @@
 //! spreads a corrupted object.
 
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Fetch `id` from `remote`, from the cache when it is there.
@@ -193,16 +193,49 @@ pub fn cmd_fetch_tree(
     // with a later directory before a single byte is written.
     let mut wire = 0usize;
     let mut cached = 0usize;
-    for (rel_path, hash) in &paths {
-        let (bytes, from_cache) = object_bytes(dest, remote, hash, token)?;
-        if from_cache {
+    let mut contents: HashMap<String, Vec<u8>> = HashMap::with_capacity(paths.len());
+    let mut missing = Vec::new();
+    for (_, hash) in &paths {
+        if let Some(bytes) = crate::store::object_cache::cached(dest, hash) {
             cached += 1;
+            contents.insert(hash.clone(), bytes);
         } else {
-            wire += 1;
+            missing.push(hash.clone());
         }
+    }
+    missing.sort();
+    missing.dedup();
+    for batch in missing.chunks(128) {
+        match crate::transport::http::fetch_objects_batch(remote, batch, token) {
+            Ok(objects) => {
+                for (id, bytes) in objects {
+                    crate::store::object_cache::store(dest, &id, &bytes)?;
+                    contents.insert(id, bytes);
+                    wire += 1;
+                }
+            }
+            Err(batch_error) if batch.len() == 1 => {
+                // Older servers need not have the batch route. The single-object endpoint remains
+                // the compatibility fallback for those servers, and the original error surfaces if
+                // it also fails.
+                let id = &batch[0];
+                let (bytes, from_cache) =
+                    object_bytes(dest, remote, id, token).map_err(|_| batch_error)?;
+                if !from_cache {
+                    wire += 1;
+                }
+                contents.insert(id.clone(), bytes);
+            }
+            Err(batch_error) => return Err(batch_error),
+        }
+    }
+    for (rel_path, hash) in &paths {
+        let bytes = contents
+            .get(hash)
+            .ok_or_else(|| bad(format!("object {hash} missing after batch fetch")))?;
         let target = checked_target(dest, rel_path)?;
         let tmp = target.with_extension(format!("{}.gesta-part", std::process::id()));
-        fs::write(&tmp, &bytes)
+        fs::write(&tmp, bytes)
             .map_err(|e| bad(format!("cannot write {}: {}", tmp.display(), e)))?;
         if target.exists() {
             let _ = fs::remove_file(&target);
