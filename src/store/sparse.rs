@@ -78,7 +78,18 @@ impl SparseScope {
             return true;
         }
         self.patterns.iter().any(|pat| {
+            // `.` and `./` name the repository root, which is every path. They parse as valid -
+            // `trim_start_matches("./")` leaves an empty string - but the literal branch below
+            // only treats an empty *after trimming a trailing slash* as "everything", so `.`
+            // matched nothing: `sparse set .` then reported `working tree clean (0 files tracked)`
+            // over a repository with files in it, and every commit answered "nothing to snapshot".
+            // `"."` is not stripped by `trim_start_matches("./")` - that pattern needs two bytes -
+            // so it lands here as a literal `.` and matched no path, and `sparse set .` silenced the
+            // whole repository. Both spellings of the root mean every path.
             let trimmed = pat.trim_start_matches("./").trim_end_matches('/');
+            if trimmed.is_empty() || trimmed == "." {
+                return true;
+            }
             // Hot path: a pattern with no wildcard is an exact path, a directory prefix, or a bare
             // file name. Checking those directly avoids the glob engine's per-pair allocations and
             // memo table, which is what makes a large scope O(paths * patterns) in practice.
@@ -594,6 +605,24 @@ mod tests {
         assert_eq!(kept, 1);
         assert!(!dir.join("a.txt").exists(), "the clean file should be gone");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_repository_root_written_as_a_dot_contains_everything() {
+        // `.` and `./` parse as valid patterns - `trim_start_matches("./")` leaves an empty string -
+        // but the literal branch only read an empty string *after trimming a trailing slash* as
+        // "everything". So `.` matched nothing: `sparse set .` reported `working tree clean
+        // (0 files tracked)` over a repository with files in it, and every commit answered
+        // "nothing to snapshot".
+        for raw in [".", "./"] {
+            let s = SparseScope::parse(raw).expect("the root is a valid scope");
+            assert!(s.contains("a.txt"), "{raw:?} did not contain a root file");
+            assert!(
+                s.contains("src/deep/nested.rs"),
+                "{raw:?} did not contain a nested file"
+            );
+            assert!(s.may_match_subtree("src"), "{raw:?} pruned a subtree");
+        }
     }
 
     #[test]
