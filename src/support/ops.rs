@@ -400,11 +400,14 @@ pub struct Operation {
     pub target: Option<String>,
     pub detail: Option<String>,
     pub created_at: i64,
+    /// Whether an `undo` has already taken this operation out of effect. Without it the log reads
+    /// the same before and after an undo, so it describes what once happened rather than what is.
+    pub undone: bool,
 }
 
 pub fn list(conn: &Connection, limit: usize) -> ZResult<Vec<Operation>> {
     let mut stmt = conn.prepare(
-        "SELECT id, kind, target, detail, created_at FROM operations
+        "SELECT id, kind, target, detail, created_at, undone FROM operations
          ORDER BY id DESC LIMIT ?1",
     )?;
     let rows = stmt
@@ -415,6 +418,7 @@ pub fn list(conn: &Connection, limit: usize) -> ZResult<Vec<Operation>> {
                 target: r.get(2)?,
                 detail: r.get(3)?,
                 created_at: r.get(4)?,
+                undone: r.get::<_, i64>(5)? != 0,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -953,6 +957,39 @@ mod tests {
             feat.is_none(),
             "the refused restore must not create the branch"
         );
+    }
+
+    #[test]
+    fn the_log_says_which_operations_are_already_undone() {
+        // The rows carried the flag since undo became reversible, but `ops` selected five columns
+        // and threw it away, so the log read the same before and after an undo: a commit that had
+        // been taken out of effect was listed exactly like one still in force.
+        let conn = mem_db();
+        let dir = std::env::temp_dir().join(format!("gesta-ops-undone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        conn.execute(
+            "INSERT INTO changesets(id,message,author,created_at,status,parent,branch)
+             VALUES('cs1','m','a',1,'committed',NULL,'main')",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE branches SET head='cs1' WHERE name='main'", [])
+            .unwrap();
+        record(&conn, "commit", Some("cs1"), None).unwrap();
+
+        let before = list(&conn, 10).unwrap();
+        assert_eq!(before.len(), 1);
+        assert!(!before[0].undone, "a fresh operation is in effect");
+
+        undo_with(&conn, &dir, false).unwrap();
+        let after = list(&conn, 10).unwrap();
+        assert_eq!(after.len(), 1, "undo keeps the row, it does not delete it");
+        assert!(
+            after[0].undone,
+            "the log still reports an undone commit as in effect"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
