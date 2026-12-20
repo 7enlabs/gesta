@@ -104,7 +104,7 @@ fn metrics(root: &Path) -> Result<String, String> {
 pub(crate) fn is_read_only_request(method: &str, path: &str) -> bool {
     match method {
         "GET" | "HEAD" | "OPTIONS" => true,
-        "POST" => path.ends_with("/git-upload-pack"),
+        "POST" => path.ends_with("/git-upload-pack") || path == "/v1/objects",
         _ => false,
     }
 }
@@ -169,6 +169,106 @@ fn read_audit_target(req: &Request, route: &str) -> String {
     } else {
         format!("{} {}?{}", req.method, route, query)
     }
+}
+
+/// Limits one batch so a client cannot turn an object lookup into an unbounded response allocation.
+const OBJECT_BATCH_MAX_IDS: usize = 128;
+const OBJECT_BATCH_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+fn fetch_objects_batch(root: &Path, body: &[u8], who: &str) -> Response {
+    use crate::support::json::{self, Json};
+    let text = match std::str::from_utf8(body) {
+        Ok(s) => s,
+        Err(_) => return Response::error(400, "Bad Request", "body must be UTF-8 JSON"),
+    };
+    let payload = match json::parse(text) {
+        Ok(v) => v,
+        Err(e) => return Response::error(400, "Bad Request", format!("bad JSON: {e}")),
+    };
+    let ids = match json::field(&payload, "ids") {
+        Some(Json::Arr(ids)) if !ids.is_empty() && ids.len() <= OBJECT_BATCH_MAX_IDS => ids,
+        Some(Json::Arr(_)) => {
+            return Response::error(
+                400,
+                "Bad Request",
+                format!("ids must contain 1..={OBJECT_BATCH_MAX_IDS} object IDs"),
+            )
+        }
+        _ => return Response::error(400, "Bad Request", "ids must be an array of object IDs"),
+    };
+    let mut seen = HashSet::with_capacity(ids.len());
+    let mut parsed = Vec::with_capacity(ids.len());
+    let mut total = 0u64;
+    for value in ids {
+        let Some(id) = json::as_str(value) else {
+            return Response::error(400, "Bad Request", "every object ID must be a string");
+        };
+        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Response::error(400, "Bad Request", "an object ID is 64 hex characters");
+        }
+        if !seen.insert(id.to_ascii_lowercase()) {
+            return Response::error(400, "Bad Request", format!("duplicate object ID {id}"));
+        }
+        parsed.push(id.to_string());
+    }
+    let conn = match crate::store::open_db(root) {
+        Ok(c) => c,
+        Err(_) => return Response::error(500, "Internal Server Error", "cannot open the store"),
+    };
+    let mut objects = Vec::with_capacity(parsed.len());
+    let mut missing = Vec::new();
+    for id in &parsed {
+        let size = match crate::store::object_size(&conn, id) {
+            Some(size) => size,
+            None => {
+                missing.push(Json::str(id.clone()));
+                continue;
+            }
+        };
+        total = match total.checked_add(size) {
+            Some(n) if n <= OBJECT_BATCH_MAX_BYTES => n,
+            _ => {
+                return Response::error(
+                    413,
+                    "Payload Too Large",
+                    format!(
+                        "object batch exceeds {} MiB",
+                        OBJECT_BATCH_MAX_BYTES / (1024 * 1024)
+                    ),
+                )
+            }
+        };
+        let bytes = match crate::store::get_object_bytes(&conn, id) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                missing.push(Json::str(id.clone()));
+                continue;
+            }
+        };
+        objects.push(Json::obj(vec![
+            ("id", Json::str(id.clone())),
+            (
+                "content",
+                Json::str(crate::transport::remote::enc_base64(&bytes)),
+            ),
+        ]));
+    }
+    log_access(
+        root,
+        who,
+        "objects",
+        "-",
+        &format!(
+            "{} IDs, {} bytes, {} missing",
+            parsed.len(),
+            total,
+            missing.len()
+        ),
+    );
+    Response::ok_json(Json::obj(vec![
+        ("objects", Json::arr(objects)),
+        ("missing", Json::arr(missing)),
+    ]))
 }
 
 /// One structured allowed event per successful authenticated read, with canonical full request target.
@@ -1309,6 +1409,16 @@ pub fn route(
         // pay for one file. Content addressing means the id names the bytes, so there is no path
         // to scope against here - a token that knows a hash can fetch it, which is the property of
         // the design rather than an oversight (docs/credentials.md says so).
+        ("POST", "/v1/objects") => {
+            if !req.body_file.is_none() {
+                return Response::error(
+                    400,
+                    "Bad Request",
+                    "object batch must use a buffered JSON body",
+                );
+            }
+            fetch_objects_batch(root, &req.body, &who)
+        }
         ("GET", "/v1/object") => {
             let id = match req.param("id") {
                 Some(i) => i.to_string(),
