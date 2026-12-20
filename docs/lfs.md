@@ -89,8 +89,10 @@ lossless and leaves the missing object visible; inventing bytes for it would be 
   claimed, so a client that disappears does not block the path forever; a retry by the same owner
   inside the lease keeps the original lock. Releasing a path somebody else holds needs `force`, which is the
   server-side override git-lfs defines. A push whose bundle changes a path held by another owner is
-  refused; the lock does not yet declare `locking` attributes, so clients are not told which paths need
-  a lock before editing, and Git smart-HTTP `receive-pack` is not covered by this bundle-path check.
+  refused; streaming receive may already have decoded and stored unreferenced objects before the lock check,
+  but it does not move the branch or install the changeset rows. `gc` can reclaim those objects. The lock
+  does not yet declare `locking` attributes, so clients are not told which paths need a lock before editing,
+  and Git smart-HTTP `receive-pack` is not covered by this bundle-path check.
   What is **not** here: the owner is whoever the request named
   in an `Authorization` header, so on a server with auth turned off every client is `anonymous` and a
   lock cannot tell two people apart.
