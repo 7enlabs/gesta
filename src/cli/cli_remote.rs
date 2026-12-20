@@ -443,32 +443,47 @@ pub fn cmd_inspect(
 /// without the user choosing it.
 pub(crate) fn unreachable_but_kept(conn: &rusqlite::Connection) -> ZResult<(i64, i64)> {
     // Every hash a live ref can reach: each branch head, its ancestors, and the trees of both.
+    //
+    // The parent map is read once for every ref. The earlier shape called `ancestors` per branch and
+    // per tag, and each of those reads the whole parent table: a store with 40 branches paid 40 full
+    // scans to answer one question. `walk_from` answers each ref against the map already in hand.
+    //
+    // Trees are shared between branches far more often than not - a branch that diverged yesterday
+    // still has the same tree at every changeset below the fork - so the tree of each changeset is
+    // read once and reused. Without this the fork point's rows were read once per branch.
+    let parents = crate::store::parent_map_for(conn)?;
     let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut trees: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut heads: Vec<String> = Vec::new();
+
     let mut stmt = conn.prepare("SELECT name FROM branches")?;
     let names: Vec<String> = stmt
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for name in &names {
-        let head = match crate::store::branch_head(conn, name) {
-            Ok(Some(h)) => h,
-            _ => continue,
-        };
-        for cs in crate::store::ancestors(conn, &head)? {
-            for (_, hash) in crate::store::tree_at(conn, &cs)? {
-                live.insert(hash);
-            }
-            live.insert(cs);
+        if let Ok(Some(h)) = crate::store::branch_head(conn, name) {
+            heads.push(h);
         }
     }
     // Tags are refs too.
     let mut stmt = conn.prepare("SELECT changeset_id FROM tags")?;
-    let tagged: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for head in &tagged {
-        for cs in crate::store::ancestors(conn, head)? {
-            for (_, hash) in crate::store::tree_at(conn, &cs)? {
-                live.insert(hash);
+    heads.extend(
+        stmt.query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+    );
+
+    for head in &heads {
+        for cs in crate::store::walk_from(&parents, head) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = trees.entry(cs.clone()) {
+                let hashes = crate::store::tree_at(conn, &cs)?
+                    .into_iter()
+                    .map(|(_, hash)| hash)
+                    .collect();
+                slot.insert(hashes);
+            }
+            for hash in &trees[&cs] {
+                live.insert(hash.clone());
             }
             live.insert(cs);
         }
