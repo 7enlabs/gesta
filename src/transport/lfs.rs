@@ -37,7 +37,7 @@
 
 use crate::support::json::{self, Json};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 /// The pointer's first line. git-lfs compares this string exactly.
@@ -357,7 +357,7 @@ pub fn lock_blocking(
     path: &str,
     owner: &str,
     at: i64,
-) -> Option<(String, String)> {
+) -> Result<Option<(String, String)>, rusqlite::Error> {
     let cutoff = at.saturating_sub(LOCK_LEASE_SECS);
     let row: Option<(String, i64)> = conn
         .query_row(
@@ -365,13 +365,13 @@ pub fn lock_blocking(
             rusqlite::params![path],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .ok();
-    match row {
+        .optional()?;
+    Ok(match row {
         Some((held_by, locked_at)) if held_by != owner && locked_at > cutoff => {
             Some((path.to_string(), held_by))
         }
         _ => None,
-    }
+    })
 }
 
 /// Locks, newest first, narrowed by the filters the caller asked for.
@@ -588,17 +588,20 @@ mod tests {
         assert_eq!(list(&conn, None, Some("expired.bin"), None)[0].owner, "bob");
         assert_eq!(list(&conn, None, Some("live.bin"), None)[0].owner, "alice");
         assert_eq!(
-            lock_blocking(&conn, "live.bin", "bob", now),
+            lock_blocking(&conn, "live.bin", "bob", now).unwrap(),
             Some(("live.bin".to_string(), "alice".to_string()))
         );
-        assert_eq!(lock_blocking(&conn, "live.bin", "alice", now), None);
         assert_eq!(
-            lock_blocking(&conn, "expired.bin", "carol", now),
+            lock_blocking(&conn, "live.bin", "alice", now).unwrap(),
+            None
+        );
+        assert_eq!(
+            lock_blocking(&conn, "expired.bin", "carol", now).unwrap(),
             Some(("expired.bin".to_string(), "bob".to_string())),
             "reclaimed lock now blocks other owners until its lease expires"
         );
         let _ = lock(&conn, "stale.bin", "alice", None, start).unwrap();
-        assert_eq!(lock_blocking(&conn, "stale.bin", "bob", now), None);
+        assert_eq!(lock_blocking(&conn, "stale.bin", "bob", now).unwrap(), None);
     }
 
     #[test]

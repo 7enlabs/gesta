@@ -462,14 +462,16 @@ fn bundle_locked_path(
     conn: &rusqlite::Connection,
     bundle: &Bundle,
     who: &str,
-) -> Option<(String, String)> {
+) -> Result<Option<(String, String)>, ApplyError> {
     let now = crate::support::clock::unix_now();
     for (_, path, _, _) in &bundle.files {
-        if let Some(blocker) = crate::transport::lfs::lock_blocking(conn, path, who, now) {
-            return Some(blocker);
+        if let Some(blocker) = crate::transport::lfs::lock_blocking(conn, path, who, now)
+            .map_err(|e| ApplyError::Other(Box::new(e)))?
+        {
+            return Ok(Some(blocker));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Stream a bundle from a chunked request body directly into the store.
@@ -552,7 +554,7 @@ pub(super) fn receive_bundle_stream<R: std::io::Read + Send>(
         }
     }
 
-    if let Some((locked_path, holder)) = bundle_locked_path(&conn, &bundle, who) {
+    if let Some((locked_path, holder)) = bundle_locked_path(&conn, &bundle, who)? {
         return Err(ApplyError::Rejected(format!(
             "{} is locked by {}; unlock it or push from the owner",
             locked_path, holder
@@ -742,7 +744,7 @@ pub(super) fn receive_bundle(
         }
     }
 
-    if let Some((locked_path, holder)) = bundle_locked_path(&conn, &bundle, who) {
+    if let Some((locked_path, holder)) = bundle_locked_path(&conn, &bundle, who)? {
         return Err(ApplyError::Rejected(format!(
             "{} is locked by {}; unlock it or push from the owner",
             locked_path, holder
