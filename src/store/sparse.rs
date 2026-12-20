@@ -370,7 +370,13 @@ fn remove_out_of_scope(
     let mut removed = 0usize;
     let mut dirs: std::collections::BTreeSet<std::path::PathBuf> =
         std::collections::BTreeSet::new();
-    for (path, _) in &tree {
+    // An edit outside the scope is content the branch does not have. Deleting it to make the tree
+    // smaller throws away work nobody asked to lose, and the command's own summary ("still on the
+    // branch") is then false for exactly those paths. Measured by hand: an edited `a.txt`, then
+    // `sparse set src --prune`, and the edit was gone with no way back - the branch holds the
+    // committed bytes, not the ones that were on disk.
+    let mut edited: Vec<String> = Vec::new();
+    for (path, hash) in &tree {
         if scope.contains(path) || in_scope_from_tree.contains(path) {
             continue;
         }
@@ -381,6 +387,12 @@ fn remove_out_of_scope(
         if !target.starts_with(root) {
             continue;
         }
+        if let Ok(disk) = crate::store::hash_file(&target) {
+            if &disk != hash {
+                edited.push(path.clone());
+                continue;
+            }
+        }
         // Already gone, or not a regular file: nothing to delete either way.
         if std::fs::remove_file(&target).is_ok() {
             removed += 1;
@@ -388,6 +400,22 @@ fn remove_out_of_scope(
                 dirs.insert(parent.to_path_buf());
             }
         }
+    }
+    if !edited.is_empty() {
+        edited.sort();
+        let shown: Vec<&str> = edited.iter().take(3).map(String::as_str).collect();
+        return Err(crate::bad(format!(
+            "--prune would delete {} file(s) outside the scope that have changes the branch does \
+             not have: {}{}. Commit them or drop them first; `sparse set` without `--prune` leaves \
+             them on disk.",
+            edited.len(),
+            shown.join(", "),
+            if edited.len() > shown.len() {
+                ", ..."
+            } else {
+                ""
+            }
+        )));
     }
     // Deepest first, so a directory that only becomes empty once its children go is removed too.
     let mut dirs: Vec<_> = dirs.into_iter().collect();
@@ -508,6 +536,63 @@ mod tests {
             dir.join(".git/HEAD").exists(),
             "the git directory was deleted by the scope"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_refuses_to_delete_an_edit_the_branch_does_not_have() {
+        // `sparse set --prune` deletes tracked files outside the scope, and it decided that by
+        // looking at the branch alone. A file edited on disk was deleted along with the clean ones,
+        // and the summary said the content was "still on the branch", which was false for that file.
+        use crate::store::tests::mem_db;
+
+        let conn = mem_db();
+        let hash = crate::store::put_object_bytes(&conn, b"committed\n").unwrap();
+        conn.execute(
+            "INSERT INTO changesets(id, message, author, created_at, status, parent, parent2, branch)
+             VALUES('cs1', 'x', 'a', 0, 'committed', NULL, NULL, 'main')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO changeset_files(changeset_id, path, old_hash, new_hash)
+             VALUES('cs1', 'a.txt', NULL, ?1)",
+            rusqlite::params![hash],
+        )
+        .unwrap();
+        conn.execute("UPDATE branches SET head = 'cs1' WHERE name = 'main'", [])
+            .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("gesta-sparse-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"edited on disk\n").unwrap();
+
+        let scope = SparseScope {
+            patterns: vec!["src/**".to_string()],
+        };
+        let err = match scope.checkout_sparse(&conn, &dir, "main", true) {
+            Ok(_) => panic!("prune deleted an edit the branch does not have"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("a.txt"),
+            "the refusal must name the file: {err}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("a.txt")).unwrap(),
+            b"edited on disk\n",
+            "the edit must still be on disk"
+        );
+
+        // A file that matches the branch is still pruned: the guard is about lost work, not about
+        // refusing to narrow the tree at all.
+        std::fs::write(dir.join("a.txt"), b"committed\n").unwrap();
+        let (_, kept) = scope
+            .checkout_sparse(&conn, &dir, "main", true)
+            .expect("a clean out-of-scope file is pruned");
+        assert_eq!(kept, 1);
+        assert!(!dir.join("a.txt").exists(), "the clean file should be gone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
