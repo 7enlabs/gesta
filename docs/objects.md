@@ -8,7 +8,8 @@ An object is immutable and addressed by the hash of its bytes. That makes one of
 alone and safe to cache without ever revalidating.
 
 ```
-GET /v1/object?id=<64 hex>          -> the object's bytes, application/octet-stream
+GET /v1/object?id=<64 hex>           -> one object's bytes, application/octet-stream
+POST /v1/objects                      -> JSON {ids:[...]} -> bounded batch of base64 objects
 GET /v1/tree?rev=<rev>&path=<prefix> -> JSON with files: [{path, hash, size}, ...] and count
 gesta fetch-object <id> --remote http://host:8787 [--token t]
 gesta fetch-tree <rev> --path <prefix> --dest <dir> --remote http://host:8787 [--token t]
@@ -16,7 +17,8 @@ gesta fetch-tree <rev> --path <prefix> --dest <dir> --remote http://host:8787 [-
 
 `fetch-tree` checks out one subtree over the read API. It asks `/v1/tree` for the same `(path,
 hash)` list `gesta ls --json` prints locally, then fetches only the hashes missing from
-`.gesta/cache/objects` through `/v1/object`. It stores no changesets and no store database, so a
+`.gesta/cache/objects` through `/v1/objects` in batches of up to 128 IDs. It stores no changesets
+and no store database, so a
 sparse CI checkout pays for its files rather than for the repository. A tree entry that is empty,
 absolute, contains `..`, or names `.gesta`, `.zenforge`, or `.git` is refused before any byte is
 written. `/v1/tree` itself refuses a path- or branch-scoped token because a whole-tree listing would
