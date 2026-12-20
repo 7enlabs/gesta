@@ -98,6 +98,19 @@ pub fn create_changeset_scoped(
     let branch = current_branch(conn)?;
     let rules = load_ignore_rules(root, conn)?;
     let scope = crate::store::sparse::SparseScope::load(conn)?;
+    // A named path overrides the sparse scope. The scope says which files a *scan* reads, and its
+    // purpose is to skip work nobody asked for; `--path` is somebody asking for one file by name.
+    // Applying both meant `changeset create x --path a.txt` answered "nothing to snapshot: working
+    // tree matches branch main" for a file the caller had edited and named, with no way forward
+    // except `sparse clear` - and the message named no reason, because a scope skip is not a
+    // convention-directory skip.
+    let admit = |rel: &str| -> bool {
+        if wanted.is_empty() {
+            scope.contains(rel)
+        } else {
+            true
+        }
+    };
 
     let mut changes: Vec<SnapshotChange> = Vec::new();
     let mut deleted: Vec<String> = Vec::new();
@@ -174,7 +187,7 @@ pub fn create_changeset_scoped(
         }
     }
     for f in scanned.files {
-        if !scope.contains(&f.rel) || !in_scope(&f.rel) {
+        if !admit(&f.rel) || !in_scope(&f.rel) {
             continue;
         }
         seen.insert(f.rel.clone());
@@ -280,7 +293,7 @@ pub fn create_changeset_scoped(
     let mut tracked: Vec<String> = committed.keys().cloned().collect();
     tracked.sort();
     for path in tracked {
-        if !scope.contains(&path) || !in_scope(&path) {
+        if !admit(&path) || !in_scope(&path) {
             continue;
         }
         if !seen.contains(&path) && !root.join(&path).exists() {
