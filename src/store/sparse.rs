@@ -248,6 +248,17 @@ pub fn checkout_sparse(
     Ok((written, kept))
 }
 
+/// Whether a repository-relative path is the tool's own bookkeeping rather than content.
+///
+/// A scope is matched against paths, and a scope that matches everything (`.`, `*`, `**`) matches
+/// `.gesta/gesta.db` and `.git/objects/...` too. The prune walk then treats every one of them as an
+/// in-scope file that left the tree and deletes it: `gesta sparse set '**'` removed the store the
+/// scope is recorded in, and the repository was gone.
+fn is_internal(rel: &str) -> bool {
+    let first = rel.split('/').next().unwrap_or(rel);
+    first == ".gesta" || first == ".git"
+}
+
 /// Remove in-scope files that are on disk but no longer in the target tree.
 /// Also prune empty in-scope directories.
 fn remove_stale_in_scope(
@@ -274,7 +285,9 @@ fn remove_stale_in_scope(
                 Ok(p) => p.to_string_lossy().to_string(),
                 Err(_) => continue,
             };
-            if !scope.contains(&rel) {
+            // The scope does not admit it, or it is the store and the git directory: never descend
+            // into either, and never treat anything inside them as stale content.
+            if !scope.contains(&rel) || is_internal(&rel) {
                 continue;
             }
             if meta.is_dir() {
@@ -311,7 +324,9 @@ fn remove_stale_in_scope(
                 Ok(p) => p.to_string_lossy().to_string(),
                 Err(_) => continue,
             };
-            if !scope.contains(&rel) {
+            // `.gesta` is where the store lives: an empty-looking bookkeeping directory must not
+            // be pruned, or the next command cannot open the repository.
+            if !scope.contains(&rel) || is_internal(&rel) {
                 continue;
             }
             is_empty = false;
@@ -444,6 +459,55 @@ mod tests {
             "the refusal must name the entry: {err}"
         );
         assert!(!escaped.exists(), "nothing may be written outside the root");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_scope_that_matches_everything_keeps_the_store_and_the_git_directory() {
+        // `sparse set '**'` matches `.gesta/gesta.db` and `.git/HEAD` because a scope is matched
+        // against paths. The stale-file walk then counted both as in-scope files that had left the
+        // tree and deleted them, so the repository lost the store that records the scope.
+        use crate::store::tests::mem_db;
+
+        let conn = mem_db();
+        let hash = crate::store::put_object_bytes(&conn, b"content\n").unwrap();
+        conn.execute(
+            "INSERT INTO changesets(id, message, author, created_at, status, parent, parent2, branch)
+             VALUES('cs1', 'x', 'a', 0, 'committed', NULL, NULL, 'main')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO changeset_files(changeset_id, path, old_hash, new_hash)
+             VALUES('cs1', 'a.txt', NULL, ?1)",
+            rusqlite::params![hash],
+        )
+        .unwrap();
+        conn.execute("UPDATE branches SET head = 'cs1' WHERE name = 'main'", [])
+            .unwrap();
+
+        let dir =
+            std::env::temp_dir().join(format!("gesta-sparse-internal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+        std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
+        std::fs::write(dir.join(".gesta/gesta.db"), b"store").unwrap();
+        std::fs::write(dir.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+
+        let scope = SparseScope {
+            patterns: vec!["**".to_string()],
+        };
+        scope
+            .checkout_sparse(&conn, &dir, "main", false)
+            .expect("a broad scope is a legal request");
+        assert!(
+            dir.join(".gesta/gesta.db").exists(),
+            "the store the scope is recorded in was deleted by the scope"
+        );
+        assert!(
+            dir.join(".git/HEAD").exists(),
+            "the git directory was deleted by the scope"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
