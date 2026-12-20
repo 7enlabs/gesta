@@ -72,9 +72,21 @@ pub fn create_changeset_scoped(
                 }
             }
         }
-        if !p.is_empty() {
-            wanted.push(p);
+        if p.is_empty() {
+            continue;
         }
+        // A named path lands in `Path::join` and in a prefix comparison, and `..` climbs out of the
+        // repository through both. It was accepted and then matched nothing, so `--path ../x` read
+        // as "nothing to snapshot" - a silent no-op where the caller asked for something the tool
+        // cannot do. Refused at the boundary instead.
+        if !crate::support::paths::is_repo_relative(&p) {
+            return Err(bad(format!(
+                "path {} is not a repository-relative path: name a file inside the repository, \
+                 without '..' or a leading '/'",
+                raw
+            )));
+        }
+        wanted.push(p);
     }
     // A hunk names a path as well, so the scan has to visit that path: a file nobody listed in
     // `paths` is filtered out below, and the staged bytes would be dropped with it.
@@ -83,7 +95,18 @@ pub fn create_changeset_scoped(
             .trim_start_matches("./")
             .trim_end_matches('/')
             .to_string();
-        if !p.is_empty() && !wanted.contains(&p) {
+        if p.is_empty() {
+            continue;
+        }
+        // A hunk spec names a path the same way `--path` does, so it goes through the same check.
+        if !crate::support::paths::is_repo_relative(&p) {
+            return Err(bad(format!(
+                "hunk path {} is not a repository-relative path: name a file inside the \
+                 repository, without '..' or a leading '/'",
+                path
+            )));
+        }
+        if !wanted.contains(&p) {
             wanted.push(p);
         }
     }
@@ -583,6 +606,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join(".gesta")).unwrap();
         d
+    }
+
+    #[test]
+    fn a_named_path_that_climbs_out_of_the_repository_is_refused() {
+        // A named path goes into `Path::join` and a prefix comparison. `..` climbs out through both,
+        // and before this it was accepted and then matched nothing: `--path ../evil.txt` answered
+        // "nothing to snapshot: working tree matches branch main", a silent no-op where the caller
+        // asked for something the tool cannot do.
+        let d = scratch("climb");
+        std::fs::write(d.join("a.txt"), b"a\n").unwrap();
+        let conn = crate::store::open_db(&d).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+
+        let err = match create_changeset_scoped(
+            &conn,
+            &d,
+            "escape",
+            "t",
+            &["../evil.txt".to_string()],
+            &[],
+        ) {
+            Ok(_) => panic!("a climbing path was accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("not a repository-relative path") && err.contains("evil.txt"),
+            "the refusal must name the path: {err}"
+        );
+
+        // A path inside the repository still works, so the guard is not refusing every named path.
+        let cs = create_changeset_scoped(&conn, &d, "ok", "t", &["a.txt".to_string()], &[])
+            .unwrap()
+            .expect("a path inside the repository must snapshot");
+        assert_eq!(cs.files.len(), 1);
     }
 
     #[test]
