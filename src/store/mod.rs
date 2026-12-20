@@ -587,6 +587,42 @@ pub fn set_hash_kind(conn: &Connection, kind: gitobj::HashKind) -> ZResult<()> {
     set_state(conn, "object_format", kind.as_str())
 }
 
+/// The profile a repository is on, stored as a `repo_state` value.
+///
+/// One switch is the point: a large repository needs several settings at once (packing and vacuum
+/// out of the foreground, no glob matching on the hot path, watcher optional), and asking an operator
+/// to assemble them by hand is how half of them end up wrong.
+pub const PROFILE_KEY: &str = "profile";
+pub const PROFILE_DEFAULT: &str = "default";
+pub const PROFILE_LARGE: &str = "large";
+
+/// Is this store on the large-repository profile?
+///
+/// An unset or unknown value reads as the default: the profile only ever *adds* caution, so a
+/// repository written by an older binary keeps behaving as it did instead of being refused.
+pub fn profile_is_large(conn: &Connection) -> ZResult<bool> {
+    Ok(get_state(conn, PROFILE_KEY)?.as_deref() == Some(PROFILE_LARGE))
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    /// An unset profile is the default, and so is a value this binary does not know: a store written
+    /// by a newer binary still opens, it just does not claim the large behaviour.
+    #[test]
+    fn an_absent_or_unknown_profile_reads_as_default() {
+        let conn = crate::store::tests::mem_db();
+        assert!(!profile_is_large(&conn).unwrap());
+        set_state(&conn, PROFILE_KEY, PROFILE_LARGE).unwrap();
+        assert!(profile_is_large(&conn).unwrap());
+        set_state(&conn, PROFILE_KEY, "some-future-profile").unwrap();
+        assert!(!profile_is_large(&conn).unwrap());
+        set_state(&conn, PROFILE_KEY, PROFILE_DEFAULT).unwrap();
+        assert!(!profile_is_large(&conn).unwrap());
+    }
+}
+
 pub fn get_state(conn: &Connection, key: &str) -> ZResult<Option<String>> {
     Ok(conn
         .query_row(

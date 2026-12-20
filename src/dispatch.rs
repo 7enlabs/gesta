@@ -43,7 +43,7 @@ pub fn has_json_form(cmd: &Cmd) -> bool {
                 | Cmd::Checkout { .. }
                 | Cmd::Undo { .. }
                 | Cmd::Redo
-                | Cmd::Gc
+                | Cmd::Gc { .. }
                 | Cmd::Fsck { .. }
                 | Cmd::Archive { .. }
                 | Cmd::Stats
@@ -868,7 +868,7 @@ pub fn run(cmd: Cmd, json: bool) -> ZResult<()> {
             worktree,
             verify,
         } => cli_remote::cmd_fsck(prune, worktree, verify),
-        Cmd::Gc => cli_remote::cmd_gc(),
+        Cmd::Gc { inline } => cli_remote::cmd_gc(inline),
         Cmd::Key { sub } => match sub {
             KeyCmd::Generate { path } => cli::cmd_key_generate(path.as_deref()),
             KeyCmd::Rotate { path, dry_run } => cli::cmd_key_rotate(path.as_deref(), dry_run),

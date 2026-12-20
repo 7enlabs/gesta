@@ -488,9 +488,21 @@ pub(crate) fn unreachable_but_kept(conn: &rusqlite::Connection) -> ZResult<(i64,
     Ok((count, bytes))
 }
 
-pub fn cmd_gc() -> ZResult<()> {
+pub fn cmd_gc(inline: bool) -> ZResult<()> {
     let (root, conn) = open_repo()?;
     let deleted = crate::store::gc(&conn)?;
+    // The large profile keeps the two expensive phases out of the foreground. Packing reads every
+    // loose object and vacuum rewrites the whole database; on a million-file store that is minutes
+    // of work nobody asked for at the end of a routine cleanup, which is why the profile exists as
+    // one switch instead of ten settings. `--inline` asks for the whole job anyway.
+    let large = crate::store::profile_is_large(&conn)? && !inline;
+    if large {
+        println!(
+            "gc: removed {deleted} unreachable object(s); the large profile leaves packing and \
+             vacuum to a separate run (`gc --inline` does both now)"
+        );
+        return Ok(());
+    }
     // Grouping runs after the removal, so a group never holds an object that gc just deleted.
     let (groups, moved) = crate::store::pack::repack(&conn)?;
     let (g_all, packed_bytes, raw_bytes) = crate::store::pack::group_stats(&conn)?;
