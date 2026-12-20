@@ -85,7 +85,9 @@ lossless and leaves the missing object visible; inventing bytes for it would be 
 - **Locking exists, with limits.** `GET /locks`, `POST /locks`, `POST /locks/verify` and
   `POST /locks/unlock` are implemented, and `bench/lfs_locks.py` checks twelve properties of them
   against a live server. What a lock is here: a row in `lfs_locks`, one per path, holding an owner, an
-  optional ref and a timestamp. Releasing a path somebody else holds needs `force`, which is the
+  optional ref and a timestamp. A lock older than seven days is reclaimed when that path is next
+  claimed, so a client that disappears does not block the path forever; a retry by the same owner
+  inside the lease keeps the original lock. Releasing a path somebody else holds needs `force`, which is the
   server-side override git-lfs defines. What is **not** here: the owner is whoever the request named
   in an `Authorization` header, so on a server with auth turned off every client is `anonymous` and a
   lock cannot tell two people apart; there is no `locking` declaration in `.gitattributes` handling, so
