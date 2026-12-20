@@ -622,7 +622,7 @@ pub fn scan_files_counting_skips(
     rules: &IgnoreRules,
     exclude: &[String],
 ) -> std::io::Result<Walked> {
-    scan_files_inner(root, rules, exclude, false, &[])
+    scan_files_inner(root, rules, exclude, false, &[], None)
 }
 
 /// The same walk, but descend into a convention directory when an explicit path names it.
@@ -636,7 +636,7 @@ pub fn scan_files_counting_skips_scoped(
     exclude: &[String],
     descend_paths: &[String],
 ) -> std::io::Result<Walked> {
-    scan_files_inner(root, rules, exclude, false, descend_paths)
+    scan_files_inner(root, rules, exclude, false, descend_paths, None)
 }
 
 /// Every file, including the ones inside convention directories.
@@ -650,7 +650,7 @@ pub fn scan_files_all(
     rules: &IgnoreRules,
     exclude: &[String],
 ) -> std::io::Result<Walked> {
-    scan_files_inner(root, rules, exclude, true, &[])
+    scan_files_inner(root, rules, exclude, true, &[], None)
 }
 
 /// Scan one directory subtree, returning paths relative to `root`.
@@ -714,12 +714,13 @@ pub fn scan_subtree(
     Ok(out)
 }
 
-fn scan_files_inner(
+pub(crate) fn scan_files_inner(
     root: &Path,
     rules: &IgnoreRules,
     exclude: &[String],
     descend_conventions: bool,
     descend_paths: &[String],
+    sparse: Option<&crate::store::sparse::SparseScope>,
 ) -> std::io::Result<Walked> {
     // Two phases, because they cost different things and both parallelise only over enough work.
     // Readdir is one call per directory and cheap per call, so the walk ran on one thread while the
@@ -749,6 +750,7 @@ fn scan_files_inner(
             exclude,
             descend_conventions,
             descend_paths,
+            sparse,
         );
         entries_seen += batch.entries;
         dirs_seen += batch.dirs;
@@ -800,6 +802,7 @@ fn scan_files_inner(
                             exclude,
                             descend_conventions,
                             descend_paths,
+                            sparse,
                         );
                         let children = std::mem::take(&mut batch.children);
                         if !children.is_empty() {
@@ -873,6 +876,7 @@ fn scan_one_dir(
     exclude: &[String],
     descend_conventions: bool,
     descend_paths: &[String],
+    sparse: Option<&crate::store::sparse::SparseScope>,
 ) -> DirBatch {
     let mut batch = DirBatch {
         found: Vec::new(),
@@ -927,6 +931,9 @@ fn scan_one_dir(
                 let p = p.trim_start_matches("./").trim_end_matches('/');
                 p == dir_rel || p.starts_with(&(dir_rel.clone() + "/"))
             });
+            if sparse.is_some_and(|scope| !scope.may_match_subtree(&dir_rel)) {
+                continue;
+            }
             if is_vcs || (is_convention && !descend_conventions && !named) {
                 // The VCS directories are never content, so they are not worth mentioning. The rest
                 // are named so a caller can say "I did not look in build/".
