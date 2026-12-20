@@ -1475,6 +1475,71 @@ fn a_broken_store_is_still_500_and_says_nothing_about_retrying() {
     assert!(!text.contains("Retry-After"));
 }
 #[test]
+fn an_expired_lock_that_is_reclaimed_leaves_a_line_naming_its_holder() {
+    // A lock that disappears because its holder never came back is a decision the server made.
+    // Before this, `lock()` deleted the row and the route wrote `taken` under the new owner, so the
+    // record said a path was locked twice and never said the first lock was dropped.
+    let dir = std::env::temp_dir().join(format!("gesta-lfs-reclaim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gesta")).unwrap();
+    let at = 1_700_000_000;
+    {
+        let conn = crate::store::open_db(&dir).unwrap();
+        crate::store::init_schema(&conn).unwrap();
+        // A holder that never came back: older than the lease by one second.
+        conn.execute(
+            "INSERT INTO lfs_locks(id, path, owner, refname, locked_at) VALUES('dead', 'big.bin', 'gone', NULL, ?1)",
+            rusqlite::params![at - crate::transport::lfs::LOCK_LEASE_SECS - 1],
+        )
+        .unwrap();
+    }
+    // The route reads the clock itself, so the row above must be old relative to the real one.
+    {
+        let conn = crate::store::open_db(&dir).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        conn.execute(
+            "UPDATE lfs_locks SET locked_at = ?1 WHERE id = 'dead'",
+            rusqlite::params![now - crate::transport::lfs::LOCK_LEASE_SECS - 1],
+        )
+        .unwrap();
+    }
+    let req = Request {
+        method: "POST".to_string(),
+        path: "/repo.git/info/lfs/locks".to_string(),
+        query: Vec::new(),
+        body: br#"{"path":"big.bin"}"#.to_vec(),
+        host: None,
+        authorization: None,
+        git_protocol: None,
+        expect_head: None,
+        body_file: None,
+        _body_budget: None,
+    };
+    let resp = route(&dir, &req, &Auth::from_entries(&[]), None);
+    assert_eq!(resp.status, 200, "the claim itself must succeed");
+    let audit = std::fs::read_to_string(dir.join(".gesta/audit.log")).unwrap_or_default();
+    assert!(
+        audit.contains("git-lfs-reclaim"),
+        "the reclaimed lock left no line: {audit}"
+    );
+    assert!(
+        audit.contains("gone"),
+        "the line must name the holder that was dropped: {audit}"
+    );
+    let conn = crate::store::open_db(&dir).unwrap();
+    let locks = crate::transport::lfs::list(&conn, None, None, None);
+    assert_eq!(locks.len(), 1);
+    assert_ne!(
+        locks[0].owner, "gone",
+        "the dead holder must not keep the path"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn force_releasing_another_clients_lfs_lock_needs_a_real_credential() {
     // #153. Two separate holes on the lock surface, and the route check was already fixed, so
     // what is left is the one the issue's second half names: `force` came from the request body,
