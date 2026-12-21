@@ -21,10 +21,18 @@ _PROJECT = os.path.dirname(_HERE)
 ZF = os.environ.get("ZF_BIN", os.path.join(_PROJECT, "target", "release", "gesta"))
 ROOT = bench_root("zf_attach")
 FILES = 5000
-# The ceiling this bench enforces, kept in step with bench/thresholds.py row `attach.5000`; it read
-# 1000 ms until a 2 vCPU GitHub runner, slower at 5,001 small writes than the box it was measured on,
-# crossed it. A broken attach is dozens of seconds, so 2000 still refuses one.
-BUDGET_MS = 2000.0
+# What this bench asserts is that `attach` costs about what writing the same 5,001 files with git
+# costs, on whatever machine is running. It used to assert an absolute ceiling, and that made it a
+# measurement of the runner's CPU: the same commit passed on a 4 vCPU box at 417 ms and failed on a
+# 2 vCPU runner, with no change to the code in between. A ratio is the property that matters - an
+# attach that walks the tree once cannot be many times slower than `git add`, which also walks it
+# once - and it survives the machine changing.
+#
+# Measured on the 4 vCPU box: `git add` 160 ms, `attach` 417-492 ms, ratio 2.6-3.1x. The bound is
+# 6x, so a regression that doubles the work still fails, and the absolute ceiling below stays as a
+# backstop for the case where `git add` itself is broken and reports a tiny baseline.
+RATIO_BUDGET = 6.0
+BUDGET_MS = 30_000.0
 results = []
 
 
@@ -66,7 +74,13 @@ def main():
     with open(os.path.join(ROOT, "README.md"), "w") as fh:
         fh.write("attached repo\n")
 
+    # The baseline this bench compares against. `git add` walks the same 5,001 files and writes an
+    # index, so on any machine it is the cheapest honest answer to "how expensive is touching this
+    # tree here". Timing it is what lets the assertion below be about `attach` rather than about the
+    # machine that happens to be running the gate.
+    t_add = time.perf_counter()
     rc, out = git("add", "-A", cwd=ROOT)
+    git_add_ms = (time.perf_counter() - t_add) * 1000.0
     record("git add", rc == 0, out)
     rc, out = git("commit", "-q", "-m", "imported", cwd=ROOT)
     record("git commit", rc == 0, out)
@@ -77,10 +91,12 @@ def main():
     rc, out = run("attach", ".", cwd=ROOT)
     attach_ms = (time.perf_counter() - t0) * 1000.0
     record("attach exits clean", rc == 0, out)
+    ratio = attach_ms / git_add_ms if git_add_ms > 0 else float("inf")
     record(
-        f"attach under {BUDGET_MS:.0f} ms",
-        attach_ms < BUDGET_MS,
-        f"{attach_ms:.0f} ms for {FILES} files: {out}",
+        f"attach within {RATIO_BUDGET:.0f}x of git add on the same tree",
+        ratio <= RATIO_BUDGET and attach_ms < BUDGET_MS,
+        f"attach {attach_ms:.0f} ms against git add {git_add_ms:.0f} ms "
+        f"({ratio:.2f}x, bound {RATIO_BUDGET:.0f}x) for {FILES} files: {out}",
     )
     record(
         f"attach reports {FILES + 1} files",
