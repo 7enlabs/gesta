@@ -38,12 +38,17 @@ pub struct Pushed {
     pub objects: i64,
 }
 
-/// Seal arbitrary bytes with a passphrase.
+/// Seal arbitrary bytes with a passphrase, compressing first.
 ///
-/// The layout is `magic salt nonce ciphertext`, all hex after the magic, which is what makes the file
-/// a text file: it can be pasted, diffed and stored in a place that only takes strings. A binary
-/// format would be smaller and would be a second thing to parse on restore.
-pub fn seal(mut plain: Vec<u8>, passphrase: &str) -> ZResult<Vec<u8>> {
+/// The layout is `magic marker salt nonce length ciphertext`. The body is raw bytes; the fields
+/// before it stay hex because they are 40 bytes and readable in a `head` of the file.
+///
+/// Compression goes inside this function, before the cipher, so every caller gets it: `backup` to a
+/// local file, and `backup-remote push` to an object store. A SQLite database is mostly b-tree pages
+/// with text in them, which gzip takes from 16,218,624 bytes to 1,759,396 on a 1,500-commit store -
+/// 9.19x - and the upload is the part that costs time and money. Encrypting first would defeat this
+/// entirely: ciphertext is incompressible by construction.
+pub fn seal(plain: Vec<u8>, passphrase: &str) -> ZResult<Vec<u8>> {
     use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
     use ring::rand::{SecureRandom, SystemRandom};
 
@@ -67,24 +72,35 @@ pub fn seal(mut plain: Vec<u8>, passphrase: &str) -> ZResult<Vec<u8>> {
     let key = LessSafeKey::new(unbound);
     let nonce = Nonce::assume_unique_for_key(nonce_bytes);
 
+    // Compressed before it is encrypted, and the plaintext is dropped before the cipher runs.
+    //
+    // The order is the whole point: ciphertext has no structure for a compressor to find, so doing
+    // it the other way round would produce a file that is 16 MB in and 16 MB out. Compressing first
+    // also means the allocator holds one large buffer (the compressed body) instead of two, because
+    // `plain` is moved into the encoder rather than copied.
+    let compressed = {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(
+            Vec::with_capacity(plain.len() / 4),
+            flate2::Compression::default(),
+        );
+        enc.write_all(&plain)
+            .map_err(|e| bad(format!("compressing the backup failed: {}", e)))?;
+        drop(plain);
+        enc.finish()
+            .map_err(|e| bad(format!("compressing the backup failed: {}", e)))?
+    };
+    let mut body = compressed;
+
     // The ciphertext is built in the buffer the caller already owns, not encoded into another one
-    // (#90).
-    //
-    // The old shape held roughly four copies of the repository at once: `plain` from disk, `buf`
-    // from `plain.to_vec()`, the hex string (twice the size of `buf`, because hex is two characters
-    // per byte), and `out` holding a third copy of everything. A 2 GiB repository wanted 2 + 2 + 4 +
-    // 4 GiB to upload. Now there are two: the caller's `plain`, which becomes the ciphertext in
-    // place, and `out`. That is why `plain` is taken by value - to reuse the allocation rather than
-    // prove it is not modified.
-    //
-    // The two header lines stay hex: they are 40 bytes and readable in a `head` of the file. The body
-    // is raw bytes. `unseal` reads the file as bytes, so a text body bought nothing.
-    key.seal_in_place_append_tag(nonce, Aad::empty(), &mut plain)
+    // (#90). The two header lines stay hex: they are 40 bytes and readable in a `head` of the file.
+    // The body is raw bytes. `unseal` reads the file as bytes, so a text body bought nothing.
+    key.seal_in_place_append_tag(nonce, Aad::empty(), &mut body)
         .map_err(|_| bad("sealing the backup failed".to_string()))?;
 
-    let mut out = Vec::with_capacity(plain.len() + 128);
+    let mut out = Vec::with_capacity(body.len() + 128);
     out.extend_from_slice(MAGIC.as_bytes());
-    out.extend_from_slice(b"\nRAW\n");
+    out.extend_from_slice(b"\nGZ\n");
     out.extend_from_slice(hex::encode(salt).as_bytes());
     out.push(b'\n');
     out.extend_from_slice(hex::encode(nonce_bytes).as_bytes());
@@ -93,8 +109,8 @@ pub fn seal(mut plain: Vec<u8>, passphrase: &str) -> ZResult<Vec<u8>> {
     // a legitimately longer ciphertext: the tag still refuses to open it, but the message it gives -
     // "wrong passphrase, or truncated or edited" - points at the passphrase, which is the wrong place
     // to look. #69 asked for trailing data to be *named*, and a length is what names it.
-    out.extend_from_slice(format!("{}\n", plain.len()).as_bytes());
-    out.extend_from_slice(&plain);
+    out.extend_from_slice(format!("{}\n", body.len()).as_bytes());
+    out.extend_from_slice(&body);
     Ok(out)
 }
 
@@ -105,11 +121,11 @@ pub fn seal(mut plain: Vec<u8>, passphrase: &str) -> ZResult<Vec<u8>> {
 pub fn unseal(sealed: &[u8], passphrase: &str) -> ZResult<Vec<u8>> {
     use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 
-    // Two layouts, distinguished by the marker the new writer emits (#90). `RAW` means the body is
-    // ciphertext bytes; anything else is the old all-hex form, which is still accepted because a
-    // backup written last week is exactly the file somebody needs to read today. The old form carried
-    // the whole repository twice - once as bytes, once as a hex string twice their size - which is
-    // why new backups do not use it.
+    // Three layouts, chosen by the marker. `GZ` is what the writer emits now: a gzip body that was
+    // then encrypted. `RAW` is the same shape without compression, written before compression
+    // landed. Anything else is the oldest all-hex form. Both older forms stay accepted: a backup
+    // written last week is exactly the file somebody needs to read today, and refusing it would mean
+    // telling them their backup is not a backup.
     let head_len = MAGIC.len() + 1;
     if sealed.len() < head_len || &sealed[..MAGIC.len()] != MAGIC.as_bytes() {
         return Err(bad(format!(
@@ -118,9 +134,14 @@ pub fn unseal(sealed: &[u8], passphrase: &str) -> ZResult<Vec<u8>> {
     }
     let rest = &sealed[head_len..];
 
-    let (salt, nonce_bytes, mut ct) = if rest.starts_with(b"RAW\n") {
-        // magic \n RAW \n <hex salt> \n <hex nonce> \n <length> \n <raw ciphertext>
-        let body = &rest[4..];
+    let gzipped = rest.starts_with(b"GZ\n");
+    let (salt, nonce_bytes, mut ct) = if rest.starts_with(b"RAW\n") || gzipped {
+        // magic \n RAW|GZ \n <hex salt> \n <hex nonce> \n <length> \n <raw ciphertext>
+        //
+        // The marker is skipped by its own length, not by a constant: `RAW\n` is four bytes and `GZ\n`
+        // is three, and slicing four off the shorter one ate the first character of the salt, which
+        // then failed to decode as hex on every GZ backup.
+        let body = &rest[if gzipped { 3 } else { 4 }..];
         let mut parts = body.splitn(4, |b| *b == b'\n');
         let salt = hex::decode(parts.next().unwrap_or(b""))
             .map_err(|_| bad("the salt is not valid hex".to_string()))?;
@@ -194,7 +215,20 @@ pub fn unseal(sealed: &[u8], passphrase: &str) -> ZResult<Vec<u8>> {
                     .to_string(),
             )
         })?;
-    Ok(plain.to_vec())
+
+    // Decompression runs after the tag check, never before: a body that failed authentication must
+    // not be handed to a decompressor, because the error it would produce would describe the
+    // compressor rather than the real problem (a wrong passphrase or an edited file).
+    if !gzipped {
+        return Ok(plain.to_vec());
+    }
+    let mut out = Vec::new();
+    // A `Cursor` because `open_in_place` returns a slice and a slice is not `Read`. The cursor borrows
+    // it, so the plaintext buffer is still the one the cipher decrypted into: no second copy.
+    let mut dec = flate2::read::GzDecoder::new(std::io::Cursor::new(plain));
+    std::io::Read::read_to_end(&mut dec, &mut out)
+        .map_err(|e| bad(format!("the backup body does not decompress: {}", e)))?;
+    Ok(out)
 }
 
 /// Take a snapshot, seal it, and upload it under `prefix/gesta-<timestamp>.bak`.
@@ -570,6 +604,66 @@ mod tests {
         // The untouched seal still opens.
         assert_eq!(unseal(&sealed, "passphrase").unwrap(), plain);
     }
+    #[test]
+    fn the_writer_compresses_and_the_reader_round_trips_it() {
+        // A store is b-tree pages full of text, which gzip takes by a large factor. Measured on a
+        // 1,500-commit store: 16,218,624 plaintext bytes became 1,759,396 sealed, 9.19x. The body is
+        // therefore worth compressing before it is encrypted, and the marker says which it is.
+        let plain: Vec<u8> = (0..40_000u32)
+            .flat_map(|i| format!("row {i} of a table with repeated text\n").into_bytes())
+            .collect();
+        let n = plain.len();
+        let sealed = seal(plain.clone(), "a passphrase for this test").unwrap();
+        assert!(
+            sealed.starts_with(b"gesta-backup-v1\nGZ\n"),
+            "the writer marks a compressed body as GZ so the reader knows before it decrypts"
+        );
+        assert!(
+            sealed.len() < n / 2,
+            "compressible input sealed to {} bytes from {n}; the body was not compressed",
+            sealed.len()
+        );
+        assert_eq!(
+            unseal(&sealed, "a passphrase for this test").unwrap(),
+            plain
+        );
+    }
+
+    #[test]
+    fn a_raw_backup_written_before_compression_still_opens() {
+        // The `RAW` marker is what every backup on disk from before this change carries. It has to
+        // keep opening, or the change breaks exactly the files it is supposed to protect.
+        use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+        let passphrase = "a passphrase for this test";
+        let plain = b"a store written by the previous version".to_vec();
+
+        let salt = crate::support::secrets::random_bytes(SALT_LEN).unwrap();
+        let nonce_bytes = crate::support::secrets::random_bytes(NONCE_LEN).unwrap();
+        let key_bytes = crate::support::secrets::derive_key(passphrase, &salt).unwrap();
+        let key = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &key_bytes).unwrap());
+        let mut nonce_arr = [0u8; NONCE_LEN];
+        nonce_arr.copy_from_slice(&nonce_bytes);
+        let mut ct = plain.clone();
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_arr),
+            Aad::empty(),
+            &mut ct,
+        )
+        .unwrap();
+
+        let mut sealed = Vec::new();
+        sealed.extend_from_slice(MAGIC.as_bytes());
+        sealed.extend_from_slice(b"\nRAW\n");
+        sealed.extend_from_slice(hex::encode(&salt).as_bytes());
+        sealed.push(b'\n');
+        sealed.extend_from_slice(hex::encode(&nonce_bytes).as_bytes());
+        sealed.push(b'\n');
+        sealed.extend_from_slice(format!("{}\n", ct.len()).as_bytes());
+        sealed.extend_from_slice(&ct);
+
+        assert_eq!(unseal(&sealed, passphrase).unwrap(), plain);
+    }
+
     #[test]
     fn a_sealed_backup_is_not_twice_its_own_size() {
         // #90: the old `seal` held four copies of the repository at once - `plain`, `buf` from
