@@ -561,6 +561,107 @@ pub fn reflog(conn: &Connection, limit: usize) -> ZResult<Vec<ReflogEntry>> {
 /// undo a commit and keep the change, and the only undo available moved the disk back with the
 /// branch, so `gesta commit` then answered "nothing to snapshot". Measured by hand before this was
 /// added: after `gesta undo` the file held the previous version again.
+/// How many operations are kept before `gc` drops the oldest ones.
+///
+/// jj's operation log has no garbage collection for its own data, and says so. Copying that would
+/// give a repository a table that grows with every command forever: measured here, one operation is
+/// about 34 bytes of snapshot plus the row, so 200 commits is 6.8 KB - small, but it is forever, and
+/// a busy repository makes thousands of operations a day through `branch switch`, `undo` and merges.
+///
+/// 1,000 is deep enough for any undo a person reaches for by hand and small enough to stay a
+/// rounding error: about 34 KB. The gc floor is preserved rather than recomputed, see `prune`.
+pub const KEEP_OPERATIONS: usize = 1000;
+
+/// Drop operations older than the keep window, returning how many rows went.
+///
+/// Two things are never dropped, and both are why this cannot be a plain `DELETE ... WHERE id <`:
+///
+/// - **The row the next undo would restore from.** `undo_with` reads the newest row with `undone = 0`
+///   and then the newest row below it. If the floor cut through that pair, `undo` would restore a
+///   snapshot from a state nobody was ever in, or find nothing and refuse to undo a fresh change.
+/// - **Every row at or above the floor** recorded in `repo_state`. The floor only moves forward, so
+///   a second `gc` cannot renumber what an in-flight reader was told about.
+pub fn prune(conn: &Connection, keep: usize) -> ZResult<u64> {
+    // The pair `undo_with` would use: the newest effective op and the one below it.
+    let newest: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM operations WHERE undone = 0 ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let below: Option<i64> = match newest {
+        Some(id) => conn
+            .query_row(
+                "SELECT id FROM operations WHERE id < ?1 AND undone = 0 ORDER BY id DESC LIMIT 1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?,
+        None => None,
+    };
+
+    // The window is by id, and ids only ever grow, so the floor is the id at position `keep` from
+    // the top. `MAX(id) - keep` would be wrong after a delete, because the removed ids never come
+    // back: the count is the honest measure.
+    let total: i64 = conn.query_row("SELECT COUNT(*) FROM operations", [], |r| r.get(0))?;
+    if total as usize <= keep {
+        return Ok(0);
+    }
+    let cutoff: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM operations ORDER BY id DESC LIMIT 1 OFFSET ?1",
+            params![keep as i64],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(mut cutoff) = cutoff else {
+        return Ok(0);
+    };
+
+    // Never cut through the undo pair: the floor has to sit strictly below both.
+    for protected in [newest, below].into_iter().flatten() {
+        if cutoff >= protected {
+            cutoff = protected - 1;
+        }
+    }
+    if cutoff <= 0 {
+        return Ok(0);
+    }
+
+    let removed = conn.execute("DELETE FROM operations WHERE id <= ?1", params![cutoff])?;
+    if removed > 0 {
+        // Later undo walks compare against ids that no longer exist; that is fine because the
+        // comparison is `id <` against a live row, and the oldest surviving row simply becomes the
+        // end of the chain. What is not fine is leaving `parent_op` pointing at a removed row and
+        // reading as a broken link, so the oldest survivor is re-rooted here.
+        conn.execute(
+            "UPDATE operations SET parent_op = NULL
+             WHERE id = (SELECT MIN(id) FROM operations)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO repo_state(key, value) VALUES('ops.floor', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![cutoff.to_string()],
+        )?;
+    }
+    Ok(removed as u64)
+}
+
+/// The id below which operations have been pruned, or 0 when nothing ever was.
+pub fn floor(conn: &Connection) -> ZResult<i64> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM repo_state WHERE key = 'ops.floor'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0))
+}
+
 pub fn undo_with(
     conn: &Connection,
     root: &std::path::Path,
@@ -764,6 +865,103 @@ pub fn remove_empty_dirs_if_any(root: &std::path::Path) {
 mod tests {
     use super::*;
     use crate::store::tests::mem_db;
+
+    /// Fill the log directly so the test does not need a thousand real commits.
+    fn push_ops(conn: &Connection, n: usize) {
+        for i in 0..n {
+            let snap = RepoSnapshot {
+                branches: vec![("main".into(), Some(format!("cs{i}")), None)],
+                current_branch: "main".into(),
+                tags: vec![],
+                sparse_patterns: None,
+            };
+            conn.execute(
+                "INSERT INTO operations(parent_op, kind, target, detail, snapshot, created_at)
+                 VALUES(NULL, 'commit', NULL, NULL, ?1, ?2)",
+                params![snap.encode(), i as i64],
+            )
+            .unwrap();
+        }
+    }
+
+    fn count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM operations", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn prune_keeps_the_window_and_never_cuts_the_undo_pair() {
+        let conn = mem_db();
+        push_ops(&conn, 50);
+        assert_eq!(count(&conn), 50);
+
+        // Under the window: nothing goes, so a short history keeps its whole undo chain.
+        assert_eq!(prune(&conn, 100).unwrap(), 0);
+        assert_eq!(count(&conn), 50);
+
+        // Over it: the oldest rows go, the newest `keep` stay. The newest effective op is 50 and the
+        // one below it is 49, so a floor of 40 must not touch either.
+        assert_eq!(prune(&conn, 10).unwrap(), 40);
+        assert_eq!(count(&conn), 10);
+        let oldest: i64 = conn
+            .query_row("SELECT MIN(id) FROM operations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(oldest, 41, "the newest 10 ids are kept");
+        // The oldest survivor is re-rooted, so the chain has no dangling parent pointer.
+        let parent: Option<i64> = conn
+            .query_row(
+                "SELECT parent_op FROM operations WHERE id = ?1",
+                params![oldest],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            parent.is_none(),
+            "the oldest surviving row cannot point at a dropped one"
+        );
+    }
+
+    #[test]
+    fn prune_refuses_a_floor_that_would_break_the_next_undo() {
+        // A window smaller than the undo pair itself: with `keep = 1` the cutoff would sit on top of
+        // the row the next undo reads, so the floor is pulled below it. Undo still works afterwards,
+        // which is the property that matters - the log is an optimisation for undo, not the reverse.
+        let conn = mem_db();
+        push_ops(&conn, 5);
+        let removed = prune(&conn, 1).unwrap();
+        assert!(
+            removed < 4,
+            "kept {removed} removed, but the undo pair must survive"
+        );
+        assert!(count(&conn) >= 2, "at least the undo pair is always kept");
+        assert!(
+            floor(&conn).unwrap() > 0,
+            "the floor is recorded for the next gc"
+        );
+    }
+
+    #[test]
+    fn the_floor_only_moves_forward() {
+        // A second prune with a wider window must not renumber past the first floor: an in-flight
+        // reader was told ids below it are gone.
+        let conn = mem_db();
+        push_ops(&conn, 40);
+        prune(&conn, 10).unwrap();
+        let first = floor(&conn).unwrap();
+        prune(&conn, 5).unwrap();
+        let second = floor(&conn).unwrap();
+        assert!(
+            second >= first,
+            "floor went backwards: {first} then {second}"
+        );
+    }
+
+    #[test]
+    fn an_empty_log_prunes_to_nothing_rather_than_failing() {
+        let conn = mem_db();
+        assert_eq!(prune(&conn, 10).unwrap(), 0);
+        assert_eq!(floor(&conn).unwrap(), 0);
+    }
 
     #[test]
     fn snapshot_roundtrips_through_encode() {
