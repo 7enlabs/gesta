@@ -989,6 +989,21 @@ pub enum BackupRemoteCmd {
         #[arg(long, default_value_t = 7)]
         keep: usize,
     },
+    /// Check that a backup in the bucket still unseals and verifies, without restoring it
+    ///
+    /// A backup nobody has read back is a hope. This downloads the key (or the newest), unseals it
+    /// and runs the same integrity questions `restore-repo` runs before it would replace anything.
+    Verify {
+        /// The key to check, or `latest`
+        #[arg(default_value = "latest")]
+        key: String,
+        #[arg(long, default_value = "backups")]
+        prefix: String,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long)]
+        json_remote: bool,
+    },
 }
 
 #[derive(Subcommand)]

@@ -169,11 +169,46 @@ def main():
                  rt.returncode != 0,
                  (rt.stdout + rt.stderr)[-200:]),
             )
+            # The same tampered bytes must fail `verify`, or the check that is supposed to catch a
+            # bad backup before a restore is one that agrees with everything.
+            rvt = run(["backup-remote", "verify", "latest"], d, env)
+            checks.append(
+                ("verify refuses the edited backup",
+                 rvt.returncode != 0,
+                 (rvt.stdout + rvt.stderr)[-200:]),
+            )
             STORE[key] = blob
 
         # 5. List.
         rl = run(["backup-remote", "list", "--prefix", "backups"], d, env)
         checks.append(("list shows the backup", rl.returncode == 0 and ".bak" in rl.stdout, rl.stdout[-160:]))
+
+        # 5b. Verify reads the backup back without touching the live store. A backup nobody has read
+        #     back is a hope; this is the command that turns it into a fact.
+        log_before = run(["log", "--json"], d, env).stdout
+        rv = run(["backup-remote", "verify", "latest"], d, env)
+        checks.append(
+            ("verify accepts a good backup",
+             rv.returncode == 0 and "unseals and verifies" in rv.stdout,
+             (rv.stdout + rv.stderr)[-250:]),
+        )
+        checks.append(
+            ("verify changed nothing",
+             run(["log", "--json"], d, env).stdout == log_before,
+             "the log moved while only checking"),
+        )
+        rvj = run(["backup-remote", "verify", "latest", "--json-remote"], d, env)
+        checks.append(
+            ("verify answers in one JSON document",
+             rvj.returncode == 0 and rvj.stdout.strip().startswith("{") and '"changesets"' in rvj.stdout,
+             (rvj.stdout + rvj.stderr)[-200:]),
+        )
+        rvw = run(["backup-remote", "verify", "latest"], d, dict(env, GESTA_BACKUP_PASSPHRASE="wrong"))
+        checks.append(
+            ("verify refuses a wrong passphrase",
+             rvw.returncode != 0,
+             (rvw.stdout + rvw.stderr)[-200:]),
+        )
 
         # 6. Destroy the store, restore, and read the file back.
         before = run(["log", "--json"], d, env).stdout

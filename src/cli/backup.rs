@@ -469,23 +469,7 @@ pub fn cmd_backup_remote(sub: crate::BackupRemoteCmd) -> ZResult<()> {
                 prefix
             };
 
-            let target = if key == "latest" {
-                let keys = cfg.list_keys(&prefix)?;
-                match keys.last() {
-                    Some(k) => k.clone(),
-                    None => {
-                        return Err(crate::error::Error::not_found(format!(
-                            "there is no backup under {}, so there is nothing to restore",
-                            prefix
-                        ))
-                        .into())
-                    }
-                }
-            } else if key.contains('/') {
-                key.clone()
-            } else {
-                format!("{}/{}", prefix.trim_end_matches('/'), key)
-            };
+            let target = resolve_key(&cfg, &prefix, &key)?;
 
             let body = cfg.get(&target)?.ok_or_else(|| {
                 crate::error::Error::not_found(format!("{} is not in the bucket", target))
@@ -563,7 +547,76 @@ pub fn cmd_backup_remote(sub: crate::BackupRemoteCmd) -> ZResult<()> {
             );
             Ok(())
         }
+
+        crate::BackupRemoteCmd::Verify {
+            key,
+            prefix,
+            passphrase,
+            json_remote,
+        } => {
+            let (cfg, url_prefix, pass) = remote_target(passphrase)?;
+            let prefix = if prefix == "backups" {
+                url_prefix
+            } else {
+                prefix
+            };
+            let target = resolve_key(&cfg, &prefix, &key)?;
+            let body = cfg.get(&target)?.ok_or_else(|| {
+                crate::error::Error::not_found(format!("{} is not in the bucket", target))
+            })?;
+            let plain = crate::support::backup_remote::unseal(&body, &pass)?;
+            // The same private-temp and verify path `pull` uses, so this check is the one a restore
+            // would run and not a second, gentler one. Nothing is moved: `verify` only reads.
+            let tmp = unseal_to_private_temp(&plain)?;
+            let contents = crate::support::backup::verify(&tmp);
+            let _ = std::fs::remove_file(&tmp);
+            let c = contents?;
+            if json_remote {
+                crate::cli::emit_object(vec![
+                    ("key", Json::str(target.clone())),
+                    ("sealed_bytes", Json::int(body.len() as i64)),
+                    ("changesets", Json::int(c.changesets)),
+                    ("objects", Json::int(c.objects)),
+                    ("branches", Json::int(c.branches)),
+                    ("tags", Json::int(c.tags)),
+                ]);
+                return Ok(());
+            }
+            println!(
+                "{} unseals and verifies: {} change(s), {} object(s), {} branch(es), {} tag(s) ({} sealed bytes)",
+                target,
+                c.changesets,
+                c.objects,
+                c.branches,
+                c.tags,
+                body.len()
+            );
+            Ok(())
+        }
     }
+}
+
+/// `latest`, a bare file name under `prefix`, or a full key.
+///
+/// Shared by `pull` and `verify` because both take the same argument and a rule that differs between
+/// "restore this" and "check this" would be a trap: the check has to be about the backup a restore
+/// would pick.
+fn resolve_key(cfg: &crate::transport::s3::S3Config, prefix: &str, key: &str) -> ZResult<String> {
+    if key == "latest" {
+        let keys = cfg.list_keys(prefix)?;
+        return match keys.last() {
+            Some(k) => Ok(k.clone()),
+            None => Err(crate::error::Error::not_found(format!(
+                "there is no backup under {}, so there is nothing to check",
+                prefix
+            ))
+            .into()),
+        };
+    }
+    if key.contains('/') {
+        return Ok(key.to_string());
+    }
+    Ok(format!("{}/{}", prefix.trim_end_matches('/'), key))
 }
 
 #[cfg(test)]
