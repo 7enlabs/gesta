@@ -20,6 +20,17 @@ pub fn cmd_redo() -> ZResult<()> {
 pub fn cmd_ops(limit: usize) -> ZResult<()> {
     let (_root, conn) = open_repo()?;
     let ops = ops::list(&conn, limit)?;
+    // Say when the log was collected, and up to where. Otherwise a reader who expects an operation
+    // from last year sees a log that starts mid-history with no explanation, and cannot tell a pruned
+    // log from a store that was created yesterday.
+    let floor = ops::floor(&conn)?;
+    if floor > 0 {
+        println!(
+            "operations below {:>5} were collected by gc; the newest {} are kept",
+            floor,
+            ops::KEEP_OPERATIONS
+        );
+    }
     if ops.is_empty() {
         println!("no operations recorded");
         return Ok(());

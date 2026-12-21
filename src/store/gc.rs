@@ -400,6 +400,13 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
     // it. `cmd_gc` vacuums once at the end, after grouping, where it reclaims both.
     //
     // Removing unreachable rows still needs the caller to vacuum, and `cmd_gc` does.
+    //
+    // The operation log is pruned in the same transaction. It is a table of snapshots rather than
+    // objects, so the reachable-set walk above never looks at it, and without this a repository
+    // collected operations forever: #848 item 9 asks for GC to ship *with* the op log, not after it.
+    // `ops::prune` keeps the newest `KEEP_OPERATIONS` and never cuts the pair the next undo reads.
+    let _operations_dropped =
+        crate::support::ops::prune(conn, crate::support::ops::KEEP_OPERATIONS)?;
     Ok(deleted)
 }
 
