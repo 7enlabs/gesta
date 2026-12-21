@@ -6247,9 +6247,14 @@ def main():
             f"python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'backup_remote.py')}",
             cwd=ZF_DIR,
         )
+        # Every check passes, whatever the count. The previous form pinned "15/15" in the assertion,
+        # so adding a check to the script turned this step red for being MORE thorough: the number
+        # said nothing about the result and everything about when the string was last edited.
+        checks = re.search(r"(\d+)/(\d+) off-site backup checks pass", r[1] or "")
+        all_passed = bool(checks) and checks.group(1) == checks.group(2)
         record(
             "an encrypted backup goes off-site and comes back readable",
-            r[0] == 0 and "15/15 off-site backup checks pass" in r[1],
+            r[0] == 0 and all_passed,
             (r[1] or "")[-400:],
         )
 
