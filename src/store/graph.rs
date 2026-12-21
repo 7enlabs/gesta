@@ -28,6 +28,25 @@ pub(super) fn nodes_expanded_during_for_test(f: impl FnOnce()) -> usize {
     NODES_EXPANDED.with(|c| c.get())
 }
 
+// How many changeset rows a graph read materialised, for the test that proves `is_ancestor` no
+// longer builds the whole map. Counted per thread, like the other counters here.
+#[cfg(test)]
+thread_local! {
+    pub(super) static ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn rows_read_during_for_test(f: impl FnOnce()) -> usize {
+    ROWS_READ.with(|c| c.set(0));
+    f();
+    ROWS_READ.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn count_row() {
+    ROWS_READ.with(|c| c.set(c.get() + 1));
+}
+
 /// Parents of a changeset. Public so a history walk outside this module can
 /// follow the chain without duplicating the query.
 pub fn parents_of_public(conn: &Connection, id: &str) -> ZResult<(Option<String>, Option<String>)> {
@@ -109,7 +128,13 @@ pub type ParentMap = std::collections::HashMap<String, (Option<String>, Option<S
 /// always has a strictly smaller number than its descendant. That is the property a walk uses to
 /// stop: once a node's generation is at or below the target's, nothing above it can reach the
 /// target, so its parents cannot either.
+///
+/// Kept as the readable reference the walk test compares against: `generation_floor_prunes_the_ancestry_walk`
+/// asserts that the map-based walk and the row-at-a-time walk expand the same nodes, so the flat
+/// version cannot quietly change the answer. Production ancestry questions now go through
+/// `walk_above_bounded`, which does not build this map.
 #[derive(Default)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct GraphIndex {
     pub parents: ParentMap,
     pub generation: std::collections::HashMap<String, i64>,
@@ -117,12 +142,17 @@ pub struct GraphIndex {
 
 impl GraphIndex {
     /// Generation of `id`, or 0 when the row predates the column. 0 means "unknown", never "root".
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn generation_of(&self, id: &str) -> i64 {
         self.generation.get(id).copied().unwrap_or(0)
     }
 }
 
 /// Read the parent map and the generation column in one query.
+///
+/// Test-only reference now: `is_ancestor` walks rows instead of materialising this map, and this
+/// exists so the test can prove the two agree.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn graph_index(conn: &Connection) -> ZResult<GraphIndex> {
     let mut stmt =
         conn.prepare("SELECT id, parent, parent2, COALESCE(generation, 0) FROM changesets")?;
@@ -136,6 +166,8 @@ pub fn graph_index(conn: &Connection) -> ZResult<GraphIndex> {
     })?;
     let mut index = GraphIndex::default();
     for row in rows {
+        #[cfg(test)]
+        count_row();
         let (id, p1, p2, gen) = row?;
         index.parents.insert(id.clone(), (p1, p2));
         index.generation.insert(id, gen);
@@ -151,6 +183,7 @@ pub fn graph_index(conn: &Connection) -> ZResult<GraphIndex> {
 ///
 /// Nodes at or below the floor are still *returned* when they are the start; they are simply not
 /// expanded. For `is_ancestor` the start is the descendant, which is always above the target.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn walk_ancestors_above(
     index: &GraphIndex,
     id: &str,
@@ -281,23 +314,79 @@ pub fn is_ancestor(conn: &Connection, anc: &str, desc: &str) -> ZResult<bool> {
     if anc == desc {
         return Ok(true);
     }
-    // One query for the parents and one for the generations would be two round trips for the same
-    // table; `graph_index` reads both in one and the walk needs the parents regardless.
-    let index = graph_index(conn)?;
-    let (g_anc, g_desc) = (index.generation_of(anc), index.generation_of(desc));
+    // `graph_index` reads every row of `changesets`, and this function needs the rows the walk
+    // actually visits. On a 1,500-commit history that was 1,500 rows read to answer one boolean, and
+    // `landed` asks this before its own walk, so every `landed` paid it too. The generation of the
+    // two endpoints is all the shortcut needs, and it is two indexed lookups.
+    let (g_anc, g_desc) = (
+        generation_of_one(conn, anc)?,
+        generation_of_one(conn, desc)?,
+    );
     // Zero means the column was NULL, which is also what a missing row returns. A missing row cannot
     // be an ancestor, and a NULL generation cannot be trusted, so only a non-zero pair is a shortcut.
     if g_anc > 0 && g_desc > 0 && g_desc <= g_anc {
         return Ok(false);
     }
-
     // Nothing at or below the candidate's generation can be one of its ancestors' ancestors, so the
     // walk stops there. That is the whole win on a long history: `is_ancestor` from a tip to a root
     // used to expand every node, and now expands only the nodes between them.
     let floor = if g_anc > 0 { Some(g_anc) } else { None };
-    Ok(walk_ancestors_above(&index, desc, floor)
-        .iter()
-        .any(|id| id == anc))
+    walk_above_bounded(conn, desc, floor, anc)
+}
+
+/// One changeset's generation, or 0 when the row is absent or the column is NULL.
+fn generation_of_one(conn: &Connection, id: &str) -> ZResult<i64> {
+    Ok(conn
+        .query_row(
+            "SELECT COALESCE(generation, 0) FROM changesets WHERE id = ?1",
+            params![id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
+/// The same walk as [`walk_ancestors_above`], reading each node's parents from the database instead
+/// of from a map the caller paid a full table scan for.
+///
+/// `stop_at` lets the walk end as soon as the answer is known: for `is_ancestor` there is no reason
+/// to enumerate the rest of the ancestry after the target has been seen.
+fn walk_above_bounded(
+    conn: &Connection,
+    id: &str,
+    floor: Option<i64>,
+    stop_at: &str,
+) -> ZResult<bool> {
+    #[cfg(test)]
+    WALK_CALLS.with(|c| c.set(c.get() + 1));
+    let mut seen = HashSet::new();
+    let mut stack = vec![id.to_string()];
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur.clone()) {
+            continue;
+        }
+        #[cfg(test)]
+        NODES_EXPANDED.with(|c| c.set(c.get() + 1));
+        if cur == stop_at {
+            return Ok(true);
+        }
+        // Unknown generations (0) disable pruning for that node rather than pretending it is a
+        // root: a store mid-backfill still answers correctly, only slower.
+        if let Some(floor) = floor {
+            let g = generation_of_one(conn, &cur)?;
+            if g > 0 && g <= floor {
+                continue;
+            }
+        }
+        let (p1, p2) = parents_of(conn, &cur)?;
+        if let Some(p) = p1 {
+            stack.push(p);
+        }
+        if let Some(p) = p2 {
+            stack.push(p);
+        }
+    }
+    Ok(false)
 }
 
 /// Best common ancestor of two changesets: the common ancestor that every other
