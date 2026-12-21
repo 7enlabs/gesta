@@ -267,6 +267,80 @@ fn integrity_problems_is_silent_about_a_store_it_cannot_fault() {
 }
 
 #[test]
+fn integrity_problems_reports_a_broken_operation_log() {
+    // After `ops::prune` landed (#886), the log has bookkeeping that nothing verified: a `parent_op`
+    // pointing at a pruned row, and a `ops.floor` that disagrees with the rows still stored. Both
+    // are silent at read time - `undo` walks the chain and `gesta ops` filters by the floor - so the
+    // only place to catch them is here, where `verify-backup` already looks.
+    let conn = mem_db();
+    for i in 0..3 {
+        conn.execute(
+            "INSERT INTO operations(parent_op, kind, target, detail, snapshot, created_at)
+             VALUES(NULL, 'commit', NULL, NULL, ?1, ?2)",
+            params![format!("v{i}"), i as i64],
+        )
+        .unwrap();
+    }
+
+    // Positive control: a log with no floor and no parent pointers is not a problem.
+    let clean = integrity_problems(&conn, None).unwrap();
+    assert!(
+        !clean.iter().any(|p| p.contains("operation log")),
+        "an untouched log must not be reported: {clean:?}"
+    );
+
+    // A parent that is not there. This is the shape `prune` would leave if it forgot to re-root the
+    // oldest survivor.
+    conn.execute("UPDATE operations SET parent_op = 999999 WHERE id = 3", [])
+        .unwrap();
+    let dangling = integrity_problems(&conn, None).unwrap();
+    assert!(
+        dangling
+            .iter()
+            .any(|p| p.contains("BROKEN operation log") && p.contains("parent_op")),
+        "a dangling parent_op must be reported: {dangling:?}"
+    );
+    conn.execute("UPDATE operations SET parent_op = NULL WHERE id = 3", [])
+        .unwrap();
+
+    // A floor above the oldest surviving row claims history is gone that is still on disk.
+    conn.execute(
+        "INSERT OR REPLACE INTO repo_state(key, value) VALUES('ops.floor', '9999')",
+        [],
+    )
+    .unwrap();
+    let past_data = integrity_problems(&conn, None).unwrap();
+    assert!(
+        past_data.iter().any(|p| p.contains("ops.floor is 9999")),
+        "a floor past the data must be reported: {past_data:?}"
+    );
+
+    // And a floor that is not a number at all.
+    conn.execute(
+        "UPDATE repo_state SET value = 'abc' WHERE key = 'ops.floor'",
+        [],
+    )
+    .unwrap();
+    let unparsable = integrity_problems(&conn, None).unwrap();
+    assert!(
+        unparsable.iter().any(|p| p.contains("not a number")),
+        "an unparsable floor must be reported: {unparsable:?}"
+    );
+
+    // A correct floor is accepted: the check must not fire on the state `gc` actually produces.
+    conn.execute(
+        "UPDATE repo_state SET value = '0' WHERE key = 'ops.floor'",
+        [],
+    )
+    .unwrap();
+    let after = integrity_problems(&conn, None).unwrap();
+    assert!(
+        !after.iter().any(|p| p.contains("operation log")),
+        "a floor below the oldest row is correct and must not be reported: {after:?}"
+    );
+}
+
+#[test]
 fn a_delta_that_cannot_be_recorded_leaves_no_half_written_object() {
     // #116: the `objects` row and its `deltas` row were two statements outside a transaction. A
     // failure between them left the hash present with an empty body and no delta to rebuild it,
