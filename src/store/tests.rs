@@ -1584,6 +1584,67 @@ fn merge_bases_returns_one_for_an_ordinary_fork() {
     );
 }
 
+/// `is_ancestor` must not materialise the whole changeset table to answer one boolean.
+///
+/// It used to call `graph_index`, which selects every row of `changesets` into a `HashMap` and then
+/// walks that map to the end before asking whether the target was among the results. `landed` asks
+/// this question before its own walk, so a deep history paid the full read twice.
+///
+/// The quantity asserted is rows materialised, not statements and not a duration. `graph_index`
+/// reads the whole table in ONE statement, so a statement counter cannot see this; and a count does
+/// not move when the machine is busy, unlike a timer.
+#[test]
+fn is_ancestor_reads_the_rows_it_walks_not_the_whole_table() {
+    let conn = mem_db();
+    let mut ids = Vec::new();
+    for i in 1..=400 {
+        let id = format!("cs{i}");
+        let parent = if i == 1 {
+            None
+        } else {
+            Some(format!("cs{}", i - 1))
+        };
+        conn.execute(
+            "INSERT INTO changesets(id,message,author,created_at,status,parent,branch,generation)
+             VALUES(?1,'m','a',?2,'committed',?3,'main',?2)",
+            params![id, i as i64, parent],
+        )
+        .unwrap();
+        ids.push(id);
+    }
+    let near = ids[ids.len() - 11].clone();
+    let tip = ids[ids.len() - 1].clone();
+
+    let rows = crate::store::graph::rows_read_during_for_test(|| {
+        assert!(
+            is_ancestor(&conn, &near, &tip).unwrap(),
+            "near is an ancestor"
+        );
+    });
+    assert_eq!(
+        rows, 0,
+        "is_ancestor materialised {rows} of 400 changeset rows; the walk reads the rows it visits, \
+         so the whole-map read must not happen at all"
+    );
+
+    // A "no" answer still has to be right, and it is the case the generation floor carries without
+    // a walk at all.
+    assert!(
+        !is_ancestor(&conn, &tip, &near).unwrap(),
+        "a descendant is not the ancestor of its own ancestor"
+    );
+    // A root asked about a tip must still answer yes after walking the whole chain, which is the
+    // case where the row count is supposed to be large.
+    assert!(is_ancestor(&conn, &ids[0], &tip).unwrap(), "root -> tip");
+
+    // The counter is not a stub: a caller that does ask for the map still pays for every row, which
+    // is the cost this change keeps away from `is_ancestor`.
+    let whole = crate::store::graph::rows_read_during_for_test(|| {
+        let _ = crate::store::graph_index(&conn).unwrap();
+    });
+    assert_eq!(whole, 400, "graph_index still materialises every row");
+}
+
 /// The generation floor has to be a measurement, not a claim: the same question answered by the
 /// plain walk and by the pruned walk must expand different numbers of nodes, and the pruned answer
 /// must be the same. A shortcut that expands the same set is a shortcut that does nothing.
