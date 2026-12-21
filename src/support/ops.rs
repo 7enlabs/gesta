@@ -695,6 +695,31 @@ pub fn undo_with(
         )
         .optional()?;
 
+    // No predecessor has two meanings, and they are opposite.
+    //
+    // Before `ops::prune` existed, `None` could only mean "this is the first operation ever", so
+    // restoring the initial state was right: undo a `init` and an empty repository is the truth.
+    // Once the log is collected, `None` also means "the row that described the state before this one
+    // was pruned", and restoring the initial state then is catastrophic: it deletes every branch and
+    // empties the head. Reproduced on a store whose log was cut to one row:
+    //
+    //     $ gesta undo
+    //     undid branch create keepme (operation 2, 0 file(s) written, 1 removed)
+    //     $ gesta branch list
+    //     * main             (empty)
+    //
+    // `keepme` was gone and `main` had no head. A repository that answers "undone" while holding
+    // less than it did is worse than one that refuses.
+    if before.is_none() && floor(conn)? > 0 {
+        return Err(bad(format!(
+            "operation {} cannot be undone: the log was collected below operation {}, so the state \
+             before this one was never kept. Nothing was changed. Use `git`-style inspection (`gesta \
+             log`, `gesta status`) or restore a backup; a blind undo here would empty every branch.",
+            id,
+            floor(conn)?
+        )));
+    }
+
     let tx = conn.unchecked_transaction()?;
     match before {
         Some(s) => RepoSnapshot::decode(&s)?.restore(&tx)?,
@@ -1196,6 +1221,66 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gesta-undoerr-{}", std::process::id()));
         let err = undo_with(&conn, &dir, false).unwrap_err().to_string();
         assert!(err.contains("nothing to undo"), "got: {}", err);
+    }
+
+    #[test]
+    fn undo_refuses_when_the_log_was_collected_below_the_operation() {
+        // Before `prune`, "no previous row" could only mean "this is the first operation ever", so
+        // restoring the initial state was correct. After a prune it also means "the row describing
+        // the state before this one is gone", and restoring the initial state then deletes every
+        // branch. Measured on a store with one surviving operation:
+        //
+        //     undid branch create keepme (operation 2, 0 file(s) written, 1 removed)
+        //     * main             (empty)
+        //
+        // so `keepme` vanished and `main` had no head, from a command that reported success.
+        let conn = mem_db();
+        let dir = std::env::temp_dir().join(format!("gesta-undo-floor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let snap = RepoSnapshot {
+            branches: vec![("main".into(), Some("cs1".into()), None)],
+            current_branch: "main".into(),
+            tags: vec![],
+            sparse_patterns: None,
+        };
+        conn.execute(
+            "INSERT INTO operations(parent_op, kind, target, detail, snapshot, created_at)
+             VALUES(NULL, 'branch create', 'keepme', NULL, ?1, 1)",
+            params![snap.encode()],
+        )
+        .unwrap();
+        // A floor above that only row: a prune cut the log below this operation.
+        conn.execute(
+            "INSERT OR REPLACE INTO repo_state(key, value) VALUES('ops.floor', '99')",
+            [],
+        )
+        .unwrap();
+
+        let err = undo_with(&conn, &dir, false).unwrap_err().to_string();
+        assert!(
+            err.contains("cannot be undone") && err.contains("collected below operation 99"),
+            "undo must refuse rather than empty the repository, got: {err}"
+        );
+        // Nothing was marked undone, so a later fix or a backup restore can still undo it.
+        let undone: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM operations WHERE undone = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(undone, 0, "a refused undo must not touch the log");
+
+        // And with no floor the same log undoes normally: the refusal is about the floor.
+        conn.execute("DELETE FROM repo_state WHERE key = 'ops.floor'", [])
+            .unwrap();
+        assert!(
+            undo_with(&conn, &dir, false).is_ok(),
+            "without a floor this is the first operation ever and undo must proceed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
