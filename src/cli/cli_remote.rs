@@ -997,6 +997,61 @@ pub fn cmd_fsck(prune: bool, worktree: bool, verify: bool) -> ZResult<()> {
             r.get(0)
         })?;
 
+    // The operation log's bookkeeping. `integrity_problems` checks this for backups, and `fsck` used
+    // to skip it entirely: a store whose `parent_op` pointed at a pruned row was reported as
+    // "repository is consistent", which is the one answer a person running `fsck` must not be given
+    // wrongly. The questions are two indexed SQL statements, so the cheap pass answers them.
+    let dangling_ops: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM operations o
+         WHERE o.parent_op IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM operations p WHERE p.id = o.parent_op)",
+        [],
+        |r| r.get(0),
+    )?;
+    if dangling_ops > 0 {
+        println!(
+            "BROKEN operation log: {} parent_op pointer(s) name a row that is not there",
+            dangling_ops
+        );
+        problems += 1;
+    }
+    if let Some(floor) = conn
+        .query_row(
+            "SELECT value FROM repo_state WHERE key = 'ops.floor'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        match floor.parse::<i64>() {
+            Ok(n) if n < 0 => {
+                println!("BROKEN operation log: ops.floor is negative ({})", n);
+                problems += 1;
+            }
+            Ok(n) => {
+                let oldest: Option<i64> =
+                    conn.query_row("SELECT MIN(id) FROM operations", [], |r| r.get(0))?;
+                if let Some(oldest) = oldest {
+                    if n >= oldest {
+                        println!(
+                            "BROKEN operation log: ops.floor is {} but the oldest operation still \
+                             stored is {}",
+                            n, oldest
+                        );
+                        problems += 1;
+                    }
+                }
+            }
+            Err(_) => {
+                println!(
+                    "BROKEN operation log: ops.floor is {:?}, which is not a number",
+                    floor
+                );
+                problems += 1;
+            }
+        }
+    }
+
     if problems == 0 {
         println!(
             "repository is consistent ({} object(s), {} orphan(s))",

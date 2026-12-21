@@ -180,5 +180,63 @@ pub fn integrity_problems(
             ));
         }
     }
+    // The operation log's own bookkeeping, which nothing checked before.
+    //
+    // Two ways it goes wrong after a prune, both silent:
+    //
+    // - `parent_op` naming a row that `ops::prune` deleted. The chain is what `undo` walks back
+    //   through, so a dangling parent reads as an operation whose predecessor vanished: undo either
+    //   stops early or restores the wrong snapshot, and neither raises an error.
+    // - `repo_state.ops.floor` that is missing, unparsable, or above the oldest surviving row. The
+    //   floor is what tells a reader where the log starts; a floor past the data claims operations
+    //   are gone that are sitting right there, and `gesta ops` would refuse to print them.
+    let dangling: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM operations o
+         WHERE o.parent_op IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM operations p WHERE p.id = o.parent_op)",
+        [],
+        |r| r.get(0),
+    )?;
+    if dangling > 0 {
+        out.push(format!(
+            "BROKEN operation log: {} parent_op pointer(s) name a row that is not there",
+            dangling
+        ));
+    }
+
+    if let Some(floor) = conn
+        .query_row(
+            "SELECT value FROM repo_state WHERE key = 'ops.floor'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        match floor.parse::<i64>() {
+            Ok(n) if n < 0 => {
+                out.push(format!("BROKEN operation log: ops.floor is negative ({n})"));
+            }
+            Ok(n) => {
+                let oldest: Option<i64> =
+                    conn.query_row("SELECT MIN(id) FROM operations", [], |r| r.get(0))?;
+                if let Some(oldest) = oldest {
+                    if n >= oldest {
+                        out.push(format!(
+                            "BROKEN operation log: ops.floor is {} but the oldest operation still \
+                             stored is {}",
+                            n, oldest
+                        ));
+                    }
+                }
+            }
+            Err(_) => {
+                out.push(format!(
+                    "BROKEN operation log: ops.floor is {:?}, which is not a number",
+                    floor
+                ));
+            }
+        }
+    }
+
     Ok(out)
 }
