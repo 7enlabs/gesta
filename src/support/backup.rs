@@ -145,7 +145,7 @@ pub fn backup(conn: &Connection, dest: &std::path::Path) -> ZResult<BackupReport
         // The backup reads the source in one pass. A source being written to during the copy is
         // handled by SQLite's locking: the copy sees a consistent state as of when it started.
         let copy = rusqlite::backup::Backup::new(conn, &mut out)?;
-        copy.run_to_completion(100, std::time::Duration::from_millis(10), None)?;
+        copy.run_to_completion(2000, std::time::Duration::from_millis(1), None)?;
     }
 
     // A sidecar object keeps its body in a file beside the database, and a copy of the database
