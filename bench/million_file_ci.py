@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise physical million-file clone, push, backup, and restore paths."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -80,6 +81,38 @@ def verify_file_count(root: Path, expected: int, label: str) -> None:
         raise RuntimeError(f"{label} has {actual} physical files, expected {expected}")
 
 
+def fixture_bytes(number: int) -> bytes:
+    return f"def f{number}():\n    return {number}\n".encode()
+
+
+def verify_fixture(root: Path, label: str, first_bytes: bytes | None = None) -> None:
+    verify_file_count(root, FILES, label)
+    for number in range(FILES):
+        path = root / f"d{number // FILES_PER_DIR:03d}" / f"f{number:06d}.py"
+        expected = first_bytes if number == 0 and first_bytes is not None else fixture_bytes(number)
+        if path.read_bytes() != expected:
+            raise RuntimeError(f"{label} content mismatch at {path.relative_to(root)}")
+
+
+def branch_heads(root: Path) -> list[tuple[str, str | None]]:
+    with sqlite3.connect(root / ".gesta" / "gesta.db") as conn:
+        return conn.execute("SELECT name, head FROM branches ORDER BY name").fetchall()
+
+
+def branch_tree_digest(root: Path) -> str:
+    digest = hashlib.sha256()
+    with sqlite3.connect(root / ".gesta" / "gesta.db") as conn:
+        rows = conn.execute("SELECT branch, path, hash FROM branch_tree ORDER BY branch, path")
+        for branch, path, body_hash in rows:
+            digest.update(branch.encode())
+            digest.update(b"\0")
+            digest.update(path.encode())
+            digest.update(b"\0")
+            digest.update(body_hash.encode())
+            digest.update(b"\n")
+    return digest.hexdigest()
+
+
 def clone_push_backup_restore(root: Path, report: dict[str, object]) -> None:
     remote = root.parent / "remote"
     clone = root.parent / "clone"
@@ -100,7 +133,7 @@ def clone_push_backup_restore(root: Path, report: dict[str, object]) -> None:
     _, report["clone_ms"] = run(
         root, ["remote", "clone", str(remote), str(clone)], stdout=subprocess.DEVNULL
     )
-    verify_file_count(clone, FILES, "clone")
+    verify_fixture(clone, "clone")
     clone_counts = database_counts(clone)
     if clone_counts["committed_changesets"] != 1 or clone_counts["changeset_files"] != FILES:
         raise RuntimeError(f"clone row counts are wrong: {clone_counts}")
@@ -125,24 +158,31 @@ def clone_push_backup_restore(root: Path, report: dict[str, object]) -> None:
         clone, ["remote", "push", "origin", "--branch", "main"], stdout=subprocess.DEVNULL
     )
     pushed = database_counts(remote)
+    pushed_heads = branch_heads(remote)
+    pushed_tree = branch_tree_digest(remote)
     if pushed["committed_changesets"] != 2 or pushed["branch_tree"] != FILES:
         raise RuntimeError(f"remote did not receive second changeset: {pushed}")
     _, report["repeat_push_ms"] = run(
         clone, ["remote", "push", "origin", "--branch", "main"], stdout=subprocess.DEVNULL
     )
     repeated_push = database_counts(remote)
-    if repeated_push != pushed:
-        raise RuntimeError(f"repeated push changed remote state: before={pushed}, after={repeated_push}")
+    repeated_heads = branch_heads(remote)
+    repeated_tree = branch_tree_digest(remote)
+    if repeated_push != pushed or repeated_heads != pushed_heads or repeated_tree != pushed_tree:
+        raise RuntimeError(
+            f"repeated push changed remote state: counts={pushed}->{repeated_push}, heads_equal={pushed_heads == repeated_heads}, tree_equal={pushed_tree == repeated_tree}"
+        )
 
     shutil.rmtree(clone)
     _, report["updated_clone_ms"] = run(
         root, ["remote", "clone", str(remote), str(clone)], stdout=subprocess.DEVNULL
     )
-    verify_file_count(clone, FILES, "updated clone")
-    if (clone / "d000" / "f000000.py").read_bytes() != edited:
-        raise RuntimeError("second remote clone did not carry pushed bytes")
+    verify_fixture(clone, "updated clone", edited)
+    snapshot_heads = branch_heads(clone)
 
-    backup_env = {"GESTA_BACKUP_PASSPHRASE": passphrase}
+    child_tmp = root.parent / "tmp"
+    child_tmp.mkdir(mode=0o700)
+    backup_env = {"GESTA_BACKUP_PASSPHRASE": passphrase, "TMPDIR": str(child_tmp), "TEMP": str(child_tmp), "TMP": str(child_tmp)}
     _, report["backup_ms"] = run(
         clone, ["backup", str(backup)], stdout=subprocess.DEVNULL, extra_env=backup_env
     )
@@ -152,10 +192,10 @@ def clone_push_backup_restore(root: Path, report: dict[str, object]) -> None:
         cwd=clone,
         text=True,
         capture_output=True,
-        env={**os.environ, "GESTA_BACKUP_PASSPHRASE": "intentionally-wrong-passphrase"},
+        env={**os.environ, **backup_env, "GESTA_BACKUP_PASSPHRASE": "intentionally-wrong-passphrase"},
     )
-    if wrong_passphrase.returncode == 0:
-        raise RuntimeError("encrypted backup verified with a wrong passphrase")
+    if wrong_passphrase.returncode <= 0 or "wrong passphrase" not in wrong_passphrase.stderr + wrong_passphrase.stdout:
+        raise RuntimeError("encrypted backup did not report the expected authentication refusal")
     report["backup_bytes"] = backup.stat().st_size
 
     shutil.rmtree(root)
@@ -172,22 +212,27 @@ def clone_push_backup_restore(root: Path, report: dict[str, object]) -> None:
     )
     if refusal.returncode == 0 or "Pass --yes" not in refusal.stderr + refusal.stdout:
         raise RuntimeError("restore must refuse without --yes")
+    leaked = list(child_tmp.iterdir())
+    if leaked:
+        raise RuntimeError(f"refused sealed restore left plaintext temp file(s): {leaked}")
     _, report["restore_ms"] = run(
         root, ["restore-repo", str(backup), "--yes"], stdout=subprocess.DEVNULL, extra_env=backup_env
     )
     run(root, ["checkout", "."], stdout=subprocess.DEVNULL)
-    verify_file_count(root, FILES, "restored repository")
+    verify_fixture(root, "restored repository", edited)
     restored_counts = database_counts(root)
     if restored_counts["committed_changesets"] != 2 or restored_counts["branch_tree"] != FILES:
         raise RuntimeError(f"restored row counts are wrong: {restored_counts}")
-    if (root / "d000" / "f000000.py").read_bytes() != edited:
-        raise RuntimeError("restored backup bytes differ from pushed clone")
+    if branch_heads(root) != snapshot_heads:
+        raise RuntimeError("restored branch heads or trees differ from the snapshot")
     _, report["repeat_restore_ms"] = run(
         root, ["restore-repo", str(backup), "--yes"], stdout=subprocess.DEVNULL, extra_env=backup_env
     )
     repeat_restored = database_counts(root)
-    if repeat_restored != restored_counts:
+    if repeat_restored != restored_counts or branch_heads(root) != snapshot_heads:
         raise RuntimeError(f"repeated restore changed store: before={restored_counts}, after={repeat_restored}")
+    run(root, ["checkout", "."], stdout=subprocess.DEVNULL)
+    verify_fixture(root, "repeated restore", edited)
     run(root, ["fsck", "--quiet"], stdout=subprocess.DEVNULL)
     report["restored_database"] = restored_counts
     report["clone_push_backup_restore"] = "passed"
