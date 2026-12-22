@@ -54,9 +54,12 @@ pub fn paths_in_tree(
     // Both were needed: the bound version alone cost 98 ms on the three-path case (creating and
     // dropping a temp table for three rows), and the parameters alone failed outright at 100,000 with
     // `... AND cf.changeset_id IN (?)` and 66,000 characters of `?` in the error.
-    const BOUND_LIMIT: usize = 500;
-    let use_table = paths.len() > BOUND_LIMIT;
-    let (sql, mut params): (String, Vec<&dyn rusqlite::ToSql>) = if use_table {
+    let variable_limit =
+        conn.limit(rusqlite::limits::Limit::SQLITE_LIMIT_VARIABLE_NUMBER)? as usize;
+    let use_table = paths.len() > 500 || paths.len() >= variable_limit;
+    let path_parameter_count = if use_table { 0 } else { paths.len() };
+    let changeset_chunk_size = variable_limit.saturating_sub(path_parameter_count).max(1);
+    if use_table {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS asked_path(path TEXT PRIMARY KEY);
@@ -69,60 +72,54 @@ pub fn paths_in_tree(
             }
         }
         tx.commit()?;
-        (
+    }
+
+    // For each path, the row nearest the changeset decides: present when it names a new hash, absent
+    // when that row is a deletion. Read changesets in bounded batches so this stays valid even when
+    // SQLite was compiled or configured with a small variable limit.
+    let mut best: HashMap<String, (usize, Option<String>)> = HashMap::new();
+    for ids in reachable.chunks(changeset_chunk_size) {
+        let sql = if use_table {
             format!(
                 "SELECT cf.changeset_id, cf.path, cf.new_hash
                    FROM changeset_files cf
                    JOIN asked_path a ON a.path = cf.path
                   WHERE cf.changeset_id IN ({})",
-                in_placeholders(reachable.len())
-            ),
-            Vec::new(),
-        )
-    } else {
-        (
+                in_placeholders(ids.len())
+            )
+        } else {
             format!(
                 "SELECT cf.changeset_id, cf.path, cf.new_hash
                    FROM changeset_files cf
                   WHERE cf.path IN ({}) AND cf.changeset_id IN ({})",
                 in_placeholders(paths.len()),
-                in_placeholders(reachable.len())
-            ),
-            Vec::new(),
-        )
-    };
-    let mut stmt = conn.prepare(&sql)?;
-
-    if !use_table {
-        for p in paths {
-            params.push(p);
-        }
-    }
-    for id in &reachable {
-        params.push(id);
-    }
-
-    // For each path, the row nearest the changeset decides: present when it names a new hash, absent
-    // when that row is a deletion.
-    let mut best: HashMap<String, (usize, Option<String>)> = HashMap::new();
-    let rows = stmt.query_map(params.as_slice(), |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, Option<String>>(2)?,
-        ))
-    })?;
-    for row in rows {
-        let (cs, path, new_hash) = row?;
-        let Some(&d) = rank.get(cs.as_str()) else {
-            continue;
+                in_placeholders(ids.len())
+            )
         };
-        let entry = best.entry(path).or_insert((usize::MAX, None));
-        if d < entry.0 {
-            *entry = (d, new_hash);
+        let mut stmt = conn.prepare(&sql)?;
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(paths.len() + ids.len());
+        if !use_table {
+            params.extend(paths.iter().map(|p| p as &dyn rusqlite::ToSql));
+        }
+        params.extend(ids.iter().map(|id| id as &dyn rusqlite::ToSql));
+        let rows = stmt.query_map(params.as_slice(), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (cs, path, new_hash) = row?;
+            let Some(&d) = rank.get(cs.as_str()) else {
+                continue;
+            };
+            let entry = best.entry(path).or_insert((usize::MAX, None));
+            if d < entry.0 {
+                *entry = (d, new_hash);
+            }
         }
     }
-    drop(stmt);
     if use_table {
         conn.execute_batch("DELETE FROM asked_path;")?;
     }
@@ -172,27 +169,35 @@ pub fn tree_at_with_mode(
         .map(|(i, id)| (id.as_str(), i))
         .collect();
 
-    let placeholders = in_placeholders(reachable.len());
-    let sql = format!(
-        "SELECT cf.changeset_id, cf.path, cf.new_hash, COALESCE(cf.mode, '100644')
-         FROM changeset_files cf WHERE cf.changeset_id IN ({})",
-        placeholders
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let params: Vec<&dyn rusqlite::ToSql> = reachable
-        .iter()
-        .map(|s| s as &dyn rusqlite::ToSql)
-        .collect();
-    let mut rows = stmt
-        .query_map(params.as_slice(), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // SQLite limits bound variables per statement. A long history can exceed that limit even though
+    // each changeset id is valid, so read the reachable ids in chunks instead of constructing one
+    // statement with one placeholder per ancestor.
+    let variable_limit =
+        conn.limit(rusqlite::limits::Limit::SQLITE_LIMIT_VARIABLE_NUMBER)? as usize;
+    let chunk_size = variable_limit.max(1);
+    let mut rows: Vec<(String, String, Option<String>, String)> = Vec::new();
+    for ids in reachable.chunks(chunk_size) {
+        let placeholders = in_placeholders(ids.len());
+        let sql = format!(
+            "SELECT cf.changeset_id, cf.path, cf.new_hash, COALESCE(cf.mode, '100644')
+             FROM changeset_files cf WHERE cf.changeset_id IN ({})",
+            placeholders
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::ToSql> =
+            ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let chunk_rows = stmt
+            .query_map(params.as_slice(), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.extend(chunk_rows);
+    }
 
     // Sort by distance **before** deciding, rather than trusting the order SQLite returns.
     //
