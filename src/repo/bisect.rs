@@ -920,6 +920,43 @@ mod tests {
     }
 
     #[test]
+    fn a_large_bisect_range_respects_sqlite_variable_limit() {
+        use rusqlite::limits::Limit;
+
+        let conn = crate::store::tests::mem_db();
+        commit_files(&conn, "c0000", "base", &[("f", "0\n")]);
+        for i in 1..=100 {
+            commit_files(&conn, &format!("c{i:04}"), "s", &[("f", &format!("{i}\n"))]);
+        }
+        conn.set_limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 32)
+            .unwrap();
+
+        let mut paths: Vec<String> = (0..500).map(|i| format!("path-{i}")).collect();
+        paths.push("f".to_string());
+        let found = crate::store::paths_in_tree(&conn, "c0100", &paths)
+            .expect("path-scoped tree reads must also respect SQLite's variable ceiling");
+        assert_eq!(found, std::collections::HashSet::from(["f".to_string()]));
+        let tree_hash = crate::store::tree_at(&conn, "c0100")
+            .unwrap()
+            .into_iter()
+            .find_map(|(path, hash)| (path == "f").then_some(hash));
+        assert_eq!(
+            crate::store::hash_at_point(&conn, "f", "c0100").unwrap(),
+            tree_hash,
+            "single-path lookup and full-tree read must agree"
+        );
+
+        start(&conn, "c0000", "c0100").unwrap();
+        let root = std::env::temp_dir().join(format!("gesta-bisect-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let step_result = step(&conn, &root, true);
+        let _ = std::fs::remove_dir_all(&root);
+        clear(&conn).unwrap();
+        step_result.expect("checking out a large-range candidate must not depend on SQLite's bind-variable ceiling");
+    }
+
+    #[test]
     fn a_long_range_returns_every_candidate_once_in_order() {
         // Correctness at a size where the side-branch pass does real work. This test does NOT guard
         // the cost: with the old `Vec::contains` lookup it still passes. The speedup is measured

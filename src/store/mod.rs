@@ -734,26 +734,37 @@ pub fn hash_at_point(conn: &Connection, path: &str, changeset: &str) -> ZResult<
     if reachable.is_empty() {
         return Ok(None);
     }
-    let placeholders = in_placeholders(reachable.len());
-    let sql = format!(
-        "SELECT cf.new_hash FROM changeset_files cf
-         JOIN changesets cs ON cs.id = cf.changeset_id
-         WHERE cf.path = ? AND cf.changeset_id IN ({})
-         ORDER BY cs.created_at DESC, cs.rowid DESC LIMIT 1",
-        placeholders
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(reachable.len() + 1);
-    params.push(&path);
-    for id in &reachable {
-        params.push(id);
+    let variable_limit =
+        conn.limit(rusqlite::limits::Limit::SQLITE_LIMIT_VARIABLE_NUMBER)? as usize;
+    let chunk_size = variable_limit.saturating_sub(1).max(1);
+    let mut best: Option<(i64, i64, Option<String>)> = None;
+    for ids in reachable.chunks(chunk_size) {
+        let sql = format!(
+            "SELECT cs.created_at, cs.rowid, cf.new_hash FROM changeset_files cf
+             JOIN changesets cs ON cs.id = cf.changeset_id
+             WHERE cf.path = ? AND cf.changeset_id IN ({})
+             ORDER BY cs.created_at DESC, cs.rowid DESC LIMIT 1",
+            in_placeholders(ids.len())
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 1);
+        params.push(&path);
+        params.extend(ids.iter().map(|id| id as &dyn rusqlite::ToSql));
+        let found: Option<(i64, i64, Option<String>)> = stmt
+            .query_row(params.as_slice(), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        if let Some(found) = found {
+            if best
+                .as_ref()
+                .is_none_or(|(created_at, rowid, _)| (found.0, found.1) > (*created_at, *rowid))
+            {
+                best = Some(found);
+            }
+        }
     }
-    // A row with a NULL new_hash means the path was deleted at that point, and
-    // returning None is exactly right for that case.
-    let found: Option<Option<String>> = stmt
-        .query_row(params.as_slice(), |r| r.get::<_, Option<String>>(0))
-        .optional()?;
-    Ok(found.flatten())
+    // A row with a NULL new_hash means the path was deleted at that point, and returning None is
+    // exactly right for that case. The ordering across chunks keeps this identical to the old query.
+    Ok(best.and_then(|(_, _, hash)| hash))
 }
 
 /// Latest committed content hash for `path` on `branch`.
