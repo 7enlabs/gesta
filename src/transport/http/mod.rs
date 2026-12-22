@@ -521,7 +521,7 @@ fn handle_tls_connection(
                         g.clone()
                     }
                 };
-                route(root, &req, &snapshot, forward)
+                route_with_scheme(root, &req, &snapshot, forward, "https")
             }
         }
         Err(e) => Response::error(400, "Bad Request", e.to_string()),
@@ -838,9 +838,9 @@ fn write_response(stream: &mut TcpStream, mut resp: Response) -> ZResult<()> {
 /// git-lfs 3.4.1 rejects a path-only href with "missing protocol". The Host header is the name the
 /// client used, so the link stays correct behind a proxy that preserves it; a request with no Host
 /// (unit tests, or a malformed client) keeps the old path-only shape.
-fn lfs_object_href(req: &Request, prefix: &str, oid: &str) -> String {
+fn lfs_object_href(req: &Request, prefix: &str, oid: &str, scheme: &str) -> String {
     match req.host.as_deref() {
-        Some(host) => format!("http://{host}{prefix}/info/lfs/objects/{oid}"),
+        Some(host) => format!("{scheme}://{host}{prefix}/info/lfs/objects/{oid}"),
         None => format!("{prefix}/info/lfs/objects/{oid}"),
     }
 }
