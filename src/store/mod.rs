@@ -676,6 +676,9 @@ mod graph;
 use graph::parents_of;
 pub use graph::*;
 
+// The ancestry graph as a packed side file, so an ancestry question does not decode every row.
+pub mod graphpack;
+
 /// Build the `IN (?, ?, ...)` placeholder list for `n` bound values.
 ///
 /// The only reason any query in this program is assembled with `format!` is that
