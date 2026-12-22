@@ -1,0 +1,35 @@
+name: million-file-scale
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    name: million-file proof (Linux)
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'scale-proof'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      GESTA_BIN: ${{ github.workspace }}/target/release/gesta
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Build release binary
+        run: cargo build --release --bin gesta
+
+      - name: Build and verify one-million-file repository
+        run: python3 bench/million_file_ci.py
