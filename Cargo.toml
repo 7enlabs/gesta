@@ -77,7 +77,7 @@ notify = "9"
 # `fuser` is the Linux side. It is a different driver from WinFSP with a different API, which is why
 # the lookup rules live in `store::treeindex` and each driver only translates them.
 [target.'cfg(target_os = "linux")'.dependencies]
-fuser = "0.19"
+fuser = "0.21"
 
 [target.'cfg(windows)'.dependencies]
 winfsp = "0.13.3"
