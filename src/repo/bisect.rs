@@ -133,8 +133,7 @@ fn range_packed(
     let good_node = pack.node_of(good)?;
     let bad_node = pack.node_of(bad_point)?;
 
-    let good_set: std::collections::HashSet<u32> =
-        pack.walk(good_node, None).into_iter().collect();
+    let good_set: std::collections::HashSet<u32> = pack.walk(good_node, None).into_iter().collect();
 
     let mut chain: Vec<u32> = Vec::new();
     let mut cur = Some(bad_node);
@@ -163,7 +162,12 @@ fn range_packed(
     extras.sort_unstable();
     chain.extend(extras);
 
-    Some(chain.into_iter().filter_map(|node| pack.id_at(node)).collect())
+    Some(
+        chain
+            .into_iter()
+            .filter_map(|node| pack.id_at(node))
+            .collect(),
+    )
 }
 
 pub fn start(conn: &Connection, good: &str, bad_point: &str) -> ZResult<Session> {

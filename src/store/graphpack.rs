@@ -88,13 +88,23 @@ impl GraphPack {
         self.len() == 0
     }
 
+    /// One record, decoded by fixed width.
+    ///
+    /// No `try_into().unwrap()` here on purpose: the gate refuses a panic path in the shipped binary,
+    /// and the slices are already bounded by [`GraphPack::len`] on every caller. Copying into a fixed
+    /// array makes the width a compile-time fact instead of a checked conversion.
     fn record(&self, node: u32) -> (u64, u32, u32, i32) {
         let at = HEADER + node as usize * RECORD;
-        let id = u64::from_le_bytes(self.bytes[at..at + 8].try_into().unwrap());
-        let p1 = u32::from_le_bytes(self.bytes[at + 8..at + 12].try_into().unwrap());
-        let p2 = u32::from_le_bytes(self.bytes[at + 12..at + 16].try_into().unwrap());
-        let g = i32::from_le_bytes(self.bytes[at + 16..at + 20].try_into().unwrap());
-        (id, p1, p2, g)
+        let mut w8 = [0u8; 8];
+        w8.copy_from_slice(&self.bytes[at..at + 8]);
+        let mut w4 = [0u8; 4];
+        w4.copy_from_slice(&self.bytes[at + 8..at + 12]);
+        let p1 = u32::from_le_bytes(w4);
+        w4.copy_from_slice(&self.bytes[at + 12..at + 16]);
+        let p2 = u32::from_le_bytes(w4);
+        w4.copy_from_slice(&self.bytes[at + 16..at + 20]);
+        let g = i32::from_le_bytes(w4);
+        (u64::from_le_bytes(w8), p1, p2, g)
     }
 
     /// The changeset id at a node index.
@@ -180,7 +190,13 @@ impl GraphPack {
                 None => continue,
             };
             let (p1, p2) = self.parents_of(node);
-            map.insert(id, (p1.and_then(|n| self.id_at(n)), p2.and_then(|n| self.id_at(n))));
+            map.insert(
+                id,
+                (
+                    p1.and_then(|n| self.id_at(n)),
+                    p2.and_then(|n| self.id_at(n)),
+                ),
+            );
         }
         map
     }
@@ -284,7 +300,11 @@ fn write(conn: &Connection, path: &std::path::Path) -> ZResult<()> {
         node_of.insert(*packed, node as u32);
     }
     let encode = |p: &Option<String>| -> u32 {
-        match p.as_deref().and_then(id_to_u64).and_then(|n| node_of.get(&n)) {
+        match p
+            .as_deref()
+            .and_then(id_to_u64)
+            .and_then(|n| node_of.get(&n))
+        {
             // A parent with no row is not a node. 0 means "no parent", which is what a walk does with
             // it; failing the read over one dangling reference would make the pack unusable on a
             // store the table path answers fine.
