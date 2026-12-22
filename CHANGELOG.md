@@ -16,7 +16,35 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ## [Unreleased]
 
+### Added
+
+- `gesta log --path` filters changesets to those touching the requested path (#858).
+- `gesta store profile large` defers packing and vacuuming during routine garbage collection;
+  use `gesta gc --inline` to run them immediately (#861).
+- `gesta backup-remote verify [key|latest]` checks an off-site snapshot without replacing the
+  live repository (#880).
+- Git LFS locks can expire under a lease, and reclaiming a lock records the previous claim
+  (#865, #869).
+- An opt-in Linux CI job verifies commit, listing, status and integrity on a physical
+  one-million-file fixture (#896).
+
+### Fixed
+
+- Sparse checkout preserves repository metadata and refuses to prune uncommitted edits.
+  Explicit paths override the sparse scope but cannot escape the repository (#871–#876).
+- Git LFS claims are transactional, and HTTPS LFS download links keep their scheme (#868, #895).
+- `undo` refuses to cross the collected operation-log boundary instead of emptying the worktree
+  (#890).
+- Large history queries stay within the SQLite connection's parameter limit (#894).
+
 ### Changed
+
+- Garbage collection prunes older operation history and reports the retained boundary;
+  integrity checks validate the resulting bookkeeping (#886, #889).
+- Backup creation compresses the snapshot before sealing and avoids unnecessary copy delays
+  (#882, #883).
+- Large history and remote reads use batched object fetches and faster ancestry and bisect
+  lookups (#859, #863, #867, #881, #893).
 
 - `gesta merge-base` answers in one pass over the parents it already read: the set of best common
   ancestors is the common ancestors nobody reaches directly, so the whole-ancestry walk per common
