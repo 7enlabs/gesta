@@ -1243,12 +1243,16 @@ fn the_lfs_href_is_absolute_when_the_client_sent_a_host() {
         _body_budget: None,
     };
     assert_eq!(
-        lfs_object_href(&req, "/repo.git", "abc"),
+        lfs_object_href(&req, "/repo.git", "abc", "http"),
         "http://127.0.0.1:8787/repo.git/info/lfs/objects/abc"
+    );
+    assert_eq!(
+        lfs_object_href(&req, "/repo.git", "abc", "https"),
+        "https://127.0.0.1:8787/repo.git/info/lfs/objects/abc"
     );
     let no_host = Request { host: None, ..req };
     assert_eq!(
-        lfs_object_href(&no_host, "/repo.git", "abc"),
+        lfs_object_href(&no_host, "/repo.git", "abc", "https"),
         "/repo.git/info/lfs/objects/abc"
     );
 }

@@ -44,8 +44,8 @@ Three decisions are worth recording because each one is a way the same feature g
 - **The `href` is absolute, built from the request's Host header.** git-lfs 3.4.1 rejects a
   path-only href with `missing protocol`; a real clone/pull failed until the href named
   `http://<host>/<prefix>/info/lfs/objects/<oid>`. A request with no Host keeps the path-only
-  shape for unit tests. The scheme follows the plain HTTP server; TLS serving still needs the
-  `https` scheme threaded through the request if a TLS client uses LFS.
+  shape for unit tests. The scheme follows the transport: plain HTTP uses `http`, and TLS uses
+  `https`, so a TLS client keeps its download on the encrypted connection.
 - **A missing object is answered inside a `200`, not as an HTTP error.** One object the store does not
   hold must not fail the other ninety-nine in the same batch. The client reads `error.code` per object.
 - **The batch response's `transfer` must be one the request offered.** The server answers with

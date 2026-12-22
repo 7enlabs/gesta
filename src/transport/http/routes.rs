@@ -278,6 +278,16 @@ pub fn route(
     auth: &Auth,
     forward: Option<&crate::support::audit_forward::Forwarder>,
 ) -> Response {
+    route_with_scheme(root, req, auth, forward, "http")
+}
+
+pub(super) fn route_with_scheme(
+    root: &Path,
+    req: &Request,
+    auth: &Auth,
+    forward: Option<&crate::support::audit_forward::Forwarder>,
+    scheme: &str,
+) -> Response {
     let path = req.path.trim_end_matches('/');
 
     // A configured submodule proxy hands the git endpoints to the child repository, so a client
@@ -897,7 +907,7 @@ pub fn route(
             let prefix = lfs_prefix(p);
             let body = crate::transport::lfs::batch_response(
                 &results,
-                |oid| lfs_object_href(req, &prefix, oid),
+                |oid| lfs_object_href(req, &prefix, oid, scheme),
                 "2099-01-01T00:00:00Z",
             );
             log_access(
