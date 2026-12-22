@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Exercise gesta against a million physical files and leave only a small report."""
+"""Exercise physical million-file clone, push, backup, and restore paths."""
 
 import json
 import os
+import shutil
 import sqlite3
 import statistics
 import subprocess
@@ -15,8 +16,11 @@ FILES = int(os.environ.get("GESTA_MILLION_FILES", "1000000"))
 FILES_PER_DIR = 1000
 
 
-def run(root: Path, args: list[str], *, stdout=subprocess.PIPE):
+def run(root: Path, args: list[str], *, stdout=subprocess.PIPE, extra_env=None):
     started = time.perf_counter()
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.run(
         [str(BIN), *args],
         cwd=root,
@@ -24,6 +28,7 @@ def run(root: Path, args: list[str], *, stdout=subprocess.PIPE):
         stderr=subprocess.PIPE,
         text=True,
         check=False,
+        env=env,
     )
     elapsed_ms = (time.perf_counter() - started) * 1000
     if proc.returncode:
@@ -49,6 +54,143 @@ def fixture(root: Path) -> int:
     if written != FILES or physical != FILES:
         raise RuntimeError(f"fixture count mismatch: wrote={written}, physical={physical}, expected={FILES}")
     return directories
+
+
+def physical_files(root: Path) -> int:
+    total = 0
+    for directory, subdirs, files in os.walk(root):
+        subdirs[:] = [name for name in subdirs if name != ".gesta"]
+        total += len(files)
+    return total
+
+
+def clear_worktree(root: Path) -> None:
+    for child in root.iterdir():
+        if child.name == ".gesta":
+            continue
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+
+
+def verify_file_count(root: Path, expected: int, label: str) -> None:
+    actual = physical_files(root)
+    if actual != expected:
+        raise RuntimeError(f"{label} has {actual} physical files, expected {expected}")
+
+
+def clone_push_backup_restore(root: Path, report: dict[str, object]) -> None:
+    remote = root.parent / "remote"
+    clone = root.parent / "clone"
+    backup = root.parent / "snapshot.gesta"
+    passphrase = "million-file-ci-backup-passphrase"
+    edited = b"edited after clone\n"
+
+    run(root, ["remote", "add", "origin", str(remote)])
+    _, report["push_seed_ms"] = run(
+        root, ["remote", "push", "origin", "--branch", "main"], stdout=subprocess.DEVNULL
+    )
+    remote_counts = database_counts(remote)
+    if remote_counts["committed_changesets"] != 1 or remote_counts["changeset_files"] != FILES:
+        raise RuntimeError(f"initial remote push row counts are wrong: {remote_counts}")
+
+    # Free the seed worktree before materializing clone, while keeping the pushed store.
+    clear_worktree(root)
+    _, report["clone_ms"] = run(
+        root, ["remote", "clone", str(remote), str(clone)], stdout=subprocess.DEVNULL
+    )
+    verify_file_count(clone, FILES, "clone")
+    clone_counts = database_counts(clone)
+    if clone_counts["committed_changesets"] != 1 or clone_counts["changeset_files"] != FILES:
+        raise RuntimeError(f"clone row counts are wrong: {clone_counts}")
+
+    sample = clone / "d000" / "f000000.py"
+    sample.write_bytes(edited)
+    _, report["clone_edit_create_ms"] = run(
+        clone,
+        ["changeset", "create", "roundtrip-edit", "--author", "ci-scale-proof"],
+        stdout=subprocess.DEVNULL,
+    )
+    with sqlite3.connect(clone / ".gesta" / "gesta.db") as conn:
+        pending = conn.execute(
+            "SELECT id FROM changesets WHERE status='pending' ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+    if pending is None:
+        raise RuntimeError("clone edit created no pending changeset")
+    _, report["clone_edit_commit_ms"] = run(
+        clone, ["changeset", "commit", pending[0]], stdout=subprocess.DEVNULL
+    )
+    _, report["push_update_ms"] = run(
+        clone, ["remote", "push", "origin", "--branch", "main"], stdout=subprocess.DEVNULL
+    )
+    pushed = database_counts(remote)
+    if pushed["committed_changesets"] != 2 or pushed["branch_tree"] != FILES:
+        raise RuntimeError(f"remote did not receive second changeset: {pushed}")
+    _, report["repeat_push_ms"] = run(
+        clone, ["remote", "push", "origin", "--branch", "main"], stdout=subprocess.DEVNULL
+    )
+    repeated_push = database_counts(remote)
+    if repeated_push != pushed:
+        raise RuntimeError(f"repeated push changed remote state: before={pushed}, after={repeated_push}")
+
+    shutil.rmtree(clone)
+    _, report["updated_clone_ms"] = run(
+        root, ["remote", "clone", str(remote), str(clone)], stdout=subprocess.DEVNULL
+    )
+    verify_file_count(clone, FILES, "updated clone")
+    if (clone / "d000" / "f000000.py").read_bytes() != edited:
+        raise RuntimeError("second remote clone did not carry pushed bytes")
+
+    backup_env = {"GESTA_BACKUP_PASSPHRASE": passphrase}
+    _, report["backup_ms"] = run(
+        clone, ["backup", str(backup)], stdout=subprocess.DEVNULL, extra_env=backup_env
+    )
+    run(clone, ["verify-backup", str(backup)], stdout=subprocess.DEVNULL, extra_env=backup_env)
+    wrong_passphrase = subprocess.run(
+        [str(BIN), "verify-backup", str(backup)],
+        cwd=clone,
+        text=True,
+        capture_output=True,
+        env={**os.environ, "GESTA_BACKUP_PASSPHRASE": "intentionally-wrong-passphrase"},
+    )
+    if wrong_passphrase.returncode == 0:
+        raise RuntimeError("encrypted backup verified with a wrong passphrase")
+    report["backup_bytes"] = backup.stat().st_size
+
+    shutil.rmtree(root)
+    shutil.rmtree(clone)
+    shutil.rmtree(remote)
+    root.mkdir()
+    run(root, ["init"], stdout=subprocess.DEVNULL)
+    refusal = subprocess.run(
+        [str(BIN), "restore-repo", str(backup)],
+        cwd=root,
+        text=True,
+        capture_output=True,
+        env={**os.environ, **backup_env},
+    )
+    if refusal.returncode == 0 or "Pass --yes" not in refusal.stderr + refusal.stdout:
+        raise RuntimeError("restore must refuse without --yes")
+    _, report["restore_ms"] = run(
+        root, ["restore-repo", str(backup), "--yes"], stdout=subprocess.DEVNULL, extra_env=backup_env
+    )
+    run(root, ["checkout", "."], stdout=subprocess.DEVNULL)
+    verify_file_count(root, FILES, "restored repository")
+    restored_counts = database_counts(root)
+    if restored_counts["committed_changesets"] != 2 or restored_counts["branch_tree"] != FILES:
+        raise RuntimeError(f"restored row counts are wrong: {restored_counts}")
+    if (root / "d000" / "f000000.py").read_bytes() != edited:
+        raise RuntimeError("restored backup bytes differ from pushed clone")
+    _, report["repeat_restore_ms"] = run(
+        root, ["restore-repo", str(backup), "--yes"], stdout=subprocess.DEVNULL, extra_env=backup_env
+    )
+    repeat_restored = database_counts(root)
+    if repeat_restored != restored_counts:
+        raise RuntimeError(f"repeated restore changed store: before={restored_counts}, after={repeat_restored}")
+    run(root, ["fsck", "--quiet"], stdout=subprocess.DEVNULL)
+    report["restored_database"] = restored_counts
+    report["clone_push_backup_restore"] = "passed"
 
 
 def database_counts(root: Path) -> dict[str, int]:
@@ -154,7 +296,10 @@ def main() -> None:
         dirty_samples = dirty_samples[1:]
 
         run(root, ["fsck", "--quiet"], stdout=subprocess.DEVNULL)
+        roundtrip = {}
+        clone_push_backup_restore(root, roundtrip)
         report = {
+            **roundtrip,
             "binary": version,
             "files": FILES,
             "directories": directories,
@@ -185,6 +330,13 @@ def main() -> None:
                     f"- Dirty status median: {statistics.median(dirty_samples) / 1000:.2f} s\n"
                 )
                 output.write("- `fsck`: passed\n")
+                output.write(f"- Clone / push / backup / restore: {report['clone_push_backup_restore']}\n")
+                output.write(
+                    f"- Push seed: {report['push_seed_ms'] / 1000:.2f} s; clone: {report['clone_ms'] / 1000:.2f} s; update push: {report['push_update_ms'] / 1000:.2f} s\n"
+                )
+                output.write(
+                    f"- Backup: {report['backup_ms'] / 1000:.2f} s; restore: {report['restore_ms'] / 1000:.2f} s; backup bytes: {report['backup_bytes']:,}\n"
+                )
 
 
 if __name__ == "__main__":

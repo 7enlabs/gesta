@@ -118,7 +118,7 @@ Every script under `bench/`, with the first line of its own docstring. Generated
 | `bench/mcp_json.py` | Check the MCP server and JSON output against a real process. |
 | `bench/mcp_subscribe.py` | Drive the real stdio server: subscribe, commit from another process, expect one update. |
 | `bench/merge_shape.py` | Does the cost of reading history grow with the number of merges? |
-| `bench/million_file_ci.py` | Exercise gesta against a million physical files and leave only a small report. |
+| `bench/million_file_ci.py` | Exercise physical million-file clone, push, backup, and restore paths. |
 | `bench/monorepo.py` | The same monorepo workflow in git and in gesta, timed side by side. |
 | `bench/multi_ack.py` | Does a real git client negotiate against this server under multi_ack_detailed and still succeed? |
 | `bench/noise.py` | How much of a timing figure is the machine, and how much is the work. |
