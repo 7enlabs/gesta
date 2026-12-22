@@ -31,7 +31,7 @@ reading aid applied afterwards, not a claim about how the change was described a
 ### Fixed
 
 - Sparse checkout preserves repository metadata and refuses to prune uncommitted edits.
-  Explicit paths override the sparse scope but cannot escape the repository (#871–#876).
+  Explicit paths override the sparse scope but cannot escape the repository (#871-#876).
 - Git LFS claims are transactional, and HTTPS LFS download links keep their scheme (#868, #895).
 - `undo` refuses to cross the collected operation-log boundary instead of emptying the worktree
   (#890).
