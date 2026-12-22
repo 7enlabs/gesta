@@ -794,7 +794,7 @@ pub fn cmd_restore_repo(file: &str, yes: bool) -> ZResult<()> {
     let named = path.clone();
     let raw = std::fs::read(&path)?;
     let sealed = raw.starts_with(crate::support::backup_remote::MAGIC.as_bytes());
-    let _keep_alive;
+    let mut temp_guard = None;
     let path = if sealed {
         let pass = match crate::cli::secret_not_in_argv(
             None,
@@ -819,11 +819,11 @@ pub fn cmd_restore_repo(file: &str, yes: bool) -> ZResult<()> {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
+        let cleanup = RestoreTempFile { path: temp.clone() };
         crate::support::private_file::write_private(&temp, &plain)?;
-        _keep_alive = temp.clone();
+        temp_guard = Some(cleanup);
         temp
     } else {
-        _keep_alive = path.clone();
         path.clone()
     };
     let c = crate::support::backup::verify(&path)?;
@@ -868,10 +868,7 @@ pub fn cmd_restore_repo(file: &str, yes: bool) -> ZResult<()> {
     }
 
     let restored = crate::support::backup::restore(&root, &path)?;
-    if sealed {
-        // The unsealed copy is the whole history in the clear; it does not outlive the command.
-        let _ = std::fs::remove_file(&_keep_alive);
-    }
+    drop(temp_guard);
     println!(
         "restored {} change(s), {} object(s), {} branch(es), {} tag(s) from {}",
         restored.changesets,
@@ -1432,6 +1429,16 @@ pub fn cmd_diff_range_json(from: Option<&str>, to: Option<&str>, name_only: bool
     Ok(())
 }
 
+struct RestoreTempFile {
+    path: std::path::PathBuf,
+}
+
+impl Drop for RestoreTempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Detect if running inside Docker (or a container that behaves like Docker).
 /// Checks for /.dockerenv or "docker" in /proc/1/cgroup.
 fn is_docker() -> bool {
@@ -1465,4 +1472,22 @@ fn is_bind_mount(root: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_bind_mount(_root: &Path) -> bool {
     false
+}
+
+#[cfg(test)]
+mod restore_temp_tests {
+    use super::*;
+
+    #[test]
+    fn unsealed_restore_temp_is_removed_on_every_exit_path() {
+        let dir = crate::support::scratch::scratch("gesta-restore-temp-drop").unwrap();
+        let path = dir.join("plain.db");
+        std::fs::write(&path, b"private plaintext").unwrap();
+        {
+            let _cleanup = RestoreTempFile { path: path.clone() };
+            assert!(path.exists());
+        }
+        assert!(!path.exists(), "unsealed backup temp file survived return");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
