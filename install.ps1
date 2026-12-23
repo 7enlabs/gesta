@@ -160,8 +160,8 @@ function Get-Sha256($path) {
 # to a source build when a release has no asset for this machine, and a tampered download falling into
 # that catch would turn a supply-chain failure into a slower install. `exit` cannot be caught.
 #
-# A release with no SHA256SUMS.txt predates the file. Nothing to compare, so it says so and continues:
-# refusing would block every version already published, and blocking is not verifying.
+# A release without SHA256SUMS.txt cannot be verified. Refuse it instead of executing an unchecked
+# archive or falling through to a source build that hides the release-integrity failure.
 function Confirm-Checksum($file, $version, $name) {
     $sumsUrl = "$Base/$version/SHA256SUMS.txt"
     $sums = "$file.sums"
@@ -169,9 +169,9 @@ function Confirm-Checksum($file, $version, $name) {
         $ProgressPreference = 'SilentlyContinue'
         Invoke-WebRequest -Uri $sumsUrl -OutFile $sums -UseBasicParsing -TimeoutSec 60
     } catch {
-        Write-Step "WARNING: $version carries no SHA256SUMS.txt, so this download cannot be checked."
-        Write-Step "         Compare it against the release page yourself before running gesta."
-        return
+        Write-Host "ERROR: release $version has no SHA256SUMS.txt." -ForegroundColor Red
+        Write-Host "Refusing to install an unchecked archive." -ForegroundColor Red
+        exit 1
     }
     $want = $null
     foreach ($line in Get-Content -Path $sums) {

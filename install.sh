@@ -87,15 +87,13 @@ sha256_of() {
 # a good one, and when a check failed the script fell through to building from source, so a
 # supply-chain failure read as a slow success. A mismatch is now fatal.
 #
-# A release with no SHA256SUMS.txt predates the file. There is nothing to compare, so it says so once
-# and continues: refusing would block every version already published, and blocking is not verifying.
+# A release without SHA256SUMS.txt cannot be verified. Refuse it instead of executing an unchecked
+# archive or falling through to a source build that hides the release-integrity failure.
 verify_checksum() {
     file="$1"; version="$2"; name="$3"
     sums="$file.sums"
     if ! curl -fsSL --retry 2 --max-time 60 -o "$sums" "$BASE/$version/SHA256SUMS.txt" 2>/dev/null; then
-        say "WARNING: $version carries no SHA256SUMS.txt, so this download cannot be checked."
-        say "         Compare it against the release page yourself before running gesta."
-        return 0
+        die "release $version has no SHA256SUMS.txt. Refusing to install an unchecked archive."
     fi
     want=$(awk -v n="$name" '$2 == n {print $1; exit}' "$sums")
     if [ -z "$want" ]; then
