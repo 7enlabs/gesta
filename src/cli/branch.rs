@@ -261,17 +261,31 @@ pub fn branch_switch(
         )));
     }
 
+    // Seed removal scope before restore. Roll the temporary checkpoint back if restore fails, so a
+    // failed switch leaves both branch metadata and checkout bookkeeping unchanged.
+    let target_checkout_key = format!("checkout_head:{name}");
+    let old_target_checkout = crate::store::get_state(conn, &target_checkout_key)?;
+    let previous_head = match previous.as_deref() {
+        Some(branch) => branch_head(conn, branch)?.unwrap_or_default(),
+        None => String::new(),
+    };
+    set_state(conn, &target_checkout_key, &previous_head)?;
+    let (written, removed) = match repo::restore_worktree(conn, root, name) {
+        Ok(result) => result,
+        Err(error) => {
+            match old_target_checkout {
+                Some(value) => set_state(conn, &target_checkout_key, &value)?,
+                None => {
+                    conn.execute(
+                        "DELETE FROM repo_state WHERE key = ?1",
+                        [&target_checkout_key],
+                    )?;
+                }
+            }
+            return Err(error);
+        }
+    };
     set_state(conn, "current_branch", name)?;
-    // The disk still holds the previous branch's tree at this point. Record that as the target
-    // branch's checkout, so the removal step knows what this checkout actually held rather than
-    // treating every path in every branch as fair game.
-    if let Some(prev) = &previous {
-        let previous_head = crate::store::branch_head(conn, prev)?.unwrap_or_default();
-        set_state(conn, &format!("checkout_head:{}", name), &previous_head)?;
-    }
-    // Switching branches must make the working tree match the new head, or the
-    // next status would report every file as modified.
-    let (written, removed) = repo::restore_worktree(conn, root, name)?;
     ops::record(conn, "branch switch", Some(name), None)?;
     // After the tree has moved, so a hook that rebuilds something sees the files it is rebuilding
     // from. A hook that ran before the checkout would read the branch it is leaving.
@@ -1136,6 +1150,100 @@ mod tests {
             "the source branch must be recorded"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_restore_does_not_switch_the_current_branch() {
+        let dir = a_repo("switch-restore-fail");
+        let conn = crate::store::open_db(&dir).unwrap();
+        first_commit(&conn, &dir, "MAIN\n");
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('broken','bad-head',2,'main')",
+            [],
+        )
+        .unwrap();
+
+        assert!(branch_switch(&conn, &dir, "broken").is_err());
+        assert_eq!(
+            crate::store::current_branch(&conn).unwrap(),
+            "main",
+            "a failed restore must not change the checked-out branch"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("f.txt")).unwrap(),
+            "MAIN\n",
+            "a failure before the restore starts must leave the worktree intact"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_to_a_branch_without_checkout_record_keeps_untracked_files() {
+        let dir = a_repo("switch-first-checkout");
+        let conn = crate::store::open_db(&dir).unwrap();
+        first_commit(&conn, &dir, "MAIN\n");
+        crate::store::set_state(&conn, "checkout_head:main", "c1").unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('target','c1',2,'main')",
+            [],
+        )
+        .unwrap();
+        std::fs::write(dir.join("user.txt"), "USER DATA\n").unwrap();
+
+        branch_switch(&conn, &dir, "target").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("user.txt")).unwrap(),
+            "USER DATA\n",
+            "a first checkout must not remove unrelated user files"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_later_object_does_not_partially_restore_a_branch() {
+        let dir = a_repo("switch-partial-restore");
+        let conn = crate::store::open_db(&dir).unwrap();
+        first_commit(&conn, &dir, "MAIN\n");
+        let first = crate::store::put_object(&conn, "FIRST\n").unwrap();
+        let broken = crate::store::put_object(&conn, "SECOND\n").unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('target','two',2,'main')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO changesets(id,message,author,created_at,status,parent,branch)
+             VALUES('two','two files','a',2,'committed','c1','target')",
+            [],
+        )
+        .unwrap();
+        for (path, hash) in [("a.txt", &first), ("z.txt", &broken)] {
+            conn.execute(
+                "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash)
+                 VALUES('two',?1,NULL,?2)",
+                rusqlite::params![path, hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_versions(path,version,hash,changeset_id,created_at)
+                 VALUES(?1,1,?2,'two',2)",
+                rusqlite::params![path, hash],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "DELETE FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
+            rusqlite::params![broken],
+        )
+        .unwrap();
+
+        assert!(branch_switch(&conn, &dir, "target").is_err());
+        assert!(
+            !dir.join("a.txt").exists(),
+            "preflight must prevent partial writes"
+        );
+        assert_eq!(crate::store::current_branch(&conn).unwrap(), "main");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

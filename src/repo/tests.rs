@@ -203,6 +203,15 @@ fn a_mode_only_change_is_recorded_and_reaches_the_tree() {
         .find(|(p, _, _)| p == "run.sh")
         .expect("run.sh must be in the tree");
     assert_eq!(mode, "100755", "checkout must see the executable bit");
+
+    // A later restore must apply the stored mode, not only the stored bytes.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    crate::repo::restore_worktree(&conn, &dir, "main").unwrap();
+    assert_ne!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o111,
+        0,
+        "restore must reinstate the committed executable bit"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
