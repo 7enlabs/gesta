@@ -2,29 +2,27 @@
 
 This page is the release decision written down once, so the next release does not re-decide it.
 
-Measured on 10/12/2026 against `main` at `ebe4d23`, and re-measured on 12/12/2026 against `main` at `02bc2f0`,
-and again on 13/12/2026 against `main` at `36559d5`, and once more on 13/12/2026 against `main` at `a5af2fc`, the `0.16.0` release commit, and a last time on 13/12/2026 against `main` at `60a6f8c`, the `0.16.1` release commit.
+Measured on 10/12/2026 against `main` at `ebe4d23`, re-measured through the `0.16.0` and `0.16.1`
+release commits, and refreshed on 23/12/2026 for `0.24.0` release preparation.
 
 ## Where the project stands
 
-The table is the 13/12/2026 snapshot, carried forward: what changed after it, including the tag count,
-the installer run and the checksums for all seven 0.17.0 assets, is in "Status on 14/12: 0.17.0"
-below, and the 0.17.1 follow-up is in "Status on 14/12: 0.17.1" after it. The rows naming the newest
-tag, the newest release and the version in `Cargo.toml` are rewritten with each release, because a
-stale number there is a claim the page cannot back; every other row is left as it was measured.
+The table keeps the measurements below as history. The rows naming the newest tag, the newest release,
+the version in `Cargo.toml` and the current changelog section are rewritten with each release, because
+a stale number there is a claim the page cannot back; every other row is left as it was measured.
 
 | Fact | Value | What it means |
 |---|---|---|
-| Tags | 26, latest `v0.17.2` | 0.17.0 made `status` read a packed blob instead of walking the whole worktree, and 0.17.1 fixed the two ways that cache could lie: it switched itself off forever after one deleted path, and `gc` left one tree blob per commit behind. 0.17.2 moves `winfsp` to 0.13.3, which drops the archived `paste` crate and the advisory against it, so `cargo audit` has nothing to suppress. Seventeen of the twenty-six tags carry an SSH signature |
-| Last release | 2026-12-14, `v0.17.2`, seven assets | published 18:57Z from `66b94a7`; `sha256sum -c` on all six archives, `gh attestation verify`, `install.sh` and a smoke run on the downloaded binary were re-measured on 14/12 after the download |
+| Tags | 33, latest `v0.23.0` | `v0.24.0` is prepared but not tagged; the release guard requires a signed tag on `main` whose manifest matches |
+| Last release | 2026-12-17, `v0.23.0`, seven assets | published 07:23Z; the asset list was read from the GitHub API on 23/12. Verification of the `v0.24.0` assets is pending until that tag is published |
 | Commits in `v0.12.0` | **554** since `v0.11.2` (71 feat, 225 fix, 36 perf, 60 docs, 34 bench) | released, not carried |
-| Version in `Cargo.toml` | `0.17.2` | the tag is cut from this commit, which is the check the checklist names; 0.17.2 is the `winfsp` 0.13.3 bump that drops `paste` from the graph |
+| Version in `Cargo.toml` | `0.24.0` | prepared on `release/v0.24.0`; the tag is cut only after the release pull request and the exact-main gate are green |
 | Assets per release | 7: six archives plus `SHA256SUMS.txt` | linux gnu, linux musl, linux arm64, macOS Intel, macOS arm64, windows |
-| `CHANGELOG.md` | `[Unreleased]` holds the encrypted store | entries are written per version, after the fact |
-| Checksums | 0.16.1 carries `SHA256SUMS.txt` with six lines | all six downloaded on 13/12/2026 pass `sha256sum -c`: six OK. The negative case was measured on 0.12.0: FAILED after a byte was appended |
-| Signatures | none | release assets are unsigned |
-| Provenance | 0.16.1 carries one attestation per archive | `gh attestation verify --format json` on the Linux archive exits 0 and prints a sigstore bundle with a certificate; `GET /repos/7enlabs/gesta/attestations/sha256:<digest>` answers 1 for 0.16.1 and 1 for 0.12.0, payload `application/vnd.in-toto+json` |
-| Installer verification | `install.sh` ran against the published 0.16.1 on 13/12/2026, three ways: `GESTA_VERSION=0.16.1`, `GESTA_VERSION=v0.16.1` and no version at all | each exited 0, downloaded the prebuilt archive, matched `SHA256SUMS.txt`, installed, and `gesta --version` printed 0.16.1. The first of those is the case that used to fail before 0.14.0: the URL was built from `0.14.1` while the tag is `v0.14.1` |
+| `CHANGELOG.md` | `[0.24.0] - 2026-12-23` holds the release notes; `[Unreleased]` is empty | entries are written per version |
+| Checksums | `v0.23.0` carries `SHA256SUMS.txt` with six lines | six archive names are expected; `v0.24.0` checksum verification is pending until publication |
+| Signatures | release tags are signed over SSH; `v0.23.0` verified Good locally | `v0.20.0` through `v0.23.0` were rechecked on 23/12; older tags were not rechecked in this pass |
+| Provenance | the release workflow attests every archive | `v0.24.0` attestation verification is pending until the tag is published |
+| Installer verification | `v0.24.0` installer verification is pending | run the published installer and a smoke test on the downloaded binary after publication |
 | Actions pinning | by commit SHA, on current majors: checkout v7.0.1, upload-artifact v7.0.2, download-artifact v8.0.2, attest v4.2.2 | 14 uses across six workflows |
 | Tag signing | every tag from `v0.12.0` on is signed, 13 of 22: SSH, `ed25519`, fingerprint `SHA256:HExRUM8Gsc5sJTr6qlenUGF2jgqQ4lTsoir+oVyddBM` | `git tag -v` says Good signature for all thirteen, re-checked on 13/12/2026; GitHub reports `verified: true` with `reason: valid`; the signing key is registered on the `7enlab` account, and the tagger email is `7enlab@gmail.com`. `v0.16.1` was signed on `60a6f8c` before the tag was pushed, so tag object `d027452d` reached the remote already signed. The nine unsigned tags are `v0.7.0` to `v0.11.2`, which predate the policy |
 | Branch protection | two rulesets, both `active`: `main is protected` (deletions, non-fast-forward) and `release tags are not deleted` (`refs/tags/v*`, deletions) | verified live: a force-push that rewinds `main` was refused with `push declined due to repository rule violations`, and `main` did not move. The tag ruleset blocks deletion only, so re-signing a published tag is a force update and is accepted: `git push --force origin v0.14.0` moved it from `75054c5` to the signed object |
