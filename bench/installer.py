@@ -252,7 +252,7 @@ def main() -> int:
         os.unlink(good_path)
         os.rename(bad_path, good_path)
 
-        # 3. No sums file -> warning + install
+        # 3. No sums file -> refuse rather than execute an unchecked archive
         os.rename(
             os.path.join(server.root, server.version.lstrip("v"), "SHA256SUMS.txt"),
             os.path.join(server.root, "SHA256SUMS.txt.bak"),
@@ -265,8 +265,10 @@ def main() -> int:
             timeout=60,
         )
         record(
-            "install.sh warns on a release with no sums and still installs",
-            rc.returncode == 0 and "WARNING" in rc.stdout and "Installed" in rc.stdout,
+            "install.sh refuses a release with no sums and does not install",
+            rc.returncode != 0
+            and "SHA256SUMS.txt" in (rc.stdout + rc.stderr)
+            and "Installed" not in rc.stdout,
             f"rc={rc.returncode} stdout={rc.stdout[:200]}",
         )
         # restore sums
