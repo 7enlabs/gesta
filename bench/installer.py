@@ -75,9 +75,16 @@ def run_install(script, env, timeout=60):
     )
 
 
-def shell_platform(script, shims):
-    env = {"PATH": f"{shims}:{os.environ['PATH']}"}
-    return run_install(script, {**env, "GESTA_FROM": "source"}, timeout=15)
+def shell_platform(script, shims, libc):
+    env = {"PATH": f"{shims}:{os.environ['PATH']}", "FAKE_LIBC": libc}
+    text = open(script, encoding="utf-8").read().split("\nmain\n", 1)[0]
+    return subprocess.run(
+        ["bash", "-c", text + "\nplatform; printf '%s\\n' \"$arch_part-$os_part\"\n"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env={**os.environ, **env},
+    )
 
 
 class _FakeServer:
@@ -217,7 +224,7 @@ def main() -> int:
         ptext = open(ps1, encoding="utf-8").read()
         record(
             "install.ps1 builds the same versioned zip name",
-            "gesta-$bare-$plat.zip" in ptext and "-replace '^v'" in ptext,
+            "gesta-$bare-$plat.zip" in ptext and "Get-ReleaseTag" in ptext,
             "the Windows installer is a second copy of the same mapping and drifts independently",
         )
         record(
@@ -237,7 +244,7 @@ def main() -> int:
     # Inert command shims exercise libc selection without touching host platform state.
     with tempfile.TemporaryDirectory(prefix="installer_platform_") as shims:
         for name, body in {
-            "uname": "#!/bin/sh\nprintf '%s\\n' \"${FAKE_UNAME:-Linux}\"\n",
+            "uname": "#!/bin/sh\nif [ \"$1\" = -m ]; then printf 'x86_64\\n'; else printf '%s\\n' \"${FAKE_UNAME:-Linux}\"; fi\n",
             "getconf": "#!/bin/sh\n[ \"${FAKE_LIBC:-gnu}\" = gnu ] && printf 'glibc 2.41\\n' || exit 1\n",
             "ldd": "#!/bin/sh\n[ \"${FAKE_LIBC:-gnu}\" = musl ] && printf 'musl libc (x86_64)\\n' || exit 1\n",
         }.items():
@@ -245,12 +252,17 @@ def main() -> int:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(body)
             os.chmod(path, 0o755)
-        env = {"PATH": f"{shims}:{os.environ['PATH']}", "GESTA_FROM": "source", "FAKE_LIBC": "gnu"}
-        gnu = run_install(SCRIPT, env, timeout=15)
+        cargo = os.path.join(shims, "cargo")
+        with open(cargo, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nroot=\"\"; prev=\"\"\nfor arg in \"$@\"; do\n")
+            f.write("  if [ \"$prev\" = --root ]; then root=\"$arg\"; fi\n")
+            f.write("  prev=\"$arg\"\ndone\nmkdir -p \"$root/bin\"\n")
+            f.write("printf '#!/bin/sh\\n' > \"$root/bin/gesta\"\nchmod 755 \"$root/bin/gesta\"\n")
+        os.chmod(cargo, 0o755)
+        gnu = shell_platform(SCRIPT, shims, "gnu")
         record("Linux GNU selects unknown-linux-gnu", "unknown-linux-gnu" in gnu.stderr + gnu.stdout,
                gnu.stderr[:240])
-        env["FAKE_LIBC"] = "musl"
-        musl = run_install(SCRIPT, env, timeout=15)
+        musl = shell_platform(SCRIPT, shims, "musl")
         record("Linux musl selects unknown-linux-musl", "unknown-linux-musl" in musl.stderr + musl.stdout,
                musl.stderr[:240])
 
