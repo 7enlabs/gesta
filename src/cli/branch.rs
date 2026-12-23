@@ -261,17 +261,30 @@ pub fn branch_switch(
         )));
     }
 
-    // Restore before changing repository state. A missing object, unsafe path, or filesystem
-    // failure must not leave the store claiming the target branch is checked out. Seed the
-    // removal scope with the tree currently on disk when target has no checkout record; otherwise
-    // restore_worktree's legacy fallback would consider every historical path removable.
+    // Seed removal scope before restore. Roll the temporary checkpoint back if restore fails, so a
+    // failed switch leaves both branch metadata and checkout bookkeeping unchanged.
     let target_checkout_key = format!("checkout_head:{name}");
+    let old_target_checkout = crate::store::get_state(conn, &target_checkout_key)?;
     let previous_head = match previous.as_deref() {
         Some(branch) => branch_head(conn, branch)?.unwrap_or_default(),
         None => String::new(),
     };
     set_state(conn, &target_checkout_key, &previous_head)?;
-    let (written, removed) = repo::restore_worktree(conn, root, name)?;
+    let (written, removed) = match repo::restore_worktree(conn, root, name) {
+        Ok(result) => result,
+        Err(error) => {
+            match old_target_checkout {
+                Some(value) => set_state(conn, &target_checkout_key, &value)?,
+                None => {
+                    conn.execute(
+                        "DELETE FROM repo_state WHERE key = ?1",
+                        [&target_checkout_key],
+                    )?;
+                }
+            }
+            return Err(error);
+        }
+    };
     set_state(conn, "current_branch", name)?;
     ops::record(conn, "branch switch", Some(name), None)?;
     // After the tree has moved, so a hook that rebuilds something sees the files it is rebuilding
