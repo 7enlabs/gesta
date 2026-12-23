@@ -115,10 +115,12 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
-          - os: macos-latest
+          # Keep Intel and Apple Silicon on explicit pools. `macos-latest` can resolve to
+          # arm64 capacity, leaving Intel jobs unassigned until GitHub cancels them.
+          - os: macos-26-intel
             target: x86_64-apple-darwin
             archive: tar.gz
-          - os: macos-latest
+          - os: macos-26
             target: aarch64-apple-darwin
             archive: tar.gz
           - os: windows-2022
