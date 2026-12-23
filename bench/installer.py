@@ -32,6 +32,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 
 _PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = "7enlabs/gesta"
@@ -62,6 +63,28 @@ def platform_for(script_text):
     m_arch = re.search(r"x86_64\|amd64\)\s*arch_part=([a-z0-9_]+)", script_text)
     arch = m_arch.group(1) if m_arch else "x86_64"
     return f"{arch}-{linux}"
+
+
+def run_install(script, env, timeout=60):
+    return subprocess.run(
+        ["bash", "-c", open(script, encoding="utf-8").read()],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env={**os.environ, **env},
+    )
+
+
+def shell_platform(script, shims, libc):
+    env = {"PATH": f"{shims}:{os.environ['PATH']}", "FAKE_LIBC": libc}
+    text = open(script, encoding="utf-8").read().split("\nmain\n", 1)[0]
+    return subprocess.run(
+        ["bash", "-c", text + "\nplatform; printf '%s\\n' \"$arch_part-$os_part\"\n"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env={**os.environ, **env},
+    )
 
 
 class _FakeServer:
@@ -201,7 +224,7 @@ def main() -> int:
         ptext = open(ps1, encoding="utf-8").read()
         record(
             "install.ps1 builds the same versioned zip name",
-            "gesta-$bare-$plat.zip" in ptext and "-replace '^v'" in ptext,
+            "gesta-$bare-$plat.zip" in ptext and "Get-ReleaseTag" in ptext,
             "the Windows installer is a second copy of the same mapping and drifts independently",
         )
         record(
@@ -210,7 +233,39 @@ def main() -> int:
             "the Windows asset is a .zip, so a downloaded file is not an executable",
         )
 
-    # --- Live checksum verification (no network; uses the fake server) ---
+    record(
+        "install.ps1 normalizes bare and v-prefixed release tags",
+        "Get-ReleaseTag" in ptext and "Get-ReleaseRefs" in ptext
+        and "Confirm-Checksum $tmp $ref $name" in ptext
+        and "Get-ReleaseTag $Version" in ptext,
+        "PowerShell must use normalized tag paths for both download and source fallback",
+    )
+
+    # Inert command shims exercise libc selection without touching host platform state.
+    with tempfile.TemporaryDirectory(prefix="installer_platform_") as shims:
+        for name, body in {
+            "uname": "#!/bin/sh\nif [ \"$1\" = -m ]; then printf 'x86_64\\n'; else printf '%s\\n' \"${FAKE_UNAME:-Linux}\"; fi\n",
+            "getconf": "#!/bin/sh\n[ \"${FAKE_LIBC:-gnu}\" = gnu ] && printf 'glibc 2.41\\n' || exit 1\n",
+            "ldd": "#!/bin/sh\n[ \"${FAKE_LIBC:-gnu}\" = musl ] && printf 'musl libc (x86_64)\\n' || exit 1\n",
+        }.items():
+            path = os.path.join(shims, name)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(body)
+            os.chmod(path, 0o755)
+        cargo = os.path.join(shims, "cargo")
+        with open(cargo, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nroot=\"\"; prev=\"\"\nfor arg in \"$@\"; do\n")
+            f.write("  if [ \"$prev\" = --root ]; then root=\"$arg\"; fi\n")
+            f.write("  prev=\"$arg\"\ndone\nmkdir -p \"$root/bin\"\n")
+            f.write("printf '#!/bin/sh\\n' > \"$root/bin/gesta\"\nchmod 755 \"$root/bin/gesta\"\n")
+        os.chmod(cargo, 0o755)
+        gnu = shell_platform(SCRIPT, shims, "gnu")
+        record("Linux GNU selects unknown-linux-gnu", "unknown-linux-gnu" in gnu.stderr + gnu.stdout,
+               gnu.stderr[:240])
+        musl = shell_platform(SCRIPT, shims, "musl")
+        record("Linux musl selects unknown-linux-musl", "unknown-linux-musl" in musl.stderr + musl.stdout,
+               musl.stderr[:240])
+
     server = _FakeServer()
     server.start()
     try:
@@ -230,6 +285,16 @@ def main() -> int:
             rc.returncode == 0 and "Checksum matches" in rc.stdout,
             f"rc={rc.returncode} stdout={rc.stdout[:200]} stderr={rc.stderr[:200]}",
         )
+
+        os.environ["GESTA_VERSION"] = f"v{server.version}"
+        os.environ["GESTA_PREFIX"] = os.path.join(tempfile.gettempdir(), "installer_check_pfx_v")
+        rc = run_install(SCRIPT, {}, timeout=60)
+        record(
+            "install.sh resolves a v-prefixed version against a bare fixture tag",
+            rc.returncode == 0 and "Checksum matches" in rc.stdout,
+            f"rc={rc.returncode} stdout={rc.stdout[:200]} stderr={rc.stderr[:200]}",
+        )
+        os.environ["GESTA_VERSION"] = server.version
 
         # 2. Tampered archive + matching sums -> refused, no fallback
         # replace the good archive with the bad one

@@ -41,7 +41,16 @@ platform() {
     os=$(uname -s 2>/dev/null || echo unknown)
     arch=$(uname -m 2>/dev/null || echo unknown)
     case "$os" in
-        Linux) os_part=unknown-linux-gnu; plat_ext=.tar.gz ;;
+        Linux)
+            if command -v getconf >/dev/null 2>&1 && getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
+                os_part=unknown-linux-gnu
+            elif command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
+                os_part=unknown-linux-musl
+            else
+                die "cannot identify Linux libc. Build from source instead: cargo install --git https://github.com/$REPO.git"
+            fi
+            plat_ext=.tar.gz
+            ;;
         Darwin) os_part=apple-darwin; plat_ext=.tar.gz ;;
         MINGW*|MSYS*|CYGWIN*) os_part=pc-windows-msvc; plat_ext=.zip ;;
         *) die "unsupported system: $os. Build from source instead: cargo install --git https://github.com/$REPO.git" ;;

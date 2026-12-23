@@ -24,6 +24,19 @@ function Get-Platform {
     "$arch-pc-windows-msvc"
 }
 
+function Get-ReleaseTag($version) {
+    if ($version.StartsWith('v')) { return $version }
+    "v$version"
+}
+
+function Get-ReleaseRefs($version) {
+    $bare = if ($version.StartsWith('v')) { $version.Substring(1) } else { $version }
+    $tag = Get-ReleaseTag $version
+    $refs = @($tag)
+    if ($bare -ne $tag) { $refs += $bare }
+    return $refs
+}
+
 # Rust needs three separate things on Windows, and a missing one produces a linker error that
 # names none of them. On the machine this was written for, Rust and the MSVC compiler were both
 # present and the Windows SDK was not: link.exe failed with "cannot open input file
@@ -208,20 +221,34 @@ function Try-Prebuilt {
     # The release writes `gesta-<version>-<platform>.zip`, and the tag carries a leading v that the
     # asset name does not: `v0.11.1` is the tag, `gesta-0.11.1-...` is the file. Both details are what
     # make the URL resolve; without them every machine got a 404 that read as "no build for you".
-    $bare = $Version -replace '^v', ''
+    $bare = if ($Version.StartsWith('v')) { $Version.Substring(1) } else { $Version }
+    $refs = Get-ReleaseRefs $Version
     $name = "gesta-$bare-$plat.zip"
-    $url  = "$Base/$Version/$name"
     $tmp  = Join-Path $env:TEMP "gesta-$PID.zip"
     $dir  = Join-Path $env:TEMP "gesta-$PID-unpack"
     Write-Step "Trying $name"
+    $ref = $null
+    $old = $ProgressPreference
+    $ProgressPreference = 'SilentlyContinue'
+    foreach ($candidate in $refs) {
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        try {
+            Invoke-WebRequest -Uri "$Base/$candidate/$name" -OutFile $tmp -UseBasicParsing -TimeoutSec 300
+            $ref = $candidate
+            break
+        } catch {}
+    }
+    $ProgressPreference = $old
+    if (-not $ref) {
+        Write-Step "No prebuilt archive at $Version for $plat; building from source"
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+        return $false
+    }
     try {
-        $old = $ProgressPreference
-        $ProgressPreference = 'SilentlyContinue'
-        Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing -TimeoutSec 300
-        $ProgressPreference = $old
         # Before unpacking: unpacking is where a tampered archive starts producing files. This exits
         # the script on a mismatch, so it cannot fall into the catch below.
-        Confirm-Checksum $tmp $Version $name
+        Confirm-Checksum $tmp $ref $name
         Expand-Archive -Path $tmp -DestinationPath $dir -Force
         $exe = Get-ChildItem -Path $dir -Filter 'gesta.exe' -Recurse -ErrorAction SilentlyContinue |
                Select-Object -First 1
@@ -243,7 +270,7 @@ function Build-From-Source {
     # `--branch main` fails against a remote with no such tracking ref, so the default branch is
     # requested by leaving the flag out and a version by --tag.
     if (-not $Version) { $script:Version = Get-LatestTag }
-    $ref = if (-not $Version -or $Version -eq 'main') { @() } else { @('--tag', $Version) }
+    $ref = if (-not $Version -or $Version -eq 'main') { @() } else { @('--tag', (Get-ReleaseTag $Version)) }
     # --locked first, so a build gets the dependency versions the project was tested with. The
     # output goes to a log as well as the screen, because the reason a build failed scrolls past
     # faster than anyone can read it.
