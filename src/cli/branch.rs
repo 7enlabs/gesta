@@ -261,17 +261,10 @@ pub fn branch_switch(
         )));
     }
 
-    set_state(conn, "current_branch", name)?;
-    // The disk still holds the previous branch's tree at this point. Record that as the target
-    // branch's checkout, so the removal step knows what this checkout actually held rather than
-    // treating every path in every branch as fair game.
-    if let Some(prev) = &previous {
-        let previous_head = crate::store::branch_head(conn, prev)?.unwrap_or_default();
-        set_state(conn, &format!("checkout_head:{}", name), &previous_head)?;
-    }
-    // Switching branches must make the working tree match the new head, or the
-    // next status would report every file as modified.
+    // Restore before changing repository state. A missing object, unsafe path, or filesystem
+    // failure must not leave the store claiming the target branch is checked out.
     let (written, removed) = repo::restore_worktree(conn, root, name)?;
+    set_state(conn, "current_branch", name)?;
     ops::record(conn, "branch switch", Some(name), None)?;
     // After the tree has moved, so a hook that rebuilds something sees the files it is rebuilding
     // from. A hook that ran before the checkout would read the branch it is leaving.
@@ -1136,6 +1129,31 @@ mod tests {
             "the source branch must be recorded"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_restore_does_not_switch_the_current_branch() {
+        let dir = a_repo("switch-restore-fail");
+        let conn = crate::store::open_db(&dir).unwrap();
+        first_commit(&conn, &dir, "MAIN\n");
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('broken','bad-head',2,'main')",
+            [],
+        )
+        .unwrap();
+
+        assert!(branch_switch(&conn, &dir, "broken").is_err());
+        assert_eq!(
+            crate::store::current_branch(&conn).unwrap(),
+            "main",
+            "a failed restore must not change the checked-out branch"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("f.txt")).unwrap(),
+            "MAIN\n",
+            "a failure before the restore starts must leave the worktree intact"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

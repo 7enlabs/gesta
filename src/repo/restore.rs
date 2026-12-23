@@ -1,5 +1,25 @@
 use super::*;
 
+#[cfg(unix)]
+fn restore_mode(path: &Path, mode: &str) -> ZResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let execute = match mode {
+        "100644" => 0,
+        "100755" => 0o111,
+        _ => return Ok(()),
+    };
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_mode((permissions.mode() & !0o111) | execute);
+    fs::set_permissions(path, permissions)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restore_mode(_path: &Path, _mode: &str) -> ZResult<()> {
+    Ok(())
+}
+
 fn restore_files(
     conn: &Connection,
     root: &Path,
@@ -57,6 +77,7 @@ fn restore_files(
                 // The bytes already match. Rewriting them changes the mtime and makes a pull look
                 // like it touched every file; `materialise` has skipped this for years and checkout
                 // did not. The count is writes, not files examined.
+                restore_mode(&target, mode)?;
                 continue;
             }
         }
@@ -66,6 +87,7 @@ fn restore_files(
         // `a` and later has a directory `a/` is enough - no attacker, just normal evolution, with the
         // leftover link still on disk when the checkout runs.
         crate::support::safe_write::write_safe(root, path, &content)?;
+        restore_mode(&target, mode)?;
         written += 1;
     }
     Ok(written)
@@ -79,6 +101,21 @@ fn restore_files(
 /// leaves the old files behind as "untracked", and a later merge into the empty branch sees them
 /// as uncommitted edits and refuses.
 pub fn restore_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult<(usize, usize)> {
+    let head = branch_head(conn, branch)?;
+    if let Some(ref changeset) = head {
+        let exists: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM changesets WHERE id = ?1",
+            [changeset],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(bad(format!(
+                "branch {} points to missing changeset {}",
+                branch, changeset
+            )));
+        }
+    }
+
     // An empty branch is a tree with no paths, not a reason to return before the removal loop.
     // The early return left every tracked file on disk when a checkout moved to an empty branch,
     // and `status` then reported them as new files.
@@ -175,10 +212,10 @@ pub fn restore_at_changeset(conn: &Connection, root: &Path, changeset: &str) -> 
     if !exists {
         return Err(bad(format!("changeset {} does not exist", changeset)));
     }
-    let files = crate::store::tree_at(conn, changeset)?;
+    let files = crate::store::tree_at_with_mode(conn, changeset)?;
     let attrs = crate::support::attributes::Rules::load(root);
     let mut written = 0usize;
-    for (path, hash) in &files {
+    for (path, hash, mode) in &files {
         let content = crate::store::get_object_bytes(conn, hash)?;
         let plan = crate::support::attributes::plan_for(&attrs, path);
         let content = plan.checked_out(&content);
@@ -188,11 +225,12 @@ pub fn restore_at_changeset(conn: &Connection, root: &Path, changeset: &str) -> 
         // already check; these two paths were the ones that did not.
         let _target = target_inside(root, path)?;
         safe_write::write_safe(root, path, &content)?;
+        restore_mode(&_target, mode)?;
         written += 1;
     }
     // A path tracked at some point but absent from this tree has to go, or the checkout is a union
     // of two versions rather than the one asked for.
-    let present: std::collections::HashSet<&String> = files.iter().map(|(p, _)| p).collect();
+    let present: std::collections::HashSet<&String> = files.iter().map(|(p, _, _)| p).collect();
     let mut all_stmt = conn.prepare("SELECT DISTINCT path FROM file_versions")?;
     let all: Vec<String> = all_stmt
         .query_map([], |r| r.get::<_, String>(0))?
