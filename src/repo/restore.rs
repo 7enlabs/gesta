@@ -93,6 +93,39 @@ fn restore_files(
     Ok(written)
 }
 
+fn preflight_restore(
+    conn: &Connection,
+    root: &Path,
+    files: &[(String, String, String)],
+) -> ZResult<()> {
+    for (path, hash, _mode) in files {
+        // Read every object before the first filesystem mutation. Otherwise a missing or corrupt
+        // later object leaves earlier files written and makes branch switching non-atomic.
+        crate::store::get_object_bytes(conn, hash)?;
+        let target = target_inside(root, path)?;
+        let mut parent = target.parent();
+        while let Some(dir) = parent {
+            match fs::symlink_metadata(dir) {
+                Ok(meta) if !meta.file_type().is_dir() => {
+                    return Err(bad(format!(
+                        "refusing restore: {} has a non-directory parent {}",
+                        path,
+                        dir.strip_prefix(root).unwrap_or(dir).display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            if dir == root {
+                break;
+            }
+            parent = dir.parent();
+        }
+    }
+    Ok(())
+}
+
 /// Restore every tracked file of `branch` to its committed content, and remove
 /// tracked files that should not exist. Untracked files are left alone.
 ///
@@ -127,6 +160,7 @@ pub fn restore_worktree(conn: &Connection, root: &Path, branch: &str) -> ZResult
         Some(head) => crate::store::tree_at_with_mode(conn, &head)?,
         None => Vec::new(),
     };
+    preflight_restore(conn, root, &files)?;
 
     let attrs = crate::support::attributes::Rules::load(root);
     let workers = std::thread::available_parallelism()

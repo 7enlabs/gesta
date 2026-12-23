@@ -1201,6 +1201,53 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_later_object_does_not_partially_restore_a_branch() {
+        let dir = a_repo("switch-partial-restore");
+        let conn = crate::store::open_db(&dir).unwrap();
+        first_commit(&conn, &dir, "MAIN\n");
+        let first = crate::store::put_object(&conn, "FIRST\n").unwrap();
+        let broken = crate::store::put_object(&conn, "SECOND\n").unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('target','two',2,'main')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO changesets(id,message,author,created_at,status,parent,branch)
+             VALUES('two','two files','a',2,'committed','c1','target')",
+            [],
+        )
+        .unwrap();
+        for (path, hash) in [("a.txt", &first), ("z.txt", &broken)] {
+            conn.execute(
+                "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash)
+                 VALUES('two',?1,NULL,?2)",
+                rusqlite::params![path, hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_versions(path,version,hash,changeset_id,created_at)
+                 VALUES(?1,1,?2,'two',2)",
+                rusqlite::params![path, hash],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "DELETE FROM objects WHERE hash_prefix = unhex(substr(?1, 1, 32)) AND hash = ?1",
+            rusqlite::params![broken],
+        )
+        .unwrap();
+
+        assert!(branch_switch(&conn, &dir, "target").is_err());
+        assert!(
+            !dir.join("a.txt").exists(),
+            "preflight must prevent partial writes"
+        );
+        assert_eq!(crate::store::current_branch(&conn).unwrap(), "main");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_switch_refuses_to_overwrite_an_untracked_file() {
         // `b.txt` exists only on `side`. On `main` the user has an untracked file at the same path.
         // Switching used to write the side blob over it and report success; the user's bytes were
