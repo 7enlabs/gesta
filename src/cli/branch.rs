@@ -262,7 +262,15 @@ pub fn branch_switch(
     }
 
     // Restore before changing repository state. A missing object, unsafe path, or filesystem
-    // failure must not leave the store claiming the target branch is checked out.
+    // failure must not leave the store claiming the target branch is checked out. Seed the
+    // removal scope with the tree currently on disk when target has no checkout record; otherwise
+    // restore_worktree's legacy fallback would consider every historical path removable.
+    let target_checkout_key = format!("checkout_head:{name}");
+    let previous_head = match previous.as_deref() {
+        Some(branch) => branch_head(conn, branch)?.unwrap_or_default(),
+        None => String::new(),
+    };
+    set_state(conn, &target_checkout_key, &previous_head)?;
     let (written, removed) = repo::restore_worktree(conn, root, name)?;
     set_state(conn, "current_branch", name)?;
     ops::record(conn, "branch switch", Some(name), None)?;
@@ -1153,6 +1161,28 @@ mod tests {
             std::fs::read_to_string(dir.join("f.txt")).unwrap(),
             "MAIN\n",
             "a failure before the restore starts must leave the worktree intact"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_to_a_branch_without_checkout_record_keeps_untracked_files() {
+        let dir = a_repo("switch-first-checkout");
+        let conn = crate::store::open_db(&dir).unwrap();
+        first_commit(&conn, &dir, "MAIN\n");
+        crate::store::set_state(&conn, "checkout_head:main", "c1").unwrap();
+        conn.execute(
+            "INSERT INTO branches(name, head, created_at, from_branch) VALUES('target','c1',2,'main')",
+            [],
+        )
+        .unwrap();
+        std::fs::write(dir.join("user.txt"), "USER DATA\n").unwrap();
+
+        branch_switch(&conn, &dir, "target").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("user.txt")).unwrap(),
+            "USER DATA\n",
+            "a first checkout must not remove unrelated user files"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
