@@ -13,10 +13,69 @@ use std::collections::HashMap;
 
 /// Append a conflict copy of a file so a failed merge never loses the other side.
 pub fn write_conflict_copy(root: &Path, path: &str, theirs: &str) -> ZResult<String> {
+    write_conflict_copy_bytes(root, path, theirs.as_bytes())
+}
+
+fn write_conflict_copy_bytes(root: &Path, path: &str, theirs: &[u8]) -> ZResult<String> {
     // Through the shared writer: a conflict copy is still a path from the tree, and
     // `<path>.theirs` could climb out with `..` or point at a symlink (#427).
-    super::diff::write_worktree_file(root, &format!("{}.theirs", path), None, theirs.as_bytes())?;
+    super::diff::write_worktree_file(root, &format!("{}.theirs", path), None, theirs)?;
     Ok(format!("{}.theirs", path))
+}
+
+/// Check every filesystem shape before a merge writes, commits, or moves a head.
+///
+/// `restore_worktree` can fail when a tree changes `dir` from a file to `dir/file` (or the
+/// reverse). Running that after the branch transaction leaves history ahead of disk. A merge also
+/// writes conflict copies, so this check must happen before those copies are materialised.
+fn refuse_if_path_shape_conflicts(
+    root: &Path,
+    writes: &[String],
+    removals: &[String],
+) -> ZResult<()> {
+    for path in writes {
+        let target = super::diff::target_inside(root, path)?;
+        let mut parent = target.parent();
+        while let Some(dir) = parent {
+            match fs::symlink_metadata(dir) {
+                Ok(meta) if !meta.file_type().is_dir() => {
+                    return Err(bad(format!(
+                        "refusing merge: {} needs directory {}, but working tree has a file there",
+                        path,
+                        dir.strip_prefix(root).unwrap_or(dir).display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            if dir == root {
+                break;
+            }
+            parent = dir.parent();
+        }
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_dir() {
+                return Err(bad(format!(
+                    "refusing merge: {} is a directory, but incoming tree needs a file",
+                    path
+                )));
+            }
+        }
+    }
+    for path in removals {
+        let target = super::diff::target_inside(root, path)?;
+        if fs::symlink_metadata(&target)
+            .map(|meta| meta.file_type().is_dir())
+            .unwrap_or(false)
+        {
+            return Err(bad(format!(
+                "refusing merge: {} is a directory, but incoming tree removes a file",
+                path
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Result of a merge attempt.
@@ -513,13 +572,58 @@ pub fn merge_branch_with_resolutions(
     }
     paths.extend(all);
     paths.sort();
+    let shape_paths = paths.clone();
+    refuse_if_path_shape_conflicts(root, &shape_paths, &[])?;
 
     let mut merged_files: Vec<(String, String)> = Vec::new();
+    let mut merged_binary: Vec<(String, Vec<u8>)> = Vec::new();
     let mut removed: Vec<String> = Vec::new();
     let mut conflicts: Vec<String> = Vec::new();
     let mut reports: Vec<crate::repo::conflict::ConflictReport> = Vec::new();
 
     for path in &paths {
+        let base_hash = match &base {
+            Some(b) => hash_at_point(conn, path, b)?,
+            None => None,
+        };
+        let our_hash = match &tgt_head {
+            Some(t) => hash_at_point(conn, path, t)?,
+            None => None,
+        };
+        let their_hash = hash_at_point(conn, path, &src_head)?;
+        let binary = [base_hash.as_ref(), our_hash.as_ref(), their_hash.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|hash| {
+                crate::store::get_object_bytes(conn, hash)
+                    .map(|bytes| crate::support::attributes::is_binary(&bytes))
+                    .unwrap_or(false)
+            });
+        if binary {
+            let clean_hash = if our_hash == their_hash {
+                our_hash.clone()
+            } else if our_hash == base_hash {
+                their_hash.clone()
+            } else if their_hash == base_hash {
+                our_hash.clone()
+            } else {
+                conflicts.push(path.clone());
+                if let Some(hash) = their_hash {
+                    write_conflict_copy_bytes(
+                        root,
+                        path,
+                        &crate::store::get_object_bytes(conn, &hash)?,
+                    )?;
+                }
+                continue;
+            };
+            if let Some(hash) = clean_hash {
+                merged_binary.push((path.clone(), crate::store::get_object_bytes(conn, &hash)?));
+            } else {
+                removed.push(path.clone());
+            }
+            continue;
+        }
         // Present or absent is a different question from empty or not empty, and this loop used to
         // conflate them: every `None` became `String::new()`, so a path one side deleted looked
         // exactly like a path one side replaced with nothing. A merge of a deletion against an
@@ -630,6 +734,9 @@ pub fn merge_branch_with_resolutions(
             .filter(|p| !conflicts.contains(p))
             .collect();
         refuse_if_dirty(conn, root, target, &clean_paths)?;
+        for (path, bytes) in &merged_binary {
+            super::diff::write_worktree_file(root, path, None, bytes)?;
+        }
         // Write what we produced so the user can inspect it, but leave the head
         // alone: a conflicted merge is not a merge.
         for (path, text) in &merged_files {
@@ -668,6 +775,12 @@ pub fn merge_branch_with_resolutions(
             merge_paths.push(p.clone());
         }
     }
+    let write_paths: Vec<String> = merged_files
+        .iter()
+        .map(|(p, _)| p.clone())
+        .chain(merged_binary.iter().map(|(p, _)| p.clone()))
+        .collect();
+    refuse_if_path_shape_conflicts(root, &write_paths, &removed)?;
     refuse_if_dirty(conn, root, target, &merge_paths)?;
 
     let id = new_changeset_id(conn, &format!("merge {} into {}", source, target), author)?;
@@ -1066,6 +1179,68 @@ mod strategy_tests {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn divergent_binary_add_conflicts_and_preserves_theirs_bytes() {
+        let (d, conn) = diverged("binary-diverge");
+        // Add same previously absent binary path independently on both branches.
+        std::fs::write(d.join("asset.bin"), b"ours\0binary").unwrap();
+        let our = crate::repo::create_changeset(&conn, &d, "ours binary", "t")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &our.id).unwrap();
+        crate::cli::branch::branch_switch(&conn, &d, "feat").unwrap();
+        std::fs::write(d.join("asset.bin"), b"theirs\0binary").unwrap();
+        let theirs = crate::repo::create_changeset(&conn, &d, "theirs binary", "t")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &theirs.id).unwrap();
+        crate::cli::branch::branch_switch(&conn, &d, "main").unwrap();
+
+        let out = merge_branch(&conn, &d, "feat", "main", "t").unwrap();
+        assert_eq!(out.conflicts, vec!["asset.bin"]);
+        assert_eq!(
+            std::fs::read(d.join("asset.bin.theirs")).unwrap(),
+            b"theirs\0binary"
+        );
+        assert_eq!(std::fs::read(d.join("asset.bin")).unwrap(), b"ours\0binary");
+        assert_eq!(
+            crate::store::branch_head(&conn, "main").unwrap(),
+            Some(our.id)
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn merge_refuses_file_directory_collision_without_moving_head_or_worktree() {
+        let (d, conn) = diverged("shape");
+        // Target holds `collision`; source adds `collision/child`, an impossible tree shape.
+        std::fs::write(d.join("collision"), b"target-file").unwrap();
+        let ours = crate::repo::create_changeset(&conn, &d, "target collision", "t")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &ours.id).unwrap();
+        crate::cli::branch::branch_switch(&conn, &d, "feat").unwrap();
+        std::fs::create_dir_all(d.join("collision")).unwrap();
+        std::fs::write(d.join("collision/child"), b"source-child").unwrap();
+        let theirs = crate::repo::create_changeset(&conn, &d, "source collision", "t")
+            .unwrap()
+            .unwrap();
+        crate::repo::commit_one(&conn, &theirs.id).unwrap();
+        crate::store::set_state(&conn, "current_branch", "main").unwrap();
+        crate::store::set_state(&conn, "checkout_head:main", &ours.id).unwrap();
+        std::fs::remove_dir_all(d.join("collision")).unwrap();
+        std::fs::write(d.join("collision"), b"target-file").unwrap();
+
+        let before = crate::store::branch_head(&conn, "main").unwrap();
+        let err = merge_branch(&conn, &d, "feat", "main", "t")
+            .expect_err("path shape collision must refuse");
+        assert!(format!("{err}").contains("refusing merge"));
+        assert_eq!(crate::store::branch_head(&conn, "main").unwrap(), before);
+        assert_eq!(std::fs::read(d.join("collision")).unwrap(), b"target-file");
+        assert!(!d.join("collision/child").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
