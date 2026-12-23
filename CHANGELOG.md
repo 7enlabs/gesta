@@ -16,6 +16,10 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ## [Unreleased]
 
+- No unreleased changes.
+
+## [0.24.0] - 2026-12-23
+
 ### Added
 
 - `gesta log --path` filters changesets to those touching the requested path (#858).
@@ -32,6 +36,8 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 - Sparse checkout preserves repository metadata and refuses to prune uncommitted edits.
   Explicit paths override the sparse scope but cannot escape the repository (#871-#876).
+- Installers refuse prebuilt archives without `SHA256SUMS.txt` instead of executing an unchecked
+  download (#902).
 - Git LFS claims are transactional, and HTTPS LFS download links keep their scheme (#868, #895).
 - `undo` refuses to cross the collected operation-log boundary instead of emptying the worktree
   (#890).
