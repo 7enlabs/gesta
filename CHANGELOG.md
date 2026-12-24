@@ -20,6 +20,9 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 - `GESTA_MAX_CONNECTIONS` now clamps operator overrides at 1024 to bound thread and socket
   consumption on the thread-per-connection HTTP server.
+- Git migration documentation now distinguishes native Gesta changeset IDs from preserved Git commit
+  IDs, and adds a compatibility matrix plus a safe cutover rehearsal gate.
+- Git parity gate records that a native changeset identifier must not be treated as a Git SHA.
 
 ## [0.24.0] - 2026-12-23
 

@@ -110,7 +110,7 @@ gesta blame src/main.rs
 | `stash pop [--id N]` | Write a stash back, refusing over local changes |
 | `stash drop [--id N]` | Delete a stash without applying it |
 | `git import <path>` | Read a git repository into this one, no git binary needed |
-| `git export <path>` | Write a git repository that git reads, same commit ids |
+| `git export <path>` | Write a repository Git reads; unchanged Git object graphs can keep commit ids, native Gesta changeset ids remain separate |
 | `git push <remote>` | Send branches to any git remote through the git binary |
 | `git pull <remote> [--pulls N]` | Fetch branches and, with `--pulls N`, the newest N pull heads |
 | `forge pull <url> [branch]` | Fetch a branch and its tags from a git host, without the git binary |
