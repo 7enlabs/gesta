@@ -13,16 +13,16 @@ a stale number there is a claim the page cannot back; every other row is left as
 
 | Fact | Value | What it means |
 |---|---|---|
-| Tags | 33, latest `v0.23.0` | `v0.24.0` is prepared but not tagged; the release guard requires a signed tag on `main` whose manifest matches |
-| Last release | 2026-12-17, `v0.23.0`, seven assets | published 07:23Z; the asset list was read from the GitHub API on 23/12. Verification of the `v0.24.0` assets is pending until that tag is published |
+| Tags | 34, latest `v0.24.0` | signed tag points at current `main` release commit `feb03ea` |
+| Last release | 2026-12-23, `v0.24.0`, seven assets | release workflow `51323013503` succeeded; release is public |
 | Commits in `v0.12.0` | **554** since `v0.11.2` (71 feat, 225 fix, 36 perf, 60 docs, 34 bench) | released, not carried |
-| Version in `Cargo.toml` | `0.24.0` | prepared on `release/v0.24.0`; the tag is cut only after the release pull request and the exact-main gate are green |
+| Version in `Cargo.toml` | `0.24.0` | merged to `main`; tag and public release are `v0.24.0` |
 | Assets per release | 7: six archives plus `SHA256SUMS.txt` | linux gnu, linux musl, linux arm64, macOS Intel, macOS arm64, windows |
 | `CHANGELOG.md` | `[0.24.0] - 2026-12-23` holds the release notes; `[Unreleased]` is empty | entries are written per version |
-| Checksums | `v0.23.0` carries `SHA256SUMS.txt` with six lines | six archive names are expected; `v0.24.0` checksum verification is pending until publication |
-| Signatures | release tags are signed over SSH; `v0.23.0` verified Good locally | `v0.20.0` through `v0.23.0` were rechecked on 23/12; older tags were not rechecked in this pass |
-| Provenance | the release workflow attests every archive | `v0.24.0` attestation verification is pending until the tag is published |
-| Installer verification | `v0.24.0` installer verification is pending | run the published installer and a smoke test on the downloaded binary after publication |
+| Checksums | `v0.24.0` carries `SHA256SUMS.txt` with six archive lines | post-publish `sha256sum -c` passed 6/6 |
+| Signatures | `v0.24.0` verified Good over SSH | tag object is signed and points to `feb03ea` |
+| Provenance | release workflow attested the archives | post-publish attestation verification passed for Linux GNU, Linux musl and macOS Intel |
+| Installer verification | `v0.24.0` installer verified | `install.sh` matched checksum, installed prebuilt binary and `gesta --version` printed `0.24.0` |
 | Actions pinning | by commit SHA, on current majors: checkout v7.0.1, upload-artifact v7.0.2, download-artifact v8.0.2, attest v4.2.2 | 14 uses across six workflows |
 | Tag signing | every tag from `v0.12.0` on is signed, 13 of 22: SSH, `ed25519`, fingerprint `SHA256:HExRUM8Gsc5sJTr6qlenUGF2jgqQ4lTsoir+oVyddBM` | `git tag -v` says Good signature for all thirteen, re-checked on 13/12/2026; GitHub reports `verified: true` with `reason: valid`; the signing key is registered on the `7enlab` account, and the tagger email is `7enlab@gmail.com`. `v0.16.1` was signed on `60a6f8c` before the tag was pushed, so tag object `d027452d` reached the remote already signed. The nine unsigned tags are `v0.7.0` to `v0.11.2`, which predate the policy |
 | Branch protection | two rulesets, both `active`: `main is protected` (deletions, non-fast-forward) and `release tags are not deleted` (`refs/tags/v*`, deletions) | verified live: a force-push that rewinds `main` was refused with `push declined due to repository rule violations`, and `main` did not move. The tag ruleset blocks deletion only, so re-signing a published tag is a force update and is accepted: `git push --force origin v0.14.0` moved it from `75054c5` to the signed object |
