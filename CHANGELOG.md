@@ -16,7 +16,10 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ## [Unreleased]
 
-- No unreleased changes.
+### Changed
+
+- `GESTA_MAX_CONNECTIONS` now clamps operator overrides at 1024 to bound thread and socket
+  consumption on the thread-per-connection HTTP server.
 
 ## [0.24.0] - 2026-12-23
 
