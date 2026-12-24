@@ -2475,6 +2475,11 @@ def main():
                 original != "" and original == round_tripped,
                 f"original={original[:12]} exported={round_tripped[:12]}",
             )
+            record(
+                "native Gesta changeset id is not reported as the Git commit id",
+                original != "" and not original.startswith("cs"),
+                f"git_sha={original[:12]} changeset_ids_are_cs_prefixed",
+            )
 
             listing = sh("git ls-tree -r main", cwd=out)
             record(

@@ -65,8 +65,7 @@ git -C /path/to/old-git-repo log --oneline | head
 gesta log --limit 3
 ```
 
-Compare the count, the messages, and the tags - not the hashes: gesta computes its own, and a changeset
-id and a git SHA are different names for the same content.
+Compare the count, messages and tags. Do not compare a native Gesta changeset id with a Git SHA: they are different identifiers. An import records the original Git commit in `git_commit`; an export can preserve the Git commit id only when the exported commit object graph remains byte-identical. If Gesta-native changes or graph rewrites alter the object, expect a new Git SHA and verify the exported tree, parents, author, message and tags instead.
 
 ## 5. Then stop
 
@@ -74,7 +73,22 @@ Once `fsck`, `log` and `tag --list` agree with git, and a clone from the new rem
 copy is a backup rather than a tool. Keep it read-only for a release cycle; delete it after that, or
 archive it.
 
-## Attaching without moving anything
+## Compatibility matrix
+
+| Git capability | Gesta status | Migration rule |
+|---|---|---|
+| Commits, branches, tags | import/export supported | run `fsck`, compare graph metadata and verify tags |
+| Git commit SHA | preserved only for byte-identical exported commit objects | never compare it to a native Gesta changeset id |
+| Working-tree staging/index | different model | treat a changeset as a snapshot; do not expect index semantics |
+| Hooks | separate `.gesta/hooks` mechanism | install and review hooks again; Git hooks do not migrate |
+| LFS and submodules | supported paths have separate contracts | test real LFS pointers/locks and submodule gitlinks before cutover |
+| `refs/pull/*` | not imported by default | import only the required pull refs and keep forge review as a separate workflow |
+| Sparse checkout push | limited by design | test the exact sparse workflow; do not assume Git parity |
+
+## Safe cutover gate
+
+Keep the original Git repository read-only until a complete rehearsal passes: import, `fsck`, branch/tag comparison, attach or clone, commit, merge, push, CI, release export and restore from backup. Record the Git source SHA, Gesta head, exported Git head, file-tree digest and unresolved differences. Delete or archive the Git source only after one release cycle with the recorded rollback available.
+
 
 Step 1 makes a new directory. A checkout that is already in use does not want a new directory, and
 does not want its files touched: `attach` imports the `.git` beside it and leaves the tree alone.
