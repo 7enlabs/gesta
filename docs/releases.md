@@ -3,7 +3,7 @@
 This page is the release decision written down once, so the next release does not re-decide it.
 
 Measured on 10/12/2026 against `main` at `ebe4d23`, re-measured through the `0.16.0` and `0.16.1`
-release commits, and refreshed on 23/12/2026 for `0.24.0` release preparation.
+release commits, and refreshed on 24/12/2026 after `0.24.0` publication.
 
 ## Where the project stands
 
@@ -24,7 +24,7 @@ a stale number there is a claim the page cannot back; every other row is left as
 | Provenance | release workflow attested the archives | post-publish attestation verification passed for Linux GNU, Linux musl and macOS Intel |
 | Installer verification | `v0.24.0` installer verified | `install.sh` matched checksum, installed prebuilt binary and `gesta --version` printed `0.24.0` |
 | Actions pinning | by commit SHA, on current majors: checkout v7.0.1, upload-artifact v7.0.2, download-artifact v8.0.2, attest v4.2.2 | 14 uses across six workflows |
-| Tag signing | every tag from `v0.12.0` on is signed, 13 of 22: SSH, `ed25519`, fingerprint `SHA256:HExRUM8Gsc5sJTr6qlenUGF2jgqQ4lTsoir+oVyddBM` | `git tag -v` says Good signature for all thirteen, re-checked on 13/12/2026; GitHub reports `verified: true` with `reason: valid`; the signing key is registered on the `7enlab` account, and the tagger email is `7enlab@gmail.com`. `v0.16.1` was signed on `60a6f8c` before the tag was pushed, so tag object `d027452d` reached the remote already signed. The nine unsigned tags are `v0.7.0` to `v0.11.2`, which predate the policy |
+| Tag signing | release tags use SSH signing; `v0.24.0` verified Good | the historical count below is a prior snapshot, not the current tag total |
 | Branch protection | two rulesets, both `active`: `main is protected` (deletions, non-fast-forward) and `release tags are not deleted` (`refs/tags/v*`, deletions) | verified live: a force-push that rewinds `main` was refused with `push declined due to repository rule violations`, and `main` did not move. The tag ruleset blocks deletion only, so re-signing a published tag is a force update and is accepted: `git push --force origin v0.14.0` moved it from `75054c5` to the signed object |
 
 The gap that used to matter most was not any single row: `main` carried 554 unreleased commits while
