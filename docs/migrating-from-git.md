@@ -1,8 +1,8 @@
 # Moving a repository off git
 
-The order matters: import, check, point the remotes, and only then stop using git. Every command here
-was run on a three-commit git repository before it was written down, and the output shown is what it
-printed.
+The rehearsal fixture in `bench/gate.py` covers a divergent branch, an annotated tag and a merge
+commit; the gate compares ref targets and every parent edge after import/export. It does not replace
+a rehearsal on your repository or prove forge pull-request metadata migrates.
 
 ## 1. Import
 
