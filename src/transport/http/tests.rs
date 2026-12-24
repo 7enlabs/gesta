@@ -2112,6 +2112,10 @@ fn the_connection_ceiling_can_be_named_and_keeps_a_sane_default() {
     assert_eq!(parse_connections(Some("0".to_string())), MAX_CONNECTIONS);
     assert_eq!(parse_connections(Some("-4".to_string())), MAX_CONNECTIONS);
     assert_eq!(parse_connections(Some("many".to_string())), MAX_CONNECTIONS);
+    assert_eq!(
+        parse_connections(Some("999999999".to_string())),
+        MAX_CONNECTIONS_OVERRIDE
+    );
 }
 
 #[test]

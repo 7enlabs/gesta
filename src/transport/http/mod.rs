@@ -139,6 +139,9 @@ fn build_request_head(
 /// sockets that open and never speak cost a few hundred threads, and the server that was meant to
 /// answer a team stops answering anyone.
 const MAX_CONNECTIONS: usize = 128;
+/// Hard upper bound for operator overrides. Beyond this, one thread per connection can exhaust the
+/// host before the body budget has a chance to help.
+const MAX_CONNECTIONS_OVERRIDE: usize = 1024;
 
 /// The connection ceiling, unless the operator raised it.
 ///
@@ -149,8 +152,8 @@ const MAX_CONNECTIONS: usize = 128;
 /// and tight for the other.
 ///
 /// `GESTA_MAX_CONNECTIONS` names the ceiling so it can be raised without a rebuild. A value that is
-/// absent, unparseable or zero keeps the built-in number: zero would refuse every connection, and a
-/// server that refuses everything reads as down rather than as misconfigured.
+/// absent, unparseable or zero keeps the built-in number. Values above `MAX_CONNECTIONS_OVERRIDE`
+/// are clamped to that hard upper bound, because one thread per connection can exhaust the host.
 pub(crate) fn max_connections() -> usize {
     parse_connections(std::env::var("GESTA_MAX_CONNECTIONS").ok())
 }
@@ -163,6 +166,7 @@ fn parse_connections(value: Option<String>) -> usize {
     value
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| *n > 0)
+        .map(|n| n.min(MAX_CONNECTIONS_OVERRIDE))
         .unwrap_or(MAX_CONNECTIONS)
 }
 

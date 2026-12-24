@@ -99,6 +99,8 @@ that is absent, zero or unparseable keeps 128. `/v1/metrics` reports the ceiling
 
 A thousand idle connections cost about 9 MB of resident memory and turn every request into `503` until
 they are reaped, which is the trade a fixed ceiling makes - see `bench/connection_ceiling.py`.
+`GESTA_MAX_CONNECTIONS` is clamped at 1024 even when configured higher, so an operator cannot turn this
+thread-per-connection server into an unbounded resource consumer by typo or oversized setting.
 
 **Per-repository rate limit.** A repository can cap requests per client-minute by placing one
 positive integer in `<repo>/.gesta/rate-limit`; the file is read at startup, and a missing file means
