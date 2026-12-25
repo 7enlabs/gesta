@@ -5157,6 +5157,21 @@ def main():
                 f"{env} git add -A && {env} git commit -qm c{i}",
                 shell=True, cwd=src, capture_output=True,
             )
+            if i == 1:
+                # Keep a divergent branch alive, then merge it after main advances. A linear-only
+                # fixture cannot reveal lost secondary parents or branch refs.
+                sh("git switch -qc topic", cwd=src)
+                with open(os.path.join(src, "topic.txt"), "w") as fh:
+                    fh.write("topic payload\n")
+                subprocess.run(
+                    f"{env} git add -A && {env} git commit -qm topic",
+                    shell=True, cwd=src, capture_output=True,
+                )
+                sh("git switch -q main", cwd=src)
+        subprocess.run(
+            f"{env} git merge --no-ff -qm merge-topic topic && {env} git tag -a v1.0 -m release",
+            shell=True, cwd=src, capture_output=True,
+        )
 
         imp = os.path.join(d, "imp")
         out = os.path.join(d, "out")
@@ -5167,31 +5182,52 @@ def main():
         sh(f"{ZF} init", cwd=out)
         sh(f"{ZF} git export {out}", cwd=imp)
 
-        got = subprocess.run(
-            "comm -12 <(git rev-list --all|sort) <(git -C " + out + " rev-list --all|sort) | wc -l",
-            shell=True, executable="/bin/bash", cwd=src, capture_output=True, text=True,
-        )
-        total = subprocess.run(
-            "git rev-list --all | wc -l", shell=True, cwd=src, capture_output=True, text=True
-        )
-        try:
-            same = int(got.stdout.strip())
-            want_n = int(total.stdout.strip())
-        except Exception:
-            same, want_n = -1, -1
+        def refs(repo):
+            result = subprocess.run(
+                ["git", "for-each-ref", "--format=%(refname) %(objecttype) %(objectname)",
+                 "refs/heads", "refs/tags"],
+                cwd=repo, capture_output=True, text=True,
+            )
+            return result.returncode, sorted(result.stdout.splitlines())
+
+        source_refs = refs(src)
+        exported_refs = refs(out)
         record(
-            "every commit keeps its git name through an import and export",
-            same == want_n and want_n >= 4,
-            f"{same} of {want_n} ids survived",
+            "branch and annotated-tag refs keep their exact targets",
+            source_refs[0] == 0 and exported_refs == source_refs
+            and [line.split()[0] for line in source_refs[1]]
+            == ["refs/heads/main", "refs/heads/topic", "refs/tags/v1.0"]
+            and any(line.split()[0] == "refs/tags/v1.0" and line.split()[1] == "tag"
+                    for line in source_refs[1]),
+            f"source={source_refs[1]} exported={exported_refs[1]}",
         )
 
-        # And git itself has to accept the result, or the ids matching means nothing.
-        fs = sh(f"git fsck --no-progress", cwd=out)
+        def graph(repo):
+            result = subprocess.run(
+                ["git", "rev-list", "--parents", "--all"],
+                cwd=repo, capture_output=True, text=True,
+            )
+            return result.returncode, sorted(result.stdout.splitlines())
+
+        source_graph = graph(src)
+        exported_graph = graph(out)
         record(
-            "and git accepts the exported repository",
+            "all commit identities and parent edges survive, including a merge",
+            source_graph[0] == 0 and exported_graph == source_graph
+            and len(source_graph[1]) == 6
+            and any(len(line.split()) == 3 for line in source_graph[1]),
+            f"source commits={len(source_graph[1])} exported commits={len(exported_graph[1])}",
+        )
+
+        # Git itself has to accept the result, or matching ids mean nothing.
+        fs = sh("git fsck --no-progress", cwd=out)
+        record(
+            "git accepts the exported repository",
             fs[0] == 0,
             (fs[1] or "")[:200] or "no complaints",
         )
+        import shutil as _sht
+        _sht.rmtree(d, ignore_errors=True)
 
     if want("pack"):
         # Grouping objects so one zlib stream can see all of them is only worth anything if three

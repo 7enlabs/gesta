@@ -22,7 +22,7 @@ reading aid applied afterwards, not a claim about how the change was described a
   consumption on the thread-per-connection HTTP server.
 - Git migration documentation now distinguishes native Gesta changeset IDs from preserved Git commit
   IDs, and adds a compatibility matrix plus a safe cutover rehearsal gate.
-- Git parity gate records that a native changeset identifier must not be treated as a Git SHA.
+- Git parity gate now round-trips divergent branches, merge-parent edges, annotated tags and exact ref targets; native changeset IDs remain distinct from Git commit IDs.
 
 ## [0.24.0] - 2026-12-23
 
