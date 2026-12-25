@@ -221,7 +221,7 @@ fn import_with(
                     // Raw bytes, the same bytes `put_object_bytes` stores below. Hashing the lossy
                     // string gave every binary file a hash of the replacement characters, so two
                     // different images with the same invalid sequences hashed alike, and the
-                    // comparison against `old_now` agreed with a lie.
+                    // comparison against the current tree agreed with a lie.
                     //
                     // Memoized by the git id: a blob a thousand commits never touched was read and
                     // hashed a thousand times, once per commit that inherited it.
@@ -300,7 +300,7 @@ fn import_with(
         // nothing, which is why a first import looked successful and then could not read a file.
         // The store's own name is written, and the git name is recovered on export by hashing
         // the body again.
-        let mut old_now: HashMap<String, String> = HashMap::with_capacity(here.len());
+
         // One query per commit instead of one per path.
         //
         // `SELECT MAX(version) FROM file_versions WHERE path = ?1` ran inside the per-file loop, so a
@@ -333,7 +333,6 @@ fn import_with(
             // therefore invisible. A PNG, an archive or an executable imported as a file of question
             // marks.
             let our_hash = hash_cached(&mut hash_cache, conn, &repo, git_hash)?;
-            old_now.insert(path.clone(), our_hash.clone());
             if parent_tree.get(path) == Some(&our_hash) {
                 continue;
             }
@@ -354,13 +353,13 @@ fn import_with(
                 rusqlite::params![path, next_ver, our_hash, id, crate::now()],
             )?;
             out.files += 1;
-            if !old_now.contains_key(path) {
-                conn.execute(
-                    "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash) VALUES(?1,?2,?3,NULL)",
-                    rusqlite::params![id, path, parent_tree.get(path)],
-                )?;
-                out.files += 1;
-            }
+        }
+        for path in parent_tree.keys().filter(|path| !here.contains_key(*path)) {
+            conn.execute(
+                "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash) VALUES(?1,?2,?3,NULL)",
+                rusqlite::params![id, path, parent_tree.get(path)],
+            )?;
+            out.files += 1;
         }
 
         mapped.insert(hash.clone(), id.clone());
