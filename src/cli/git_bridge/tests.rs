@@ -636,6 +636,56 @@ fn the_executable_bit_survives_a_round_trip() {
 }
 
 #[test]
+fn import_preserves_deleted_paths_in_export() {
+    let src = temp("delete-src");
+    let commits = make_git_repo(&src);
+    let repo = Repo::open(&src).unwrap();
+    let parent = repo.read_object(&commits[1]).unwrap();
+    let parsed = gitobj::parse_commit(&parent.body).unwrap();
+    let entries = gitobj::parse_tree(&repo.read_object(&parsed.tree).unwrap().body).unwrap();
+    let only_a = entries
+        .into_iter()
+        .filter(|entry| entry.name == "a.txt")
+        .collect();
+    let tree = repo
+        .write_object(Kind::Tree, &gitobj::build_tree_with(only_a, HashKind::Sha1))
+        .unwrap();
+    let deleted = repo
+        .write_object(
+            Kind::Commit,
+            &gitobj::build_commit(
+                &tree,
+                std::slice::from_ref(&commits[1]),
+                "T",
+                "t@e.st",
+                300,
+                "+0000",
+                "delete b\n",
+            ),
+        )
+        .unwrap();
+    repo.write_ref("refs/heads/main", &deleted).unwrap();
+
+    let conn = crate::store::tests::mem_db();
+    import(&conn, &src, None).unwrap();
+    let head = store::branch_head(&conn, "main").unwrap().unwrap();
+    let files = store::tree_at(&conn, &head).unwrap();
+    assert_eq!(
+        files
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>(),
+        ["a.txt"]
+    );
+
+    let out = temp("delete-out");
+    export(&conn, &out, None).unwrap();
+    assert_eq!(head_of(&Repo::open(&out).unwrap(), "main"), deleted);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
 fn importing_twice_adds_nothing() {
     let src = temp("import-twice");
     make_git_repo(&src);
