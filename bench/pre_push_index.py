@@ -45,7 +45,7 @@ def main() -> int:
         (work / "bench" / "alpha.py").write_text('"""One script, one line."""\n')
         # Deliberately stale: the index names a script that is not there.
         (work / "docs" / "bench-index.md").write_text("# Bench index\n\ngone.py - not here\n")
-        run(["git", "init", "-q", str(remote)], tmp, check=True)
+        run(["git", "init", "--bare", "-q", str(remote)], tmp, check=True)
         run(["git", "init", "-q"], work, check=True)
         run(["git", "config", "user.email", "hook@test"], work, check=True)
         run(["git", "config", "user.name", "hook"], work, check=True)
