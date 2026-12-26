@@ -3293,6 +3293,40 @@ fn more_paths_than_the_bound_limit_still_gets_the_right_answer() {
 /// Three levels, because two is not enough to distinguish "ranked" from "last row wins": the rows are
 /// inserted oldest first, so a reader that overwrites blindly ends up with the oldest hash.
 #[test]
+fn a_merge_tree_keeps_the_first_parent_version_of_a_path() {
+    use rusqlite::params;
+    let conn = crate::store::tests::mem_db();
+    crate::store::migrate(&conn).unwrap();
+    let a = crate::store::put_object(&conn, "A\n").unwrap();
+    let b = crate::store::put_object(&conn, "B\n").unwrap();
+    let c = crate::store::put_object(&conn, "C\n").unwrap();
+
+    // main: x=A, y=B. topic branches from it and changes y=C. The merge keeps main's tree,
+    // so y must stay B even though the topic row for y is nearer than the row that added it.
+    add_cs(&conn, "cs1", None, None);
+    add_cs(&conn, "cs2", Some("cs1"), None); // main
+    add_cs(&conn, "cs3", Some("cs1"), None); // topic
+    add_cs(&conn, "cs4", Some("cs2"), Some("cs3")); // merge
+    conn.execute(
+        "INSERT INTO changeset_files(changeset_id,path,new_hash) VALUES('cs1','x',?1),('cs1','y',?2)",
+        params![a, b],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO changeset_files(changeset_id,path,old_hash,new_hash) VALUES('cs3','y',?1,?2)",
+        params![b, c],
+    )
+    .unwrap();
+
+    let tree = crate::store::tree_at(&conn, "cs4").unwrap();
+    let y = tree
+        .iter()
+        .find(|(path, _)| path == "y")
+        .map(|(_, hash)| hash.as_str());
+    assert_eq!(y, Some(b.as_str()), "the merge kept main's y: {tree:?}");
+}
+
+#[test]
 fn the_nearest_changeset_wins_over_a_later_row_in_query_order() {
     use rusqlite::params;
     let conn = crate::store::tests::mem_db();

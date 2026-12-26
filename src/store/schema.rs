@@ -272,6 +272,8 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             -- The git commit this changeset was imported from, so a second import of the same
             -- repository recognises what is already here instead of duplicating it.
             git_commit TEXT,
+            git_committer TEXT,
+            git_message TEXT,
             -- Commit headers git wrote that the fields above do not carry, `gpgsig` above all.
             -- Keeping them is what lets an export write the same commit object back, signature and
             -- name intact, instead of a byte-different unsigned copy.
@@ -1155,6 +1157,8 @@ fn migrate_body(conn: &Connection) -> ZResult<bool> {
     // every changeset made here and for every commit imported before this column existed, which is
     // exactly the set whose export has nothing extra to write.
     let _ = ensure_column(conn, "changesets", "git_extra", "TEXT")?;
+    let _ = ensure_column(conn, "changesets", "git_committer", "TEXT")?;
+    let _ = ensure_column(conn, "changesets", "git_message", "TEXT")?;
     // Before init_schema: on an old store the tables are still tables, and init_schema's INSTEAD OF
     // triggers are only legal on the views the upgrade creates. Every column the conversion reads
     // (`mode`) is added above this line.
