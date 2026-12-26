@@ -16,6 +16,10 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ## [Unreleased]
 
+No changes yet.
+
+## [0.25.0] - 2026-12-26
+
 ### Changed
 
 - `GESTA_MAX_CONNECTIONS` now clamps operator overrides at 1024 to bound thread and socket
