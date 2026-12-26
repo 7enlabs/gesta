@@ -276,8 +276,8 @@ fn import_with(
         };
 
         conn.execute(
-            "INSERT INTO changesets(id,message,author,created_at,status,parent,parent2,branch,git_commit,tz,git_extra)
-             VALUES(?1,?2,?3,?4,'committed',?5,?6,?7,?8,?9,?10)",
+            "INSERT INTO changesets(id,message,author,created_at,status,parent,parent2,branch,git_commit,tz,git_extra,git_committer,git_message)
+             VALUES(?1,?2,?3,?4,'committed',?5,?6,?7,?8,?9,?10,?11,?12)",
             rusqlite::params![
                 id,
                 commit.message.trim_end(),
@@ -292,6 +292,8 @@ fn import_with(
                 // identical content. Measured on this project: 0 of 97 ids survived the trip.
                 &commit.timezone,
                 extra_headers,
+                commit.committer,
+                commit.message,
             ],
         )?;
 
@@ -928,16 +930,20 @@ fn export_into(
                     continue;
                 }
             }
-            let (parent, parent2, message, author, ts): (
+            // Seven columns of a commit, queried once per exported changeset.
+            #[allow(clippy::type_complexity)]
+            let (parent, parent2, message, author, ts, committer, git_message): (
                 Option<String>,
                 Option<String>,
                 String,
                 String,
                 i64,
+                Option<String>,
+                Option<String>,
             ) = conn.query_row(
-                "SELECT parent, parent2, message, author, created_at FROM changesets WHERE id = ?1",
+                "SELECT parent, parent2, message, author, created_at, git_committer, git_message FROM changesets WHERE id = ?1",
                 rusqlite::params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )?;
             let tree_hash =
                 write_tree_for(conn, repo, &mut sink, &id, &mut blob_cache, &mut tree_cache)?;
@@ -975,8 +981,16 @@ fn export_into(
                     |r| r.get(0),
                 )
                 .unwrap_or_else(|_| "+0000".to_string());
-            let mut body =
-                gitobj::build_commit(&tree_hash, &parents, &name, &mail, ts, &tz, &message);
+            let author = format!("{} <{}> {} {}", name, mail, ts, tz);
+            let committer = committer.unwrap_or_else(|| author.clone());
+            let mut body = match git_message.filter(|raw| raw.trim_end() == message) {
+                Some(raw) => {
+                    gitobj::build_commit_raw(&tree_hash, &parents, &author, &committer, &raw)
+                }
+                None => gitobj::build_commit_with_committer(
+                    &tree_hash, &parents, &author, &committer, &message,
+                ),
+            };
             // Commit headers git wrote, `gpgsig` above all, kept at import so this export can write
             // the same object back instead of an unsigned copy under a new name. Only when the
             // rebuilt body hashes to the commit the headers came from: a signature over different

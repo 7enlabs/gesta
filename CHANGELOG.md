@@ -23,6 +23,7 @@ reading aid applied afterwards, not a claim about how the change was described a
 - Git migration documentation now distinguishes native Gesta changeset IDs from preserved Git commit
   IDs, and adds a compatibility matrix plus a safe cutover rehearsal gate.
 - Git parity gate now round-trips divergent branches, merge-parent edges, annotated tags and exact ref targets; native changeset IDs remain distinct from Git commit IDs.
+- Git import/export now preserves committer identity, original message endings and commit signatures for byte-identical history. Exported merge trees follow first-parent lineage, keeping historical commit IDs and refs stable.
 
 ## [0.24.0] - 2026-12-23
 

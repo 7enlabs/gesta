@@ -1,5 +1,26 @@
 use super::*;
 
+fn tree_lineage(conn: &Connection, changeset: &str) -> ZResult<Vec<String>> {
+    let mut ids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor = Some(changeset.to_string());
+    while let Some(id) = cursor {
+        if !seen.insert(id.clone()) {
+            break;
+        }
+        ids.push(id.clone());
+        let parent: Option<Option<String>> = conn
+            .query_row(
+                "SELECT parent FROM changesets WHERE id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        cursor = parent.flatten();
+    }
+    Ok(ids)
+}
+
 /// Which of `paths` the tree at `changeset` names.
 ///
 /// `tree_at` answers "what is in this tree" and costs the whole tree: on the 97,399-path Linux import
@@ -32,7 +53,7 @@ pub fn paths_in_tree(
     if paths.is_empty() {
         return Ok(out);
     }
-    let reachable = ancestors_bfs(conn, changeset)?;
+    let reachable = tree_lineage(conn, changeset)?;
     if reachable.is_empty() {
         return Ok(out);
     }
@@ -149,7 +170,7 @@ pub fn tree_at_with_mode(
     conn: &Connection,
     changeset: &str,
 ) -> ZResult<Vec<(String, String, String)>> {
-    let reachable = ancestors_bfs(conn, changeset)?;
+    let reachable = tree_lineage(conn, changeset)?;
     if reachable.is_empty() {
         return Ok(Vec::new());
     }

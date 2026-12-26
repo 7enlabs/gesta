@@ -67,6 +67,7 @@ pub struct Commit {
     pub tree: String,
     pub parents: Vec<String>,
     pub author: String,
+    pub committer: String,
     pub author_time: i64,
     pub timezone: String,
     pub message: String,
@@ -916,6 +917,7 @@ pub fn parse_commit(body: &[u8]) -> ZResult<Commit> {
     let mut tree = String::new();
     let mut parents = Vec::new();
     let mut author = String::new();
+    let mut committer = String::new();
     let mut author_time = 0;
     let mut timezone = "+0000".to_string();
     for line in head.lines() {
@@ -932,12 +934,15 @@ pub fn parse_commit(body: &[u8]) -> ZResult<Commit> {
                     author_time = ts.trim().parse().unwrap_or(0);
                 }
             }
+        } else if let Some(v) = line.strip_prefix("committer ") {
+            committer = v.to_string();
         }
     }
     Ok(Commit {
         tree,
         parents,
         author,
+        committer,
         author_time,
         timezone,
         message,
@@ -946,6 +951,7 @@ pub fn parse_commit(body: &[u8]) -> ZResult<Commit> {
 
 /// Build a commit body. `author_name` and `author_mail` are kept apart from the time so a commit
 /// exported from here has the same shape a person's does.
+#[cfg(test)]
 pub fn build_commit(
     tree: &str,
     parents: &[String],
@@ -955,19 +961,40 @@ pub fn build_commit(
     timezone: &str,
     message: &str,
 ) -> Vec<u8> {
+    let who = format!("{} <{}> {} {}", author_name, author_mail, time, timezone);
+    build_commit_with_committer(tree, parents, &who, &who, message)
+}
+
+pub fn build_commit_with_committer(
+    tree: &str,
+    parents: &[String],
+    author: &str,
+    committer: &str,
+    message: &str,
+) -> Vec<u8> {
+    let mut body = build_commit_raw(tree, parents, author, committer, message);
+    if !message.ends_with('\n') {
+        body.push(b'\n');
+    }
+    body
+}
+
+pub fn build_commit_raw(
+    tree: &str,
+    parents: &[String],
+    author: &str,
+    committer: &str,
+    message: &str,
+) -> Vec<u8> {
     let mut out = String::new();
     out.push_str(&format!("tree {}\n", tree));
     for p in parents {
         out.push_str(&format!("parent {}\n", p));
     }
-    let who = format!("{} <{}> {} {}", author_name, author_mail, time, timezone);
-    out.push_str(&format!("author {}\n", who));
-    out.push_str(&format!("committer {}\n", who));
+    out.push_str(&format!("author {}\n", author));
+    out.push_str(&format!("committer {}\n", committer));
     out.push('\n');
     out.push_str(message);
-    if !message.ends_with('\n') {
-        out.push('\n');
-    }
     out.into_bytes()
 }
 

@@ -477,9 +477,9 @@ fn a_commit_signature_survives_the_round_trip() {
     // is enough to prove the bytes travel. `git verify-commit` against a real key is exercised by
     // the release flow, not here.
     let body = format!(
-        "tree {}\nauthor T <t@e.st> 300 +0000\ncommitter T <t@e.st> 300 +0000\n\
+        "tree {}\nauthor T <t@e.st> 300 +0700\ncommitter GitHub <noreply@github.com> 400 +0000\n\
          gpgsig -----BEGIN SSH SIGNATURE-----\n AAAAB3NzaC1lZDI1NTE5AAAAIExample\n AAAAExampleSecondLine\n \
-         -----END SSH SIGNATURE-----\n\nsigned\n",
+         -----END SSH SIGNATURE-----\n\nsigned",
         tree
     );
     let c1 = repo.write_object(Kind::Commit, body.as_bytes()).unwrap();
