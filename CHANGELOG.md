@@ -18,7 +18,7 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Changed
 
-- Release candidate `0.25.0` is merged at `8506066`; main CI is green. Signed tag and publish are pending.
+- Release `0.25.0` is published from main `c82207a`; tag, checksum, attestation and installer smoke passed.
 
 ## [0.25.0] - 2026-12-26
 
