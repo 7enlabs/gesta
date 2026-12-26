@@ -13,12 +13,12 @@ a stale number there is a claim the page cannot back; every other row is left as
 
 | Fact | Value | What it means |
 |---|---|---|
-| Tags | 34, latest `v0.24.0` | signed tag points at current `main` release commit `feb03ea` |
-| Last release | 2026-12-23, `v0.24.0`, seven assets | release workflow `51323013503` succeeded; release is public |
+| Tags | 34, latest `v0.24.0` | `v0.25.0` is not tagged yet |
+| Last release | 2026-12-23, `v0.24.0`, seven assets | latest published release; `v0.25.0` release is not started |
 | Commits in `v0.12.0` | **554** since `v0.11.2` (71 feat, 225 fix, 36 perf, 60 docs, 34 bench) | released, not carried |
-| Version in `Cargo.toml` | `0.25.0` on `release/v0.25.0`; `main` remains `0.24.0` until merge | release candidate prepared from exact main `49d4c825` |
+| Version in `Cargo.toml` | `0.25.0` on `main` at `8506066` | post-merge CI is green; tag and publish are still pending |
 | Assets per release | 7: six archives plus `SHA256SUMS.txt` | linux gnu, linux musl, linux arm64, macOS Intel, macOS arm64, windows |
-| `CHANGELOG.md` | `[0.25.0] - 2026-12-26` holds the release candidate notes; `[Unreleased]` is empty | entries are written per version |
+| `CHANGELOG.md` | `[0.25.0] - 2026-12-26` | `[Unreleased]` records that tag/publish are pending |
 | Checksums | `v0.24.0` carries `SHA256SUMS.txt` with six archive lines | post-publish `sha256sum -c` passed 6/6 |
 | Signatures | `v0.24.0` verified Good over SSH | tag object is signed and points to `feb03ea` |
 | Provenance | release workflow attested the archives | post-publish attestation verification passed for Linux GNU, Linux musl and macOS Intel |
@@ -26,6 +26,10 @@ a stale number there is a claim the page cannot back; every other row is left as
 | Actions pinning | by commit SHA, on current majors: checkout v7.0.1, upload-artifact v7.0.2, download-artifact v8.0.2, attest v4.2.2 | 14 uses across six workflows |
 | Tag signing | release tags use SSH signing; `v0.24.0` verified Good | the historical count below is a prior snapshot, not the current tag total |
 | Branch protection | two rulesets, both `active`: `main is protected` (deletions, non-fast-forward) and `release tags are not deleted` (`refs/tags/v*`, deletions) | verified live: a force-push that rewinds `main` was refused with `push declined due to repository rule violations`, and `main` did not move. The tag ruleset blocks deletion only, so re-signing a published tag is a force update and is accepted: `git push --force origin v0.14.0` moved it from `75054c5` to the signed object |
+
+**This release is blocked before tagging:** the release matrix includes `aarch64-apple-darwin` on `macos-26`, but the required macOS CI runs only `macos-15-intel`. CI on exact release `main` passed on Linux, Windows and Docker; Apple Silicon has not been built on the PR gate. Add and pass a separate arm64 build + test + clippy job before signing `v0.25.0`.
+
+---
 
 The gap that used to matter most was not any single row: `main` carried 554 unreleased commits while
 the version string stayed at `0.11.2`. That gap is now closed. `main` was at the release commit when

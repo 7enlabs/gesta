@@ -80,6 +80,32 @@ jobs:
       - name: Lint
         run: cargo clippy --release --all-targets -- -D warnings
 
+  pull-request-arm64:
+    name: test (macos arm64 pr)
+    if: github.event_name == 'pull_request'
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustup target add aarch64-apple-darwin
+          rustc --version
+          sw_vers
+          uname -m
+
+      - name: Build
+        run: cargo build --locked --release --target aarch64-apple-darwin
+
+      - name: Test
+        run: cargo test --locked --release --target aarch64-apple-darwin
+
+      - name: Lint
+        run: cargo clippy --locked --release --all-targets --target aarch64-apple-darwin -- -D warnings
+
   # The NFS mount, on a real Mac. `test` above builds and lints; this one runs the command a user
   # runs, under sudo because `mount_nfs` needs root.
   mount:
