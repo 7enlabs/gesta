@@ -3,7 +3,7 @@
 This page is the release decision written down once, so the next release does not re-decide it.
 
 Measured on 10/12/2026 against `main` at `ebe4d23`, re-measured through the `0.16.0` and `0.16.1`
-release commits, and refreshed on 26/12/2026 while preparing `0.25.0` after `0.24.0` publication.
+release commits, and refreshed on 26/12/2026 after publishing `0.25.0`.
 
 ## Where the project stands
 
@@ -13,21 +13,21 @@ a stale number there is a claim the page cannot back; every other row is left as
 
 | Fact | Value | What it means |
 |---|---|---|
-| Tags | 34, latest `v0.24.0` | `v0.25.0` is not tagged yet |
-| Last release | 2026-12-23, `v0.24.0`, seven assets | latest published release; `v0.25.0` release is not started |
+| Tags | 35, latest `v0.25.0` | signed tag points at `main` commit `c82207a` |
+| Last release | 2026-12-26, `v0.25.0`, seven assets | release is public at https://github.com/7enlabs/gesta/releases/tag/v0.25.0 |
 | Commits in `v0.12.0` | **554** since `v0.11.2` (71 feat, 225 fix, 36 perf, 60 docs, 34 bench) | released, not carried |
-| Version in `Cargo.toml` | `0.25.0` on `main` at `8506066` | post-merge CI is green; tag and publish are still pending |
-| Assets per release | 7: six archives plus `SHA256SUMS.txt` | linux gnu, linux musl, linux arm64, macOS Intel, macOS arm64, windows |
-| `CHANGELOG.md` | `[0.25.0] - 2026-12-26` | `[Unreleased]` records that tag/publish are pending |
-| Checksums | `v0.24.0` carries `SHA256SUMS.txt` with six archive lines | post-publish `sha256sum -c` passed 6/6 |
-| Signatures | `v0.24.0` verified Good over SSH | tag object is signed and points to `feb03ea` |
-| Provenance | release workflow attested the archives | post-publish attestation verification passed for Linux GNU, Linux musl and macOS Intel |
-| Installer verification | `v0.24.0` installer verified | `install.sh` matched checksum, installed prebuilt binary and `gesta --version` printed `0.24.0` |
+| Version in `Cargo.toml` | `0.25.0` on `main` at `c82207a` | release tag and main match |
+| Assets per release | 7: six archives plus `SHA256SUMS.txt` | all six targets published: Linux GNU, Linux musl, Linux ARM64, macOS Intel, macOS ARM64, Windows |
+| `CHANGELOG.md` | `[0.25.0] - 2026-12-26` | release notes are published; `[Unreleased]` retains the next-release marker |
+| Checksums | `v0.25.0` carries `SHA256SUMS.txt` with six archive lines | downloaded release assets passed `sha256sum -c` 6/6 |
+| Signatures | `v0.25.0` verified Good over SSH | tag object peels to `c82207a` and signature verifies |
+| Provenance | release workflow `51930650671` attested the archives | `gh attestation verify` passed for all six assets at tag `v0.25.0` |
+| Installer verification | `v0.25.0` installer verified | `install.sh` matched checksum, installed prebuilt binary and `gesta --version` printed `0.25.0` |
 | Actions pinning | by commit SHA, on current majors: checkout v7.0.1, upload-artifact v7.0.2, download-artifact v8.0.2, attest v4.2.2 | 14 uses across six workflows |
-| Tag signing | release tags use SSH signing; `v0.24.0` verified Good | the historical count below is a prior snapshot, not the current tag total |
+| Tag signing | release tags use SSH signing; `v0.25.0` verified Good | current tag points to `c82207a` |
 | Branch protection | two rulesets, both `active`: `main is protected` (deletions, non-fast-forward) and `release tags are not deleted` (`refs/tags/v*`, deletions) | verified live: a force-push that rewinds `main` was refused with `push declined due to repository rule violations`, and `main` did not move. The tag ruleset blocks deletion only, so re-signing a published tag is a force update and is accepted: `git push --force origin v0.14.0` moved it from `75054c5` to the signed object |
 
-**This release is blocked before tagging:** the release matrix includes `aarch64-apple-darwin` on `macos-26`, but the required macOS CI runs only `macos-15-intel`. CI on exact release `main` passed on Linux, Windows and Docker; Apple Silicon has not been built on the PR gate. Add and pass a separate arm64 build + test + clippy job before signing `v0.25.0`.
+The release is now published from exact main `c82207a`. The pre-tag Apple Silicon gate gap was closed by PR #917: the PR matrix now runs the `macos-26` Apple Silicon build, test and Clippy job.
 
 ---
 
