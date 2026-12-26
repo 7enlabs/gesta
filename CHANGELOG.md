@@ -18,6 +18,12 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ### Changed
 
+- Release candidate prepared from exact main `49d4c825`.
+
+## [0.25.0] - 2026-12-26
+
+### Changed
+
 - `GESTA_MAX_CONNECTIONS` now clamps operator overrides at 1024 to bound thread and socket
   consumption on the thread-per-connection HTTP server.
 - Git migration documentation now distinguishes native Gesta changeset IDs from preserved Git commit

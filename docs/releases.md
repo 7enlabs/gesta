@@ -3,7 +3,7 @@
 This page is the release decision written down once, so the next release does not re-decide it.
 
 Measured on 10/12/2026 against `main` at `ebe4d23`, re-measured through the `0.16.0` and `0.16.1`
-release commits, and refreshed on 24/12/2026 after `0.24.0` publication.
+release commits, and refreshed on 26/12/2026 while preparing `0.25.0` after `0.24.0` publication.
 
 ## Where the project stands
 
@@ -16,9 +16,9 @@ a stale number there is a claim the page cannot back; every other row is left as
 | Tags | 34, latest `v0.24.0` | signed tag points at current `main` release commit `feb03ea` |
 | Last release | 2026-12-23, `v0.24.0`, seven assets | release workflow `51323013503` succeeded; release is public |
 | Commits in `v0.12.0` | **554** since `v0.11.2` (71 feat, 225 fix, 36 perf, 60 docs, 34 bench) | released, not carried |
-| Version in `Cargo.toml` | `0.24.0` | merged to `main`; tag and public release are `v0.24.0` |
+| Version in `Cargo.toml` | `0.25.0` on `release/v0.25.0`; `main` remains `0.24.0` until merge | release candidate prepared from exact main `49d4c825` |
 | Assets per release | 7: six archives plus `SHA256SUMS.txt` | linux gnu, linux musl, linux arm64, macOS Intel, macOS arm64, windows |
-| `CHANGELOG.md` | `[0.24.0] - 2026-12-23` holds the release notes; `[Unreleased]` is empty | entries are written per version |
+| `CHANGELOG.md` | `[0.25.0] - 2026-12-26` holds the release candidate notes; `[Unreleased]` is empty | entries are written per version |
 | Checksums | `v0.24.0` carries `SHA256SUMS.txt` with six archive lines | post-publish `sha256sum -c` passed 6/6 |
 | Signatures | `v0.24.0` verified Good over SSH | tag object is signed and points to `feb03ea` |
 | Provenance | release workflow attested the archives | post-publish attestation verification passed for Linux GNU, Linux musl and macOS Intel |
