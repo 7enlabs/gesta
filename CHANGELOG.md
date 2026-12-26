@@ -16,10 +16,6 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ## [Unreleased]
 
-### Changed
-
-- Release candidate `0.25.0` is merged at `8506066`; main CI is green. Signed tag and publish are pending.
-
 ## [0.25.0] - 2026-12-26
 
 ### Changed
