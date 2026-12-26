@@ -16,7 +16,9 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ## [Unreleased]
 
-No changes yet.
+### Changed
+
+- Release candidate prepared from exact main `49d4c825`.
 
 ## [0.25.0] - 2026-12-26
 
