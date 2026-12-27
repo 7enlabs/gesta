@@ -201,19 +201,6 @@ pub(super) fn create_changeset_from_json(
     };
     let (result, committed) = crate::store::with_retry(|| {
         let tx = rusqlite::Transaction::new_unchecked(&conn, behavior)?;
-        if commit {
-            let pending: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM changesets WHERE branch = ?1 AND status = 'pending')",
-                rusqlite::params![branch],
-                |row| row.get(0),
-            )?;
-            if pending {
-                return Err(Box::new(crate::support::error::Error::new(
-                    crate::support::error::Code::Conflict,
-                    format!("branch {branch} has pending changesets; commit or discard them before retrying"),
-                )));
-            }
-        }
         let result = crate::store::content::changeset_from_explicit_content_in_transaction(
             &tx,
             root,
