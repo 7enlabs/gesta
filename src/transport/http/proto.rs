@@ -750,15 +750,6 @@ impl<R: std::io::Read> ChunkedReader<R> {
         }
         Ok(())
     }
-
-    /// Read all remaining body data into a Vec
-    pub fn read_all(&mut self) -> std::io::Result<Vec<u8>> {
-        let mut out = Vec::new();
-        while let Some(chunk) = self.read_chunk()? {
-            out.extend_from_slice(&chunk);
-        }
-        Ok(out)
-    }
 }
 
 impl<R: std::io::Read> std::io::Read for ChunkedReader<R> {

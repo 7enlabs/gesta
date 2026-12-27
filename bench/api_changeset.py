@@ -8,9 +8,11 @@ Run: python3 bench/api_changeset.py
 """
 
 import json
+import math
 import os
 from _root import bench_root
 import shutil
+import statistics
 import subprocess
 import sys
 import time
@@ -67,6 +69,44 @@ def wait_health(tries=80):
             return True
         time.sleep(0.15)
     return False
+
+
+def benchmark_payload_sizes(repo, token):
+    samples = {1: [], 100: []}
+    payload_bytes = {}
+    branch = "main"
+    for count in [1, 100] * 5:
+        if count == 100:
+            branch = f"measure-{len(samples[100])}"
+            rc, out = run("branch", "create", branch, cwd=repo)
+            if rc:
+                raise RuntimeError(f"cannot create benchmark branch: {out}")
+        else:
+            branch = "main"
+        body = {
+            "message": f"measure-{len(samples[count]):02d}",
+            "branch": branch,
+            "files": [
+                {"path": f"bench/r{len(samples[count]):02d}/{i:03d}.txt", "content": "x" * 32}
+                for i in range(count)
+            ],
+        }
+        raw = json.dumps(body).encode()
+        payload_bytes[count] = len(raw)
+        started = time.perf_counter()
+        st, _ = http("POST", "/v1/changeset", token=token, body=body)
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        if st != 200:
+            raise RuntimeError(f"benchmark request with {count} files returned {st}")
+        samples[count].append(elapsed_ms)
+    for count in [1, 100]:
+        values = samples[count]
+        print(
+            f"  [MEASURE] files={count} payload_bytes={payload_bytes[count]} "
+            f"median_ms={statistics.median(values):.2f} p90_ms={sorted(values)[math.ceil(.9 * len(values)) - 1]:.2f} "
+            f"samples={len(values)}"
+        )
+    return True
 
 
 def main():
@@ -212,6 +252,7 @@ def main():
                "\tadmin\tchangeset\t" in logged and "changeset" in logged, logged[:250])
         record("the access log keeps the client's claimed author as a claim",
                "claimed_author=sandbox-agent" in logged, logged[:250])
+        benchmark_payload_sizes(repo, admin)
 
     finally:
         proc.terminate()
