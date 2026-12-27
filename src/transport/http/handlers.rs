@@ -141,8 +141,14 @@ pub(super) fn create_changeset_from_json(
                 .and_then(json::as_str)
                 .ok_or_else(|| ChangeErr::Bad(format!("{} needs content", path)))?;
             let path = crate::normalise(path);
-            if path.is_empty() || path.starts_with('/') || path.split('/').any(|s| s == "..") {
+            if !crate::support::paths::is_repo_relative(&path) {
                 return Err(ChangeErr::Bad(format!("unsafe path {:?}", path)));
+            }
+            if files.iter().any(|(p, _)| p == &path) {
+                return Err(ChangeErr::Bad(format!(
+                    "{} appears twice in one changeset",
+                    path
+                )));
             }
             if let Some(g) = grant {
                 if !g.permits(&path) {
@@ -170,6 +176,15 @@ pub(super) fn create_changeset_from_json(
             let path = json::as_str(item)
                 .ok_or_else(|| ChangeErr::Bad("delete entries must be strings".into()))?;
             let path = crate::normalise(path);
+            if !crate::support::paths::is_repo_relative(&path) {
+                return Err(ChangeErr::Bad(format!("unsafe delete path {:?}", path)));
+            }
+            if delete.iter().any(|p| p == &path) || files.iter().any(|(p, _)| p == &path) {
+                return Err(ChangeErr::Bad(format!(
+                    "{} appears more than once in one changeset",
+                    path
+                )));
+            }
             if let Some(g) = grant {
                 if !g.permits(&path) {
                     audit_scope_refusal(

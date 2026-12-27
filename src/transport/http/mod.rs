@@ -245,6 +245,55 @@ fn reserve_body_bytes(bytes: usize) -> Option<BodyReservation> {
     }
 }
 
+#[cfg(test)]
+mod request_body_tests {
+    use super::*;
+
+    fn chunked(bytes: &[u8]) -> Vec<u8> {
+        let mut wire = format!("{:x}\r\n", bytes.len()).into_bytes();
+        wire.extend_from_slice(bytes);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        wire
+    }
+
+    #[test]
+    fn request_reader_refuses_oversized_content_length_before_reading_body() {
+        let headers = b"POST /v1/changeset HTTP/1.1\r\nContent-Length: 9\r\n\r\n";
+        let err = match read_request_generic_with_limit(&mut std::io::Cursor::new(headers), 8) {
+            Ok(_) => panic!("oversized Content-Length was accepted"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("larger than"), "{err}");
+    }
+
+    #[test]
+    fn request_reader_caps_decoded_chunked_changeset_body() {
+        let mut wire =
+            b"POST /v1/changeset HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        wire.extend_from_slice(b"9\r\n123456789\r\n0\r\n\r\n");
+        let err = match read_request_generic_with_limit(&mut std::io::Cursor::new(wire), 8) {
+            Ok(_) => panic!("oversized chunked body was accepted"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("larger than"), "{err}");
+    }
+
+    #[test]
+    fn chunked_body_accepts_exact_cap_and_refuses_cap_plus_one() {
+        let exact = vec![b'x'; 8];
+        assert_eq!(
+            read_chunked_body_capped(std::io::Cursor::new(chunked(&exact)), 8)
+                .unwrap()
+                .len(),
+            8
+        );
+        let mut over = vec![b'x'; 8];
+        over.push(b'x');
+        let err = read_chunked_body_capped(std::io::Cursor::new(chunked(&over)), 8).unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+    }
+}
+
 /// Per-repository request quota, read once at startup from `.gesta/rate-limit`.
 ///
 /// The file holds one positive integer: requests allowed per minute for that repository. Missing file
@@ -976,14 +1025,29 @@ fn read_request(stream: &mut TcpStream) -> ZResult<Request> {
 /// Returns the body bytes decoded from chunks. Unlike read_capped, this does
 /// not enforce MAX_BODY on the raw wire bytes; the decoded size is what
 /// matters for memory. Callers should still enforce their own limits.
-fn read_chunked_body(source: impl std::io::Read) -> ZResult<Vec<u8>> {
+fn read_chunked_body_capped(source: impl std::io::Read, limit: usize) -> ZResult<Vec<u8>> {
     let mut reader = ChunkedReader::new(source);
-    reader
-        .read_all()
-        .map_err(|e| bad(format!("chunked request body: {}", e)))
+    let mut body = Vec::new();
+    while let Some(chunk) = reader
+        .read_chunk()
+        .map_err(|e| bad(format!("chunked request body: {}", e)))?
+    {
+        if chunk.len() > limit.saturating_sub(body.len()) {
+            return Err(bad(format!(
+                "a decoded chunked request body is larger than the {:.0} MB this server accepts",
+                limit as f64 / (1024.0 * 1024.0)
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
+    read_request_generic_with_limit(stream, MAX_BODY)
+}
+
+fn read_request_generic_with_limit<S: Read>(stream: &mut S, max_body: usize) -> ZResult<Request> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
 
@@ -1107,12 +1171,12 @@ fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
         });
     }
 
-    if want > MAX_BODY {
+    if want > max_body {
         return Err(bad(format!(
             "a request body of {:.0} MB is larger than the {:.0} MB this server accepts, because the \
              whole body is held in memory before it is parsed",
             want as f64 / (1024.0 * 1024.0),
-            MAX_BODY as f64 / (1024.0 * 1024.0)
+            max_body as f64 / (1024.0 * 1024.0)
         )));
     }
 
@@ -1138,7 +1202,7 @@ fn read_request_generic<S: Read>(stream: &mut S) -> ZResult<Request> {
         // `http.postBuffer`, and the first chunk can arrive in the same read as the headers.
         // Feeding the socket alone drops them, and the reader then takes pack data for a chunk
         // size and answers 400. The streamed upload route 70 lines up already does this.
-        body = read_chunked_body(std::io::Cursor::new(body).chain(stream))?;
+        body = read_chunked_body_capped(std::io::Cursor::new(body).chain(stream), max_body)?;
     } else {
         while body.len() < want {
             let n = stream.read(&mut chunk)?;
