@@ -69,6 +69,7 @@ pub(super) fn create_changeset_from_json(
     payload: &crate::support::json::Json,
     who: &str,
     grant: Option<&crate::transport::auth::Grant>,
+    expected_head: Option<&str>,
 ) -> Result<crate::support::json::Json, ChangeErr> {
     use crate::support::json::{self, field, Json};
 
@@ -193,21 +194,37 @@ pub(super) fn create_changeset_from_json(
         return Err(ChangeErr::Bad("nothing to do: send files or delete".into()));
     }
 
-    let result = crate::store::with_retry(|| {
-        crate::store::content::changeset_from_content(
-            crate::store::content::Repo { conn: &conn, root },
+    let behavior = if expected_head.is_some() || commit {
+        rusqlite::TransactionBehavior::Immediate
+    } else {
+        rusqlite::TransactionBehavior::Deferred
+    };
+    let (result, committed) = crate::store::with_retry(|| {
+        let tx = rusqlite::Transaction::new_unchecked(&conn, behavior)?;
+        let result = crate::store::content::changeset_from_explicit_content_in_transaction(
+            &tx,
+            root,
             message,
             author,
             branch,
             &files,
             &delete,
             None,
-        )
+            expected_head,
+        )?;
+        let committed = if commit {
+            crate::repo::commit_one_in_transaction(&tx, &result.id)? > 0
+        } else {
+            false
+        };
+        tx.commit()?;
+        Ok((result, committed))
     })
     .map_err(change_err)?;
 
-    let mut out = vec![
-        ("id", Json::str(result.id.clone())),
+    let out = vec![
+        ("id", Json::str(result.id)),
+        ("committed", Json::Bool(committed)),
         ("branch", Json::str(branch.to_string())),
         ("files", Json::int(result.paths.len() as i64)),
         (
@@ -219,15 +236,6 @@ pub(super) fn create_changeset_from_json(
             Json::arr(result.skipped.iter().cloned().map(Json::str).collect()),
         ),
     ];
-
-    if commit {
-        let id = result.id.clone();
-        let n =
-            crate::store::with_retry(|| crate::repo::commit_one(&conn, &id)).map_err(change_err)?;
-        out.push(("committed", Json::Bool(n > 0)));
-    } else {
-        out.push(("committed", Json::Bool(false)));
-    }
 
     Ok(Json::obj(out))
 }

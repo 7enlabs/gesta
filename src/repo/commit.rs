@@ -377,7 +377,17 @@ pub fn create_changeset_scoped(
 /// Commit one pending changeset. Returns files written; `0` means it was
 /// already committed.
 pub fn commit_one(conn: &Connection, id: &str) -> ZResult<usize> {
-    let row: Option<(String, String)> = conn
+    let tx = conn.unchecked_transaction()?;
+    let written = commit_one_in_transaction(&tx, id)?;
+    tx.commit()?;
+    Ok(written)
+}
+
+pub(crate) fn commit_one_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+) -> ZResult<usize> {
+    let row: Option<(String, String)> = tx
         .query_row(
             "SELECT status, COALESCE(branch, 'main') FROM changesets WHERE id = ?1",
             params![id],
@@ -392,7 +402,7 @@ pub fn commit_one(conn: &Connection, id: &str) -> ZResult<usize> {
     }
 
     let files: Vec<(String, Option<String>, Option<String>)> = {
-        let mut stmt = conn.prepare(
+        let mut stmt = tx.prepare(
             "SELECT path, old_hash, new_hash FROM changeset_files
              WHERE changeset_id = ?1 ORDER BY path",
         )?;
@@ -408,13 +418,9 @@ pub fn commit_one(conn: &Connection, id: &str) -> ZResult<usize> {
         rows
     };
 
-    // One transaction: a half-written commit leaves orphan versions and a
-    // pending changeset with content already recorded.
-    let tx = conn.unchecked_transaction()?;
-
     // Re-parent onto the live head so a pending changeset never forks history
     // or orphans an earlier one.
-    let head_now = branch_head(&tx, &branch)?;
+    let head_now = branch_head(tx, &branch)?;
     if head_now.as_deref() != Some(id) {
         tx.execute(
             "UPDATE changesets SET parent = ?1 WHERE id = ?2",
@@ -535,7 +541,7 @@ pub fn commit_one(conn: &Connection, id: &str) -> ZResult<usize> {
         "UPDATE changesets SET status = 'committed', generation = ?2 WHERE id = ?1",
         params![id, generation],
     )?;
-    crate::store::set_branch_head(&tx, &branch, id)?;
+    crate::store::set_branch_head(tx, &branch, id)?;
 
     // Advance the recorded checkout when this commit was made on top of exactly the tree the disk
     // describes, and only then.
@@ -549,7 +555,7 @@ pub fn commit_one(conn: &Connection, id: &str) -> ZResult<usize> {
     // O(1): one state read and one null check, not a tree walk. Commit cost is measured in
     // milliseconds and a tree walk here would scale with repository size.
     let parent_is_checkout = {
-        let recorded = crate::store::get_state(&tx, &format!("checkout_head:{branch}"))?;
+        let recorded = crate::store::get_state(tx, &format!("checkout_head:{branch}"))?;
         let parent: Option<String> = tx
             .query_row(
                 "SELECT parent, parent2 FROM changesets WHERE id = ?1",
@@ -576,13 +582,12 @@ pub fn commit_one(conn: &Connection, id: &str) -> ZResult<usize> {
         }
     };
     if parent_is_checkout {
-        crate::store::set_state(&tx, &format!("checkout_head:{branch}"), id)?;
+        crate::store::set_state(tx, &format!("checkout_head:{branch}"), id)?;
     }
 
     let t_blame = std::time::Instant::now();
-    recompute_blame(&tx, &touched)?;
+    recompute_blame(tx, &touched)?;
     let blame_ms = t_blame.elapsed().as_secs_f64() * 1000.0;
-    tx.commit()?;
     if std::env::var_os("GESTA_PROFILE").is_some() {
         eprintln!(
             "commit: {} file(s) loop {:.1}ms blame {:.1}ms",
