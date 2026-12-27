@@ -1495,7 +1495,10 @@ pub(super) fn route_with_scheme(
                 Ok(v) => v,
                 Err(e) => return Response::error(400, "Bad Request", format!("bad JSON: {}", e)),
             };
-            match create_changeset_from_json(root, &payload, &who, grant.as_ref()) {
+            let body_expected = crate::support::json::field(&payload, "expected_head")
+                .and_then(crate::support::json::as_str);
+            let expected_head = req.expect_head.as_deref().or(body_expected);
+            match create_changeset_from_json(root, &payload, &who, grant.as_ref(), expected_head) {
                 Ok(v) => {
                     // `who` is the authenticated token name, which is the only
                     // identity worth auditing. The author the client claims is

@@ -91,12 +91,14 @@ pub fn effective_tree(
 /// at all, which is how a file came to be read against the process's working directory. Naming the
 /// pair makes the second half impossible to forget, and it is the reason this function has seven
 /// arguments rather than eight.
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub struct Repo<'a> {
     pub conn: &'a Connection,
     pub root: &'a std::path::Path,
 }
 
+#[cfg(test)]
 pub fn changeset_from_content(
     repo: Repo<'_>,
     message: &str,
@@ -106,17 +108,97 @@ pub fn changeset_from_content(
     delete: &[String],
     rules: Option<&crate::support::attributes::Rules>,
 ) -> ZResult<ContentChangeset> {
-    let conn = repo.conn;
-    let root = repo.root;
-    let head = branch_head(conn, branch)?;
-    // The base includes changesets still pending on this branch, not just the
-    // head, so a second API call sees what the first one wrote.
-    let committed = effective_tree(conn, branch)?;
+    let tx =
+        rusqlite::Transaction::new_unchecked(repo.conn, rusqlite::TransactionBehavior::Immediate)?;
+    let result = changeset_from_content_inner(
+        &tx, repo.root, message, author, branch, files, delete, rules, None, true,
+    )?;
+    tx.commit()?;
+    Ok(result)
+}
 
-    let id = new_changeset_id(conn, message, author)?;
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn changeset_from_explicit_content(
+    repo: Repo<'_>,
+    message: &str,
+    author: &str,
+    branch: &str,
+    files: &[(String, String)],
+    delete: &[String],
+    rules: Option<&crate::support::attributes::Rules>,
+    expected_head: Option<&str>,
+) -> ZResult<ContentChangeset> {
+    let tx =
+        rusqlite::Transaction::new_unchecked(repo.conn, rusqlite::TransactionBehavior::Immediate)?;
+    let result = explicit_content_in_transaction(
+        &tx,
+        repo.root,
+        message,
+        author,
+        branch,
+        files,
+        delete,
+        rules,
+        expected_head,
+    )?;
+    tx.commit()?;
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn explicit_content_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    root: &std::path::Path,
+    message: &str,
+    author: &str,
+    branch: &str,
+    files: &[(String, String)],
+    delete: &[String],
+    rules: Option<&crate::support::attributes::Rules>,
+    expected_head: Option<&str>,
+) -> ZResult<ContentChangeset> {
+    changeset_from_content_inner(
+        tx,
+        root,
+        message,
+        author,
+        branch,
+        files,
+        delete,
+        rules,
+        expected_head,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn changeset_from_content_inner(
+    tx: &rusqlite::Transaction<'_>,
+    root: &std::path::Path,
+    message: &str,
+    author: &str,
+    branch: &str,
+    files: &[(String, String)],
+    delete: &[String],
+    rules: Option<&crate::support::attributes::Rules>,
+    expected_head: Option<&str>,
+    read_empty_from_disk: bool,
+) -> ZResult<ContentChangeset> {
+    let head = branch_head(tx, branch)?;
+    if let Some(expected) = expected_head {
+        let actual = head.as_deref().unwrap_or("-");
+        if expected != actual {
+            return Err(Box::new(crate::support::error::Error::new(
+                crate::support::error::Code::Conflict,
+                format!("branch {} is at {} but this changeset was prepared against {}; retry from the current head", branch, actual, expected),
+            )));
+        }
+    }
+    let committed = effective_tree(tx, branch)?;
+    let id = new_changeset_id(tx, message, author)?;
     let now = crate::support::clock::unix_now();
 
-    let tx = conn.unchecked_transaction()?;
     tx.execute(
         "INSERT INTO changesets(id, message, author, created_at, status, parent, parent2, branch)
          VALUES(?1, ?2, ?3, ?4, 'pending', ?5, NULL, ?6)",
@@ -149,9 +231,8 @@ pub fn changeset_from_content(
                 path
             )));
         }
-        // Binary files arrive with empty content; read bytes from disk and store
-        // Raw bytes. Text files use the provided string.
-        let new_hash = if content.is_empty() {
+        // Explicit remote bytes never fall back to reading a path on the server.
+        let new_hash = if read_empty_from_disk && content.is_empty() {
             // The path was validated above, for both arms, so the reason this function is the place
             // to check is worth keeping: reading `path` as given meant a client could name
             // `/etc/passwd` and have its contents stored as an object, then read back through the
@@ -176,9 +257,9 @@ pub fn changeset_from_content(
             // knows, which is the last two components - enough for `*.bin` and `vendor/**`, and
             // honest about being an approximation for a pattern anchored at the root.
             let rel = relative_tail(path);
-            put_object_bytes_for(&tx, &bytes, Some(rel.as_str()), rules)?
+            put_object_bytes_for(tx, &bytes, Some(rel.as_str()), rules)?
         } else {
-            put_object(&tx, content)?
+            put_object(tx, content)?
         };
         let old_hash = committed.get(path).cloned().flatten();
         if old_hash.as_deref() == Some(new_hash.as_str()) {
@@ -192,7 +273,17 @@ pub fn changeset_from_content(
         paths.push(path.clone());
     }
 
+    let mut deleted = std::collections::HashSet::new();
     for path in delete {
+        if !crate::support::paths::is_repo_relative(path) {
+            return Err(bad(format!(
+                "{}: a deleted tree entry must be a relative path that stays inside the repository",
+                path
+            )));
+        }
+        if !deleted.insert(path) {
+            return Err(bad(format!("{} appears twice in delete", path)));
+        }
         if wrote.contains(path) {
             return Err(bad(format!("{} is both written and deleted", path)));
         }
@@ -215,13 +306,8 @@ pub fn changeset_from_content(
     }
 
     if paths.is_empty() {
-        // The changeset row is already written; drop it rather than leave an
-        // empty pending changeset behind.
-        tx.rollback()?;
         return Err(bad("nothing changed: every file matches the branch head"));
     }
-
-    tx.commit()?;
     Ok(ContentChangeset { id, paths, skipped })
 }
 
@@ -255,6 +341,64 @@ mod tests {
     /// no directory behind it.
     fn no_disk() -> &'static std::path::Path {
         std::path::Path::new("/nonexistent-test-root")
+    }
+
+    #[test]
+    fn a_stale_remote_snapshot_writes_no_object_or_changeset() {
+        let conn = mem_db();
+        let result = changeset_from_explicit_content(
+            Repo {
+                conn: &conn,
+                root: no_disk(),
+            },
+            "remote",
+            "agent",
+            "main",
+            &[("empty.txt".to_string(), String::new())],
+            &[],
+            None,
+            Some("stale"),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM changesets", [], |r| r.get(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn remote_empty_file_is_stored_as_zero_bytes() {
+        let conn = mem_db();
+        let cs = changeset_from_explicit_content(
+            Repo {
+                conn: &conn,
+                root: no_disk(),
+            },
+            "remote",
+            "agent",
+            "main",
+            &[("empty.txt".to_string(), String::new())],
+            &[],
+            None,
+            Some("-"),
+        )
+        .unwrap();
+        let hash: String = conn
+            .query_row(
+                "SELECT new_hash FROM changeset_files WHERE changeset_id = ?1",
+                rusqlite::params![cs.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(crate::store::get_object_bytes(&conn, &hash)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

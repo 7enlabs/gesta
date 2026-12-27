@@ -69,6 +69,7 @@ pub(super) fn create_changeset_from_json(
     payload: &crate::support::json::Json,
     who: &str,
     grant: Option<&crate::transport::auth::Grant>,
+    expected_head: Option<&str>,
 ) -> Result<crate::support::json::Json, ChangeErr> {
     use crate::support::json::{self, field, Json};
 
@@ -140,7 +141,7 @@ pub(super) fn create_changeset_from_json(
                 .and_then(json::as_str)
                 .ok_or_else(|| ChangeErr::Bad(format!("{} needs content", path)))?;
             let path = crate::normalise(path);
-            if path.is_empty() || path.starts_with('/') || path.split('/').any(|s| s == "..") {
+            if !crate::support::paths::is_repo_relative(&path) {
                 return Err(ChangeErr::Bad(format!("unsafe path {:?}", path)));
             }
             if let Some(g) = grant {
@@ -169,6 +170,15 @@ pub(super) fn create_changeset_from_json(
             let path = json::as_str(item)
                 .ok_or_else(|| ChangeErr::Bad("delete entries must be strings".into()))?;
             let path = crate::normalise(path);
+            if !crate::support::paths::is_repo_relative(&path) {
+                return Err(ChangeErr::Bad(format!("unsafe delete path {:?}", path)));
+            }
+            if delete.iter().any(|p| p == &path) || files.iter().any(|(p, _)| p == &path) {
+                return Err(ChangeErr::Bad(format!(
+                    "{} appears more than once in one changeset",
+                    path
+                )));
+            }
             if let Some(g) = grant {
                 if !g.permits(&path) {
                     audit_scope_refusal(
@@ -193,20 +203,23 @@ pub(super) fn create_changeset_from_json(
         return Err(ChangeErr::Bad("nothing to do: send files or delete".into()));
     }
 
-    let result = crate::store::with_retry(|| {
-        crate::store::content::changeset_from_content(
-            crate::store::content::Repo { conn: &conn, root },
-            message,
-            author,
-            branch,
-            &files,
-            &delete,
-            None,
-        )
-    })
+    let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| change_err(Box::new(e)))?;
+    let result = crate::store::content::explicit_content_in_transaction(
+        &tx,
+        root,
+        message,
+        author,
+        branch,
+        &files,
+        &delete,
+        None,
+        expected_head,
+    )
     .map_err(change_err)?;
 
     let mut out = vec![
+        ("schema", Json::str("gesta@1")),
         ("id", Json::str(result.id.clone())),
         ("branch", Json::str(branch.to_string())),
         ("files", Json::int(result.paths.len() as i64)),
@@ -222,10 +235,11 @@ pub(super) fn create_changeset_from_json(
 
     if commit {
         let id = result.id.clone();
-        let n =
-            crate::store::with_retry(|| crate::repo::commit_one(&conn, &id)).map_err(change_err)?;
+        let n = crate::repo::commit_one_in_transaction(&tx, &id).map_err(change_err)?;
+        tx.commit().map_err(|e| change_err(Box::new(e)))?;
         out.push(("committed", Json::Bool(n > 0)));
     } else {
+        tx.commit().map_err(|e| change_err(Box::new(e)))?;
         out.push(("committed", Json::Bool(false)));
     }
 

@@ -18,6 +18,253 @@ fn grant_to_paths(paths: &[&str]) -> crate::transport::auth::Grant {
     g
 }
 
+fn changeset_repo(name: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "gesta-remote-changeset-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".gesta")).unwrap();
+    let conn = crate::store::open_db(&root).unwrap();
+    crate::store::init_schema(&conn).unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+        [],
+    ).unwrap();
+    root
+}
+
+fn post_changeset_loopback(root: std::path::PathBuf, body: &str, expect_head: &str) -> Vec<u8> {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let payload = body.to_string();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let auth_path = root.join(".gesta/no-auth-file");
+        let auth = std::sync::Mutex::new(Auth::from_entries(&[]));
+        let limiter = RateLimiter::unlimited();
+        handle_connection(stream, &root, &auth, &auth_path, None, &limiter).unwrap();
+    });
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    let header = format!(
+        "POST /v1/changeset HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nExpect-Head: {expect_head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(header.as_bytes()).unwrap();
+    stream.write_all(payload.as_bytes()).unwrap();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    server.join().unwrap();
+    response
+}
+
+#[test]
+fn remote_changeset_rolls_back_failed_publication() {
+    let root = changeset_repo("rollback");
+    let conn = open_db(&root).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_publication BEFORE UPDATE OF head ON branches
+         BEGIN SELECT RAISE(ABORT, 'forced publication failure'); END;",
+    )
+    .unwrap();
+    let response = post_changeset_loopback(
+        root.clone(),
+        r#"{"message":"publish","commit":true,"files":[{"path":"a.txt","content":"one"}]}"#,
+        "-",
+    );
+    assert!(response.starts_with(b"HTTP/1.1 500"));
+    assert_eq!(branch_head(&conn, "main").unwrap(), None);
+    assert_eq!(publication_counts(&conn), (0, 0, 0));
+    drop(conn);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn publication_counts(conn: &rusqlite::Connection) -> (i64, i64, i64) {
+    conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM objects), (SELECT COUNT(*) FROM changesets),
+                (SELECT COUNT(*) FROM file_versions)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn remote_changeset_publishes_only_one_concurrent_writer() {
+    let root = changeset_repo("concurrent");
+    let barrier = std::sync::Barrier::new(2);
+    let mut codes = std::thread::scope(|scope| {
+        let send = |body| {
+            barrier.wait();
+            let response = post_changeset_loopback(root.clone(), body, "-");
+            String::from_utf8(response)
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap()
+        };
+        let first = scope.spawn(move || {
+            send(r#"{"message":"first","commit":true,"files":[{"path":"a.txt","content":"one"}]}"#)
+        });
+        let second = scope.spawn(move || {
+            send(r#"{"message":"second","commit":true,"files":[{"path":"b.txt","content":"two"}]}"#)
+        });
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    codes.sort_unstable();
+    assert_eq!(codes, [200, 409]);
+    let conn = open_db(&root).unwrap();
+    assert!(branch_head(&conn, "main").unwrap().is_some());
+    assert_eq!(publication_counts(&conn), (1, 1, 1));
+    drop(conn);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn remote_changeset_rejects_a_stale_head_without_mutating_store() {
+    let root = changeset_repo("stale");
+    let first = post_changeset_loopback(
+        root.clone(),
+        r#"{"message":"first","branch":"main","author":"agent","commit":true,"files":[{"path":"a.txt","content":"one"}]}"#,
+        "-",
+    );
+    assert!(
+        first.starts_with(b"HTTP/1.1 200"),
+        "first write failed: {}",
+        String::from_utf8_lossy(&first)
+    );
+    let conn = crate::store::open_db(&root).unwrap();
+    let head_before = crate::store::branch_head(&conn, "main").unwrap();
+    let objects_before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+        .unwrap();
+    let changesets_before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM changesets", [], |r| r.get(0))
+        .unwrap();
+    drop(conn);
+
+    let stale = post_changeset_loopback(
+        root.clone(),
+        r#"{"message":"stale","branch":"main","author":"agent","files":[{"path":"b.txt","content":"two"}]}"#,
+        "-",
+    );
+    assert!(
+        stale.starts_with(b"HTTP/1.1 409"),
+        "stale write was not a conflict: {}",
+        String::from_utf8_lossy(&stale)
+    );
+    let conn = crate::store::open_db(&root).unwrap();
+    assert_eq!(
+        crate::store::branch_head(&conn, "main").unwrap(),
+        head_before
+    );
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+            .unwrap(),
+        objects_before
+    );
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM changesets", [], |r| r.get(0))
+            .unwrap(),
+        changesets_before
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn remote_changeset_stores_an_explicit_empty_file_without_disk_read() {
+    let root = changeset_repo("empty");
+    let response = post_changeset_loopback(
+        root.clone(),
+        r#"{"message":"empty","branch":"main","author":"agent","files":[{"path":"empty.txt","content":""}]}"#,
+        "-",
+    );
+    assert!(
+        response.starts_with(b"HTTP/1.1 200"),
+        "empty file request failed: {}",
+        String::from_utf8_lossy(&response)
+    );
+    let body = std::str::from_utf8(&response)
+        .unwrap()
+        .split_once("\r\n\r\n")
+        .unwrap()
+        .1;
+    let result = crate::support::json::parse(body).unwrap();
+    let id = crate::support::json::field(&result, "id")
+        .and_then(crate::support::json::as_str)
+        .unwrap();
+    let conn = crate::store::open_db(&root).unwrap();
+    let hash: String = conn
+        .query_row(
+            "SELECT new_hash FROM changeset_files WHERE changeset_id = ?1 AND path = 'empty.txt'",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(crate::store::get_object_bytes(&conn, &hash)
+        .unwrap()
+        .is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn remote_changeset_refuses_traversal_deletes_before_mutation() {
+    let root = changeset_repo("traversal");
+    let response = post_changeset_loopback(
+        root.clone(),
+        r#"{"message":"bad delete","branch":"main","author":"agent","delete":["../../outside"]}"#,
+        "-",
+    );
+    assert!(
+        response.starts_with(b"HTTP/1.1 400"),
+        "traversal delete was accepted: {}",
+        String::from_utf8_lossy(&response)
+    );
+    let conn = crate::store::open_db(&root).unwrap();
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM changesets", [], |r| r.get(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+            .unwrap(),
+        0
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn remote_changeset_refuses_duplicate_delete_paths_before_mutation() {
+    let root = changeset_repo("duplicate");
+    let response = post_changeset_loopback(
+        root.clone(),
+        r#"{"message":"duplicate delete","branch":"main","author":"agent","delete":["same.txt","same.txt"]}"#,
+        "-",
+    );
+    assert!(
+        response.starts_with(b"HTTP/1.1 400"),
+        "duplicate delete was accepted: {}",
+        String::from_utf8_lossy(&response)
+    );
+    let conn = crate::store::open_db(&root).unwrap();
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM changesets", [], |r| r.get(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+            .unwrap(),
+        0
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn an_ipv6_literal_host_loses_its_brackets_before_a_connection_is_attempted() {
     // #320: both halves of the URL parser kept the brackets, so host became `[::1]` and
@@ -278,7 +525,7 @@ fn a_path_refusal_leaves_an_audit_line() {
         r#"{"message":"m","branch":"main","files":[{"path":"src/main.rs","content":"x"}]}"#,
     )
     .unwrap();
-    let err = create_changeset_from_json(&dir, &payload, "t", Some(&g));
+    let err = create_changeset_from_json(&dir, &payload, "t", Some(&g), None);
     assert!(err.is_err(), "a path outside the scope must be refused");
 
     let entries = crate::support::audit::read(&dir, false, None).unwrap();
@@ -319,7 +566,7 @@ fn a_branch_refusal_leaves_an_audit_line() {
         r#"{"message":"m","branch":"release","files":[{"path":"a.txt","content":"x"}]}"#,
     )
     .unwrap();
-    assert!(create_changeset_from_json(&dir, &payload, "t", Some(&g)).is_err());
+    assert!(create_changeset_from_json(&dir, &payload, "t", Some(&g), None).is_err());
 
     let entries = crate::support::audit::read(&dir, false, None).unwrap();
     let line = entries
@@ -351,7 +598,7 @@ fn a_permitted_request_writes_no_refusal_line() {
         r#"{"message":"m","branch":"main","files":[{"path":"docs/a.md","content":"x"}]}"#,
     )
     .unwrap();
-    let _ = create_changeset_from_json(&dir, &payload, "t", Some(&g));
+    let _ = create_changeset_from_json(&dir, &payload, "t", Some(&g), None);
 
     let entries = crate::support::audit::read(&dir, false, None).unwrap();
     assert!(
@@ -446,7 +693,7 @@ fn a_changeset_on_an_unlisted_branch_is_refused() {
     )
     .unwrap();
     let g = grant_to(&["main"]);
-    let msg = match create_changeset_from_json(&dir, &payload, "t", Some(&g)) {
+    let msg = match create_changeset_from_json(&dir, &payload, "t", Some(&g), None) {
         Ok(_) => panic!("a token scoped to main created a changeset on release"),
         Err(ChangeErr::Denied(m)) => m,
         Err(ChangeErr::Bad(m))
@@ -465,7 +712,7 @@ fn a_changeset_on_an_unlisted_branch_is_refused() {
     // The same body on a permitted branch gets past the scope check, which is what tells the two
     // paths apart rather than a message that would also appear for a malformed payload.
     let allowed = grant_to(&["release"]);
-    match create_changeset_from_json(&dir, &payload, "t", Some(&allowed)) {
+    match create_changeset_from_json(&dir, &payload, "t", Some(&allowed), None) {
         Ok(_) => {}
         Err(ChangeErr::Denied(m)) => panic!("a permitted branch was refused: {m}"),
         Err(_) => {}
