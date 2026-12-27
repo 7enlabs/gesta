@@ -239,6 +239,33 @@ fn remote_changeset_refuses_traversal_deletes_before_mutation() {
 }
 
 #[test]
+fn remote_changeset_refuses_duplicate_file_paths_before_mutation() {
+    let root = changeset_repo("duplicate-files");
+    let response = post_changeset_loopback(
+        root.clone(),
+        r#"{"message":"duplicate files","branch":"main","author":"agent","files":[{"path":"same.txt","content":"one"},{"path":"same.txt","content":"two"}]}"#,
+        "-",
+    );
+    assert!(
+        response.starts_with(b"HTTP/1.1 400"),
+        "duplicate file path was accepted: {}",
+        String::from_utf8_lossy(&response)
+    );
+    let conn = crate::store::open_db(&root).unwrap();
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM changesets", [], |r| r.get(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+            .unwrap(),
+        0
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn remote_changeset_refuses_duplicate_delete_paths_before_mutation() {
     let root = changeset_repo("duplicate");
     let response = post_changeset_loopback(

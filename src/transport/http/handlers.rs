@@ -144,6 +144,12 @@ pub(super) fn create_changeset_from_json(
             if !crate::support::paths::is_repo_relative(&path) {
                 return Err(ChangeErr::Bad(format!("unsafe path {:?}", path)));
             }
+            if files.iter().any(|(p, _)| p == &path) {
+                return Err(ChangeErr::Bad(format!(
+                    "{} appears twice in one changeset",
+                    path
+                )));
+            }
             if let Some(g) = grant {
                 if !g.permits(&path) {
                     audit_scope_refusal(
