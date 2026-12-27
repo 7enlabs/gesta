@@ -64,6 +64,86 @@ fn changeset_head_header_wins_and_body_is_fallback() {
 }
 
 #[test]
+fn simultaneous_writers_from_same_head_allow_exactly_one_changeset() {
+    let root = std::env::temp_dir().join(format!("gesta-cas-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".gesta")).unwrap();
+    let conn = crate::store::open_db(&root).unwrap();
+    crate::store::init_schema(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let writers: Vec<_> = (0..2)
+        .map(|writer| {
+            let root = root.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let auth = Auth::from_entries(&[]);
+                let body = format!(
+                    r#"{{"message":"writer {writer}","branch":"main","commit":true,"expected_head":"-","files":[{{"path":"writer-{writer}.txt","content":"content-{writer}"}}]}}"#
+                );
+                let request = request_for_changeset(&body, Some("-"));
+                barrier.wait();
+                route(&root, &request, &auth, None).status
+            })
+        })
+        .collect();
+    barrier.wait();
+    let mut statuses: Vec<_> = writers
+        .into_iter()
+        .map(|writer| writer.join().unwrap())
+        .collect();
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 409], "one same-head writer must lose CAS");
+
+    let conn = crate::store::open_db(&root).unwrap();
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+            .unwrap(),
+        1,
+        "losing writer must not persist content"
+    );
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM changesets", [], |r| r.get(0))
+            .unwrap(),
+        1,
+        "losing writer must not persist a changeset"
+    );
+    assert_eq!(
+        conn.query_row::<i64, _, _>(
+            "SELECT COUNT(*) FROM changesets WHERE status = 'committed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap(),
+        1,
+        "exactly one writer must atomically commit"
+    );
+    let head: String = conn
+        .query_row("SELECT head FROM branches WHERE name = 'main'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let committed_id: String = conn
+        .query_row(
+            "SELECT id FROM changesets WHERE status = 'committed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        head, committed_id,
+        "branch head must match winning changeset"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn changeset_commit_publishes_atomically_with_the_precondition() {
     let root = std::env::temp_dir().join(format!("gesta-atomic-changeset-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
