@@ -91,12 +91,14 @@ pub fn effective_tree(
 /// at all, which is how a file came to be read against the process's working directory. Naming the
 /// pair makes the second half impossible to forget, and it is the reason this function has seven
 /// arguments rather than eight.
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub struct Repo<'a> {
     pub conn: &'a Connection,
     pub root: &'a std::path::Path,
 }
 
+#[cfg(test)]
 pub fn changeset_from_content(
     repo: Repo<'_>,
     message: &str,
@@ -106,17 +108,118 @@ pub fn changeset_from_content(
     delete: &[String],
     rules: Option<&crate::support::attributes::Rules>,
 ) -> ZResult<ContentChangeset> {
-    let conn = repo.conn;
-    let root = repo.root;
-    let head = branch_head(conn, branch)?;
+    let tx =
+        rusqlite::Transaction::new_unchecked(repo.conn, rusqlite::TransactionBehavior::Deferred)?;
+    let result = changeset_from_content_in_transaction(
+        &tx, repo.root, message, author, branch, files, delete, rules, None, true,
+    )?;
+    tx.commit()?;
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn changeset_from_explicit_content(
+    repo: Repo<'_>,
+    message: &str,
+    author: &str,
+    branch: &str,
+    files: &[(String, String)],
+    delete: &[String],
+    rules: Option<&crate::support::attributes::Rules>,
+    expected_head: Option<&str>,
+) -> ZResult<ContentChangeset> {
+    let behavior = if expected_head.is_some() {
+        rusqlite::TransactionBehavior::Immediate
+    } else {
+        rusqlite::TransactionBehavior::Deferred
+    };
+    let tx = rusqlite::Transaction::new_unchecked(repo.conn, behavior)?;
+    let result = changeset_from_explicit_content_in_transaction(
+        &tx,
+        repo.root,
+        message,
+        author,
+        branch,
+        files,
+        delete,
+        rules,
+        expected_head,
+    )?;
+    tx.commit()?;
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn changeset_from_explicit_content_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    root: &std::path::Path,
+    message: &str,
+    author: &str,
+    branch: &str,
+    files: &[(String, String)],
+    delete: &[String],
+    rules: Option<&crate::support::attributes::Rules>,
+    expected_head: Option<&str>,
+) -> ZResult<ContentChangeset> {
+    changeset_from_content_in_transaction(
+        tx,
+        root,
+        message,
+        author,
+        branch,
+        files,
+        delete,
+        rules,
+        expected_head,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn changeset_from_content_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    root: &std::path::Path,
+    message: &str,
+    author: &str,
+    branch: &str,
+    files: &[(String, String)],
+    delete: &[String],
+    rules: Option<&crate::support::attributes::Rules>,
+    expected_head: Option<&str>,
+    read_empty_from_disk: bool,
+) -> ZResult<ContentChangeset> {
+    let head = branch_head(tx, branch)?;
+    // A pending changeset is the effective tip for another remote write.
+    let pending: Option<String> = tx
+        .query_row(
+            "SELECT id FROM changesets WHERE branch = ?1 AND status = 'pending' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            rusqlite::params![branch],
+            |row| row.get(0),
+        )
+        .map(Some)
+        .or_else(|err| {
+            if matches!(err, rusqlite::Error::QueryReturnedNoRows) {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        })?;
+    let actual = pending.as_deref().or(head.as_deref()).unwrap_or("-");
+    if let Some(expected) = expected_head {
+        if expected != actual {
+            return Err(Box::new(crate::support::error::Error::new(
+                crate::support::error::Code::Conflict,
+                format!("branch {} is effectively at {} but this changeset was prepared against {}; retry from the current head", branch, actual, expected),
+            )));
+        }
+    }
     // The base includes changesets still pending on this branch, not just the
     // head, so a second API call sees what the first one wrote.
-    let committed = effective_tree(conn, branch)?;
-
-    let id = new_changeset_id(conn, message, author)?;
+    let committed = effective_tree(tx, branch)?;
+    let id = new_changeset_id(tx, message, author)?;
     let now = crate::support::clock::unix_now();
-
-    let tx = conn.unchecked_transaction()?;
     tx.execute(
         "INSERT INTO changesets(id, message, author, created_at, status, parent, parent2, branch)
          VALUES(?1, ?2, ?3, ?4, 'pending', ?5, NULL, ?6)",
@@ -149,9 +252,8 @@ pub fn changeset_from_content(
                 path
             )));
         }
-        // Binary files arrive with empty content; read bytes from disk and store
-        // Raw bytes. Text files use the provided string.
-        let new_hash = if content.is_empty() {
+        // Explicit remote bytes never fall back to reading a path on the server.
+        let new_hash = if read_empty_from_disk && content.is_empty() {
             // The path was validated above, for both arms, so the reason this function is the place
             // to check is worth keeping: reading `path` as given meant a client could name
             // `/etc/passwd` and have its contents stored as an object, then read back through the
@@ -176,9 +278,9 @@ pub fn changeset_from_content(
             // knows, which is the last two components - enough for `*.bin` and `vendor/**`, and
             // honest about being an approximation for a pattern anchored at the root.
             let rel = relative_tail(path);
-            put_object_bytes_for(&tx, &bytes, Some(rel.as_str()), rules)?
+            put_object_bytes_for(tx, &bytes, Some(rel.as_str()), rules)?
         } else {
-            put_object(&tx, content)?
+            put_object(tx, content)?
         };
         let old_hash = committed.get(path).cloned().flatten();
         if old_hash.as_deref() == Some(new_hash.as_str()) {
@@ -215,13 +317,9 @@ pub fn changeset_from_content(
     }
 
     if paths.is_empty() {
-        // The changeset row is already written; drop it rather than leave an
-        // empty pending changeset behind.
-        tx.rollback()?;
         return Err(bad("nothing changed: every file matches the branch head"));
     }
 
-    tx.commit()?;
     Ok(ContentChangeset { id, paths, skipped })
 }
 
@@ -255,6 +353,91 @@ mod tests {
     /// no directory behind it.
     fn no_disk() -> &'static std::path::Path {
         std::path::Path::new("/nonexistent-test-root")
+    }
+
+    #[test]
+    fn remote_stale_head_writes_nothing_and_empty_bytes_are_explicit() {
+        let conn = mem_db();
+        let stale = changeset_from_explicit_content(
+            Repo {
+                conn: &conn,
+                root: no_disk(),
+            },
+            "remote",
+            "agent",
+            "main",
+            &[("empty.txt".to_string(), String::new())],
+            &[],
+            None,
+            Some("stale"),
+        );
+        assert!(stale.is_err());
+        assert_eq!(
+            conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM changesets", [], |r| r.get(0))
+                .unwrap(),
+            0
+        );
+        let first = changeset_from_explicit_content(
+            Repo {
+                conn: &conn,
+                root: no_disk(),
+            },
+            "remote",
+            "agent",
+            "main",
+            &[("empty.txt".to_string(), String::new())],
+            &[],
+            None,
+            Some("-"),
+        )
+        .unwrap();
+        let stale_again = changeset_from_explicit_content(
+            Repo {
+                conn: &conn,
+                root: no_disk(),
+            },
+            "remote 2",
+            "agent",
+            "main",
+            &[("other.txt".to_string(), "x".to_string())],
+            &[],
+            None,
+            Some("-"),
+        );
+        assert!(
+            stale_again.is_err(),
+            "second writer using old head must conflict"
+        );
+        let second = changeset_from_explicit_content(
+            Repo {
+                conn: &conn,
+                root: no_disk(),
+            },
+            "remote 2",
+            "agent",
+            "main",
+            &[("other.txt".to_string(), "x".to_string())],
+            &[],
+            None,
+            Some(&first.id),
+        )
+        .unwrap();
+        assert_eq!(second.paths, vec!["other.txt"]);
+        let hash: String = conn
+            .query_row(
+                "SELECT new_hash FROM changeset_files WHERE changeset_id = ?1 AND path = 'empty.txt'",
+                rusqlite::params![first.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(crate::store::get_object_bytes(&conn, &hash)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

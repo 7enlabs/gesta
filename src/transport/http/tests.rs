@@ -2,6 +2,125 @@
 
 use super::*;
 
+fn request_for_changeset(body: &str, expect_head: Option<&str>) -> Request {
+    Request {
+        method: "POST".into(),
+        path: "/v1/changeset".into(),
+        query: vec![],
+        body: body.as_bytes().to_vec(),
+        host: None,
+        authorization: None,
+        git_protocol: None,
+        expect_head: expect_head.map(str::to_string),
+        body_file: None,
+        _body_budget: None,
+    }
+}
+
+#[test]
+fn changeset_head_header_wins_and_body_is_fallback() {
+    let root = std::env::temp_dir().join(format!("gesta-head-precondition-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".gesta")).unwrap();
+    let conn = crate::store::open_db(&root).unwrap();
+    crate::store::init_schema(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let auth = Auth::from_entries(&[]);
+    let body = r#"{"message":"m","branch":"main","expected_head":"-","files":[{"path":"a.txt","content":"x"}]}"#;
+    let stale_header = request_for_changeset(body, Some("stale"));
+    let response = route(&root, &stale_header, &auth, None);
+    assert_eq!(
+        response.status, 409,
+        "header must override body precondition"
+    );
+    let conn = crate::store::open_db(&root).unwrap();
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+            .unwrap(),
+        0,
+        "a refused header must not write content"
+    );
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM changesets", [], |r| r.get(0))
+            .unwrap(),
+        0,
+        "a refused header must not write a changeset"
+    );
+    drop(conn);
+
+    let fallback = request_for_changeset(body, None);
+    let response = route(&root, &fallback, &auth, None);
+    assert_eq!(
+        response.status, 200,
+        "body precondition should be used when header absent"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn changeset_commit_publishes_atomically_with_the_precondition() {
+    let root = std::env::temp_dir().join(format!("gesta-atomic-changeset-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".gesta")).unwrap();
+    let conn = crate::store::open_db(&root).unwrap();
+    crate::store::init_schema(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let auth = Auth::from_entries(&[]);
+    let body = r#"{"message":"m","branch":"main","commit":true,"expected_head":"-","files":[{"path":"a.txt","content":"x"}]}"#;
+    let refused = request_for_changeset(body, Some("stale"));
+    assert_eq!(route(&root, &refused, &auth, None).status, 409);
+
+    let conn = crate::store::open_db(&root).unwrap();
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+            .unwrap(),
+        0,
+        "stale commit must not persist its blob"
+    );
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM changesets", [], |r| r.get(0))
+            .unwrap(),
+        0,
+        "stale commit must not persist its changeset"
+    );
+    drop(conn);
+
+    let accepted = request_for_changeset(body, None);
+    assert_eq!(route(&root, &accepted, &auth, None).status, 200);
+
+    let conn = crate::store::open_db(&root).unwrap();
+    let (id, status): (String, String) = conn
+        .query_row("SELECT id, status FROM changesets", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(status, "committed");
+    let head: String = conn
+        .query_row("SELECT head FROM branches WHERE name = 'main'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(head, id);
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM file_versions", [], |r| r.get(0))
+            .unwrap(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
 fn grant_to(branches: &[&str]) -> crate::transport::auth::Grant {
     crate::transport::auth::Grant {
         name: "t".to_string(),
@@ -278,7 +397,7 @@ fn a_path_refusal_leaves_an_audit_line() {
         r#"{"message":"m","branch":"main","files":[{"path":"src/main.rs","content":"x"}]}"#,
     )
     .unwrap();
-    let err = create_changeset_from_json(&dir, &payload, "t", Some(&g));
+    let err = create_changeset_from_json(&dir, &payload, "t", Some(&g), None);
     assert!(err.is_err(), "a path outside the scope must be refused");
 
     let entries = crate::support::audit::read(&dir, false, None).unwrap();
@@ -319,7 +438,7 @@ fn a_branch_refusal_leaves_an_audit_line() {
         r#"{"message":"m","branch":"release","files":[{"path":"a.txt","content":"x"}]}"#,
     )
     .unwrap();
-    assert!(create_changeset_from_json(&dir, &payload, "t", Some(&g)).is_err());
+    assert!(create_changeset_from_json(&dir, &payload, "t", Some(&g), None).is_err());
 
     let entries = crate::support::audit::read(&dir, false, None).unwrap();
     let line = entries
@@ -351,7 +470,7 @@ fn a_permitted_request_writes_no_refusal_line() {
         r#"{"message":"m","branch":"main","files":[{"path":"docs/a.md","content":"x"}]}"#,
     )
     .unwrap();
-    let _ = create_changeset_from_json(&dir, &payload, "t", Some(&g));
+    let _ = create_changeset_from_json(&dir, &payload, "t", Some(&g), None);
 
     let entries = crate::support::audit::read(&dir, false, None).unwrap();
     assert!(
@@ -446,7 +565,7 @@ fn a_changeset_on_an_unlisted_branch_is_refused() {
     )
     .unwrap();
     let g = grant_to(&["main"]);
-    let msg = match create_changeset_from_json(&dir, &payload, "t", Some(&g)) {
+    let msg = match create_changeset_from_json(&dir, &payload, "t", Some(&g), None) {
         Ok(_) => panic!("a token scoped to main created a changeset on release"),
         Err(ChangeErr::Denied(m)) => m,
         Err(ChangeErr::Bad(m))
@@ -465,7 +584,7 @@ fn a_changeset_on_an_unlisted_branch_is_refused() {
     // The same body on a permitted branch gets past the scope check, which is what tells the two
     // paths apart rather than a message that would also appear for a malformed payload.
     let allowed = grant_to(&["release"]);
-    match create_changeset_from_json(&dir, &payload, "t", Some(&allowed)) {
+    match create_changeset_from_json(&dir, &payload, "t", Some(&allowed), None) {
         Ok(_) => {}
         Err(ChangeErr::Denied(m)) => panic!("a permitted branch was refused: {m}"),
         Err(_) => {}
