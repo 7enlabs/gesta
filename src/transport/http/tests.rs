@@ -60,6 +60,11 @@ fn changeset_head_header_wins_and_body_is_fallback() {
         response.status, 200,
         "body precondition should be used when header absent"
     );
+    let text = String::from_utf8_lossy(&response.body);
+    assert!(
+        text.contains("\"schema\":\"gesta@1\""),
+        "remote changeset response must carry the wire schema, got {text}"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
