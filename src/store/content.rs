@@ -228,6 +228,7 @@ fn changeset_from_content_in_transaction(
 
     let mut paths = Vec::new();
     let mut wrote = std::collections::HashSet::new();
+    let mut deleted = std::collections::HashSet::new();
     let mut skipped: Vec<String> = Vec::new();
 
     for (path, content) in files {
@@ -297,6 +298,12 @@ fn changeset_from_content_in_transaction(
     for path in delete {
         if wrote.contains(path) {
             return Err(bad(format!("{} is both written and deleted", path)));
+        }
+        // The same path twice in one delete list is ambiguous: the second entry
+        // would either double-count a removal or be a silent duplicate. Refuse
+        // it, the same way a duplicate write is refused above.
+        if !deleted.insert(path.clone()) {
+            return Err(bad(format!("{} appears twice in delete", path)));
         }
         // The path has to exist in the effective tree to be deletable. A path
         // that is already gone is not an error, it is a no-op the caller should
@@ -745,6 +752,51 @@ mod tests {
             None,
         );
         assert!(r.is_err(), "two contents for one path is ambiguous");
+    }
+
+    #[test]
+    fn duplicate_delete_paths_are_refused_before_writing() {
+        let conn = mem_db();
+        let files = vec![("keep.txt".to_string(), "x\n".to_string())];
+        changeset_from_content(
+            Repo {
+                conn: &conn,
+                root: no_disk(),
+            },
+            "seed",
+            "a",
+            "main",
+            &files,
+            &[],
+            None,
+        )
+        .unwrap();
+        let before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM changeset_files", [], |r| r.get(0))
+            .unwrap();
+        let r = changeset_from_content(
+            Repo {
+                conn: &conn,
+                root: no_disk(),
+            },
+            "dupe-delete",
+            "a",
+            "main",
+            &[],
+            &["keep.txt".to_string(), "keep.txt".to_string()],
+            None,
+        );
+        assert!(
+            r.is_err(),
+            "deleting one path twice in one request is ambiguous"
+        );
+        let after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM changeset_files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            after, before,
+            "a refused duplicate delete must not add file rows"
+        );
     }
 
     #[test]
