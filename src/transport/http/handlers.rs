@@ -238,6 +238,7 @@ pub(super) fn create_changeset_from_json(
     .map_err(change_err)?;
 
     let out = vec![
+        ("schema", Json::str(crate::support::json::WIRE_SCHEMA)),
         ("id", Json::str(result.id)),
         ("committed", Json::Bool(committed)),
         ("branch", Json::str(branch.to_string())),
