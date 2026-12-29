@@ -448,6 +448,102 @@ mod tests {
     }
 
     #[test]
+    fn remote_stale_head_after_commit_preserves_existing_state() {
+        let conn = mem_db();
+        let first = changeset_from_explicit_content(
+            Repo {
+                conn: &conn,
+                root: no_disk(),
+            },
+            "seed",
+            "agent",
+            "main",
+            &[("seed.txt".to_string(), "seed".to_string())],
+            &[],
+            None,
+            Some("-"),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE changesets SET status = 'committed', generation = 1 WHERE id = ?1",
+            rusqlite::params![first.id],
+        )
+        .unwrap();
+        crate::store::set_branch_head(&conn, "main", &first.id).unwrap();
+        let head_before = crate::store::branch_head(&conn, "main").unwrap();
+        let objects_before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM objects", [], |row| row.get(0))
+            .unwrap();
+        let changesets_before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM changesets", [], |row| row.get(0))
+            .unwrap();
+
+        let stale = changeset_from_explicit_content(
+            Repo {
+                conn: &conn,
+                root: no_disk(),
+            },
+            "stale",
+            "agent",
+            "main",
+            &[("new.txt".to_string(), "new".to_string())],
+            &[],
+            None,
+            Some("-"),
+        );
+        assert!(stale.is_err(), "a stale writer must be refused");
+        assert_eq!(
+            crate::store::branch_head(&conn, "main").unwrap(),
+            head_before
+        );
+        assert_eq!(
+            conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM objects", [], |row| row.get(0))
+                .unwrap(),
+            objects_before
+        );
+        assert_eq!(
+            conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM changesets", [], |row| row.get(0))
+                .unwrap(),
+            changesets_before
+        );
+    }
+
+    #[test]
+    fn explicit_empty_content_does_not_read_existing_disk_bytes() {
+        let root =
+            std::env::temp_dir().join(format!("gesta-explicit-empty-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("empty.txt"), b"disk content must not be stored").unwrap();
+        let conn = mem_db();
+        let cs = changeset_from_explicit_content(
+            Repo {
+                conn: &conn,
+                root: &root,
+            },
+            "remote empty",
+            "agent",
+            "main",
+            &[("empty.txt".to_string(), String::new())],
+            &[],
+            None,
+            Some("-"),
+        )
+        .unwrap();
+        let hash: String = conn
+            .query_row(
+                "SELECT new_hash FROM changeset_files WHERE changeset_id = ?1 AND path = 'empty.txt'",
+                rusqlite::params![cs.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(crate::store::get_object_bytes(&conn, &hash)
+            .unwrap()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_repo_relative_path_is_the_only_kind_allowed() {
         for ok in ["a.txt", "src/main.rs", "a/b/c.rs", "assets/x.bin"] {
             assert!(
