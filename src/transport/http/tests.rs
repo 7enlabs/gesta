@@ -17,6 +17,188 @@ fn request_for_changeset(body: &str, expect_head: Option<&str>) -> Request {
     }
 }
 
+fn loopback_changeset_repo(name: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "gesta-remote-changeset-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".gesta")).unwrap();
+    let conn = crate::store::open_db(&root).unwrap();
+    crate::store::init_schema(&conn).unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+        [],
+    )
+    .unwrap();
+    root
+}
+
+fn post_changeset_loopback(root: &std::path::Path, body: &str, expect_head: &str) -> Vec<u8> {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let payload = body.to_string();
+    let root = root.to_path_buf();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let auth_path = root.join(".gesta/no-auth-file");
+        let auth = std::sync::Mutex::new(Auth::from_entries(&[]));
+        let limiter = RateLimiter::unlimited();
+        handle_connection(stream, &root, &auth, &auth_path, None, &limiter).unwrap();
+    });
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    let header = format!(
+        "POST /v1/changeset HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nExpect-Head: {expect_head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(header.as_bytes()).unwrap();
+    stream.write_all(payload.as_bytes()).unwrap();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    server.join().unwrap();
+    response
+}
+
+#[test]
+fn remote_changeset_rejects_a_stale_head_after_commit_without_mutation() {
+    let root = loopback_changeset_repo("stale-after-commit");
+    let first = post_changeset_loopback(
+        &root,
+        r#"{"message":"first","branch":"main","author":"agent","commit":true,"files":[{"path":"a.txt","content":"one"}]}"#,
+        "-",
+    );
+    assert!(first.starts_with(b"HTTP/1.1 200"), "first write failed");
+    let conn = crate::store::open_db(&root).unwrap();
+    let head_before = crate::store::branch_head(&conn, "main").unwrap();
+    let objects_before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+        .unwrap();
+    let changesets_before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM changesets", [], |r| r.get(0))
+        .unwrap();
+    drop(conn);
+
+    let stale = post_changeset_loopback(
+        &root,
+        r#"{"message":"stale","branch":"main","author":"agent","files":[{"path":"b.txt","content":"two"}]}"#,
+        "-",
+    );
+    assert!(
+        stale.starts_with(b"HTTP/1.1 409"),
+        "stale write was not a conflict"
+    );
+    let conn = crate::store::open_db(&root).unwrap();
+    assert_eq!(
+        crate::store::branch_head(&conn, "main").unwrap(),
+        head_before
+    );
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+            .unwrap(),
+        objects_before
+    );
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM changesets", [], |r| r.get(0))
+            .unwrap(),
+        changesets_before
+    );
+    drop(conn);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn remote_changeset_stores_explicit_empty_file_over_http() {
+    let root = loopback_changeset_repo("explicit-empty");
+    std::fs::write(root.join("empty.txt"), b"disk content must not be stored").unwrap();
+    let response = post_changeset_loopback(
+        &root,
+        r#"{"message":"empty","branch":"main","author":"agent","files":[{"path":"empty.txt","content":""}]}"#,
+        "-",
+    );
+    assert!(
+        response.starts_with(b"HTTP/1.1 200"),
+        "empty file request failed"
+    );
+    let body = std::str::from_utf8(&response)
+        .unwrap()
+        .split_once("\r\n\r\n")
+        .unwrap()
+        .1;
+    let result = crate::support::json::parse(body).unwrap();
+    let id = crate::support::json::field(&result, "id")
+        .and_then(crate::support::json::as_str)
+        .unwrap();
+    let conn = crate::store::open_db(&root).unwrap();
+    let hash: String = conn
+        .query_row(
+            "SELECT new_hash FROM changeset_files WHERE changeset_id = ?1 AND path = 'empty.txt'",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(crate::store::get_object_bytes(&conn, &hash)
+        .unwrap()
+        .is_empty());
+    drop(conn);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn remote_changeset_rejects_traversal_delete_over_http_without_mutation() {
+    let root = loopback_changeset_repo("traversal-delete");
+    let response = post_changeset_loopback(
+        &root,
+        r#"{"message":"bad delete","branch":"main","author":"agent","delete":["../../outside"]}"#,
+        "-",
+    );
+    assert!(
+        response.starts_with(b"HTTP/1.1 400"),
+        "traversal delete was accepted"
+    );
+    let conn = crate::store::open_db(&root).unwrap();
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM changesets", [], |r| r.get(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+            .unwrap(),
+        0
+    );
+    drop(conn);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn remote_changeset_rejects_duplicate_deletes_over_http_without_mutation() {
+    let root = loopback_changeset_repo("duplicate-delete");
+    let response = post_changeset_loopback(
+        &root,
+        r#"{"message":"duplicate delete","branch":"main","author":"agent","delete":["same.txt","same.txt"]}"#,
+        "-",
+    );
+    assert!(
+        response.starts_with(b"HTTP/1.1 400"),
+        "duplicate delete was accepted"
+    );
+    let conn = crate::store::open_db(&root).unwrap();
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM changesets", [], |r| r.get(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+            .unwrap(),
+        0
+    );
+    drop(conn);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn changeset_head_header_wins_and_body_is_fallback() {
     let root = std::env::temp_dir().join(format!("gesta-head-precondition-{}", std::process::id()));
