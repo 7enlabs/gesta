@@ -329,8 +329,12 @@ def main():
 
     if want("build"):
         rc, out = sh("bash -lc 'source $HOME/.cargo/env && cargo build --release'")
-        record("release build", rc == 0 and "error" not in out.lower().split("\n")[0],
-               out[-400:])
+        built = rc == 0 and os.path.isfile(ZF) and os.access(ZF, os.X_OK)
+        record("release build", built,
+               out[-400:] if rc else f"missing executable: {ZF}")
+        if not built:
+            print("release build failed; dependent checks did not run", file=sys.stderr)
+            return 1
 
     if want("test"):
         rc, out = sh("bash -lc 'source $HOME/.cargo/env && cargo test --release'")
