@@ -853,7 +853,7 @@ pub fn merge_branch_with_resolutions(
     // never did.
     for path in &removed {
         let target_path = root.join(path);
-        if target_path.exists() {
+        if crate::support::paths::is_removable_entry(&target_path) {
             fs::remove_file(&target_path)?;
         }
     }
