@@ -16,6 +16,11 @@ reading aid applied afterwards, not a claim about how the change was described a
 
 ## [Unreleased]
 
+### Added
+
+- `POST /v1/changeset` supports guarded writes without a checkout, including atomic publication,
+  explicit empty content and a `gesta@1` response. Stale heads and ambiguous paths are refused.
+
 ### Changed
 
 - Release `0.25.0` is published from main `c82207a`; tag, checksum, attestation and installer smoke passed.

@@ -507,8 +507,9 @@ itself by default, so on one machine the client is the server. The read path ove
 0.19.0: `GET /v1/log`, `/v1/history`, `/v1/blame`, `/v1/diff`, `/v1/grep` and `/v1/merge-base`
 answer with the same JSON as the local commands, `gesta --remote <name|url> <read command> --json`
 asks a remote without cloning, and `/v1/tree` plus `gesta fetch-tree` lays out a subtree through
-the object cache. Writes still go through the CLI's store or the push API; a remote-only writer is
-not part of this client mode.
+the object cache. A client without a local working copy can also write through `POST /v1/changeset`;
+it can publish in the same request with `commit: true` and supply `Expect-Head` to reject stale writes.
+The CLI still writes locally by default.
 
 **Every query is also an API.** Scion's automated bisect and revert pipelines need it. gesta has 25
 MCP tools and the `/v1` HTTP routes, and the docs gate asserts that every surface the docs name still
@@ -539,7 +540,7 @@ against the stat cache instead of scanning the whole worktree, so a directory cr
 in one burst no longer costs a full walk.
 
 **The working copy is optional and sparse by design.** `--sparse` limits both the snapshot and the
-checkout, `gesta mount --driver fuse` materialises files on demand, `attach` keeps a git checkout in
+checkout, `gesta mount --via fuse` materialises files on demand, `attach` keeps a git checkout in
 step, and `archive` writes a whole repository to one file. The read protocol landed in the unreleased
 work after 0.19.0: `GET /v1/tree?rev=&path=` returns the paths and hashes under one prefix, and
 `gesta fetch-tree <rev> --path <prefix> --dest <dir> --remote <url>` fetches only the missing blobs
