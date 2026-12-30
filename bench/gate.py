@@ -156,6 +156,14 @@ def sh(cmd, cwd=ZF_DIR, timeout=900):
     return r.returncode, (r.stdout + r.stderr).strip()
 
 
+def bench_failure_detail(rc, output):
+    # Keep the first failing assertion and its measurement, not later passing checks.
+    lines = output.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.lstrip().startswith("[FAIL]")), None)
+    detail = lines[start:start + 7] if start is not None else lines[-7:]
+    return "\n".join([f"exit={rc}", *(line[:300] for line in detail)])
+
+
 def sh_out(cmd, cwd=ZF_DIR, timeout=900):
     """stdout alone, for a check that parses JSON: stderr carries a line for a person."""
     r = subprocess.run(cmd, shell=True, capture_output=True, text=True, cwd=cwd, timeout=timeout)
@@ -5855,7 +5863,7 @@ def main():
             # that it ran to completion, not that this tool won every row.
             ok = r[0] == 0 and (summary is None or summary in r[1])
             record(f"{filename.replace('_', ' ').removesuffix('.py')} still holds", ok,
-                   (r[1] or "")[-600:])
+                   bench_failure_detail(*r))
 
     if want("installer"):
         # The installer's prebuilt path was broken for every machine and every release, and it failed in
