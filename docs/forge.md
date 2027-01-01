@@ -119,11 +119,13 @@ question is what a git client reads, not what this client believes it sent.
 
 ## Limits
 
-- **Force push is explicit.** The receive-pack protocol has no force bit: git decides on the client
-  whether a non-fast-forward update may be sent, and the server only checks that the old id matches
-  what it holds. `forge push` refuses a non-fast-forward update locally before sending anything;
-  `--force` sends the update with the remote's current id as the old id, the same request
-  `git push --force` makes. A remote policy can still reject that request, as it would reject git.
+- **Force push is explicit, and a rewinding push is refused on arrival.** The receive-pack protocol
+  has no force bit: git decides on the client whether a non-fast-forward update may be sent.
+  `forge push` refuses a non-fast-forward update locally before sending anything; `--force` sends
+  the update with the remote's current id as the old id, the same request `git push --force`
+  makes. A gesta server refuses an update whose new head does not contain the old one, whatever the
+  `old` value says, with `ng ... not a fast-forward` and a line in `audit.log`; a repository on
+  another forge still follows that forge's policy.
 - **Fetch has its own command.** `gesta forge pull` fetches a branch from a forge that speaks this
   tool's bundle route or git's smart HTTP protocol; `forge push` is the write side.
 - **Only github.com is verified.** GitLab and Gitea take the same request shape with a different URL

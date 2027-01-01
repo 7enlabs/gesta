@@ -796,3 +796,19 @@ stored: bumping a kind's version computes a new key without touching changesets,
 walks only to the nearest cached parent. Blame stays indexed in `blame_ranges`; readers do not pay
 for the registry. What would reopen this: a kind whose value cannot be encoded as one string, or a
 read path that needs the derived row inline without a join.
+
+## A push that drops history is refused, not only compared
+
+The receive-pack protocol has no force bit. git decides on the client whether a non-fast-forward
+update may be sent, and the server sees only the `old` value the client claims and the `new` head it
+asks for. Both push paths compared `old` with the head they held and then moved the branch. Matching
+`old` says the client read the current head; it does not say the new head contains it. So
+`git push --force` moved a branch to an older commit and the server answered `ok`.
+
+Both paths now ask `store::is_ancestor(old, new)` before moving a branch, refuse a rewind with
+`ng <ref> this push is not a fast-forward; the branch would lose history` and record it with
+`audit::local::push_refused`. A branch with no head has nothing to lose, so creating one is
+unaffected. The empty-pack path is covered by the unit test
+`a_push_that_rewinds_a_branch_is_refused_and_audited`; the packed path by the `git-push` gate step,
+where a real `git push --force` after `git reset --hard HEAD~1` is refused and `main` keeps its
+content. The unit test fails when the check is removed, which is what makes it evidence.
