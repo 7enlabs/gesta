@@ -3833,6 +3833,28 @@ def main():
                 "Everything up-to-date" in (stale.stdout + stale.stderr),
                 (stale.stdout + stale.stderr).strip()[:200],
             )
+
+            # The wire protocol has no force bit: git decides on the client whether to send a
+            # non-fast-forward update, so the server is the last place that can refuse a rewind.
+            # A pack-backed `git push --force` to an older commit has to be refused here and leave
+            # main where it was; a server that only compares `old` with its own head accepts it.
+            subprocess.run(f"git {ident} reset -q --hard HEAD~1", shell=True, cwd=clone,
+                           capture_output=True)
+            forced = subprocess.run(
+                "git push --force origin main", shell=True, cwd=clone,
+                capture_output=True, text=True, timeout=120,
+            )
+            record(
+                "a force push that rewinds main is refused",
+                forced.returncode != 0 and "not a fast-forward" in (forced.stdout + forced.stderr),
+                (forced.stdout + forced.stderr).strip()[-400:],
+            )
+            kept = sh(f"{ZF} show main:a.txt", cwd=d)[1]
+            record(
+                "and the refused rewind left main where it was",
+                kept.strip() == "one\ntwo\nthree",
+                f"a.txt: {kept!r}",
+            )
         finally:
             server.terminate()
             try:

@@ -1002,6 +1002,27 @@ fn rollback_branch(
     errs
 }
 
+/// Whether a push would leave a branch without history it already has.
+///
+/// The receive-pack protocol has no force bit: git decides on the client whether a non-fast-forward
+/// update may be sent, and the server only sees the `old` value the client claims and the `new` head
+/// it asks for. A branch that already has a head may only move to a commit that contains it. A force
+/// push is refused here the way git refuses one, and the refusal leaves the branch where it was.
+/// A branch with no head has nothing to lose, so any commit is a fast-forward from nothing.
+fn push_would_lose_history(
+    conn: &rusqlite::Connection,
+    old_head: Option<&str>,
+    new_head: &str,
+) -> ZResult<bool> {
+    let Some(old) = old_head.filter(|old| !old.is_empty()) else {
+        return Ok(false);
+    };
+    if old == new_head {
+        return Ok(false);
+    }
+    Ok(!crate::store::is_ancestor(conn, old, new_head)?)
+}
+
 pub fn receive_pack_scoped(
     root: &std::path::Path,
     body: &[u8],
@@ -1181,6 +1202,20 @@ pub fn receive_pack_scoped(
                     );
                 }
                 Some(id) => {
+                    // A client can name a head the server holds and still be rewinding the branch:
+                    // `old` matching says the client read the current head, not that the new one
+                    // contains it. Without this rule a force push moved a branch to an older
+                    // commit through this path and reported success.
+                    let old_head = crate::store::branch_head(&conn, branch).ok().flatten();
+                    if push_would_lose_history(&conn, old_head.as_deref(), &id)? {
+                        let reason =
+                            "this push is not a fast-forward; the branch would lose history";
+                        out.extend_from_slice(
+                            pkt_line(format!("ng {} {}\n", c.name, reason).as_bytes()).as_slice(),
+                        );
+                        crate::support::audit::local::push_refused(root, branch, pusher, reason);
+                        continue;
+                    }
                     // The branch is moved to it. Answering ok and leaving the old head in place is
                     // the same lie in a quieter form.
                     //
@@ -1634,6 +1669,22 @@ pub fn receive_pack_scoped(
             }
             match changeset {
                 Some(id) => {
+                    // The packed path needs the same rule as the empty one. The import has already
+                    // landed the objects; the branch is still where it was, so the refusal costs
+                    // only the unreachable objects a refused push leaves behind.
+                    let old_head = before
+                        .iter()
+                        .find(|(b, _, _)| b == &branch)
+                        .and_then(|(_, _, head)| head.clone());
+                    if push_would_lose_history(&conn, old_head.as_deref(), &id)? {
+                        let reason =
+                            "this push is not a fast-forward; the branch would lose history";
+                        out.extend_from_slice(
+                            pkt_line(format!("ng {} {}\n", c.name, reason).as_bytes()).as_slice(),
+                        );
+                        crate::support::audit::local::push_refused(root, &branch, pusher, reason);
+                        continue;
+                    }
                     // A branch that does not exist yet is created by the push, which is what a
                     // client expects when it pushes a branch the server has never seen.
                     let known: Option<String> = conn
