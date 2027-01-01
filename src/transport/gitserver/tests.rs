@@ -635,6 +635,121 @@ fn the_last_branch_cannot_be_deleted() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[test]
+fn a_push_that_rewinds_a_branch_is_refused_and_audited() {
+    // The receive-pack protocol has no force bit, so the client decides whether to send a
+    // non-fast-forward update. A server that only compares `old` with the head it holds accepts a
+    // rewind: the branch moves to a commit that does not contain the commits it had. This is the
+    // `git push --force` shape, on the path with no pack to unpack.
+    let d = std::env::temp_dir().join(format!("gesta-ff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join(".gesta")).unwrap();
+    let conn = crate::store::open_db(&d).unwrap();
+    crate::store::init_schema(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO branches(name, head, created_at, from_branch) VALUES('main', NULL, 0, NULL)",
+        [],
+    )
+    .unwrap();
+    std::fs::write(d.join("a.txt"), "one\n").unwrap();
+    let c1 = crate::repo::create_changeset(&conn, &d, "first", "t")
+        .unwrap()
+        .unwrap();
+    crate::repo::commit_one(&conn, &c1.id).unwrap();
+    std::fs::write(d.join("a.txt"), "one\ntwo\n").unwrap();
+    let c2 = crate::repo::create_changeset(&conn, &d, "second", "t")
+        .unwrap()
+        .unwrap();
+    crate::repo::commit_one(&conn, &c2.id).unwrap();
+    // `feature` is left at c1 so a later push can legally fast-forward it to c2.
+    conn.execute(
+        "INSERT INTO branches(name, head, created_at, from_branch) VALUES('feature', ?1, 0, 'main')",
+        rusqlite::params![c1.id],
+    )
+    .unwrap();
+    drop(conn);
+
+    // The shas a client sees in the advertisement come from the export, not from the changeset
+    // ids, so the push has to name the exported ones. Stamping `git_commit` with hand-made hex
+    // was the first draft and the server answered "the branch moved on the server" before the
+    // fast-forward rule was reached: the stale check compares the push against the exported shas, not against the stamped ones.
+    let served = crate::transport::http::open_repo_for_serve(&d).unwrap();
+    let sha = |b: &str| {
+        served
+            .refs
+            .iter()
+            .find(|(n, _)| n == b)
+            .map(|(_, s)| s.clone())
+            .unwrap_or_else(|| panic!("no ref {b} in {:?}", served.refs))
+    };
+    let (g1, g2) = (sha("feature"), sha("main"));
+    let conn = crate::store::open_db(&d).unwrap();
+    conn.execute(
+        "UPDATE changesets SET git_commit = ?1 WHERE id = ?2",
+        rusqlite::params![g1, c1.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE changesets SET git_commit = ?1 WHERE id = ?2",
+        rusqlite::params![g2, c2.id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let push = |old: &str, new: &str, branch: &str| {
+        let cmd = format!("{} {} refs/heads/{}\0 report-status", old, new, branch);
+        let payload = cmd.as_bytes();
+        let mut body = Vec::new();
+        body.extend_from_slice(format!("{:04x}", payload.len() + 4).as_bytes());
+        body.extend_from_slice(payload);
+        body.extend_from_slice(b"0000");
+        String::from_utf8_lossy(
+            &receive_pack_scoped(&d, &body, None, None, "tester")
+                .expect("an empty push is not a transport error"),
+        )
+        .to_string()
+    };
+
+    // A rewind of main to its parent, which is what a client sends after rewriting the head.
+    let reply = push(&g2, &g1, "main");
+    assert!(
+        reply.contains("ng refs/heads/main"),
+        "a rewind must be refused: {reply}"
+    );
+    assert!(
+        reply.contains("not a fast-forward"),
+        "the refusal has to name the rule: {reply}"
+    );
+    let conn = crate::store::open_db(&d).unwrap();
+    assert_eq!(
+        crate::store::branch_head(&conn, "main").unwrap().as_deref(),
+        Some(c2.id.as_str()),
+        "a refused rewind must leave the branch where it was"
+    );
+    let audit = std::fs::read_to_string(d.join(".gesta/audit.log")).unwrap_or_default();
+    assert!(
+        audit.contains("not a fast-forward"),
+        "the refusal has to be on the record: {audit}"
+    );
+
+    // The same pair the other way round is a fast-forward and has to land.
+    let reply = push(&g1, &g2, "feature");
+    assert!(
+        reply.contains("ok refs/heads/feature"),
+        "a descendant must be accepted: {reply}"
+    );
+    let conn = crate::store::open_db(&d).unwrap();
+    assert_eq!(
+        crate::store::branch_head(&conn, "feature")
+            .unwrap()
+            .as_deref(),
+        Some(c2.id.as_str()),
+        "the accepted push has to move the branch"
+    );
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 fn shallow_oid(n: u8) -> String {
     format!("{:040x}", n)
 }
