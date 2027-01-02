@@ -434,6 +434,41 @@ fn a_checkout_writes_a_symlink_as_a_symlink_and_never_through_it() {
 
 #[test]
 #[cfg(unix)]
+fn restore_at_changeset_writes_a_symlink_as_a_symlink() {
+    // restore_worktree learned in #334 that a tracked link is mode 120000 and its blob is the
+    // target path; restore_at_changeset - used by submodule pins and by bisect - did not, so a
+    // changeset containing a link came back as a regular file holding the link text.
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!("gesta-rac-symlink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("target.txt"), "TARGET\n").unwrap();
+    symlink("target.txt", root.join("link.txt")).unwrap();
+
+    let conn = mem_db();
+    let cs = create_changeset(&conn, &root, "link", "t")
+        .unwrap()
+        .unwrap();
+    commit_one(&conn, &cs.id).unwrap();
+    std::fs::remove_file(root.join("link.txt")).unwrap();
+
+    restore_at_changeset(&conn, &root, &cs.id).unwrap();
+
+    let md = std::fs::symlink_metadata(root.join("link.txt")).unwrap();
+    assert!(
+        md.file_type().is_symlink(),
+        "restore_at_changeset must recreate the link, not a file holding the link text"
+    );
+    assert_eq!(
+        std::fs::read_link(root.join("link.txt")).unwrap(),
+        std::path::PathBuf::from("target.txt")
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+#[cfg(unix)]
 fn a_regular_file_replaces_a_stale_symlink_rather_than_writing_through_it() {
     // The other direction: the store says regular file, the disk holds a symlink. Writing through
     // it would write outside the repository; the link has to be removed and a real file created.
