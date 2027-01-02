@@ -1778,7 +1778,6 @@ fn a_busy_store_is_answered_503_with_retry_after() {
 }
 
 #[test]
-#[test]
 fn busy_503_answers_are_counted_for_metrics() {
     // A 503 is retried by the client, so a busy store looks slow from outside. Without a count on
     // the server the operator has no evidence for `GESTA_BUSY_TIMEOUT_MS`; the counter has to move
@@ -1793,6 +1792,7 @@ fn busy_503_answers_are_counted_for_metrics() {
     );
 }
 
+#[test]
 fn a_busy_503_is_retried_until_the_store_answers_200() {
     // The client half of the same claim: a store answering 503 with Retry-After did not apply the
     // request, so the client sends the same bytes again after the wait instead of handing the
