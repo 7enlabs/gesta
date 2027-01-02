@@ -89,6 +89,10 @@ fn metrics(root: &Path) -> Result<String, String> {
             crate::support::json::Json::int(crate::transport::http::refused_over_ceiling() as i64),
         ),
         (
+            "busy_503",
+            crate::support::json::Json::int(crate::transport::http::busy_503() as i64),
+        ),
+        (
             "max_connections",
             crate::support::json::Json::int(crate::transport::http::max_connections() as i64),
         ),
@@ -1522,7 +1526,10 @@ pub(super) fn route_with_scheme(
                 // Nothing was written and nothing is wrong: another writer held the lock past
                 // `busy_timeout`. 503 plus `Retry-After` is the one answer a client can act on
                 // without reading the body; 500 told it to open a bug against a working server.
-                Err(ChangeErr::Busy(msg)) => Response::error(503, "Service Unavailable", msg),
+                Err(ChangeErr::Busy(msg)) => {
+                    crate::transport::http::note_busy_503();
+                    Response::error(503, "Service Unavailable", msg)
+                }
                 Err(ChangeErr::Internal(msg)) => Response::error(500, "Internal Server Error", msg),
             }
         }
@@ -1550,7 +1557,10 @@ pub(super) fn route_with_scheme(
                 Err(ApplyError::Rejected(msg)) => Response::error(409, "Conflict", msg),
                 // Held lock, not a malformed bundle: 400 asked the client to fix a body that was
                 // fine. 503 with `Retry-After` is the answer it can act on by sending it again.
-                Err(ApplyError::Busy(msg)) => Response::error(503, "Service Unavailable", msg),
+                Err(ApplyError::Busy(msg)) => {
+                    crate::transport::http::note_busy_503();
+                    Response::error(503, "Service Unavailable", msg)
+                }
                 Err(ApplyError::Other(e)) => Response::error(400, "Bad Request", e.to_string()),
             }
         }
@@ -1604,7 +1614,10 @@ pub(super) fn route_with_scheme(
                 Err(ApplyError::Rejected(msg)) => Response::error(409, "Conflict", msg),
                 // Held lock, not a malformed bundle: 400 asked the client to fix a body that was
                 // fine. 503 with `Retry-After` is the answer it can act on by sending it again.
-                Err(ApplyError::Busy(msg)) => Response::error(503, "Service Unavailable", msg),
+                Err(ApplyError::Busy(msg)) => {
+                    crate::transport::http::note_busy_503();
+                    Response::error(503, "Service Unavailable", msg)
+                }
                 Err(ApplyError::Other(e)) => Response::error(400, "Bad Request", e.to_string()),
             }
         }

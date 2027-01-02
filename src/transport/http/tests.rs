@@ -1778,6 +1778,21 @@ fn a_busy_store_is_answered_503_with_retry_after() {
 }
 
 #[test]
+fn busy_503_answers_are_counted_for_metrics() {
+    // A 503 is retried by the client, so a busy store looks slow from outside. Without a count on
+    // the server the operator has no evidence for `GESTA_BUSY_TIMEOUT_MS`; the counter has to move
+    // on every busy answer and appear in the metrics document.
+    let before = crate::transport::http::busy_503();
+    crate::transport::http::note_busy_503();
+    crate::transport::http::note_busy_503();
+    assert_eq!(
+        crate::transport::http::busy_503(),
+        before + 2,
+        "each busy answer must move the counter by one"
+    );
+}
+
+#[test]
 fn a_busy_503_is_retried_until_the_store_answers_200() {
     // The client half of the same claim: a store answering 503 with Retry-After did not apply the
     // request, so the client sends the same bytes again after the wait instead of handing the
@@ -2422,6 +2437,10 @@ fn metrics_names_the_branch_and_counts_the_store() {
     assert!(
         crate::support::json::field(&doc, "refused_over_ceiling").is_some(),
         "a refusal count that is not reported cannot be used to tune the ceiling"
+    );
+    assert!(
+        crate::support::json::field(&doc, "busy_503").is_some(),
+        "a busy 503 count that is not reported cannot be used to tune the busy timeout"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
