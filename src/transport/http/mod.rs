@@ -222,6 +222,22 @@ pub(crate) fn refused_over_ceiling() -> usize {
     REFUSED_OVER_CEILING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The number of requests answered 503 because the store's write lock was held past `busy_timeout`.
+///
+/// A 503 is retried by the client, so a busy store looks like a slow one from the outside and the
+/// server's own view of how often it said "not now" is the only count an operator can tune
+/// `GESTA_BUSY_TIMEOUT_MS` against. Reported by `/v1/metrics`.
+static BUSY_503: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn note_busy_503() {
+    BUSY_503.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The number of busy 503 answers since this process started.
+pub(crate) fn busy_503() -> usize {
+    BUSY_503.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Reserve `bytes` of the in-flight body budget, or report that it is spent.
 ///
 /// The reservation is a guard: dropping it gives the bytes back, including on a panic or an early
