@@ -257,9 +257,36 @@ pub fn restore_at_changeset(conn: &Connection, root: &Path, changeset: &str) -> 
         // `../../etc/passwd` or an absolute path; `root.join` accepts both and hands the result to
         // `write_safe`, which blocks symlinks and nothing else. `materialise` and `restore_worktree`
         // already check; these two paths were the ones that did not.
-        let _target = target_inside(root, path)?;
+        let target = target_inside(root, path)?;
+        // A tracked symlink is a link, not a file holding its target's name. `restore_files` has
+        // done this since #334; this path - the one a submodule pin and a bisect checkout use -
+        // still wrote the link text into a regular file, so restoring such a changeset turned a
+        // link into a file and the next `status` showed it as a local change.
+        if mode == "120000" {
+            let link_text = String::from_utf8_lossy(&content).to_string();
+            if let Some(bad_char) = strip_control(&link_text) {
+                return Err(bad(format!(
+                    "refusing to create symlink {:?}: its target {:?} holds a control character, \
+                     which no checkout writes",
+                    path, bad_char
+                )));
+            }
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            match std::fs::symlink_metadata(&target) {
+                Ok(_) => {
+                    std::fs::remove_file(&target)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            make_symlink(&link_text, &target)?;
+            written += 1;
+            continue;
+        }
         safe_write::write_safe(root, path, &content)?;
-        restore_mode(&_target, mode)?;
+        restore_mode(&target, mode)?;
         written += 1;
     }
     // A path tracked at some point but absent from this tree has to go, or the checkout is a union
