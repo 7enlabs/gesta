@@ -280,11 +280,12 @@ pub fn create_changeset_scoped(
                             )?;
                         } else {
                             let hash = crate::store::hash_file(&p)?;
-                            crate::store::put_object_from_file(
+                            crate::store::put_object_from_file_against(
                                 conn,
                                 &p,
                                 &hash,
                                 std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
+                                old_hash.as_deref(),
                             )?;
                         }
                         // `None`, not `String::new()` (#452, the #343 fix lost in the #379 split).

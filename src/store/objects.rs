@@ -106,6 +106,18 @@ pub fn put_object_bytes_for(
     path: Option<&str>,
     rules: Option<&crate::support::attributes::Rules>,
 ) -> ZResult<String> {
+    put_object_bytes_for_against(conn, bytes, path, rules, None)
+}
+
+/// `put_object_bytes_for`, with the previous version of the same path as a delta candidate for
+/// the chunks a large body produces.
+pub fn put_object_bytes_for_against(
+    conn: &Connection,
+    bytes: &[u8],
+    path: Option<&str>,
+    rules: Option<&crate::support::attributes::Rules>,
+    base_object: Option<&str>,
+) -> ZResult<String> {
     let h = hash_bytes(bytes);
     let exists: Option<i64> = conn
         .query_row(
@@ -123,7 +135,7 @@ pub fn put_object_bytes_for(
     // The row keeps the name and size; the bytes live in `chunks` + `file_chunks`, each chunk
     // stored once, so the same edit stores only the chunks it touched.
     if bytes.len() > CDC_THRESHOLD {
-        store_chunked_object(conn, &h, bytes)?;
+        store_chunked_object(conn, &h, bytes, base_object)?;
         conn.execute(
             "INSERT OR IGNORE INTO objects(hash, content, size, compressed, created_at)
              VALUES(?1, x'', ?2, 0, ?3)",
@@ -186,11 +198,14 @@ pub fn put_object_bytes_for(
 /// A body above the chunking threshold is split into content-defined chunks read from disk one
 /// window at a time, so a large import is neither held whole in memory nor stored whole again when a
 /// few bytes change. A smaller body is read and stored inline, which is what the inline path is for.
-pub fn put_object_from_file(
+/// Store a large body from a file, with the previous version of the same path as a delta
+/// candidate for the chunks it produces.
+pub fn put_object_from_file_against(
     conn: &Connection,
     p: &std::path::Path,
     hash: &str,
     size: u64,
+    base_object: Option<&str>,
 ) -> ZResult<String> {
     let exists: Option<i64> = conn
         .query_row(
@@ -203,7 +218,7 @@ pub fn put_object_from_file(
         return Ok(hash.to_string());
     }
     if size as usize > CDC_THRESHOLD {
-        store_chunked_from_file(conn, hash, p, size as usize)?;
+        store_chunked_from_file(conn, hash, p, size as usize, base_object)?;
         conn.execute(
             "INSERT OR IGNORE INTO objects(hash, content, size, compressed, created_at)
              VALUES(?1, x'', ?2, 0, ?3)",
@@ -1322,7 +1337,38 @@ fn cdc_chunk_offsets(data: &[u8]) -> Vec<(usize, usize)> {
 /// The file is the unit a local clone hardlinks, so a large body shared by two repositories costs
 /// its bytes once. The name is the hash of the uncompressed bytes; a compressed file keeps that name
 /// and the row's flag says how to read it.
-fn store_chunk(conn: &Connection, chunk_hash: &str, chunk_data: &[u8]) -> ZResult<()> {
+/// A chunk of similar length already in the store, as a delta candidate when the caller has no
+/// version hint. A mutated chunk keeps roughly its length, so the closest size is the best guess
+/// available without walking objects.
+fn candidate_base_chunk(conn: &Connection, len: usize) -> Option<String> {
+    if len < 4096 {
+        return None;
+    }
+    let lo = (len * 9 / 10) as i64;
+    let hi = (len * 11 / 10) as i64;
+    conn.query_row(
+        "SELECT chunk_hash FROM chunks WHERE chunk_size BETWEEN ?1 AND ?2 AND delta_base IS NULL
+         ORDER BY ABS(chunk_size - ?3) LIMIT 1",
+        params![lo, hi, len as i64],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+/// Store one chunk, as a delta against `base_hash` when that is clearly smaller.
+///
+/// A large binary edited by a few bytes shares almost every byte with the previous version of the
+/// chunk, so the delta costs the edit rather than the chunk. The delta is kept only when it is at
+/// most 70% of the chunk: a reader pays an extra chunk read and an apply for each delta chunk, and
+/// a marginal saving does not pay that back.
+fn store_chunk_against(
+    conn: &Connection,
+    chunk_hash: &str,
+    chunk_data: &[u8],
+    base_hash: Option<&str>,
+) -> ZResult<()> {
     let exists: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM chunks WHERE chunk_hash = ?1",
@@ -1332,6 +1378,31 @@ fn store_chunk(conn: &Connection, chunk_hash: &str, chunk_data: &[u8]) -> ZResul
         .optional()?;
     if exists.is_some() {
         return Ok(());
+    }
+    let base = match base_hash {
+        Some(b) if b != chunk_hash => Some(b.to_string()),
+        Some(_) => None,
+        None => candidate_base_chunk(conn, chunk_data.len()),
+    };
+    if let Some(base) = base {
+        if let Some(base_bytes) = read_chunk_bytes(conn, &base, CHUNK_DELTA_DEPTH)? {
+            if let Some(delta) = crate::store::delta_pack::encode(&base_bytes, chunk_data) {
+                if delta.len() * 10 <= chunk_data.len() * 7 {
+                    let packed = compress_bytes(&delta)?;
+                    let (blob, flag) = if packed.len() < delta.len() {
+                        (packed, 1i64)
+                    } else {
+                        (delta, 0i64)
+                    };
+                    conn.execute(
+                        "INSERT OR IGNORE INTO chunks(chunk_hash, chunk_data, chunk_size, compressed, delta_base)
+                         VALUES(?1, ?2, ?3, ?4, ?5)",
+                        params![chunk_hash, blob, chunk_data.len() as i64, flag, base],
+                    )?;
+                    return Ok(());
+                }
+            }
+        }
     }
     let packed = compress_bytes(chunk_data)?;
     let compressed = packed.len() < chunk_data.len();
@@ -1361,7 +1432,25 @@ fn store_chunk(conn: &Connection, chunk_hash: &str, chunk_data: &[u8]) -> ZResul
     Ok(())
 }
 
-fn store_chunked_object(conn: &Connection, object_hash: &str, bytes: &[u8]) -> ZResult<()> {
+/// The chunk at `index` of the previous version of the same object, when there is one.
+fn base_chunk_at(conn: &Connection, base_object: Option<&str>, index: i64) -> Option<String> {
+    let base = base_object?;
+    conn.query_row(
+        "SELECT chunk_hash FROM file_chunks WHERE object_hash = ?1 AND chunk_index = ?2",
+        params![base, index],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn store_chunked_object(
+    conn: &Connection,
+    object_hash: &str,
+    bytes: &[u8],
+    base_object: Option<&str>,
+) -> ZResult<()> {
     let offsets = cdc_chunk_offsets(bytes);
     for (chunk_index, (offset, length)) in offsets.iter().enumerate() {
         let chunk_data = &bytes[*offset..*offset + *length];
@@ -1370,7 +1459,8 @@ fn store_chunked_object(conn: &Connection, object_hash: &str, bytes: &[u8]) -> Z
         // different chunks could share a name and one would be served for the other, and the
         // algorithm is not guaranteed stable across std versions, so a store was not portable.
         let chunk_hash = hash_bytes(chunk_data);
-        store_chunk(conn, &chunk_hash, chunk_data)?;
+        let base = base_chunk_at(conn, base_object, chunk_index as i64);
+        store_chunk_against(conn, &chunk_hash, chunk_data, base.as_deref())?;
         // Record chunk in file_chunks
         conn.execute(
             "INSERT INTO file_chunks(object_hash, chunk_index, chunk_hash, chunk_offset, chunk_length) VALUES(?1, ?2, ?3, ?4, ?5)",
@@ -1420,6 +1510,7 @@ fn store_chunked_from_file(
     object_hash: &str,
     p: &std::path::Path,
     size: usize,
+    base_object: Option<&str>,
 ) -> ZResult<()> {
     use std::io::Read;
     let mut f = std::fs::File::open(p)?;
@@ -1437,7 +1528,8 @@ fn store_chunked_from_file(
         };
         let chunk_data = &window[..cut];
         let chunk_hash = hash_bytes(chunk_data);
-        store_chunk(conn, &chunk_hash, chunk_data)?;
+        let base = base_chunk_at(conn, base_object, index);
+        store_chunk_against(conn, &chunk_hash, chunk_data, base.as_deref())?;
         conn.execute(
             "INSERT INTO file_chunks(object_hash, chunk_index, chunk_hash, chunk_offset, chunk_length) VALUES(?1, ?2, ?3, ?4, ?5)",
             params![object_hash, index, chunk_hash, offset as i64, cut as i64],
@@ -1446,6 +1538,69 @@ fn store_chunked_from_file(
         index += 1;
     }
     Ok(())
+}
+
+/// How deep a chunk's delta chain may go before the store is called corrupt.
+pub(crate) const CHUNK_DELTA_DEPTH: usize = 8;
+
+/// Read one chunk's uncompressed bytes, following a delta chain of bounded depth.
+pub(crate) fn read_chunk_bytes(
+    conn: &Connection,
+    chunk_hash: &str,
+    depth: usize,
+) -> ZResult<Option<Vec<u8>>> {
+    if depth == 0 {
+        return Err(bad(format!(
+            "chunk {} delta chain is longer than {} links",
+            chunk_hash, CHUNK_DELTA_DEPTH
+        )));
+    }
+    let row: Option<(Vec<u8>, i64, Option<String>)> = conn
+        .query_row(
+            "SELECT chunk_data, compressed, delta_base FROM chunks WHERE chunk_hash = ?1",
+            params![chunk_hash],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((d, compressed, delta_base)) = row else {
+        return Ok(None);
+    };
+    if let Some(base) = delta_base {
+        let delta = if compressed != 0 {
+            decompress_bytes(&d)?
+        } else {
+            d
+        };
+        let base_bytes = read_chunk_bytes(conn, &base, depth - 1)?.ok_or_else(|| {
+            bad(format!(
+                "chunk {} is a delta against missing base {}",
+                chunk_hash, base
+            ))
+        })?;
+        let bytes = crate::store::packfile::apply_delta(&base_bytes, &delta)
+            .map_err(|e| bad(format!("chunk {} delta does not apply: {}", chunk_hash, e)))?;
+        return Ok(Some(bytes));
+    }
+    // An empty row means the bytes are in a chunk file: no chunk is zero bytes, so the two cases
+    // cannot be confused.
+    let stored = if d.is_empty() {
+        let root = db_root(conn).ok_or_else(|| {
+            bad(format!(
+                "chunk {} lives in a file but this store has no root",
+                chunk_hash
+            ))
+        })?;
+        crate::store::chunks::read(&root, chunk_hash)?
+            .ok_or_else(|| bad(format!("missing chunk file {}", chunk_hash)))?
+    } else {
+        d
+    };
+    let bytes = if compressed != 0 {
+        decompress_bytes(&stored)?
+    } else {
+        stored
+    };
+    Ok(Some(bytes))
 }
 
 /// Read a chunked object back from `chunks` + `file_chunks`.
@@ -1459,44 +1614,12 @@ fn read_chunked_object(conn: &Connection, object_hash: &str) -> ZResult<Vec<u8>>
     let mut out = Vec::new();
     for row in rows {
         let (chunk_hash, _chunk_length) = row?;
-        let data: Option<(Vec<u8>, i64)> = conn
-            .query_row(
-                "SELECT chunk_data, compressed FROM chunks WHERE chunk_hash = ?1",
-                params![chunk_hash],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        match data {
-            Some((d, compressed)) => {
-                // An empty row means the bytes are in a chunk file: no chunk is zero bytes, so the
-                // two cases cannot be confused.
-                let stored = if d.is_empty() {
-                    let root = db_root(conn).ok_or_else(|| {
-                        bad(format!(
-                            "chunk {} for object {} lives in a file but this store has no root",
-                            chunk_hash, object_hash
-                        ))
-                    })?;
-                    crate::store::chunks::read(&root, &chunk_hash)?.ok_or_else(|| {
-                        bad(format!(
-                            "missing chunk file {} for object {}",
-                            chunk_hash, object_hash
-                        ))
-                    })?
-                } else {
-                    d
-                };
-                let bytes = if compressed != 0 {
-                    decompress_bytes(&stored)?
-                } else {
-                    stored
-                };
-                out.extend_from_slice(&bytes);
-            }
-            None => {
-                return Err(format!("missing chunk {chunk_hash} for object {object_hash}").into())
-            }
-        }
+        let bytes = read_chunk_bytes(conn, &chunk_hash, CHUNK_DELTA_DEPTH)?.ok_or_else(|| {
+            bad(format!(
+                "missing chunk {chunk_hash} for object {object_hash}"
+            ))
+        })?;
+        out.extend_from_slice(&bytes);
     }
     // The chunk names only say which rows to read; they do not prove the rows are the bytes this
     // object should be. Re-deriving the object hash is what makes a corrupted chunk a reported
