@@ -802,7 +802,11 @@ pub fn init_schema(conn: &Connection) -> ZResult<()> {
             chunk_hash TEXT PRIMARY KEY,
             chunk_data BLOB NOT NULL,
             chunk_size INTEGER NOT NULL,
-            compressed INTEGER NOT NULL DEFAULT 0
+            compressed INTEGER NOT NULL DEFAULT 0,
+            -- When set, `chunk_data` holds a git delta against this chunk instead of the content:
+            -- a large binary edited by a few bytes shares almost every byte with its previous
+            -- version, and a delta costs the edit rather than the chunk.
+            delta_base TEXT
         );
         -- Maps a content-addressed object to its ordered chunk sequence. An object stored whole
         -- has no rows here; an object stored as chunks has one row per chunk in order.
@@ -1151,6 +1155,7 @@ fn migrate_body(conn: &Connection) -> ZResult<bool> {
         "INTEGER NOT NULL DEFAULT 0",
     )?;
     let _ = ensure_column(conn, "chunks", "compressed", "INTEGER NOT NULL DEFAULT 0")?;
+    let _ = ensure_column(conn, "chunks", "delta_base", "TEXT")?;
     let _ = ensure_column(conn, "subrepos", "changeset_id", "TEXT")?;
     let _ = ensure_column(conn, "changeset_files", "mode", "TEXT")?;
     // Commit headers git wrote that the columns above do not hold, `gpgsig` above all. NULL for

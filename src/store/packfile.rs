@@ -382,7 +382,7 @@ pub fn apply_delta_for_test(base: &[u8], delta: &[u8]) -> ZResult<Vec<u8>> {
     apply_delta(base, delta)
 }
 
-fn apply_delta(base: &[u8], delta: &[u8]) -> ZResult<Vec<u8>> {
+pub(crate) fn apply_delta(base: &[u8], delta: &[u8]) -> ZResult<Vec<u8>> {
     let mut at = 0usize;
     let (base_size, used) = delta_size(delta, at)?;
     at = used;

@@ -326,9 +326,16 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
         [],
     )?;
     let orphaned_chunks: Vec<String> = {
+        // A chunk kept only as a delta base is still needed: the chain from a live chunk must be
+        // kept whole, or the live chunk stops resolving. The recursive arm walks that chain.
         let mut stmt = conn.prepare(
-            "SELECT chunk_hash FROM chunks
-             WHERE chunk_hash NOT IN (SELECT chunk_hash FROM file_chunks)",
+            "WITH RECURSIVE keep(h) AS (
+                 SELECT chunk_hash FROM file_chunks
+                 UNION
+                 SELECT c.delta_base FROM chunks c JOIN keep ON c.chunk_hash = keep.h
+                 WHERE c.delta_base IS NOT NULL
+             )
+             SELECT chunk_hash FROM chunks WHERE chunk_hash NOT IN (SELECT h FROM keep)",
         )?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -343,7 +350,13 @@ pub fn gc(conn: &Connection) -> ZResult<u64> {
         }
     }
     conn.execute(
-        "DELETE FROM chunks WHERE chunk_hash NOT IN (SELECT chunk_hash FROM file_chunks)",
+        "WITH RECURSIVE keep(h) AS (
+             SELECT chunk_hash FROM file_chunks
+             UNION
+             SELECT c.delta_base FROM chunks c JOIN keep ON c.chunk_hash = keep.h
+             WHERE c.delta_base IS NOT NULL
+         )
+         DELETE FROM chunks WHERE chunk_hash NOT IN (SELECT h FROM keep)",
         [],
     )?;
     // A store that ran the old order has files with no `chunks` row left. The rows cannot name them,

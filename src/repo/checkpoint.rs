@@ -165,8 +165,14 @@ fn snapshot(conn: &Connection, root: &Path, branch: &str) -> ZResult<(String, us
     for path in delta.added.iter().chain(delta.modified.iter()) {
         let abs = root.join(path);
         let bytes = crate::store::walk::read_bytes(&abs)?;
-        let hash =
-            crate::store::put_object_bytes_for(conn, &bytes, Some(path.as_str()), Some(&attrs))?;
+        let base = committed.get(path).map(|hash| hash.as_str());
+        let hash = crate::store::put_object_bytes_for_against(
+            conn,
+            &bytes,
+            Some(path.as_str()),
+            Some(&attrs),
+            base,
+        )?;
         let kind = match std::fs::symlink_metadata(&abs) {
             Ok(md) if md.file_type().is_symlink() => 'l',
             Ok(md) if has_execute_bit(&md) => 'x',

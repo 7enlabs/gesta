@@ -431,7 +431,7 @@ fn storing_a_large_file_from_disk_round_trips_and_keeps_the_body_out_of_the_row(
     std::fs::write(&p, &body).unwrap();
     let hash = hash_file(&p).unwrap();
 
-    let stored = put_object_from_file(&conn, &p, &hash, body.len() as u64).unwrap();
+    let stored = put_object_from_file_against(&conn, &p, &hash, body.len() as u64, None).unwrap();
     assert_eq!(stored, hash, "storing from a file changed the hash");
     assert_eq!(
             get_object_bytes(&conn, &hash).unwrap(),
@@ -3755,4 +3755,131 @@ fn an_encrypted_store_seals_the_chunk_files_beside_it() {
     drop(conn);
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_large_binary_edit_is_stored_as_a_chunk_delta() {
+    // A 200 KiB incompressible-ish body, then the same body with 100 bytes changed: the second
+    // version shares almost every chunk byte with the first. Without a delta it costs a fresh
+    // chunk; the delta should cost the edit.
+    let conn = mem_db();
+    let mut v1 = vec![0u8; 200 * 1024];
+    let mut x: u64 = 0x1234_5678_9abc_def0;
+    for b in v1.iter_mut() {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *b = (x >> 33) as u8;
+    }
+    let h1 = put_object_bytes_for_against(&conn, &v1, None, None, None).unwrap();
+    let mut v2 = v1.clone();
+    for b in &mut v2[50_000..50_100] {
+        *b ^= 0xff;
+    }
+    let h2 = put_object_bytes_for_against(&conn, &v2, None, None, Some(&h1)).unwrap();
+
+    let deltas: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM chunks WHERE delta_base IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        deltas > 0,
+        "the edit must be stored as a delta chunk, not a fresh copy"
+    );
+    assert_eq!(
+        get_object_bytes(&conn, &h1).unwrap(),
+        v1,
+        "v1 reads back byte for byte"
+    );
+    assert_eq!(
+        get_object_bytes(&conn, &h2).unwrap(),
+        v2,
+        "v2 reads back byte for byte"
+    );
+
+    let stored: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(LENGTH(chunk_data)), 0) FROM chunks",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        stored < (v1.len() as i64) * 3 / 2,
+        "a delta chunk must keep the second version from costing a whole copy: {stored} stored for {} bytes",
+        v1.len()
+    );
+}
+
+#[test]
+fn a_corrupt_chunk_delta_is_refused() {
+    let conn = mem_db();
+    let mut v1 = vec![0u8; 150 * 1024];
+    let mut x: u64 = 0xfeed_face_cafe_beef;
+    for b in v1.iter_mut() {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *b = (x >> 33) as u8;
+    }
+    let h1 = put_object_bytes_for_against(&conn, &v1, None, None, None).unwrap();
+    let mut v2 = v1.clone();
+    for b in &mut v2[70_000..70_050] {
+        *b ^= 0xff;
+    }
+    let h2 = put_object_bytes_for_against(&conn, &v2, None, None, Some(&h1)).unwrap();
+
+    // A corrupted delta must be reported, never resolved into bytes that pass as the object.
+    conn.execute(
+        "UPDATE chunks SET chunk_data = zeroblob(LENGTH(chunk_data)) WHERE delta_base IS NOT NULL",
+        [],
+    )
+    .unwrap();
+    assert!(
+        get_object_bytes(&conn, &h2).is_err(),
+        "a zeroed delta must not read back as the object"
+    );
+}
+
+#[test]
+fn a_chunk_delta_base_survives_gc() {
+    // A base chunk is kept only by `chunks.delta_base` once no object references it directly.
+    // If `gc` drops it, the live chunk stops resolving.
+    let conn = mem_db();
+    let mut v1 = vec![0u8; 120 * 1024];
+    let mut x: u64 = 0x0bad_c0de_1234_5678;
+    for b in v1.iter_mut() {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *b = (x >> 33) as u8;
+    }
+    let h1 = put_object_bytes_for_against(&conn, &v1, None, None, None).unwrap();
+    let mut v2 = v1.clone();
+    for b in &mut v2[60_000..60_040] {
+        *b ^= 0xff;
+    }
+    let h2 = put_object_bytes_for_against(&conn, &v2, None, None, Some(&h1)).unwrap();
+
+    // Remove the first object's rows so its chunks are only reachable through the delta chain.
+    conn.execute("DELETE FROM file_chunks WHERE object_hash = ?1", [&h1])
+        .unwrap();
+    conn.execute("DELETE FROM objects WHERE hash = ?1", [&h1])
+        .unwrap();
+    // Keep the second object alive so `gc` has a reason to keep its chunks.
+    conn.execute(
+        "INSERT INTO snapshot_objects(path, hash) VALUES('live.bin', ?1)",
+        [&h2],
+    )
+    .unwrap();
+    crate::store::gc(&conn).unwrap();
+
+    assert_eq!(
+        get_object_bytes(&conn, &h2).unwrap(),
+        v2,
+        "the delta chunk still has to resolve after gc"
+    );
 }
